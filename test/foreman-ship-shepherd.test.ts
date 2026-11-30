@@ -6,7 +6,9 @@ import {
   decideShipShepherd,
   SHIP_RECOVERY_LATER_DELAYS_MS,
   shipRecoveryBrief,
+  takesShipRecovery,
 } from "../src/server/foreman/ship-shepherd.ts";
+import { TASK_KINDS } from "../src/shared/types.ts";
 import {
   buildShipRecoveryReviewPrompt,
   extractShipRecoveryReview,
@@ -818,6 +820,45 @@ test("planning tasks receive their held gaps, and no other recovery", () => {
         `${kind}: ${name}`,
       );
     }
+  }
+});
+
+test("the recovery gate is upstream #1631's rule plus shape, whether or not a workflow is bound", () => {
+  // Operator decision D3 (2026-11-28 sync): shipping kinds always, a plan only when its
+  // foreman_complete workflow waits on the claim, a shape task always (the fork's relay), and
+  // nothing else. Every kind is listed, so a kind added later must be placed here on purpose.
+  const expected: Record<(typeof TASK_KINDS)[number], { bound: boolean; unbound: boolean }> = {
+    ship: { bound: true, unbound: true },
+    bugfix: { bound: true, unbound: true },
+    document: { bound: true, unbound: true },
+    plan: { bound: true, unbound: false },
+    shape: { bound: true, unbound: true },
+    scout: { bound: false, unbound: false },
+    chat: { bound: false, unbound: false },
+    pipeline: { bound: false, unbound: false },
+    resident: { bound: false, unbound: false },
+  };
+  assert.deepEqual(Object.keys(expected).sort(), [...TASK_KINDS].sort(), "every task kind has an expectation");
+  for (const kind of TASK_KINDS) {
+    assert.equal(takesShipRecovery(kind, true), expected[kind].bound, `${kind}, workflow bound`);
+    assert.equal(takesShipRecovery(kind, false), expected[kind].unbound, `${kind}, no workflow bound`);
+  }
+  assert.equal(takesShipRecovery(null, true), false);
+  assert.equal(takesShipRecovery(undefined, true), false);
+
+  // The same boundary, end to end through the shepherd: a held plan with no bound workflow is
+  // not relayed, while a held shape task with no bound workflow is.
+  const heldQueue = queue({ promptedDecision: decision("held") });
+  for (const [kind, planStartsWorkflowOnCompletion, relayed] of [
+    ["plan", true, true],
+    ["plan", false, false],
+    ["shape", true, true],
+    ["shape", false, true],
+    ["scout", true, false],
+  ] as const) {
+    const task = mkTaskSummary({ id: "task-1", kind, status: "running" });
+    const decided = decideShipShepherd(input({ session: session({ task }), queue: heldQueue, planStartsWorkflowOnCompletion }));
+    assert.equal(decided.kind === "recover", relayed, `${kind}, planStartsWorkflow=${planStartsWorkflowOnCompletion}: ${JSON.stringify(decided)}`);
   }
 });
 

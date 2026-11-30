@@ -355,6 +355,33 @@ test("CI uses ephemeral GitHub-hosted runners at their bounded capacities", asyn
   );
 });
 
+test("the PR policy step polices every pull request except the fork's upstream sync branches", () => {
+  // Fork (ci-strictness, operator decision D4 in the 2026-11-28 sync): a sync PR's range carries
+  // upstream's own commits, whose agent trailers and release CHANGELOG upstream's CI already
+  // policed. Only `sync/upstream-*` heads skip it; every other pull request is still checked.
+  const workflow = readFileSync(join(repo, ".github", "workflows", "ci.yml"), "utf8");
+  const gates = workflow.match(/^  gates:[ \t]*\r?\n([\s\S]*?)(?=^  [a-zA-Z][\w-]*:[ \t]*\r?\n)/m)?.[1] ?? "";
+  const step = gates.match(/^[ \t]+- name: Check pull request policy[ \t]*\r?\n((?:^[ \t]{8,}\S.*\r?\n)+)/m)?.[1] ?? "";
+  assert.match(step, /run: node scripts\/check-pull-request-policy\.mjs "\$GITHUB_EVENT_PATH"/, "the gates job still runs the policy script");
+  const condition = step.match(/^[ \t]+if:[ \t]*(.+?)[ \t]*$/m)?.[1] ?? "";
+  assert.equal(condition, "github.event_name == 'pull_request' && !startsWith(github.head_ref, 'sync/upstream-')");
+
+  // Evaluate the expression GitHub-style rather than trusting the string alone: only these
+  // tokens appear, so the translation to JavaScript is exact.
+  assert.match(condition, /^(?:github\.(?:event_name|head_ref)|startsWith|'[^']*'|==|&&|!|[(), ]|\s)+$/);
+  const runs = (event_name: string, head_ref: string): boolean =>
+    new Function("github", "startsWith", `return ${condition.replaceAll("==", "===")};`)(
+      { event_name, head_ref },
+      (value: string, prefix: string) => value.toLowerCase().startsWith(prefix.toLowerCase()),
+    ) as boolean;
+  assert.equal(runs("pull_request", "feature/x"), true, "a feature branch is policed");
+  assert.equal(runs("pull_request", "harness/some-task"), true, "a session branch is policed");
+  assert.equal(runs("pull_request", "upstream/some-slug"), true, "an upstream port branch is policed");
+  assert.equal(runs("pull_request", "sync/other"), true, "only the upstream sync prefix is exempt");
+  assert.equal(runs("pull_request", "sync/upstream-2026-11-28"), false, "a sync branch skips it");
+  assert.equal(runs("push", "feature/x"), false, "it runs only on pull requests");
+});
+
 test("init dry-run has no external worktree installer or configuration step", () => {
   const output = execFileSync(
     process.execPath,
