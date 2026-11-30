@@ -1,17 +1,17 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, symlink } from "node:fs/promises";
+import { mkdir, rm, symlink } from "node:fs/promises";
 import { createConnection, createServer, type Server } from "node:net";
-import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { weztermEmulator } from "../src/server/terminal/wezterm.ts";
 import type { TerminalExec } from "../src/server/terminal/exec.ts";
 import { stubRun } from "../src/server/util/exec.ts";
+import { tempDirAsync } from "./temp-root.mjs";
 
 // Real Unix sockets, with only WezTerm's CLI protocol faked. In particular a restart
 // unlinks and rebinds the SAME pathname between discovery, validation and delivery.
 async function fixture(t: test.TestContext, opts: { reportSymlink?: boolean; symlinkedParent?: boolean } = {}) {
-  const dir = await mkdtemp(join(tmpdir(), "mc-wez-incarnation-"));
+  const dir = await tempDirAsync("mc-wez-incarnation-");
   // With a symlinked parent, WezTerm reaches its runtime dir through `via`, as a macOS
   // `/var` or a symlinked HOME would, while the socket physically lives in `real`.
   const socketDir = opts.symlinkedParent ? join(dir, "real") : dir;

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import { lstat, readdir, readFile, realpath, rm } from "node:fs/promises";
+import { lstat, readdir, readFile, realpath } from "node:fs/promises";
+import { removeTree } from "../util/remove-tree.ts";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import { storageProblem } from "@shared/storage-health.ts";
 import { CHECK_WORKTREES_DIR, STATE_DIR, WORKTREES_DIR } from "../config.ts";
@@ -402,7 +403,7 @@ export class OrphanTreeSweep implements UnownedTreeDiscards {
         if (refused) return refused;
       }
       // `worktree remove` deletes the folder; anything else is deleted here, every file in it.
-      await rm(path, { recursive: true, force: true });
+      await removeTree(path);
     } catch (error) {
       return `it could not be removed: ${message(error)}`;
     }
@@ -546,7 +547,7 @@ export class OrphanTreeSweep implements UnownedTreeDiscards {
         result.skipped.push({ path: tree.path, reason: "being created" });
         return;
       }
-      await rm(tree.path, { recursive: true });
+      await removeTree(tree.path, { allowMissing: false });
       result.removed.push(tree.path);
     } catch (error) {
       keep(`folder could not be inspected: ${message(error)}`);

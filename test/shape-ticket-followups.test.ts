@@ -1,12 +1,11 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { rmSync } from "node:fs";
+import { tempDir } from "./temp-root.mjs";
 
-const home = mkdtempSync(join(tmpdir(), "mission-shape-ticket-followups-"));
-const migrationHome = mkdtempSync(join(tmpdir(), "mission-shape-ticket-followups-migration-"));
+const home = tempDir("mission-shape-ticket-followups-");
+const migrationHome = tempDir("mission-shape-ticket-followups-migration-");
 process.env.HARNESS_HOME = home;
 
 const { reserveShapeTicketFollowup, shapeTicketFollowupForTask } = await import("../src/server/db.ts");

@@ -1,8 +1,5 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import type { BlockedPr, ServerEvent } from "../src/shared/types.ts";
 import {
   waitForCiReachable,
@@ -11,9 +8,10 @@ import {
   type WorkflowRunStatus,
   type WorkflowRunSummary,
 } from "../src/shared/workflow.ts";
+import { tempDir } from "./temp-root.mjs";
 
 // Isolate the daemon's SQLite DB before anything reads config/db.
-process.env.HARNESS_HOME = mkdtempSync(join(tmpdir(), "harness-pr-conflicts-"));
+process.env.HARNESS_HOME = tempDir("harness-pr-conflicts-");
 const { Registry } = await import("../src/server/registry.ts");
 const { pollAndReconcilePrs, PrUrlPollState, reclassifyOnWorkflowRunChange } = await import(
   "../src/server/pr.ts"

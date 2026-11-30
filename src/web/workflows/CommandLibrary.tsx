@@ -1,20 +1,28 @@
+import { DEFAULT_LOCAL_INSPECTOR_SEVERITY, INSPECTOR_SEVERITIES } from "@shared/inspector-review.ts";
+import { workflowCommandName } from "@shared/workflow.ts";
+import { useWorkflowCommandSlots } from "./useWorkflowCommandSlots.ts";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   WORKFLOW_CHECK_SLOTS,
+  CODERABBIT_COMMAND_HELP,
   CODERABBIT_SEVERITIES,
+  DEFAULT_CODERABBIT_COMMAND,
   WORKFLOW_COMMAND_PURPOSE,
   WORKFLOW_COMMAND_DEFAULT_MAX_RUNS,
   WORKFLOW_COMMAND_DEFAULT_TIMEOUT_MS,
   WORKFLOW_LIMITS,
   checkCommandRoot,
+  codeRabbitReviewArgv,
   formatCheckCommand,
   commandTemplateProblem,
+  isCodeRabbitCommand,
   parseCheckCommand,
   workflowCommandFact,
   workflowCommandRunsFact,
   WORKFLOW_COMMAND_UNKNOWN,
 } from "@shared/workflow.ts";
 import type {
+  CodeRabbitSeverity,
   WorkflowCheckSlot,
   WorkflowCommandOverride,
   WorkflowCommandFailurePolicy,
@@ -81,7 +89,7 @@ import {
 export interface CommandDraft {
   /** Blank means "no global default", which is `null` on the wire and never an empty argv. */
   defaultText: string;
-  overrides: WorkflowCommandOverride[];
+  overrides: (WorkflowCommandOverride & { reviewCommandText?: string })[];
   /**
    * How many times this Command may execute in one workflow run.
    *
@@ -91,6 +99,7 @@ export interface CommandDraft {
    * `abc`, or `0` would need three refusal sentences for a value with twenty legal answers.
    */
   maxRuns: number;
+  inspectorSeverity?: WorkflowCommandView["inspectorSeverity"];
   timeoutMs?: number | null;
   onUnavailable?: WorkflowCommandFailurePolicy;
   onBudgetExhausted?: WorkflowCommandFailurePolicy;
@@ -133,18 +142,39 @@ function byRepoRoot(a: WorkflowCommandOverride, b: WorkflowCommandOverride): num
 /** Compare typed rules by value, independent of JSON object property insertion order. */
 function copyCommandRule(entry: WorkflowCommandOverride): WorkflowCommandOverride {
   return { repoRoot: entry.repoRoot, command: [...entry.command],
-    ...(entry.review ? { review: { kind: "coderabbit", baseRef: entry.review.baseRef, severity: entry.review.severity } as const } : {}) };
+    ...(entry.review ? { review: {
+      kind: "coderabbit", baseRef: entry.review.baseRef, severity: entry.review.severity,
+      ...(entry.review.command ? { command: [...entry.review.command] } : {}),
+    } } : {}) };
+}
+
+function parseCodeRabbitCommand(text: string) {
+  const parsed = parseCheckCommand(text);
+  return parsed.ok && !isCodeRabbitCommand(parsed.argv)
+    ? { ok: false as const, error: CODERABBIT_COMMAND_HELP }
+    : parsed;
+}
+
+function codeRabbitCommandPreview(text: string, inherited: string, severity: CodeRabbitSeverity, base: string): string {
+  const parsed = parseCodeRabbitCommand(text.trim() ? text : inherited);
+  return parsed.ok
+    ? formatCheckCommand(codeRabbitReviewArgv(parsed.argv, severity, base))
+    : "Enter a supported CodeRabbit command to preview the review.";
 }
 
 /** The draft one stored slot opens as. */
 export function commandDraftFrom(view: WorkflowCommandView | null): CommandDraft {
   return {
     defaultText: view?.defaultCommand ? formatCheckCommand(view.defaultCommand) : "",
-    overrides: (view?.overrides ?? []).map(copyCommandRule),
+    overrides: (view?.overrides ?? []).map((entry) => ({
+      ...copyCommandRule(entry),
+      ...(entry.review ? { reviewCommandText: entry.review.command ? formatCheckCommand(entry.review.command) : "" } : {}),
+    })),
     // A slot the catalog has not delivered opens at the same budget a fresh one carries, so
     // the control never shows a number the daemon would disagree with.
     maxRuns: view?.maxRuns ?? WORKFLOW_COMMAND_DEFAULT_MAX_RUNS,
     timeoutMs: view?.timeoutMs ?? null,
+    ...(view?.inspectorSeverity === undefined ? {} : { inspectorSeverity: view.inspectorSeverity }),
     onUnavailable: view?.onUnavailable ?? "skip",
     onBudgetExhausted: view?.onBudgetExhausted ?? "skip",
   };
@@ -159,18 +189,15 @@ export function commandDraftFrom(view: WorkflowCommandView | null): CommandDraft
  * argv - which is the honest answer while it is still being typed.
  */
 export function commandDraftDirty(draft: CommandDraft, view: WorkflowCommandView | null): boolean {
-  const parsed = parseCheckCommand(draft.defaultText);
-  const nextDefault = draft.defaultText.trim() === ""
-    ? null
-    : parsed.ok ? parsed.argv : null;
-  const storedDefault = view?.defaultCommand ?? null;
-  if (draft.defaultText.trim() !== "" && !parsed.ok) return true;
-  if (JSON.stringify(nextDefault) !== JSON.stringify(storedDefault)) return true;
+  const update = commandUpdateBody(draft, view?.revision ?? 0, view?.slot);
+  if (!update.ok) return true;
+  if (JSON.stringify(update.body.defaultCommand) !== JSON.stringify(view?.defaultCommand ?? null)) return true;
+  if (draft.inspectorSeverity !== view?.inspectorSeverity) return true;
   if (draft.maxRuns !== (view?.maxRuns ?? WORKFLOW_COMMAND_DEFAULT_MAX_RUNS)) return true;
   if ((draft.timeoutMs ?? null) !== (view?.timeoutMs ?? null)) return true;
   if ((draft.onUnavailable ?? "skip") !== (view?.onUnavailable ?? "skip")) return true;
   if ((draft.onBudgetExhausted ?? "skip") !== (view?.onBudgetExhausted ?? "skip")) return true;
-  return JSON.stringify(draft.overrides.map(copyCommandRule).sort(byRepoRoot))
+  return JSON.stringify(update.body.overrides.map(copyCommandRule))
     !== JSON.stringify((view?.overrides ?? []).map(copyCommandRule));
 }
 
@@ -189,6 +216,7 @@ export function commandDraftDirty(draft: CommandDraft, view: WorkflowCommandView
 export function commandUpdateBody(
   draft: CommandDraft,
   expectedRevision: number,
+  slot?: WorkflowCheckSlot,
 ): {
   ok: true;
   body: {
@@ -196,6 +224,7 @@ export function commandUpdateBody(
     defaultCommand: string[] | null;
     overrides: WorkflowCommandOverride[];
     maxRuns: number;
+    inspectorSeverity?: WorkflowCommandView["inspectorSeverity"];
     timeoutMs: number | null;
     onUnavailable: WorkflowCommandFailurePolicy;
     onBudgetExhausted: WorkflowCommandFailurePolicy;
@@ -205,17 +234,31 @@ export function commandUpdateBody(
   const line = draft.defaultText.trim();
   let defaultCommand: string[] | null = null;
   if (line !== "") {
-    const parsed = parseCheckCommand(draft.defaultText);
+    const parsed = slot === "coderabbit" ? parseCodeRabbitCommand(draft.defaultText) : parseCheckCommand(draft.defaultText);
     if (!parsed.ok) return { ok: false, error: parsed.error };
     defaultCommand = parsed.argv;
+  }
+  const overrides: WorkflowCommandOverride[] = [];
+  for (const { reviewCommandText, ...rule } of draft.overrides) {
+    if (rule.review && reviewCommandText !== undefined) {
+      const { kind, baseRef, severity } = rule.review;
+      rule.review = { kind, baseRef, severity };
+      if (reviewCommandText.trim()) {
+        const parsed = parseCodeRabbitCommand(reviewCommandText);
+        if (!parsed.ok) return { ok: false, error: `${rule.repoRoot}: ${parsed.error}` };
+        rule.review = { ...rule.review, command: parsed.argv };
+      }
+    }
+    overrides.push(rule);
   }
   return {
     ok: true,
     body: {
       expectedRevision,
       defaultCommand,
-      overrides: [...draft.overrides].sort(byRepoRoot),
+      overrides: overrides.sort(byRepoRoot),
       maxRuns: draft.maxRuns,
+      ...(slot === "inspector" ? { inspectorSeverity: draft.inspectorSeverity ?? DEFAULT_LOCAL_INSPECTOR_SEVERITY } : {}),
       timeoutMs: draft.timeoutMs ?? null,
       onUnavailable: draft.onUnavailable ?? "skip",
       onBudgetExhausted: draft.onBudgetExhausted ?? "skip",
@@ -437,6 +480,8 @@ export function CommandLibrary({
   onDirtyChange: (dirty: boolean) => void;
   onSelectionChange?: (slot: string | null) => void;
 }): React.JSX.Element {
+  const visibleSlots = useWorkflowCommandSlots();
+  const showInspector = visibleSlots.some(slot => slot === "inspector");
   const [selectedSlot, setSelectedSlot] = useState<WorkflowCheckSlot>(
     () => (isSlot(initialSlot) ? initialSlot : WORKFLOW_CHECK_SLOTS[0]),
   );
@@ -681,6 +726,9 @@ export function CommandLibrary({
   }
 
   const isCodeRabbit = selectedSlot === "coderabbit";
+  const isInspector = selectedSlot === "inspector";
+  const builtInCodeRabbitCommand = formatCheckCommand(DEFAULT_CODERABBIT_COMMAND);
+  const defaultCodeRabbitCommand = draft.defaultText.trim() || builtInCodeRabbitCommand;
 
   async function addOverride(): Promise<void> {
     const typed = overridePath.trim();
@@ -729,8 +777,8 @@ export function CommandLibrary({
   }
 
   async function save(): Promise<void> {
-    if (!baseline || saving) return;
-    const body = commandUpdateBody(draft, baseline.revision);
+    if (!baseline || saving || (isInspector && !showInspector)) return;
+    const body = commandUpdateBody(draft, baseline.revision, selectedSlot);
     if (!body.ok) {
       setError(body.error);
       return;
@@ -785,19 +833,19 @@ export function CommandLibrary({
         <div className="wf-command-sidebar-head">
           <div>
             <h3>Commands</h3>
-            <p>{WORKFLOW_CHECK_SLOTS.length} slots</p>
+            <p>{visibleSlots.length} slots</p>
           </div>
         </div>
         <div className="wf-command-list">
           {/* One group, not Built-in versus Yours: there is no second kind of slot and there
               never will be. The head still earns its place - it carries the count, and it is
               where `Built-in` is said ONCE for four rows instead of as a tag on each. */}
-          <LibraryRailGroup label="Built-in slots" count={WORKFLOW_CHECK_SLOTS.length}>
-            {WORKFLOW_CHECK_SLOTS.map((slot) => (
+          <LibraryRailGroup label="Built-in slots" count={visibleSlots.length}>
+            {visibleSlots.map((slot) => (
               <LibraryRailRow
                 key={slot}
                 className="wf-command-list-item"
-                name={slot}
+                name={workflowCommandName(slot)}
                 /*
                  * The durable state of the slot, through the SAME helper the shelf card and
                  * the workflow palette read. Which of the four has exceptions is the fact
@@ -833,7 +881,7 @@ export function CommandLibrary({
       </aside>
 
       <div className="wf-command-workspace">
-        <article className="wf-command-editor">
+        {isInspector && !showInspector ? <p role="status">This Command is unavailable.</p> : <article className="wf-command-editor">
           <LibraryWorkspaceHeader
             className="wf-command-editor-head"
             title={
@@ -841,7 +889,7 @@ export function CommandLibrary({
                 {/* Bare, and it stays bare: the slot IS the accessible name three Playwright
                     specs open this screen by, so the built-in tag is its sibling rather than
                     a second word inside it. */}
-                <h3>{selectedSlot}</h3>
+                <h3>{workflowCommandName(selectedSlot)}</h3>
                 <span className="lib-tag lib-tag-builtin">built-in slot</span>
               </div>
             }
@@ -940,17 +988,18 @@ export function CommandLibrary({
               it, and `docs/library-and-line.md` describes the pair. */}
           <p className="wf-command-note">
             {WORKFLOW_COMMAND_PURPOSE[selectedSlot]}{" "}
-            {isCodeRabbit ? "Saving stores optional review tuning - it runs nothing." : "Saving stores an argv - it runs nothing."} A workflow reaching the{" "}
-            <code>{selectedSlot}</code> Command runs it later, without a shell, in a
-            commit-pinned checkout of a repository granted the Workflows cell in Trust.
-            {selectedSlot === "affected-tests" && (
-              <>
-                {" "}Mission Control picks the tests from the repository&apos;s{" "}
-                <code>.mission/testing.json</code> and the testing settings below, passes them as{" "}
-                <code>{"{files}"}</code>, reads results from <code>{"{junit}"}</code>, and reruns
-                failures once.
-              </>
-            )}
+            {isInspector ? " Enable local review in GitHub Inspector settings and grant the repository access to Workflow Commands in Trust."
+              : <>{isCodeRabbit ? "Saving stores optional review tuning - it runs nothing." : "Saving stores an argv - it runs nothing."} A workflow reaching the{" "}
+                <code>{selectedSlot}</code> Command runs it later, without a shell, in a
+                commit-pinned checkout of a repository granted the Workflows cell in Trust.
+                {selectedSlot === "affected-tests" && (
+                  <>
+                    {" "}Mission Control picks the tests from the repository&apos;s{" "}
+                    <code>.mission/testing.json</code> and the testing settings below, passes them as{" "}
+                    <code>{"{files}"}</code>, reads results from <code>{"{junit}"}</code>, and reruns
+                    failures once.
+                  </>
+                )}</>}
           </p>
 
           {conflict && (
@@ -986,7 +1035,10 @@ export function CommandLibrary({
               the last option genuinely means "as often as it ever did". */}
           <div className="wf-command-budget">
             <label htmlFor="workflow-command-max-runs">How often this Command may run</label>
-            <Tooltip label="How many times a single workflow run may execute this Command, across every repair round and shared by every gate that runs it. Once the run has spent it, the gate is skipped with a note and CI is what still runs the command.">
+            <Tooltip label={isInspector ? "Local Inspector allowance shared across this run's stages and repair rounds."
+              : isCodeRabbit
+              ? "CodeRabbit allowance shared across all review gates and repair rounds in this run. Reported infrastructure failures return their slot."
+              : "How many times a single workflow run may execute this Command, across every repair round and shared by every gate that runs it. Once the run has spent it, the gate is skipped with a note and CI is what still runs the command."}>
               <select
                 id="workflow-command-max-runs"
                 className="field-input"
@@ -1002,9 +1054,13 @@ export function CommandLibrary({
               </select>
             </Tooltip>
             <p className="wf-command-hint">
-              {workflowCommandRunsFact(draft.maxRuns)}, counting only the times it actually
-              executes and shared by every gate that runs this Command. Once a workflow run has
-              spent this budget, {isCodeRabbit ? "later reviews skip with a warning and do not claim a completed review. " : "later gates and repair rounds skip with a note; CI still runs the command against the merge commit. "}
+              {workflowCommandRunsFact(draft.maxRuns)}, {isCodeRabbit
+                ? "shared by every gate that runs CodeRabbit. Reported infrastructure failures return their slot. "
+                : "counting only the times it actually executes and shared by every gate that runs this Command. "}
+              {isInspector ? "At the limit, the policy below decides whether to block or skip. "
+                : isCodeRabbit
+                ? "At the limit, CodeRabbit skips with a warning unless a review is still incomplete. An incomplete review blocks the run. Raise the allowance and submit a new round to continue. Retrying the same submission uses its original allowance. "
+                : "Once a workflow run has spent this budget, later gates and repair rounds skip with a note; CI still runs the command against the merge commit. "}
               Granting a run more repair rounds starts the count over.
             </p>
           </div>
@@ -1046,7 +1102,7 @@ export function CommandLibrary({
               </div>
               <p className="wf-command-hint">
                 The default is {WORKFLOW_COMMAND_DEFAULT_TIMEOUT_MS[selectedSlot] / 60_000}
-                {" minutes"}. {isCodeRabbit ? "A timed-out review blocks as incomplete and requires explicit retry. Heartbeats do not extend this hard deadline." : "A timeout remains an infrastructure failure and follows the existing bounded retry path."}
+                {" minutes"}. {isInspector ? "A timed-out review blocks for operator action." : isCodeRabbit ? "A timed-out review blocks as incomplete and requires explicit retry. Heartbeats do not extend this hard deadline." : "A timeout remains an infrastructure failure and follows the existing bounded retry path."}
               </p>
             </div>
 
@@ -1056,8 +1112,8 @@ export function CommandLibrary({
                 <select
                   id="workflow-command-unavailable"
                   className="field-input"
-                  disabled={isCodeRabbit}
-                  value={isCodeRabbit ? "block" : draft.onUnavailable}
+                  disabled={isCodeRabbit || isInspector}
+                  value={isCodeRabbit || isInspector ? "block" : draft.onUnavailable}
                   onChange={(event) => setDraft((current) => ({
                     ...current,
                     onUnavailable: event.target.value as WorkflowCommandFailurePolicy,
@@ -1093,11 +1149,37 @@ export function CommandLibrary({
               to be split across two section hints that never mentioned each other - one
               calling the default repository-neutral, the other saying the longest match wins -
               so the rule connecting them had to be assembled by the reader. */}
-          {isCodeRabbit ? (
+          {isInspector ? (
+            <section className="wf-command-review-tuning" aria-label="Local Inspector tuning">
+              <label>Blocking severity
+                <Tooltip label="Choose the lowest severity that blocks the Pull Request action">
+                  <select className="field-input"
+                    value={draft.inspectorSeverity ?? DEFAULT_LOCAL_INSPECTOR_SEVERITY}
+                    onChange={event => setDraft(current => ({
+                      ...current, inspectorSeverity: event.target.value as WorkflowCommandView["inspectorSeverity"],
+                    }))}
+                  >
+                    {INSPECTOR_SEVERITIES.map(severity => (
+                      <option key={severity} value={severity}>{severity === "blocker" ? "Blocker only" : `${severity[0]!.toUpperCase()}${severity.slice(1)} and above`}</option>
+                    ))}
+                  </select>
+                </Tooltip>
+              </label>
+              <p className="wf-command-hint">Lower-severity findings appear in the run without blocking the Pull Request action.</p>
+            </section>
+          ) : isCodeRabbit ? (
             <section className="wf-command-review-tuning" aria-label="CodeRabbit tuning">
               <p className="wf-command-note">Either a root .coderabbit.yaml or .coderabbit.config.ts enables review, unless the YAML turns it off with reviews.auto_review.enabled: false.</p>
               <p className="wf-command-hint">Derived policy: unavailable or incomplete enabled reviews block with an error and Settings &gt; Setup link. Exhausted allowance always skips with a warning. Default base: observed origin/HEAD; otherwise set an explicit ref. Default severity: major.</p>
-              <pre className="wf-command-preview">coderabbit review --agent --gate major --committed --base-commit &lt;resolved-merge-base&gt;</pre>
+              <label>Default CodeRabbit command
+                <input className="field-input" spellCheck={false} value={draft.defaultText} placeholder={builtInCodeRabbitCommand}
+                  aria-describedby="coderabbit-command-help"
+                  onChange={(event) => setDraft((current) => ({ ...current, defaultText: event.target.value }))} />
+              </label>
+              <p className="wf-command-hint" id="coderabbit-command-help">
+                {CODERABBIT_COMMAND_HELP} Leave blank to use the built-in command for this default or inherit the default for a repository.
+              </p>
+              <pre className="wf-command-preview">{codeRabbitCommandPreview(draft.defaultText, builtInCodeRabbitCommand, "major", "<resolved-merge-base>")}</pre>
               {draft.overrides.map((entry) => (
                 <div className="wf-command-review-rule" key={entry.repoRoot}>
                   <RepositoryName path={entry.repoRoot} className="wf-command-rule-name" />
@@ -1116,7 +1198,17 @@ export function CommandLibrary({
                     </Tooltip>
                   </label>
                   </div>
-                  <pre className="wf-command-preview">{`coderabbit review --agent --gate ${entry.review?.severity ?? "major"} --committed --base-commit <merge-base of ${entry.review?.baseRef ?? "observed origin/HEAD"}>`}</pre>
+                  <label>CodeRabbit command
+                    <input className="field-input" spellCheck={false} aria-label={`CodeRabbit command for ${entry.repoRoot}`}
+                      aria-describedby="coderabbit-command-help" placeholder={defaultCodeRabbitCommand}
+                      value={entry.reviewCommandText ?? ""}
+                      onChange={(event) => setDraft((current) => ({ ...current, overrides: current.overrides.map((row) =>
+                        row.repoRoot === entry.repoRoot ? { ...row, reviewCommandText: event.target.value } : row) }))} />
+                  </label>
+                  <pre className="wf-command-preview">{codeRabbitCommandPreview(
+                    entry.reviewCommandText ?? "", defaultCodeRabbitCommand, entry.review?.severity ?? "major",
+                    `<merge-base of ${entry.review?.baseRef ?? "observed origin/HEAD"}>`,
+                  )}</pre>
                   <Tooltip label="Restore effective defaults for this repository; YAML still owns enablement">
                     <button className="btn btn-ghost" onClick={() => removeOverride(entry.repoRoot)}>Remove tuning</button>
                   </Tooltip>
@@ -1124,7 +1216,7 @@ export function CommandLibrary({
               ))}
               <label htmlFor="coderabbit-tuning-repository">Repository root for CodeRabbit tuning</label>
               <RepoCombobox value={overridePath} onChange={setOverridePath} repos={commandRepoOptions(repos, allowlist)} placeholder="Repository root" id="coderabbit-tuning-repository" />
-              <Tooltip label="Add optional base and severity tuning at this repository root">
+              <Tooltip label="Add optional command, base ref, and severity tuning at this repository root">
                 <button className="btn btn-ghost" disabled={!overridePath.trim() || saving} onClick={() => void addOverride()}>Add repository tuning</button>
               </Tooltip>
             </section>
@@ -1300,8 +1392,8 @@ export function CommandLibrary({
 
           </>)}
           <p className="wf-command-hint wf-command-save-note">
-            Save replaces this slot's default, its whole override list, run budget, timeout,
-            and skip-or-block policies together, so the parts can never be stored apart.
+            {isInspector ? "Save applies the severity, run budget, timeout and exhaustion policy together."
+              : "Save replaces this slot's default, its whole override list, run budget, timeout, and skip-or-block policies together, so the parts can never be stored apart."}
           </p>
 
           {/* Only on affected-tests: the one slot whose Command is handed a selection. Its rows
@@ -1314,7 +1406,7 @@ export function CommandLibrary({
               onDirtyChange={setTestingDirty}
             />
           )}
-        </article>
+        </article>}
       </div>
 
       {confirm && <WorkflowConfirmModal request={confirm} onClose={() => setConfirm(null)} />}

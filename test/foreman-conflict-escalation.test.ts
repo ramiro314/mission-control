@@ -1,10 +1,9 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { rmSync } from "node:fs";
 import type { RecordEpisode } from "../src/shared/protocol.ts";
 import type { FollowupMark, ReviewFollowupDecision } from "../src/server/foreman/review-followup.ts";
+import { tempDir } from "./temp-root.mjs";
 
 // What is at stake: the worker half of Foreman's conflict escalation. The decision core
 // (`decideReviewFollowup`) says WHEN to escalate; `escalateConflict` is what makes it land
@@ -12,7 +11,7 @@ import type { FollowupMark, ReviewFollowupDecision } from "../src/server/foreman
 // retryable when the daemon never heard the request.
 
 // Isolate state before the worker's imports can resolve a home.
-const home = mkdtempSync(join(tmpdir(), "mission-foreman-conflict-escalation-"));
+const home = tempDir("mission-foreman-conflict-escalation-");
 process.env.HARNESS_HOME = home;
 after(() => rmSync(home, { recursive: true, force: true }));
 

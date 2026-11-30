@@ -53,14 +53,15 @@ export const COMMAND_DOCUMENT_PATH_RULE =
  * The slots a document can name: every built-in slot whose overrides are argv. CodeRabbit's
  * overrides carry review tuning and an empty argv, so a document that listed them could only
  * read as commands or wipe the tuning on apply - it is left out of export, preview and apply.
+ * The Local Inspector slot is a model review with no argv either, so it is left out the same way.
  */
-export type CommandDocumentSlot = Exclude<WorkflowCheckSlot, "coderabbit">;
+export type CommandDocumentSlot = Exclude<WorkflowCheckSlot, "coderabbit" | "inspector">;
 
 export function isCommandDocumentSlot(slot: WorkflowCheckSlot): slot is CommandDocumentSlot {
-  return slot !== "coderabbit";
+  return slot !== "coderabbit" && slot !== "inspector";
 }
 
-/** `WORKFLOW_CHECK_SLOTS` without CodeRabbit, in the same order. */
+/** `WORKFLOW_CHECK_SLOTS` without CodeRabbit and the Local Inspector, in the same order. */
 export const COMMAND_DOCUMENT_SLOTS: readonly CommandDocumentSlot[] = WORKFLOW_CHECK_SLOTS.filter(isCommandDocumentSlot);
 
 const DocumentPathSchema = z

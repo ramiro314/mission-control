@@ -1,7 +1,7 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -12,7 +12,7 @@ import { dirname, join } from "node:path";
 // through its REAL builder, and the process chain it produces is synthesized from that argv,
 // rather than from a string this file spells by hand.
 
-const home = mkdtempSync(join(tmpdir(), "mission-launch-process-"));
+const home = tempDir("mission-launch-process-");
 writeFileSync(join(home, "token"), "loopback-test-token\n", { mode: 0o600 });
 process.env.HARNESS_HOME = home;
 after(() => rmSync(home, { recursive: true, force: true }));
@@ -30,6 +30,7 @@ const { resumeGuardArgv, managedResumeRoot } = await import("../src/server/harne
 const leaseRoot = managedResumeRoot();
 after(() => rmSync(leaseRoot, { recursive: true, force: true }));
 import type { Proc } from "../src/server/discovery/processes.ts";
+import { tempDir } from "./temp-root.mjs";
 
 function proc(p: Partial<Proc> & Pick<Proc, "pid" | "ppid" | "command">): Proc {
   return { tty: "ttys9", startRaw: "", startMs: 1000, agent: null, agentNative: false, ...p };
@@ -164,7 +165,7 @@ test("on Linux, a wrapper under the private runtime root is a Mission launch", {
   // The fork keeps Linux launch homes in `$XDG_RUNTIME_DIR/mission-control`, not the temp dir,
   // so discovery must look there or every Mission-launched terminal session would be hidden.
   const saved = { xdg: process.env.XDG_RUNTIME_DIR, override: process.env.MISSION_AGENT_RUNTIME_DIR };
-  const runtime = mkdtempSync(join(tmpdir(), "xdg-runtime-"));
+  const runtime = tempDir("xdg-runtime-");
   process.env.XDG_RUNTIME_DIR = runtime;
   delete process.env.MISSION_AGENT_RUNTIME_DIR;
   try {
@@ -172,6 +173,7 @@ test("on Linux, a wrapper under the private runtime root is a Mission launch", {
     const script = "launch-and-cleanup.sh";
     const wrapper = `/bin/sh ${runtime}/mission-control/mission-control-agent-state/session-abc123/${script}`;
     assert.equal(isMissionLaunchProcess(proc({ pid: 1, ppid: 0, command: wrapper }), markers), true);
+    // oxlint-disable-next-line repository/test-temp-dirs -- The pre-upgrade root is whatever tmpdir() the source reads, so the test must read the same one.
     const tempWrapper = `/bin/sh ${tmpdir()}/mission-control-agent-state/session-abc123/${script}`;
     assert.equal(
       isMissionLaunchProcess(proc({ pid: 2, ppid: 0, command: tempWrapper }), markers),

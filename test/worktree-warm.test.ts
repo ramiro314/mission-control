@@ -1,9 +1,8 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { cp } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
 import { WorktreeClaimSchema, type WorktreeClaim } from "../src/shared/protocol.ts";
@@ -23,6 +22,7 @@ import { finishedTrees, OrphanProcessMonitor } from "../src/server/worktrees/orp
 import type { CloneTree } from "../src/server/worktrees/seed.ts";
 import { NativeWorktreeGit } from "../src/server/worktrees/git.ts";
 import { gitIn, mkOriginAndClone } from "./helpers/git-fixture.ts";
+import { tempDir } from "./temp-root.mjs";
 
 // Warm, through the real operations service, the real manager, real Git and real claim steps.
 // Only the copy-on-write clone is faked (a plain copy), as in the seed suite, so the suite
@@ -136,7 +136,7 @@ function service(
 }
 
 function logsDirectory(): string {
-  return join(mkdtempSync(join(tmpdir(), "mission-warm-logs-")), "logs", "worktree-warm");
+  return join(tempDir("mission-warm-logs-"), "logs", "worktree-warm");
 }
 
 /** `count` slots at `sha`, made without any claim and returned to the pool: available, never claimed. */
@@ -274,7 +274,7 @@ test("a Warm's claim step is not an orphan process while it runs, and what it le
   const policy: Policy = { claim: null };
   const m = manager(policy);
   const [slot] = await idleSlots(m, fixture.clone, fixture.sha, 1);
-  const work = mkdtempSync(join(tmpdir(), "mission-warm-orphan-gate-"));
+  const work = tempDir("mission-warm-orphan-gate-");
   const gate = join(work, "gate");
   const pidFile = join(work, "pid");
   policy.claim = claimOf(gatedStep(gate, pidFile));
@@ -388,7 +388,7 @@ test("Warm holds the slot, resets it to origin's default, claims, returns it, an
 
 test("a slot leased while Warm idle slots is queued is skipped and listed as skipped", async () => {
   const fixture = repository("mission-warm-skip-");
-  const dir = mkdtempSync(join(tmpdir(), "mission-warm-gate-"));
+  const dir = tempDir("mission-warm-gate-");
   const gate = join(dir, "gate");
   const m = manager({ claim: claimOf(gatedStep(gate, join(dir, "pid"))) });
   const [first] = await idleSlots(m, fixture.clone, fixture.sha, 3);
@@ -440,7 +440,7 @@ test("a slot leased while Warm idle slots is queued is skipped and listed as ski
 
 test("a pool Warm cancelled mid-step logs the slot it never reached", async () => {
   const fixture = repository("mission-warm-cancel-log-");
-  const dir = mkdtempSync(join(tmpdir(), "mission-warm-gate-"));
+  const dir = tempDir("mission-warm-gate-");
   const m = manager({ claim: claimOf(gatedStep(join(dir, "never"), join(dir, "pid"))) });
   const [first, second] = await idleSlots(m, fixture.clone, fixture.sha, 2);
   const logs = logsDirectory();
@@ -462,7 +462,7 @@ test("a pool Warm cancelled mid-step logs the slot it never reached", async () =
 
 test("Cancel during a step kills its process group and returns the slot with a failed claim", async () => {
   const fixture = repository("mission-warm-cancel-step-");
-  const dir = mkdtempSync(join(tmpdir(), "mission-warm-gate-"));
+  const dir = tempDir("mission-warm-gate-");
   const pidFile = join(dir, "pid");
   const m = manager({ claim: claimOf(gatedStep(join(dir, "never"), pidFile)) });
   const [slot] = await idleSlots(m, fixture.clone, fixture.sha, 1);
@@ -546,7 +546,7 @@ function dirtyingStep(gate: string, pidFile: string): string[] {
 
 test("Cancel returns the slot available even when the stopped step changed tracked files", async () => {
   const fixture = repository("mission-warm-cancel-dirty-");
-  const dir = mkdtempSync(join(tmpdir(), "mission-warm-gate-"));
+  const dir = tempDir("mission-warm-gate-");
   const pidFile = join(dir, "pid");
   const m = manager({ claim: claimOf(dirtyingStep(join(dir, "never"), pidFile)) });
   const [slot] = await idleSlots(m, fixture.clone, fixture.sha, 1);
@@ -573,7 +573,7 @@ test("Cancel returns the slot available even when the stopped step changed track
 
 test("a claim that dirties tracked files and finishes on its own is still quarantined, as at acquisition", async () => {
   const fixture = repository("mission-warm-dirty-claim-");
-  const dir = mkdtempSync(join(tmpdir(), "mission-warm-gate-"));
+  const dir = tempDir("mission-warm-gate-");
   const gate = join(dir, "gate");
   writeFileSync(gate, "0");
   const m = manager({ claim: claimOf(dirtyingStep(gate, join(dir, "pid"))) });
@@ -589,7 +589,7 @@ test("a claim that dirties tracked files and finishes on its own is still quaran
 
 test("Cancel on a queued Warm finishes it with every target cancelled and touches nothing", async () => {
   const fixture = repository("mission-warm-cancel-queued-");
-  const dir = mkdtempSync(join(tmpdir(), "mission-warm-gate-"));
+  const dir = tempDir("mission-warm-gate-");
   const gate = join(dir, "gate");
   const m = manager({ claim: claimOf(gatedStep(gate, join(dir, "pid"))) });
   const [first, second] = await idleSlots(m, fixture.clone, fixture.sha, 2);
@@ -967,7 +967,7 @@ test("a claim step's output pauses its pipes while the reader asks it to wait, a
 });
 
 test("a full Warm log asks the writer to wait until it drains, and keeps every byte", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "mission-warm-log-file-"));
+  const dir = tempDir("mission-warm-log-file-");
   const log = new WarmLogFile("op", join(dir, "logs", "op.log"), () => "header\n");
   log.open();
   assert.equal(log.write("small\n"), undefined, "a write the buffer takes needs no wait");
@@ -980,7 +980,7 @@ test("a full Warm log asks the writer to wait until it drains, and keeps every b
 });
 
 test("a Warm log keeps what was recorded before it opened, and a log that never opens writes nothing", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "mission-warm-log-early-"));
+  const dir = tempDir("mission-warm-log-early-");
   const log = new WarmLogFile("op", join(dir, "logs", "op.log"), () => "header\n");
   assert.equal(log.write("Slot 1: skipped. the slot was leased by something else first\n"), undefined);
   assert.equal(existsSync(join(dir, "logs", "op.log")), false, "nothing is written before the log opens");

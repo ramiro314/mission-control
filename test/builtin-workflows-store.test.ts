@@ -1,7 +1,6 @@
 import { after, beforeEach, test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { rmSync } from "node:fs";
 import { join } from "node:path";
 import type {
   PublishedWorkflowNode,
@@ -10,6 +9,7 @@ import type {
   WorkflowVersion,
 } from "../src/shared/workflow.ts";
 import { FIXTURE_RUN_INTENT } from "./helpers/workflow-run-intent.ts";
+import { tempDir } from "./temp-root.mjs";
 
 // What is at stake: a built-in workflow is app data merged into reads, and the merge rules are
 // what make that safe. There are two projections and they are NOT interchangeable - the
@@ -23,7 +23,7 @@ import { FIXTURE_RUN_INTENT } from "./helpers/workflow-run-intent.ts";
 // the four shipped documents happen to say, and asserting them against the real shipped
 // review workflow would make "a name an operator already took" mean whatever that graph is called.
 
-const home = mkdtempSync(join(tmpdir(), "mission-builtin-workflows-store-"));
+const home = tempDir("mission-builtin-workflows-store-");
 process.env.HARNESS_HOME = join(home, "state");
 
 const { openDb } = await import("../src/server/db.ts");
@@ -526,8 +526,9 @@ test("a binding the pre-sync fork pinned to No-Mistakes Review v21 resolves to u
   // v21 resolves to upstream's v21: the documentation guidance graph with the Pull Request
   // action text as it was before the closing line. The pull-request skill the action invokes
   // is read live and still carries the closing-line rule. The 2026-11-05 sync did the same
-  // again: upstream's CodeRabbit stage took v22 and the closing line moved to v23, which new
-  // bindings take.
+  // again: upstream's CodeRabbit stage took v22 and the closing line moved to v23. The 2026-11-28
+  // sync appended upstream's Local Inspector after it as v24 (upstream's v23), which new bindings
+  // take and which keeps the closing line text.
   const { createHash } = await import("node:crypto");
   const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
   const BEFORE_CLOSING_LINE = "031b3fef42055cd8bba573a547cd9b27b9615b7bbe15c78240720496d51dbb4c";
@@ -535,6 +536,7 @@ test("a binding the pre-sync fork pinned to No-Mistakes Review v21 resolves to u
   const v21 = builtinWorkflowVersionId("no-mistakes-review", 21);
   const v22 = builtinWorkflowVersionId("no-mistakes-review", 22);
   const v23 = builtinWorkflowVersionId("no-mistakes-review", 23);
+  const v24 = builtinWorkflowVersionId("no-mistakes-review", 24);
 
   // As the pre-sync build left it: a binding and a run naming v21, and no version row.
   const beforeSync = new WorkflowStore(db);
@@ -577,10 +579,13 @@ test("a binding the pre-sync fork pinned to No-Mistakes Review v21 resolves to u
   const coderabbit = afterSync.getWorkflowVersionById(v22);
   assert.ok(coderabbit, "upstream's CodeRabbit version exists as v22");
   assert.deepEqual(prompts(coderabbit).map(sha256), [BEFORE_CLOSING_LINE], "v22 is upstream's, before the closing line");
-  const latest = afterSync.getWorkflowVersionById(v23);
-  assert.ok(latest, "the closing line version exists as v23");
-  assert.deepEqual(prompts(latest).map(sha256), [WITH_CLOSING_LINE]);
-  assert.equal(afterSync.getWorkflow(builtinWorkflowId("no-mistakes-review"))?.currentVersionId, v23, "new bindings take v23");
+  const closingLine = afterSync.getWorkflowVersionById(v23);
+  assert.ok(closingLine, "the closing line version exists as v23");
+  assert.deepEqual(prompts(closingLine).map(sha256), [WITH_CLOSING_LINE]);
+  const latest = afterSync.getWorkflowVersionById(v24);
+  assert.ok(latest, "upstream's Local Inspector version exists as v24");
+  assert.deepEqual(prompts(latest).map(sha256), [WITH_CLOSING_LINE], "v24 keeps the closing line");
+  assert.equal(afterSync.getWorkflow(builtinWorkflowId("no-mistakes-review"))?.currentVersionId, v24, "new bindings take v24");
 
   assert.equal(afterSync.getBinding("b-v21")?.workflowVersionId, v21);
   assert.equal(afterSync.runSummary("r-v21")?.workflowVersion, 21);

@@ -1,16 +1,16 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { REST_SSO_STDERR, SSO_AUTHORIZE_URL } from "./helpers/github-sso-stderr.ts";
+import { tempDir } from "./temp-root.mjs";
 
 // The Inspector names its repository on purpose (the PR URL chose it), so an SSO refusal gets
 // no remedy, only the repository, the organization and gh's authorize link. That link is on
 // stderr's second line, past where the old first-300-characters cut would have kept it.
 // Driven through a fake `gh` on PATH, the same way `inspector-diff-bytes.test.ts` is.
 
-const temp = mkdtempSync(join(tmpdir(), "mission-inspector-sso-"));
+const temp = tempDir("mission-inspector-sso-");
 const binDir = join(temp, "bin");
 const stderrPath = join(temp, "stderr.txt");
 mkdirSync(binDir, { recursive: true });

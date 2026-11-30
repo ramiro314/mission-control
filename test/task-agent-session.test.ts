@@ -1,14 +1,13 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { rmSync } from "node:fs";
+import { tempDir } from "./temp-root.mjs";
 
 // `Task.agentSessionId` links a finished task to its session in History, so it has to survive
 // the current binding being replaced: a session that moves on to another task deletes this
 // task's current row and leaves only the historical one.
 
-const home = mkdtempSync(join(tmpdir(), "mission-task-agent-session-"));
+const home = tempDir("mission-task-agent-session-");
 process.env.MISSION_HOME = home;
 
 const { bindTaskWorkEpisode, getTask, listTasks, upsertTask } = await import("../src/server/db.ts");

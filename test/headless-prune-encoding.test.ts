@@ -1,8 +1,8 @@
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { tempDir } from "./temp-root.mjs";
 
 // What the sweep deletes once the headless dir is encoded the way Claude encodes it.
 //
@@ -14,7 +14,7 @@ import { join } from "node:path";
 // and the projects root is `~/.claude/projects` at import, so all three are redirected here,
 // before the modules load, each through a name Claude's encoding rewrites.
 
-const base = mkdtempSync(join(tmpdir(), "prune-encoding-"));
+const base = tempDir("prune-encoding-");
 const tmpRedirect = join(base, "mc_tmp+x y");
 const stateRedirect = join(base, "mc_state+x y");
 const home = join(base, "home");

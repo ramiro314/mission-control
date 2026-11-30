@@ -1,15 +1,15 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { rmSync } from "node:fs";
 import { join } from "node:path";
+import { tempDir } from "./temp-root.mjs";
 
 // Pending Command document proposals: which repository a session may propose for, and what one
 // proposal per repository means. What is at stake is that `propose_command_document` cannot reach
 // a repository its task does not own, that a newer proposal replaces the older instead of piling
 // up beside it, and that applying or dismissing the older one never clears the newer.
 
-const home = mkdtempSync(join(tmpdir(), "mission-command-document-proposals-"));
+const home = tempDir("mission-command-document-proposals-");
 process.env.HARNESS_HOME = join(home, "state");
 
 const { openDb } = await import("../src/server/db.ts");

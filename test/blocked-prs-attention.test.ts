@@ -8,6 +8,7 @@ import { conflictingFor, foldAttention } from "../src/web/lib/attention.ts";
 import { AttentionInbox } from "../src/web/components/AttentionInbox.tsx";
 import { mkSession } from "./helpers/session-fixture.ts";
 import { withOverlayHost } from "./helpers/overlay-host.ts";
+import { mkReportControls } from "./helpers/report-fixture.ts";
 
 // The Blocked pull requests section: a conflicting PR the daemon's conflict episodes found
 // nothing handling. The daemon decides membership and the reason; the fold only places rows.
@@ -75,7 +76,7 @@ test("each blocked pull request is one answer owed, oldest conflict first", () =
 });
 
 test("a fleet with no blocked pull request folds as it always did", () => {
-  assert.deepEqual(foldAttention({ sessions: [], reviews: [], ensembles: [] }), { items: [], total: 0 });
+  assert.deepEqual(foldAttention({ sessions: [], reviews: [], ensembles: [] }), { items: [], total: 0, toRead: 0 });
 });
 
 test("the row says how long the PR has conflicted", () => {
@@ -93,6 +94,7 @@ function render(prs: BlockedPr[]): string {
         onDismiss: async () => null,
         onOpenEnsemble: () => {},
         onOpenSession: () => {},
+        reports: mkReportControls().controls,
       }),
     ),
   );

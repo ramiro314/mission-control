@@ -1,18 +1,18 @@
 import { after, test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { mkTask } from "./helpers/session-fixture.ts";
 import type { ServerEvent, Session, Task } from "../src/shared/types.ts";
 import type { SdkExitCause } from "../src/server/harness/types.ts";
 import type { TaskArchiveGate } from "../src/server/tasks.ts";
+import { tempDir } from "./temp-root.mjs";
 
 // Slice 3 of the session OOM isolation plan: a driver's `exited` cause rides `beginEviction`,
 // outlives the row, and becomes the task's failure text. Driven through the real Registry and
 // TaskManager; only the clock is mocked, so the 8 s linger and the 60 s drop can be walked.
 
-const home = mkdtempSync(join(tmpdir(), "mission-oom-exit-cause-"));
+const home = tempDir("mission-oom-exit-cause-");
 process.env.HARNESS_HOME = home;
 const { Registry, EXIT_CAUSE_TTL_MS } = await import("../src/server/registry.ts");
 const { TaskManager } = await import("./helpers/task-manager-fixture.ts");

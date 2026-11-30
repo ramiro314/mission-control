@@ -1,21 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import {
-  chmodSync,
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  readdirSync,
-  rmSync,
-  symlinkSync,
-  writeFileSync,
-} from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after, afterEach } from "node:test";
+import { tempDir } from "./temp-root.mjs";
 
-const root = mkdtempSync(join(tmpdir(), "mission-agent-runtime-root-"));
+const root = tempDir("mission-agent-runtime-root-");
 process.env.HARNESS_HOME = join(root, "state");
 mkdirSync(process.env.HARNESS_HOME, { recursive: true });
 // Each test points the shared resolver at its own runtime base, and at its own temp dir so the
@@ -76,9 +67,12 @@ test("the resolver prefers the daemon's override, then Linux XDG_RUNTIME_DIR, th
   assert.equal(agentRuntimeBase({ [AGENT_RUNTIME_DIR_ENV]: "/private/runtime", ...xdg }, "linux"), "/private/runtime");
   assert.equal(agentRuntimeBase({ [AGENT_RUNTIME_DIR_ENV]: "/private/runtime", ...xdg }, "darwin"), "/private/runtime");
   assert.equal(agentRuntimeBase(xdg, "linux"), "/run/user/1000/mission-control");
+  // oxlint-disable-next-line repository/test-temp-dirs -- The fallback is whatever tmpdir() the source reads.
   assert.equal(agentRuntimeBase({}, "linux"), tmpdir());
   // macOS ignores XDG_RUNTIME_DIR: its temp dir is already per-user, so it stays where it was.
+  // oxlint-disable-next-line repository/test-temp-dirs -- As above: the source reads tmpdir().
   assert.equal(agentRuntimeBase(xdg, "darwin"), tmpdir());
+  // oxlint-disable-next-line repository/test-temp-dirs -- As above.
   assert.equal(agentRuntimeBase({}, "darwin"), tmpdir());
   assert.equal(legacyAgentRuntimeRoot(AGENT_CAPABILITIES_ROOT, "darwin"), null);
 });

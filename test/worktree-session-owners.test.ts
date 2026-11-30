@@ -2,9 +2,7 @@ import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdtempSync, realpathSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { realpathSync, rmSync } from "node:fs";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { correlate } from "../src/server/discovery/correlate.ts";
@@ -13,6 +11,7 @@ import { Registry } from "../src/server/registry.ts";
 import { recordSdkSessionProcess, upsertSdkSession } from "../src/server/sdk/store.ts";
 import { knownOwnerLabels, sessionProcesses } from "../src/server/worktrees/known-owners.ts";
 import { inspectWorktreeOccupancy } from "../src/server/worktrees/occupancy.ts";
+import { tempDir } from "./temp-root.mjs";
 
 /**
  * The start times here are `ps`'s and the session identities are the ones discovery, the
@@ -28,7 +27,7 @@ const PARENT = `
 `;
 
 function slot(t: TestContext): string {
-  const path = realpathSync(mkdtempSync(join(tmpdir(), "mission-session-owners-")));
+  const path = realpathSync(tempDir("mission-session-owners-"));
   t.after(() => rmSync(path, { recursive: true, force: true }));
   return path;
 }

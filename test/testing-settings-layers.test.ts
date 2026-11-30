@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   StoredTestingSettingsSchema,
@@ -15,6 +14,7 @@ import {
   type StoredTestingSettings,
 } from "../src/shared/testing-config.ts";
 import { readTestingConfig } from "../src/server/testing-config.ts";
+import { tempDir } from "./temp-root.mjs";
 
 // The root's three layers, lowest first: the committed file, the stored settings, the local file.
 // What is at stake is that each key's effective value comes from the highest layer that sets it,
@@ -106,8 +106,8 @@ test("the stored schema allows the three tests keys only, strict and within the 
 });
 
 test("the gate has settings when any layer exists, and is skipped when none does", () => {
-  const tree = mkdtempSync(join(tmpdir(), "testing-layers-tree-"));
-  const checkout = mkdtempSync(join(tmpdir(), "testing-layers-checkout-"));
+  const tree = tempDir("testing-layers-tree-");
+  const checkout = tempDir("testing-layers-checkout-");
   const root = (settings: unknown) => ({ settings: stored(settings), scope: "" });
 
   // No layer at all: skipped, and the note names all three.

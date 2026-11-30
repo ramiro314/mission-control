@@ -1,12 +1,10 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-
 import type { Page } from "@playwright/test";
-
 import { artifactsDir } from "../fixtures/artifacts.ts";
 import type { DaemonHandle } from "../fixtures/daemon.ts";
 import { expect, test } from "../fixtures/test.ts";
+import { tempDir } from "../../test/temp-root.mjs";
 
 /**
  * Linux, a daemon with no reachable desktop: what a unit left running after logout with
@@ -19,7 +17,7 @@ import { expect, test } from "../fixtures/test.ts";
  * leaves a marker if it ever runs; the exact-browser route is pointed at nothing so the
  * launcher is `xdg-open` on every machine.
  */
-const bin = mkdtempSync(join(tmpdir(), "mc-e2e-no-display-"));
+const bin = tempDir("mc-e2e-no-display-");
 const opened = join(bin, "xdg-open-ran");
 writeFileSync(join(bin, "xdg-open"), `#!/bin/sh\ntouch '${opened}'\n`);
 writeFileSync(join(bin, "systemctl"), "#!/bin/sh\nexit 1\n");

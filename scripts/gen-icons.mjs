@@ -10,7 +10,7 @@
 //
 // Requires `rsvg-convert` (librsvg) everywhere and `iconutil` on macOS.
 //
-// Usage: node scripts/gen-icons.mjs [outDir]   (outDir defaults to build/)
+// Usage: node scripts/gen-icons.mjs [outDir] [--voice-only]   (outDir defaults to build/)
 
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
@@ -19,7 +19,7 @@ import { fileURLToPath } from "node:url";
 
 const repo = join(dirname(fileURLToPath(import.meta.url)), "..");
 const buildDir = join(repo, "build");
-const outDir = resolve(process.argv[2] ?? buildDir);
+const outDir = resolve(process.argv.slice(2).find((arg) => !arg.startsWith("--")) ?? buildDir);
 const appSvg = join(buildDir, "app-icon.svg");
 const traySvg = join(buildDir, "tray-icon.svg");
 const trayLightSvg = join(buildDir, "tray-icon-light.svg");
@@ -45,6 +45,13 @@ if (!have("rsvg-convert")) {
   process.exit(1);
 }
 mkdirSync(outDir, { recursive: true });
+
+for (const glyph of ["mic", "mic-off", "phone", "ptt"]) {
+  const svg = join(buildDir, `voice-${glyph}.svg`);
+  render(svg, 16, join(outDir, `voice-${glyph}Template.png`));
+  render(svg, 32, join(outDir, `voice-${glyph}Template@2x.png`));
+}
+if (process.argv.includes("--voice-only")) process.exit(0);
 
 // --- app icon PNG (Linux window icon) ---------------------------------------
 render(appSvg, 512, join(outDir, "icon.png"));

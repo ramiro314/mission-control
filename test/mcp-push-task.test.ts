@@ -1,8 +1,7 @@
 import { after, beforeEach, test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { mkTask } from "./helpers/session-fixture.ts";
 import type { QueueManager } from "../src/server/queue.ts";
@@ -11,6 +10,7 @@ import type { Task } from "../src/shared/types.ts";
 import type { TaskSourceRef } from "../src/shared/task-source.ts";
 // Pure and browser-safe, so a static import cannot open the DB ahead of the home below.
 import { TaskSourcesConfigSchema } from "../src/shared/task-source.ts";
+import { tempDir } from "./temp-root.mjs";
 
 // MCP `push_task` as the shape session calls it: `POST /mcp/push-task`, through the real
 // chain - route -> pushTask -> the registry -> the github-issues implementation -> a FAKE
@@ -20,8 +20,8 @@ import { TaskSourcesConfigSchema } from "../src/shared/task-source.ts";
 // land together; a retry never files a second issue; and a session publishes only the
 // tickets it filed.
 
-const home = mkdtempSync(join(tmpdir(), "mission-mcp-push-task-home-"));
-const repos = mkdtempSync(join(tmpdir(), "mission-mcp-push-task-repos-"));
+const home = tempDir("mission-mcp-push-task-home-");
+const repos = tempDir("mission-mcp-push-task-repos-");
 process.env.HARNESS_HOME = home;
 process.env.HARNESS_WORKSPACE_DIRS = repos;
 process.env.HARNESS_REPOS_CACHE_MS = "0";
@@ -45,7 +45,7 @@ execFileSync("git", ["-C", repo, "init", "-q"]);
 // The GitHub source's blank Repository resolves to this origin, the repository the fake files on.
 execFileSync("git", ["-C", repo, "remote", "add", "origin", "https://github.com/acme/demo.git"]);
 const root = realpathSync(repo);
-const bin = mkdtempSync(join(tmpdir(), "mission-mcp-push-task-bin-"));
+const bin = tempDir("mission-mcp-push-task-bin-");
 const record = join(bin, "gh-calls.jsonl");
 const counter = join(bin, "gh-counter");
 

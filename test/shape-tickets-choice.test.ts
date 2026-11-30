@@ -1,17 +1,17 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { PlanDecision, Task } from "../src/shared/types.ts";
 import type { DiscoveredSession } from "../src/server/discovery/correlate.ts";
 import { trackedTaskManagers } from "./helpers/task-manager.ts";
 import { mkTask as baseTask } from "./helpers/session-fixture.ts";
+import { tempDir } from "./temp-root.mjs";
 
-const home = mkdtempSync(join(tmpdir(), "mission-shape-tickets-choice-"));
-const migrationHome = mkdtempSync(join(tmpdir(), "mission-shape-tickets-choice-migration-"));
-const bin = mkdtempSync(join(tmpdir(), "mission-shape-tickets-choice-gh-"));
+const home = tempDir("mission-shape-tickets-choice-");
+const migrationHome = tempDir("mission-shape-tickets-choice-migration-");
+const bin = tempDir("mission-shape-tickets-choice-gh-");
 process.env.HARNESS_HOME = home;
 // The real by-URL lookup, answered by a fake `gh` that reports every pull request CLOSED.
 const fakeGh = join(bin, "gh");

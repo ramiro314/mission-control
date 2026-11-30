@@ -1,9 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { tmpdir } from "node:os";
-
 import { EMULATOR_IDS, MULTIPLEXER_IDS } from "../src/shared/terminal.ts";
 import {
   GHOSTTY_BIN,
@@ -19,6 +17,7 @@ import { ghosttyEmulator } from "../src/server/terminal/ghostty.ts";
 import { terminalTargetViews } from "../src/server/terminal/targets.ts";
 import { setupServiceStarters, startSetupService } from "../src/server/setup/service.ts";
 import type { BinSpec } from "../src/server/terminal/types.ts";
+import { tempDir, testTempRoot } from "./temp-root.mjs";
 
 // iTerm2 is driven through Apple Events and cmux is a macOS app, so off macOS both say so
 // instead of reading "not installed", and nothing recommends or starts them. Ghostty is
@@ -48,7 +47,7 @@ test("an operator override that resolves is taken on trust off macOS; one naming
   try {
     process.env.MISSION_CMUX_BIN = process.execPath;
     assert.equal(binUnsupportedReason(CMUX_BIN, "linux"), null);
-    process.env.MISSION_CMUX_BIN = join(tmpdir(), "mission-no-such-cmux");
+    process.env.MISSION_CMUX_BIN = join(testTempRoot(), "mission-no-such-cmux");
     assert.equal(binUnsupportedReason(CMUX_BIN, "linux"), MACOS_ONLY_REASON);
   } finally {
     delete process.env.MISSION_CMUX_BIN;
@@ -66,10 +65,10 @@ test("terminal pickers keep the fixed list and disable iTerm2 and cmux with the 
       focusEmulator: automaticFocusEmulator,
     });
     const unavailable = Object.fromEntries(views.map((view) => [view.id, view.unavailable]));
-    // Fixed, except the Linux default terminal, which macOS does not list at all.
-    const listed = platform === "darwin"
-      ? EMULATOR_IDS.filter((id) => id !== "xdg-terminal")
-      : EMULATOR_IDS;
+    // Fixed, except the Linux default terminal, which macOS does not list at all, and upstream's
+    // macOS Terminal, which is listed only while its preview flag is on (off here).
+    const listed = EMULATOR_IDS.filter((id) => id !== "macos-terminal")
+      .filter((id) => platform !== "darwin" || id !== "xdg-terminal");
     assert.deepEqual(views.map((view) => view.id), [...MULTIPLEXER_IDS, ...listed]);
     if (platform === "darwin") {
       assert.equal(unavailable.iterm, "iTerm2 is not installed");
@@ -110,7 +109,7 @@ test("the dispatch error recommends only backends this platform can run", async 
 test("both real cmux setup services are refused off macOS before they run", async () => {
   // A temp config path, so the socket-control repair writing for real would show up here and
   // nowhere else. `cmux-app` would answer with cmuxAppStart's own sentence, never this one.
-  const dir = mkdtempSync(join(tmpdir(), "mission-cmux-config-"));
+  const dir = tempDir("mission-cmux-config-");
   const configPath = join(dir, "cmux.json");
   try {
     process.env.MISSION_CMUX_CONFIG_PATH = configPath;

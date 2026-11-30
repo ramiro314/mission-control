@@ -199,7 +199,7 @@ export function createTourTargetRegistry(): TourTargetRegistry {
   const targets = new Map<TourTargetId, { element: HTMLElement; token: symbol }>();
   const listeners = new Set<() => void>();
   const changed = (): void => {
-    for (const listener of [...listeners]) listener();
+    for (const listener of Array.from(listeners)) listener();
   };
 
   return {

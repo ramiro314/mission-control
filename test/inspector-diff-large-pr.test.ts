@@ -1,15 +1,15 @@
 import { after, beforeEach, test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { delimiter, join } from "node:path";
+import { tempDir } from "./temp-root.mjs";
 
 // GitHub answers a pull request's diff with a 406 past 300 files or 20,000 lines, and that
 // parked every such PR as a failed review. The compare API renders the same range without
 // the limit, so `fetchDiff` falls back to it. Driven through a fake `gh` on PATH, the same
 // way `inspector-diff-bytes.test.ts` is, because the status lives in gh's stderr.
 
-const temp = mkdtempSync(join(tmpdir(), "mission-inspector-large-pr-"));
+const temp = tempDir("mission-inspector-large-pr-");
 const binDir = join(temp, "bin");
 const scriptPath = join(temp, "script.json");
 const callsPath = join(temp, "calls.log");

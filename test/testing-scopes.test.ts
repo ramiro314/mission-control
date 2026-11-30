@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   buildTestingScopes,
@@ -26,6 +25,7 @@ import {
   rootLayers,
   storedLayer,
 } from "./helpers/monorepo-testing-fixture.ts";
+import { tempDir } from "./temp-root.mjs";
 
 // Subdirectory testing scopes. A stored row for a subdirectory (one app of a monorepo) is a
 // scope over the root's merged settings for the files inside it: a key it sets replaces the
@@ -129,7 +129,7 @@ test("globs are relative to the scope that set them, so an inherited root glob s
 // ---- Resolving the layers ------------------------------------------------------------------
 
 test("settings stored only for subdirectories run the gate, over the defaults at the root", () => {
-  const tree = mkdtempSync(join(tmpdir(), "testing-scopes-tree-"));
+  const tree = tempDir("testing-scopes-tree-");
   assert.equal(resolveTestingScopes(tree, null, []).ok, false);
   // A subdirectory row that sets nothing is not a layer, so the gate is still skipped.
   const empty = resolveTestingScopes(tree, null, [layer("apps/a", {})]);
@@ -143,8 +143,8 @@ test("settings stored only for subdirectories run the gate, over the defaults at
 });
 
 test("the local file stays root-only: a subdirectory key beats it inside, and it falls through elsewhere", () => {
-  const tree = mkdtempSync(join(tmpdir(), "testing-scopes-tree-"));
-  const checkout = mkdtempSync(join(tmpdir(), "testing-scopes-checkout-"));
+  const tree = tempDir("testing-scopes-tree-");
+  const checkout = tempDir("testing-scopes-checkout-");
   mkdirSync(join(tree, ".mission"));
   writeFileSync(join(tree, ".mission/testing.json"), JSON.stringify({ tests: { patterns: ["**/*.test.ts"] } }));
   mkdirSync(join(checkout, ".mission"));
@@ -169,8 +169,8 @@ test("the local file stays root-only: a subdirectory key beats it inside, and it
 });
 
 test("an invalid committed file still fails and an invalid local file is still unavailable, with scopes stored", () => {
-  const tree = mkdtempSync(join(tmpdir(), "testing-scopes-tree-"));
-  const checkout = mkdtempSync(join(tmpdir(), "testing-scopes-checkout-"));
+  const tree = tempDir("testing-scopes-tree-");
+  const checkout = tempDir("testing-scopes-checkout-");
   const stored = [layer("apps/a", { tests: { patterns: ["*.ts"] } })];
   mkdirSync(join(checkout, ".mission"));
   writeFileSync(join(checkout, ".mission/testing.local.json"), "{ nope");

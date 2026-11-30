@@ -1,13 +1,12 @@
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:net";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
-
 import { artifactsDir } from "../fixtures/artifacts.ts";
 import { expect, test } from "../fixtures/test.ts";
 import type { DaemonHandle } from "../fixtures/daemon.ts";
 import { recordNotifications, recordedNotifications } from "../fixtures/notifications.ts";
 import { scopeArgvs } from "../fixtures/records.ts";
+import { tempDir } from "../../test/temp-root.mjs";
 
 /**
  * A session whose systemd scope was stopped for an OOM kill fails its task with that reason.
@@ -30,7 +29,7 @@ const KEPT = " - use Clean up or re-dispatch for any retained worktrees";
 const EVIDENCE = artifactsDir("session-oom");
 
 // Short, because a Unix socket path is capped near 108 bytes.
-const runtimeDir = mkdtempSync(join(tmpdir(), "mc-oom-"));
+const runtimeDir = tempDir("mc-oom-");
 mkdirSync(join(runtimeDir, "systemd"));
 const sockets: Server[] = [join(runtimeDir, "systemd", "private"), join(runtimeDir, "bus")].map((path) =>
   createServer((client) => client.end()).listen(path),

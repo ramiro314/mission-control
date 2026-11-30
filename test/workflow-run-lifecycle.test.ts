@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
@@ -36,6 +35,7 @@ import {
   type WorkflowInspectorGateState,
   type WorkflowJson,
 } from "../src/shared/workflow.ts";
+import { tempDir } from "./temp-root.mjs";
 
 // What is at stake: a run states its lifecycle in three columns that vary independently, and
 // three subsystems act on them. Every combination these tests admit is one the daemon can be
@@ -144,6 +144,7 @@ const VALID_STATES: Record<WorkflowRunPhase, { detail: WorkflowJson | null; kind
   inspector_review_backoff: { detail: asJson(gate), kind: "none" },
   inspector_review_error: { detail: asJson(gate), kind: "none" },
   inspector_unadopted_pr: { detail: asJson(gate), kind: "none" },
+  inspector_reviewed_tree_changed: { detail: asJson({ ...gate, waitReason: "reviewed_tree_changed" }), kind: "none" },
   inspector_working_tree_not_pushed: { detail: asJson(gate), kind: "none" },
   pr_handoff: { detail: asJson(gate), kind: "none" },
 
@@ -249,7 +250,7 @@ const VALID_STATES: Record<WorkflowRunPhase, { detail: WorkflowJson | null; kind
 // run while the module is still importing. It used to sit between the model tests and the store
 // tests, and the hook removed this home before a single store test ran, so the connection quietly
 // kept writing to an unlinked file. The first store test below pins that the home is still there.
-const home = mkdtempSync(join(tmpdir(), "mission-workflow-lifecycle-"));
+const home = tempDir("mission-workflow-lifecycle-");
 process.env.MISSION_HOME = home;
 after(() => rmSync(home, { recursive: true, force: true }));
 
@@ -298,7 +299,9 @@ const { WorkflowStore, clearWorkflowTables } = await import("../src/server/workf
 const db = openDb();
 const store = new WorkflowStore(db);
 // Read immediately after the daemon's own open has migrated the seeded row, before any test
-// can write to `workflow_runs`.
+// can write to `workflow_runs`, and before the manager and registry modules below are imported:
+// importing those two BEFORE this read leaves `workflow_runs` empty, so the capture must come
+// first for this test to be measuring the migration at all rather than an empty table.
 const migratedStrandedRun = store.getRun("stranded");
 
 const { WorkflowManager } = await import("../src/server/workflows/manager.ts");

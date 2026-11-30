@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { createServer } from "node:net";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 // Resolves no state home, so importing it ahead of the home set below is safe.
 import { ensureNativeStateLockAddon } from "./helpers/native-state-lock.ts";
+import { tempDir } from "./temp-root.mjs";
 
 // Startup removes every Warm log that no slot row names, and keeps the ones a slot row does.
 // No Warm survives a restart, so at startup "no live operation" is always true. This launches
@@ -17,7 +17,7 @@ import { ensureNativeStateLockAddon } from "./helpers/native-state-lock.ts";
 
 const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
 const BOOT_TIMEOUT_MS = 45_000;
-const fixtureRoot = mkdtempSync(join(tmpdir(), "mission-warm-startup-"));
+const fixtureRoot = tempDir("mission-warm-startup-");
 const state = join(fixtureRoot, "state");
 mkdirSync(state, { recursive: true });
 // This file's own home, set before anything can resolve one, so the seeding below writes the

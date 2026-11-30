@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, beforeEach, test } from "node:test";
 import type { QueueManager } from "../src/server/queue.ts";
@@ -17,13 +16,14 @@ import {
 import { databaseBackupStatusFrom } from "../src/shared/database-backups.ts";
 import type { ActivityFingerprint } from "../src/server/git/worktree-activity.ts";
 import type { WorktreeSlotRow } from "../src/server/worktrees/store.ts";
+import { tempDir } from "./temp-root.mjs";
 
 // What is at stake: Settings > Storage and the banner both read one aggregate, and the banner's
 // dismissals are keyed by problem id. An id that changed across a daemon restart, or across one
 // pass that missed its problem, would bring a dismissed banner back for nothing; one that stayed
 // after its failure cleared would hide the next one.
 
-const stateHome = mkdtempSync(join(tmpdir(), "mission-storage-health-"));
+const stateHome = tempDir("mission-storage-health-");
 // Set the supported test home before importing any server module that can resolve the DB.
 process.env.MISSION_HOME = stateHome;
 after(() => rmSync(stateHome, { recursive: true, force: true }));

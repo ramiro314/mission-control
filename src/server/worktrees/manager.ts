@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { lstat, mkdir, realpath, rm, stat, unlink } from "node:fs/promises";
+import { lstat, mkdir, realpath, stat, unlink } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import type { HistoryResumeCheckout, HistoryResumeKeptReason } from "@shared/history.ts";
@@ -19,6 +19,7 @@ import { cleanupAgentSubprocessEnv } from "../agent-subprocess-env.ts";
 import { WORKTREE_POOLS_DIR, envVar } from "../config.ts";
 import { openDb } from "../db.ts";
 import { describeCommandFailure, run, unansweredOutcome } from "../util/exec.ts";
+import { removeTree } from "../util/remove-tree.ts";
 import { unref } from "../util/timers.ts";
 import {
   worktreeRepositoryIdentity,
@@ -453,7 +454,9 @@ const DEFAULT_DEPS: WorktreeManagerDeps = {
   claimEnvironment,
   runClaimStep,
   treeBlobs: readTreeBlobs,
-  removeTree: (path) => rm(path, { recursive: true, force: true }),
+  // Never `fs.rm` for a slot's folder: under Electron it cannot delete a checkout's
+  // `default_app.asar` (see `util/remove-tree.ts`).
+  removeTree: (path) => removeTree(path),
   publishChanged: () => {},
   now: Date.now,
   randomId: randomUUID,
@@ -2713,7 +2716,7 @@ export class WorktreeManager {
         source: sourceSlot,
       };
     } finally {
-      await rm(stagingDirectory, { recursive: true, force: true }).catch(() => {});
+      await removeTree(stagingDirectory).catch(() => {});
       this.liveSeedStaging.delete(stagingId);
       this.liveWarmOwners.delete(input.ownerKey);
     }
@@ -3884,7 +3887,7 @@ export class WorktreeManager {
         console.warn(oneLine(`[worktrees] ${slotPath} already holds ${left.join(", ")}, so the staged copies stay in ${staging}`));
         return false;
       }
-      await rm(staging, { recursive: true, force: true });
+      await removeTree(staging);
       return true;
     } catch (error) {
       console.warn(oneLine(`[worktrees] staged files could not all be moved back to ${slotPath}: ${bounded(String(error))}`));
@@ -4341,7 +4344,7 @@ export class WorktreeManager {
     for (const repair of staged) {
       if (this.liveRepairStaging.has(repair.id)) continue;
       if (repair.status === "noIntent") {
-        await rm(repair.directory, { recursive: true, force: true }).catch((error) =>
+        await removeTree(repair.directory).catch((error) =>
           console.warn(`[worktrees] leftover repair staging ${repair.directory} could not be removed: ${bounded(String(error))}`));
         continue;
       }
@@ -4490,7 +4493,9 @@ export class WorktreeManager {
         return { outcome: "outcomeUnknown", reason: occupied };
       }
       try {
-        await rm(slot.path, { recursive: true, maxRetries: 2 });
+        // Never `fs.rm`: under Electron it cannot delete the `default_app.asar` a checkout with
+        // dependencies installed holds, and the slot is quarantined for good. See `removeTree`.
+        await removeTree(slot.path, { allowMissing: false });
       } catch (error) {
         this.quarantine(pruning, "transition", "orphaned slot removal failed", bounded(String(error)));
         return { outcome: "outcomeUnknown", reason: `orphaned slot removal failed: ${bounded(String(error))}` };

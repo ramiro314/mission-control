@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { tempDir } from "./temp-root.mjs";
 
 // The worker resolves its state dir at load, so the home is seeded before the import.
-const home = mkdtempSync(join(tmpdir(), "inspector-deny-"));
+const home = tempDir("inspector-deny-");
 const state = join(home, "state");
 mkdirSync(state);
 process.env.HARNESS_HOME = state;
@@ -164,6 +164,17 @@ function sources(dir: string): string[] {
   });
 }
 
+/**
+ * Matches the file-wide alias scan reads wrongly: `desktopVoiceEndpointPath(home = stateDir())`
+ * makes `home` an alias in `harness-runtime.mjs`, where `resolveStateDir(env, home)` also joins
+ * the OS home directory with each state dir NAME. Those joins pick the state dir itself, not an
+ * entry inside it.
+ */
+const NOT_STATE_ENTRIES = new Set([
+  "src/shared/harness-runtime.mjs:name",
+  "src/shared/harness-runtime.mjs:STATE_DIRS[0]",
+]);
+
 /** `{ file, entry }` for every `join`/`resolve` rooted at the state dir, or `entry: null`. */
 function definedStateEntries(): Array<{ file: string; expr: string; entry: string | null }> {
   const found: Array<{ file: string; expr: string; entry: string | null }> = [];
@@ -193,6 +204,7 @@ function definedStateEntries(): Array<{ file: string; expr: string; entry: strin
       else if (/^`[^`]*`$/.test(expr)) {
         value = expr.slice(1, -1).replace(/\$\{(\w+)\}/g, (_, id: string) => consts.get(id) ?? "*");
       } else value = consts.get(expr);
+      if (NOT_STATE_ENTRIES.has(`${relative(ROOT, path)}:${expr}`)) continue;
       found.push({ file: relative(ROOT, path), expr, entry: value === undefined ? null : value.split("/")[0]! });
     }
   }

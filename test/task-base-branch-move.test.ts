@@ -1,19 +1,19 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { mkSession, mkTask } from "./helpers/session-fixture.ts";
 import { trackedTaskManagers } from "./helpers/task-manager.ts";
 import type { Task } from "../src/shared/types.ts";
+import { tempDir } from "./temp-root.mjs";
 
 // Moving an in-flight task's base branch to where that branch merged. Each fixture stacks a
 // feature worktree on `feat/a`, merges `feat/a` on origin and deletes it there, so every
 // reader that still asked for `origin/feat/a` would fail.
 
-const home = mkdtempSync(join(tmpdir(), "mission-base-branch-move-home-"));
-const repos = mkdtempSync(join(tmpdir(), "mission-base-branch-move-repos-"));
+const home = tempDir("mission-base-branch-move-home-");
+const repos = tempDir("mission-base-branch-move-repos-");
 process.env.HARNESS_HOME = home;
 
 const { Registry } = await import("../src/server/registry.ts");

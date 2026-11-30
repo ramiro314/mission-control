@@ -23,7 +23,7 @@ test("CI uses ephemeral GitHub-hosted runners at their bounded capacities", asyn
   const jobs = Object.fromEntries(
     [
       ...workflow.matchAll(
-        /^([ \t]*)(dependencies(?:-node-(?:24|26))?|gates|build-smoke-node-(?:24|26)|unit(?:-node-(?:24|26))?|e2e|package):[ \t]*\r?\n([\s\S]*?)(?=^\1(?![ \t])[a-zA-Z][\w-]*:[ \t]*(?:\r?\n|$)|(?![\s\S]))/gm,
+        /^([ \t]*)(dependencies(?:-node-(?:24|26))?|gates|voice-recognizer|build-smoke-node-(?:24|26)|unit(?:-node-(?:24|26))?|e2e|package):[ \t]*\r?\n([\s\S]*?)(?=^\1(?![ \t])[a-zA-Z][\w-]*:[ \t]*(?:\r?\n|$)|(?![\s\S]))/gm,
       ),
     ].map(([, , job, body]) => [job, body]),
   );
@@ -157,6 +157,7 @@ test("CI uses ephemeral GitHub-hosted runners at their bounded capacities", asyn
         dependencies24: runner("dependencies-node-24"),
         dependencies26: runner("dependencies-node-26"),
         gates: runner("gates"),
+        voiceRecognizer: runner("voice-recognizer"),
         buildSmoke24: runner("build-smoke-node-24"),
         buildSmoke26: runner("build-smoke-node-26"),
         unit24: runner("unit-node-24"),
@@ -180,8 +181,11 @@ test("CI uses ephemeral GitHub-hosted runners at their bounded capacities", asyn
       dependencyInstallCommands: ["dependencies-node-24", "dependencies-node-26"].map((job) =>
         capture(jobs[job], /- name: Install dependencies[\s\S]*?^[ \t]+run:[ \t]*(.+?)[ \t]*$/m)
       ),
+      voiceRecognizerRequired: jobValue("voice-recognizer", "MISSION_VOICE_RECOGNIZER_JOB"),
+      voiceRecognizerTest: capture(jobs["voice-recognizer"], /- run: (node --test .+)/),
       consumerNeeds: [
         "gates",
+        "voice-recognizer",
         "build-smoke-node-24",
         "build-smoke-node-26",
         "unit-node-24",
@@ -211,6 +215,7 @@ test("CI uses ephemeral GitHub-hosted runners at their bounded capacities", asyn
       unitActionBuildsOrSmokes: stepNames(unitAction).some((name) => /build$|smoke/i.test(name)),
       consumerRestores: [
         jobs.gates,
+        jobs["voice-recognizer"],
         jobs["build-smoke-node-24"],
         jobs["build-smoke-node-26"],
         unitAction,
@@ -266,6 +271,7 @@ test("CI uses ephemeral GitHub-hosted runners at their bounded capacities", asyn
       runners: {
         dependencies24: { scalar: "ubuntu-latest", group: null, label: null },
         dependencies26: { scalar: "ubuntu-latest", group: null, label: null },
+        voiceRecognizer: { scalar: "ubuntu-latest", group: null, label: null },
         gates: { scalar: "ubuntu-latest", group: null, label: null },
         buildSmoke24: { scalar: "ubuntu-latest", group: null, label: null },
         buildSmoke26: { scalar: "ubuntu-latest", group: null, label: null },
@@ -287,7 +293,10 @@ test("CI uses ephemeral GitHub-hosted runners at their bounded capacities", asyn
         "npm ci --prefer-offline --no-audit --no-fund",
         "npm ci --prefer-offline --no-audit --no-fund",
       ],
+      voiceRecognizerRequired: "'1'",
+      voiceRecognizerTest: "node --test --test-concurrency=1 --import ./test/setup-state.mjs --import tsx test/voice-sherpa-recognizer.test.ts test/voice-speech-synth.test.ts",
       consumerNeeds: [
+        "[changes, dependencies-node-24]",
         "[changes, dependencies-node-24]",
         "[changes, dependencies-node-24]",
         "dependencies-node-26",
@@ -315,8 +324,9 @@ test("CI uses ephemeral GitHub-hosted runners at their bounded capacities", asyn
         { action: "actions/cache/restore@v5", failOnMiss: "true", repeatsInstall: false },
         { action: "actions/cache/restore@v5", failOnMiss: "true", repeatsInstall: false },
         { action: "actions/cache/restore@v5", failOnMiss: "true", repeatsInstall: false },
+        { action: "actions/cache/restore@v5", failOnMiss: "true", repeatsInstall: false },
       ],
-      cacheActionVersions: ["v5", "v5", "v5", "v5", "v5"],
+      cacheActionVersions: ["v5", "v5", "v5", "v5", "v5", "v5"],
       unitWorkers: ["'4'", "'4'"],
       unitShardTotals: [null, null],
       unitShards: [
@@ -334,8 +344,8 @@ test("CI uses ephemeral GitHub-hosted runners at their bounded capacities", asyn
       e2eWorkerVariable: null,
       e2eShards: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
       e2eShardCommand: "xvfb-run -a npm run test:e2e -- --shard=${{ matrix.shard }}/${{ strategy.job-total }}",
-      pullRequestPeakJobIds: ["gates", "docs-checks", "unit-node-24", "e2e"],
-      pullRequestPeakJobs: 19,
+      pullRequestPeakJobIds: ["gates", "voice-recognizer", "docs-checks", "unit-node-24", "e2e"],
+      pullRequestPeakJobs: 20,
       e2eTestTimeout: null,
       localUnitWorkers: "6",
       unitShardOption: "${MISSION_TEST_SHARD:+--test-shard=$MISSION_TEST_SHARD}",

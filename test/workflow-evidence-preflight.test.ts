@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { mkTask } from "./helpers/session-fixture.ts";
 import type { DiscoveredSession } from "../src/server/discovery/correlate.ts";
@@ -11,8 +10,9 @@ import type { LlmRunner } from "../src/shared/llm.ts";
 import type { Session } from "../src/shared/types.ts";
 import type { InjectDeps, PromptWriteGuard } from "../src/server/actions.ts";
 import type { WorkflowEvidenceCoverageClaim, WorkflowHumanDecision } from "../src/shared/workflow.ts";
+import { tempDir } from "./temp-root.mjs";
 
-const home = mkdtempSync(join(tmpdir(), "mission-workflow-evidence-preflight-"));
+const home = tempDir("mission-workflow-evidence-preflight-");
 process.env.MISSION_HOME = home;
 after(() => rmSync(home, { recursive: true, force: true }));
 
@@ -28,6 +28,8 @@ const { setWorkflowPolicy } = await import("../src/server/workflows/config.ts");
 const { normalizePersonaName, normalizeWorkflowName, WORKFLOW_TEXT_EVIDENCE_LIMITS } = await import("../src/shared/workflow.ts");
 const { workflowCaptureFailure } = await import("../src/shared/workflow-lifecycle.ts");
 const { openDb } = await import("../src/server/db.ts");
+const { ReviewManager } = await import("../src/server/reviews.ts");
+const { applyFeatureFlagIntent } = await import("../src/server/feature-flags/index.ts");
 
 const repositoryRoot = process.cwd();
 setWorkflowPolicy({ liveEnabled: true, repoAllowlist: [repositoryRoot] });
@@ -90,6 +92,7 @@ async function harness(
     evidenceReadinessPolicy?: "off" | "criterion_mapped_v1";
     head?: { sha: string };
     cwd?: string;
+    repositoryAccess?: "read";
     readContextRaw?: typeof readWorkflowContextRaw;
     resumptionPolicy?: "auto" | "manual";
     deliveryMode?: "live" | "preview";
@@ -112,6 +115,7 @@ async function harness(
     normalizedName: normalizePersonaName(`Preflight ${id}`),
     description: "",
     guidanceMarkdown: "Review.",
+    repositoryAccess: options.repositoryAccess,
     runner: "claude",
     model: "fake",
     createdAt: 1,
@@ -258,6 +262,35 @@ async function harness(
   if (!binding.ok) throw new Error("binding was refused");
   return { registry, store, manager, binding: binding.value, injected };
 }
+
+test("a cancelled submission keeps its capture result when candidate cleanup fails", async t => {
+  const { applyFeatureFlagIntent } = await import("../src/server/feature-flags/index.ts");
+  applyFeatureFlagIntent({ kind: "flag", id: "persona-repository-access", enabled: true });
+  t.after(() => applyFeatureFlagIntent({ kind: "flag", id: "persona-repository-access", enabled: false }));
+  const root = realpathSync(mkdtempSync(join(home, "cancel-candidate-")));
+  execFileSync("git", ["init", "-q", "-b", "main", root]);
+  writeFileSync(join(root, "submitted.txt"), "captured");
+  const h = await harness(t, "cancel-candidate", undefined, {
+    cwd: root, repositoryAccess: "read", deliveryMode: "preview", readContextRaw: readWorkflowContextRaw,
+  });
+  const service = h.manager.repositoryArtifacts;
+  const stillCurrent = service.stillCurrent.bind(service);
+  t.mock.method(service, "stillCurrent", async (...args: Parameters<typeof stillCurrent>) => {
+    const current = await stillCurrent(...args);
+    assert.equal(current, true);
+    h.store.cancelRun(h.store.activeRunForBinding(h.binding.id)!.id, "Operator cancelled");
+    return current;
+  });
+  const discard = service.discard.bind(service);
+  const cleanup = t.mock.method(service, "discard", async (...args: Parameters<typeof discard>) => {
+    await discard(...args);
+    throw Object.assign(new Error("Candidate cleanup failed"), { code: "EIO" });
+  });
+  const result = await h.manager.submit(h.binding.id, { requestId: "cancel-during-seal" });
+  assert.equal(cleanup.mock.callCount(), 1);
+  assert.ok(!result.ok && result.reason === "conflict", JSON.stringify(result));
+  assert.equal(h.store.submissionByTrigger(`manual:${h.binding.id}:cancel-during-seal`)?.status, "cancelled");
+});
 
 for (const limit of ["count", "bytes"] as const) {
   test(`a full reserved text ${limit} budget leaves local reports required without failing capture`, async (t) => {
@@ -1309,7 +1342,7 @@ test("a Persona failing a submission the preflight passed records an operator-vi
     .filter((event) => event.kind === "readiness_review_disagreement");
   assert.equal(advisoryDisagreements.length, 1);
   assert.equal(
-    (advisoryDisagreements[0]?.payload as { policy: string }).policy,
+    (advisoryDisagreements[0]?.payload as { policy: string })?.policy,
     "off",
     "the advisory disagreement records the policy that did not enforce it",
   );
@@ -1691,7 +1724,6 @@ test("sequential A and B preflight repairs retain A's winner through real frozen
   assert.deepEqual(submissionCoverageSelection(h.store, h.store.getSubmission(current.id)!)?.criteria.map((row) => row.matchedClientCriterionIds), [["a1"], ["b1"]]);
 });
 
-
 async function captureFailureHarness(t: TestContext, id: string, options: Parameters<typeof harness>[3] & {
   failure?: "changed" | "missing" | "invalid_utf8";
   coverage?: WorkflowEvidenceCoverageClaim[];
@@ -1995,6 +2027,29 @@ test("capture repair holds a blocked session and resumes once its blocker is cle
   assert.equal(h.store.listSubmissions(h.run.id).length, 2);
 });
 
+test("capture repair holds a session with an outstanding request_input question until it is answered (async-input)", async (t) => {
+  const id = "capture-repair-asked";
+  const h = await captureFailureHarness(t, id);
+  await waitFor(() => h.store.listDeliveries(h.run.id).some((d) => d.state === "delivered"), "repair was not delivered");
+  h.registry.getSession(id)!.state = "idle";
+  await h.register("replacement-handoff");
+  assert.equal(applyFeatureFlagIntent({ kind: "flag", id: "async-input", enabled: true }).ok, true);
+  t.after(() => { applyFeatureFlagIntent({ kind: "flag", id: "async-input", enabled: false }); });
+  const reviews = new ReviewManager(h.registry);
+  // Message mode, snoozed: in neither count and not amber, so only the completion hold sees it.
+  const question = reviews.create(id, "input", "Which linter?", "Which linter?", [
+    { id: "q", question: "Which linter?", options: [{ id: "o0", label: "biome" }, { id: "o1", label: "eslint" }] },
+  ], { snoozable: true, waitMode: "message" });
+  reviews.snooze(question.id, 60 * 60_000);
+  await h.manager.sweepResumptions(Date.now() + 120_000);
+  assert.equal(h.store.listSubmissions(h.run.id).length, 1, "corrected proof was prepared around an outstanding question");
+
+  reviews.resolve(question.id, "answer", "eslint", "human");
+  await h.manager.sweepResumptions(Date.now() + 180_000);
+  await waitFor(() => h.store.getRun(h.run.id)?.status === "completed", "answering the question did not release recovery");
+  assert.equal(h.store.listSubmissions(h.run.id).length, 2);
+});
+
 for (const options of [{ resumptionPolicy: "manual" as const }, { deliveryMode: "preview" as const }]) {
   test(`capture repair respects ${JSON.stringify(options)}`, async (t) => {
     const id = `capture-boundary-${Object.values(options)[0]}`;
@@ -2087,7 +2142,6 @@ for (const succeeds of [false, true]) test(`automatic mapping recovery ${succeed
   assert.deepEqual(h.store.listSubmissionTextArtifacts(h.store.latestSubmission(run.id)!.id).map((v) => v.sha256),
     h.store.listSubmissionTextArtifacts(submission.id).map((v) => v.sha256));
 });
-
 
 test("uncertain capture repair cannot recapture until the operator confirms delivery", async (t) => {
   const id = "capture-uncertain";
@@ -2351,7 +2405,6 @@ for (const publicationAction of [true, false]) {
     }
   });
 }
-
 
 for (const priorOverride of [false, true]) test(`existing eight-criterion run recovers publication timing without repeated overrides (prior override: ${priorOverride})`, async (t) => {
   const id = `legacy-publication-${priorOverride}`;

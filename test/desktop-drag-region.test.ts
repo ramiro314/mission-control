@@ -86,6 +86,10 @@ const EXEMPT: Record<string, { because: string; declares: RegExp }> = {
     because: "pointer-events: none - it is a visual canvas guide, never a control",
     declares: /pointer-events:\s*none/,
   },
+  "vi-edge-line": {
+    because: "the edge light is a pointer-transparent strip; its child mute button declares no-drag",
+    declares: /pointer-events:\s*none/,
+  },
 };
 
 /**
@@ -152,7 +156,7 @@ test("the macOS desktop shell still makes the topbar the draggable title bar", (
   const dragRules = ALL.filter((r) => /-webkit-app-region:\s*drag\b/.test(r.body));
   assert.deepEqual(
     dragRules.flatMap((r) => r.selectors),
-    [".is-mac .topbar"],
+    [".is-mac .topbar", ".is-mac .app > .vi-edge-line ~ header.topbar::before"],
     "the drag region moved or multiplied; the covered list below is scoped to the topbar",
   );
 });

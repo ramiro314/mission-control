@@ -1,10 +1,9 @@
-import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-
 import { artifactsDir } from "../fixtures/artifacts.ts";
 import { expect, test } from "../fixtures/test.ts";
 import { openSetupFamily, setupRow } from "../fixtures/setup-panel.ts";
+import { tempDir } from "../../test/temp-root.mjs";
 
 /**
  * Linux with tmux and Ghostty installed and no WezTerm: the machine the spawn-only Linux
@@ -15,7 +14,7 @@ import { openSetupFamily, setupRow } from "../fixtures/setup-panel.ts";
  * daemon searches, with `GHOSTTY_BIN` cleared. The fake never runs: the spec stops short of
  * opening a window. WezTerm stays at the fixture's missing path.
  */
-const bin = mkdtempSync(join(tmpdir(), "mc-e2e-ghostty-"));
+const bin = tempDir("mc-e2e-ghostty-");
 writeFileSync(join(bin, "ghostty"), "#!/bin/sh\nexit 0\n");
 chmodSync(join(bin, "ghostty"), 0o755);
 

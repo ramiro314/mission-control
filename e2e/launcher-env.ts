@@ -39,9 +39,12 @@ export const LAUNCHER_SESSION_ENV: readonly RegExp[] = [
 /**
  * The suite's own settings, which the scrub leaves alone although a family above matches
  * them: `playwright.config.ts` reads `MISSION_PLAYWRIGHT_JSON` and its siblings to choose
- * reporters, and a launching session never exports them.
+ * reporters, and a launching session never exports them. It also sets the run's private temp
+ * root (`MISSION_TEST_TEMP_ROOT`, `MISSION_TEST_SYSTEM_TMPDIR`, test/temp-root.mjs) just before
+ * global setup runs; scrubbing those would hand every worker a fresh root and put the host lease
+ * inside the run's private directory, where it no longer blocks a second run on the machine.
  */
-const SUITE_SETTINGS = /^MISSION_PLAYWRIGHT_/;
+const SUITE_SETTINGS = /^MISSION_(?:PLAYWRIGHT_|TEST_TEMP_ROOT$|TEST_SYSTEM_TMPDIR$)/;
 
 /** Whether `name` belongs to the launching session rather than to the suite. */
 export function isLauncherSessionVariable(name: string): boolean {

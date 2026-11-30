@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
-import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, rmSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { appendFileSync, chmodSync, mkdirSync, rmSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { DatabaseSync } from "node:sqlite";
@@ -13,7 +12,7 @@ import { DatabaseSync } from "node:sqlite";
  * operator's `~/.claude`.
  */
 
-const home = mkdtempSync(join(tmpdir(), "mission-history-"));
+const home = tempDir("mission-history-");
 process.env.MISSION_HOME = home;
 
 const { classifyClaudeSession, createClaudeHistory } = await import("../src/server/harness/claude/history.ts");
@@ -31,6 +30,7 @@ import type { HistoryPage } from "../src/shared/history.ts";
 import type { QueueManager } from "../src/server/queue.ts";
 import type { ReviewManager } from "../src/server/reviews.ts";
 import type { TaskManager } from "../src/server/tasks.ts";
+import { tempDir } from "./temp-root.mjs";
 
 const LOOPBACK = { host: "127.0.0.1:7317" };
 let ordinal = 0;
@@ -81,7 +81,7 @@ function writeTranscript(projects: string, folder: string, id: string, lines: un
 }
 
 function freshProjects(): string {
-  return mkdtempSync(join(tmpdir(), "mission-history-projects-"));
+  return tempDir("mission-history-projects-");
 }
 
 async function enumerateOne(projects: string, id: string): Promise<HistoryFile> {

@@ -1,13 +1,12 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { rmSync } from "node:fs";
 import type { QueueManager } from "../src/server/queue.ts";
 import type { ReviewManager } from "../src/server/reviews.ts";
 import type { ServerEvent, Task } from "../src/shared/types.ts";
+import { tempDir } from "./temp-root.mjs";
 
-const home = mkdtempSync(join(tmpdir(), "mission-shape-tickets-followup-"));
+const home = tempDir("mission-shape-tickets-followup-");
 process.env.MISSION_HOME = home;
 
 const { ensureToken } = await import("../src/server/auth.ts");

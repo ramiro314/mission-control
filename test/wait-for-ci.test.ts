@@ -14,15 +14,14 @@
  */
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-const home = mkdtempSync(join(tmpdir(), "mission-wait-for-ci-"));
+const home = tempDir("mission-wait-for-ci-");
 process.env.MISSION_HOME = home;
 // The fake `gh`: prints whatever the test last wrote, and records the query it was asked.
-const ghDir = mkdtempSync(join(tmpdir(), "mission-wait-for-ci-gh-"));
+const ghDir = tempDir("mission-wait-for-ci-gh-");
 const ghBin = join(ghDir, "gh");
 writeFileSync(ghBin, `#!/bin/sh\nprintf '%s' "$@" > "${ghDir}/args"\ncat "${ghDir}/response.json"\n`);
 chmodSync(ghBin, 0o755);
@@ -84,6 +83,7 @@ const { WorkflowDraftNodeSchema } = await import("../src/shared/protocol.ts");
 import type { CiCheckRun, CiObservation } from "../src/shared/wait-for-ci.ts";
 import type { FlakeReport } from "../src/shared/flake-report.ts";
 import type { WorkflowDraftGraph, PublishedWorkflowGraph } from "../src/shared/workflow.ts";
+import { tempDir } from "./temp-root.mjs";
 
 openDb();
 
@@ -1066,7 +1066,6 @@ test("a continuation through Wait for CI to End is still shipping-only, and owns
   };
   assert.equal(sessionActionContinuationReachesOnlyEnd(reviewed, "pr"), false);
 });
-
 
 test("the PR card and Wait for CI classify a check by one shared rule", async () => {
   const { classifyCheckEntry } = await import("../src/shared/ci-checks.ts");

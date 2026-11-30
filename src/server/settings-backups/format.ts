@@ -53,7 +53,7 @@ export function validateSettingsBackupDomains(snapshot: SettingsBackupEnvelopeV1
     else parseSettingsCatalogPayload(entry.domain, entry.payload);
   }
   // A domain added after format v1 shipped may be absent: the snapshot predates it.
-  for (const domain of [...expectedDomains]) {
+  for (const domain of Array.from(expectedDomains)) {
     if (domain === null) continue;
     if (
       settingsCatalogIsOptional(domain)

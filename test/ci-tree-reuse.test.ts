@@ -15,14 +15,14 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { tempDir } from "./temp-root.mjs";
 
 const SCRIPT = fileURLToPath(new URL("../scripts/ci-tree-reuse.sh", import.meta.url));
 
-const dir = mkdtempSync(join(tmpdir(), "mission-ci-tree-reuse-"));
+const dir = tempDir("mission-ci-tree-reuse-");
 after(() => rmSync(dir, { recursive: true, force: true }));
 const log = join(dir, "calls");
 

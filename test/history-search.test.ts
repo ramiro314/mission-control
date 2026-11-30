@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { appendFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { appendFileSync, mkdirSync, realpathSync, rmSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { DatabaseSync } from "node:sqlite";
@@ -15,7 +14,7 @@ import { DatabaseSync } from "node:sqlite";
  * a temp file; nothing reads the operator's `~/.claude`.
  */
 
-const home = mkdtempSync(join(tmpdir(), "mission-history-search-"));
+const home = tempDir("mission-history-search-");
 process.env.MISSION_HOME = home;
 const settingsPath = join(home, "claude-settings.json");
 process.env.CLAUDE_SETTINGS_PATH = settingsPath;
@@ -32,6 +31,7 @@ import type { HistoryPage } from "../src/shared/history.ts";
 import type { QueueManager } from "../src/server/queue.ts";
 import type { ReviewManager } from "../src/server/reviews.ts";
 import type { TaskManager } from "../src/server/tasks.ts";
+import { tempDir, testTempRoot } from "./temp-root.mjs";
 
 const LOOPBACK = { host: "127.0.0.1:7317" };
 const AGENT_PREFIX = "You are a Claude agent, built on Anthropic's Claude Agent SDK.";
@@ -107,7 +107,7 @@ function segmentCount(id: string): number {
 
 test("a conversation is found by any of its user prompts; a background run only by its first", async () => {
   reset();
-  const projects = mkdtempSync(join(tmpdir(), "mission-history-search-projects-"));
+  const projects = tempDir("mission-history-search-projects-");
   const conversation = sessionId();
   write(projects, conversation, lines(conversation, {
     cwd: "/w/app", at: "2026-10-20T10:00:00.000Z",
@@ -140,7 +140,7 @@ test("a conversation is found by any of its user prompts; a background run only 
 
 test("search also matches titles, paths and branches", async () => {
   reset();
-  const projects = mkdtempSync(join(tmpdir(), "mission-history-search-projects-"));
+  const projects = tempDir("mission-history-search-projects-");
   const id = sessionId();
   write(projects, id, lines(id, {
     cwd: "/srv/checkouts/orchard", at: "2026-10-21T10:00:00.000Z", branch: "feature/pear-picker",
@@ -161,7 +161,7 @@ test("search also matches titles, paths and branches", async () => {
 
 test("an appended prompt is indexed once; a rewritten file replaces its prompts", async () => {
   reset();
-  const projects = mkdtempSync(join(tmpdir(), "mission-history-search-projects-"));
+  const projects = tempDir("mission-history-search-projects-");
   const id = sessionId();
   const shape: Shape = { cwd: "/w", at: "2026-10-22T10:00:00.000Z", prompts: ["first words"] };
   const path = write(projects, id, lines(id, shape), "2026-10-22T10:00:00.000Z");
@@ -195,7 +195,7 @@ test("an appended prompt is indexed once; a rewritten file replaces its prompts"
 
 test("a run that turns out to be a conversation is re-read from the top for its earlier prompts", async () => {
   reset();
-  const projects = mkdtempSync(join(tmpdir(), "mission-history-search-projects-"));
+  const projects = tempDir("mission-history-search-projects-");
   const id = sessionId();
   // The first records carry no entrypoint, so the snapshot's empty tool list makes it a
   // one-shot. The appended records are the first to name one (`cli`), which makes it
@@ -228,7 +228,7 @@ test("repository, date range, kind and agent filters work together; facets list 
     `INSERT INTO worktree_pools (id, git_common_dir, main_checkout_root, pool_path, created_at, updated_at)
      VALUES ('pool-b', '/code/app2/.git', '/code/app2', '/state/worktree-pools/app-1f2e3d', 0, 0)`,
   ).run();
-  const projects = mkdtempSync(join(tmpdir(), "mission-history-search-projects-"));
+  const projects = tempDir("mission-history-search-projects-");
   const write2 = (shape: Shape): string => {
     const id = sessionId();
     write(projects, id, lines(id, shape), shape.at);
@@ -278,7 +278,7 @@ test("repository, date range, kind and agent filters work together; facets list 
 
 test("the retention header reads cleanupPeriodDays from Claude's settings, 30 when unset", async () => {
   reset();
-  const projects = mkdtempSync(join(tmpdir(), "mission-history-search-projects-"));
+  const projects = tempDir("mission-history-search-projects-");
   const history = new HistoryService({ readers: [{ agent: "claude", spec: createClaudeHistory(projects) }], resolveRepository: () => null });
   const server = app(history);
   const retention = async () => ((await (await server.request("/api/history/sessions", { headers: LOOPBACK })).json()) as HistoryPage).facets.retention;
@@ -303,14 +303,14 @@ test("repository resolution: a deleted pool slot, a task worktree, a real checko
   assert.equal(poolContainingPath(pools, "/state/worktree-pools/app-1f"), null);
 
   // The default Git lookup, on a real repository: a subdirectory resolves to its main root.
-  const repo = realpathSync(mkdtempSync(join(tmpdir(), "mission-history-repo-")));
+  const repo = realpathSync(tempDir("mission-history-repo-"));
   execFileSync("git", ["init", "-q", repo]);
   mkdirSync(join(repo, "src", "deep"), { recursive: true });
   const sources = { pools, taskRepoRoot: (task: string) => (task === "task-7" ? "/code/tasked" : null), worktreesDir: "/state/worktrees" };
   assert.equal(resolveHistoryRepository("/state/worktree-pools/app-1f2e/4/app", sources), "/code/app", "a slot that no longer exists");
   assert.equal(resolveHistoryRepository("/state/worktrees/task-7/app", sources), "/code/tasked", "a task worktree maps through its task");
   assert.equal(resolveHistoryRepository(join(repo, "src", "deep"), sources), repo, "a plain checkout resolves through Git");
-  assert.equal(resolveHistoryRepository(join(tmpdir(), "mission-history-never-made"), sources), null, "an unknown path has no repository");
+  assert.equal(resolveHistoryRepository(join(testTempRoot(), "mission-history-never-made"), sources), null, "an unknown path has no repository");
   rmSync(repo, { recursive: true, force: true });
 });
 
@@ -358,7 +358,7 @@ test("a gone row with no search text is seeded from its row, and stays searchabl
     `INSERT INTO history_sessions (agent, agent_session_id, transcript_path, fingerprint, kind, last_activity_at, indexed_at, ai_title, cwd, transcript_state)
      VALUES ('claude', ?, '/p/x.jsonl', '{}', 'interactive', 5, 1, 'Archived penguin study', '/w/zoo', 'gone')`,
   ).run(sessionId());
-  const projects = mkdtempSync(join(tmpdir(), "mission-history-search-projects-"));
+  const projects = tempDir("mission-history-search-projects-");
   const history = new HistoryService({ readers: [{ agent: "claude", spec: createClaudeHistory(projects) }], resolveRepository: () => null });
   await history.reconciler.trigger();
   const server = app(history);
@@ -369,7 +369,7 @@ test("a gone row with no search text is seeded from its row, and stays searchabl
 
 test("a compaction summary is Claude's own words, so it is not indexed as a prompt", async () => {
   reset();
-  const projects = mkdtempSync(join(tmpdir(), "mission-history-search-projects-"));
+  const projects = tempDir("mission-history-search-projects-");
   const id = sessionId();
   const records = lines(id, { cwd: "/w", at: "2026-10-24T10:00:00.000Z", prompts: ["the operator asked about lemurs"] });
   // As Claude Code 2.1.296 records it: a `user` record, not `isMeta`, flagged as the summary.

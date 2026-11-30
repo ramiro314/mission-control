@@ -1,8 +1,7 @@
 import { after, beforeEach, test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { mkMuxHandle, mkSession, mkTask } from "./helpers/session-fixture.ts";
@@ -17,6 +16,7 @@ import {
   UpdateTaskSchema,
 } from "../src/shared/protocol.ts";
 import { TaskSourcesConfigSchema } from "../src/shared/task-source.ts";
+import { tempDir } from "./temp-root.mjs";
 
 // A task's optional base branch: stored on the row, accepted by the task API and MCP, checked
 // against origin, followed by the worktree start point at dispatch and at reset, and named to
@@ -24,8 +24,8 @@ import { TaskSourcesConfigSchema } from "../src/shared/task-source.ts";
 // second branch on its origin, `release/2.0`, one commit apart from `main`, so a start
 // point on the wrong branch is a different commit rather than an accident of equal tips.
 
-const home = mkdtempSync(join(tmpdir(), "mission-base-branch-home-"));
-const repos = mkdtempSync(join(tmpdir(), "mission-base-branch-repos-"));
+const home = tempDir("mission-base-branch-home-");
+const repos = tempDir("mission-base-branch-repos-");
 process.env.HARNESS_HOME = home;
 process.env.HARNESS_WORKSPACE_DIRS = repos;
 process.env.HARNESS_REPOS_CACHE_MS = "0";
@@ -53,7 +53,7 @@ const { renderPrHandoff, renderSessionAction } = await import("../src/server/wor
 const { prBaseBranchFor } = await import("../src/server/workflows/context.ts");
 const { setTaskSourcesConfig } = await import("../src/server/task-sources/config.ts");
 
-const bin = mkdtempSync(join(tmpdir(), "mission-base-branch-bin-"));
+const bin = tempDir("mission-base-branch-bin-");
 
 after(() => {
   for (const dir of [home, repos, bin]) rmSync(dir, { recursive: true, force: true });
@@ -212,7 +212,8 @@ function piDispatcher(registry: InstanceType<typeof Registry>, launched: { cwd: 
         tty: `tty-${label}`, startedAt: Date.now(),
         terminals: [mkMuxHandle({ session: label, paneId: `%${4000 + launched.length}` })],
       }]);
-      return { homeName: label, homeBackend: "tmux", terminalResourceId: null };
+      // Upstream binds only the worker its spawn names, so the home carries the pane's resource.
+      return { homeName: label, homeBackend: "tmux", terminalResourceId: `multiplexer:tmux:${label}` };
     },
   });
 }

@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 
@@ -12,7 +11,7 @@ import test from "node:test";
  * Every transcript is a fixture in a temp projects directory; nothing reads `~/.claude`.
  */
 
-const home = mkdtempSync(join(tmpdir(), "mission-history-launch-"));
+const home = tempDir("mission-history-launch-");
 process.env.MISSION_HOME = home;
 
 const { readClaudeLaunchContext } = await import("../src/server/harness/claude/launch-context.ts");
@@ -25,6 +24,7 @@ import type { HistoryLaunchContext } from "../src/shared/history.ts";
 import type { QueueManager } from "../src/server/queue.ts";
 import type { ReviewManager } from "../src/server/reviews.ts";
 import type { TaskManager } from "../src/server/tasks.ts";
+import { tempDir } from "./temp-root.mjs";
 
 const LOOPBACK = { host: "127.0.0.1:7317" };
 const ID = "00000000-0000-4000-8000-000000000001";
@@ -119,7 +119,7 @@ function write(dir: string, id: string, records: unknown[]): string {
 }
 
 test("every launch-context section is read from a transcript that carries it", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "mission-history-launch-full-"));
+  const dir = tempDir("mission-history-launch-full-");
   const context = await readClaudeLaunchContext(write(dir, ID, fullTranscript()));
 
   assert.deepEqual(context.instructionFiles, [
@@ -163,7 +163,7 @@ test("every launch-context section is read from a transcript that carries it", a
 });
 
 test("a transcript missing every launch record says not recorded, never none", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "mission-history-launch-bare-"));
+  const dir = tempDir("mission-history-launch-bare-");
   const context = await readClaudeLaunchContext(write(dir, BARE_ID, bareTranscript()));
   assert.equal(context.instructionFiles, null);
   assert.equal(context.systemPrompt, null);
@@ -181,7 +181,7 @@ test("a transcript missing every launch record says not recorded, never none", a
 });
 
 test("a recorded system prompt with no standing block is recorded, with none appended", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "mission-history-launch-prompt-"));
+  const dir = tempDir("mission-history-launch-prompt-");
   const context = await readClaudeLaunchContext(write(dir, ID, [
     attachment({ type: "prompt_snapshot", systemPrompt: [] }),
     // A second snapshot does not replace the first.
@@ -197,7 +197,7 @@ test("a recorded system prompt with no standing block is recorded, with none app
 });
 
 test("invoked skills count as used, removed tools drop out, the newest server status wins, and a subagent sets no environment", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "mission-history-launch-branches-"));
+  const dir = tempDir("mission-history-launch-branches-");
   const sidechain = { ...base, isSidechain: true, cwd: "/work/agent", gitBranch: "agent-branch", permissionMode: "bypassPermissions" };
   const context = await readClaudeLaunchContext(write(dir, ID, [
     // A subagent's records come first, carrying its own place, mode, model and effort.
@@ -239,7 +239,7 @@ test("invoked skills count as used, removed tools drop out, the newest server st
 });
 
 test("a hook run whose summary recorded errors counts as failed, charged only to the hook it names", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "mission-history-launch-hooks-"));
+  const dir = tempDir("mission-history-launch-hooks-");
   const summary = (hookInfos: { command: string; durationMs: number }[], hookErrors: unknown[]) =>
     ({ ...base, type: "system", subtype: "stop_hook_summary", hookCount: hookInfos.length, hookInfos, hookErrors });
   const context = await readClaudeLaunchContext(write(dir, ID, [
@@ -260,7 +260,7 @@ test("a hook run whose summary recorded errors counts as failed, charged only to
 
 async function fixture() {
   openDb().exec("DELETE FROM history_sessions");
-  const projects = mkdtempSync(join(tmpdir(), "mission-history-launch-projects-"));
+  const projects = tempDir("mission-history-launch-projects-");
   const history = new HistoryService({ readers: [{ agent: "claude", spec: createClaudeHistory(projects) }], resolveRepository: () => null });
   const app = buildApp({ registry: new Registry(), reviews: {} as ReviewManager, tasks: {} as TaskManager, queues: {} as QueueManager, history });
   const get = (path: string) => app.request(path, { headers: LOOPBACK });
@@ -271,7 +271,7 @@ test("the launch-context route serves the sections, the snapshot rather than tod
   const f = await fixture();
   const dir = join(f.projects, "-work-app");
   // The session loaded one CLAUDE.md, and the file has been rewritten since.
-  const checkout = mkdtempSync(join(tmpdir(), "mission-history-launch-checkout-"));
+  const checkout = tempDir("mission-history-launch-checkout-");
   const claudeMd = join(checkout, "CLAUDE.md");
   writeFileSync(claudeMd, "# App\nRewritten since.");
   const path = write(dir, ID, [

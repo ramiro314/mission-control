@@ -1,3 +1,4 @@
+import { MACOS_TERMINAL_ID } from "@shared/terminal.ts";
 import { backendPaneToken, innermostPane, type PaneHandles } from "@shared/pane.ts";
 import {
   EMULATOR_IDS,
@@ -15,6 +16,7 @@ import { defaultExec, type TerminalExec } from "./exec.ts";
 import { ghosttyEmulator } from "./ghostty.ts";
 import { herdrMultiplexer } from "./herdr.ts";
 import { itermEmulator } from "./iterm.ts";
+import { macosTerminalEmulator } from "./macos-terminal.ts";
 import { tmuxMultiplexer } from "./tmux.ts";
 import { weztermEmulator } from "./wezterm.ts";
 import { xdgTerminalEmulator } from "./xdg-terminal.ts";
@@ -98,6 +100,7 @@ export function emulators(exec: TerminalExec = defaultExec): Record<EmulatorId, 
     wezterm: weztermEmulator(exec),
     ghostty: ghosttyEmulator(exec),
     iterm: itermEmulator(exec),
+    [MACOS_TERMINAL_ID]: macosTerminalEmulator(exec),
     // No `exec`: it only ever starts a detached GUI process, which the run-to-completion
     // seam cannot express. Its own deps are the seam - see `xdg-terminal.ts`.
     "xdg-terminal": xdgTerminalEmulator(),

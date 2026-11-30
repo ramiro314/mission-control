@@ -2,10 +2,10 @@ import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { tempDir } from "./temp-root.mjs";
 
-const home = mkdtempSync(join(tmpdir(), "mission-orphan-sweep-"));
+const home = tempDir("mission-orphan-sweep-");
 process.env.HARNESS_HOME = home;
 const { openDb, upsertTask } = await import("../src/server/db.ts");
 const { mkTask } = await import("./helpers/session-fixture.ts");
@@ -414,7 +414,7 @@ test("referenced paths are every task and task repository path and every live ch
 });
 
 test("an in-flight path registered before it exists still matches once created through a symlinked parent", () => {
-  const parent = mkdtempSync(join(tmpdir(), "mission-in-flight-"));
+  const parent = tempDir("mission-in-flight-");
   try {
     const inFlight = new InFlightTrees();
     const path = join(parent, "tree");

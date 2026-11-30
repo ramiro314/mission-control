@@ -1,23 +1,22 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { rm } from "node:fs/promises";
 import { createServer } from "node:net";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-
 import {
   acquireHostLease,
   hostLeaseMetadataPath,
   hostLeasePort,
   type HostLeaseName,
 } from "../src/server/util/host-lease.ts";
+import { tempDirAsync } from "./temp-root.mjs";
 
 // Every case names an explicit free port and a private metadata file, so nothing here can
 // touch the lease a real daemon or E2E suite on this machine is holding.
 
 async function fixture(): Promise<{ root: string; metadataPath: string; port: number }> {
-  const root = await mkdtemp(join(tmpdir(), "mission-host-lease-test-"));
+  const root = await tempDirAsync("mission-host-lease-test-");
   const probe = createServer();
   await new Promise<void>((resolve) => probe.listen(0, "127.0.0.1", resolve));
   const address = probe.address();

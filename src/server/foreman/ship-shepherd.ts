@@ -1,8 +1,9 @@
 import { isActiveTask } from "@shared/task-status.ts";
 import { isPaused } from "@shared/pause.ts";
-import { isPlanningTaskKind, isShippingTaskKind } from "@shared/task.ts";
+import { heldGapRecoveryApplies } from "@shared/plan-publication.ts";
+import { isPlanningTaskKind } from "@shared/task.ts";
 import { capabilitiesFor } from "@shared/harness-capabilities.ts";
-import { hasBlocker, settledIdle } from "@shared/session.ts";
+import { hasBlocker, isAwaiting, settledIdle } from "@shared/session.ts";
 import { shipRecoveryMarker } from "@shared/ship-recovery.ts";
 import { workflowEvidenceRequirement } from "@shared/task-completion.ts";
 import type {
@@ -28,7 +29,14 @@ export interface ShipShepherdInput {
   humanOwnsSession: boolean;
   workflowOwnsSession: boolean;
   workflowEvidenceEligible: boolean;
+  /** Advisory context for a held delivery. Never arms recovery or changes its budget. */
+  earlierContinuationEvidence?: boolean;
   hasTaskOwnedOpenPr: boolean;
+  /**
+   * A plan task whose `foreman_complete` workflow is started only by Foreman's claim
+   * (`planStartsWorkflowOnCompletion`). Read live by the caller; false for every other kind.
+   */
+  planStartsWorkflowOnCompletion: boolean;
   /** A daemon/worker read of the current complete checkout diff. */
   diffHasChanges: boolean;
   /** Feature-level and global/repository authorization, kept separate for useful skips. */
@@ -73,13 +81,16 @@ type ShipRecoveryTiming = "quiet-window" | "immediate-held";
  * Task kinds the pre-PR shepherd acts for at all. The worker, the daemon's claim route and the
  * policy below all ask this one question, so none of them can widen recovery alone.
  *
- * Planning kinds are here for one cause only, which `decideShipRecovery` enforces: a held
- * completion's blocking gaps. Without it a held plan or shape completion was consumed in
- * silence - the agent never heard the gaps, nothing re-armed the claim, and the bound
- * Workflow never started. Every other cause's instruction is an implementation instruction.
+ * Upstream's `heldGapRecoveryApplies` decides shipping kinds and plans. The fork's `shape`
+ * kind joins it for one cause only, which `decideShipRecovery` enforces: a held completion's
+ * blocking gaps. Without it a held shape completion was consumed in silence - the agent never
+ * heard the gaps, nothing re-armed the claim, and the bound Workflow never started.
  */
-export function takesShipRecovery(kind: TaskKind | null | undefined): boolean {
-  return isShippingTaskKind(kind) || isPlanningTaskKind(kind);
+export function takesShipRecovery(
+  kind: TaskKind | null | undefined,
+  planStartsWorkflow: boolean,
+): boolean {
+  return heldGapRecoveryApplies(kind, planStartsWorkflow) || kind === "shape";
 }
 
 /** Server-time wait after a successfully claimed delivery attempt. */
@@ -143,7 +154,11 @@ function decideShipRecovery(
   const { session: s, queue, now } = input;
   const task = s.task;
   if (!input.featureEnabled) return skip("pre-PR ship recovery is off");
-  if (!task || !takesShipRecovery(task.kind) || !isActiveTask(task.status)) {
+  if (
+    !task
+    || !takesShipRecovery(task.kind, input.planStartsWorkflowOnCompletion)
+    || !isActiveTask(task.status)
+  ) {
     return skip("no running managed task is bound");
   }
   if (s.foremanInvite === null) return skip("Foreman is not invited into this session");
@@ -156,6 +171,7 @@ function decideShipRecovery(
     return skip("the session needs a human");
   }
   if (hasBlocker(s)) return skip("the session is blocked");
+  if (isAwaiting(s, now)) return skip("the session is awaiting a background process");
   if (isPaused(s)) return skip("the session is paused");
   if ((queue?.items.length ?? 0) > 0 || s.pendingTurns.length > 0) {
     return skip("a queue item or pending turn owns the session");
@@ -178,8 +194,12 @@ function decideShipRecovery(
 
   const cause = recoveryCause(queue, cycle.generation, input.diffHasChanges, input.episodeKey);
   if (!cause) return skip("prompted completion or another owner still owns this state");
-  if (isPlanningTaskKind(task.kind) && cause.reason !== "held_gaps") {
-    return skip("a planning task takes only held-gap recovery");
+  // A plan joins this path for one reason: a held verdict, or a verifier that kept failing,
+  // spends the cycle that alone would have started its workflow. The other causes are
+  // implementation-shaped - resume an empty checkout, review an ambiguous diff, finish a
+  // direct PR - and a workflow-owned plan has no such turn to take.
+  if (isPlanningTaskKind(task.kind) && cause.reason !== "held_gaps" && cause.reason !== "verification_failed") {
+    return skip("a plan task is only sent its held completion gaps");
   }
   const terminalMarker = shipRecoveryMarker({
     taskId: task.id,
@@ -262,7 +282,8 @@ function decideShipRecovery(
     episodeKey: input.episodeKey,
     attempt,
     marker,
-    payload: structuralPayload(cause, input.workflowEvidenceEligible, isPlanningTaskKind(task.kind)),
+    payload: structuralPayload(cause, input.workflowEvidenceEligible, isPlanningTaskKind(task.kind),
+      input.earlierContinuationEvidence && cause.decision?.episodeKey === input.episodeKey),
     needsReview: cause.reason === "idle_ambiguous",
     decision: cause.decision,
   };
@@ -299,6 +320,7 @@ function structuralPayload(
   cause: RecoveryCause,
   workflowEvidenceEligible: boolean,
   planning: boolean,
+  earlierContinuationEvidence?: boolean,
 ): string | null {
   switch (cause.reason) {
     case "held_gaps": {
@@ -319,11 +341,20 @@ function structuralPayload(
           : summary || `The completion review found unfinished ${work} work.`;
       const heading = obsoleteHold
         ? "Foreman's previous evidence-registration hold no longer applies:"
-        : `Foreman's completion review found blocking work that still belongs in this ${planning ? "planning" : "implementation"} turn:`;
-      const boundary = planning
-        ? "Address only these applicable plan, documentation, verification, or evidence gaps, and do not implement the plan. Commit and push the scoped plan changes on the task branch, but do not create a pull request, merge, or expand repository scope. When the gaps are resolved, report completion and end the turn so Mission Control can re-run the normal handoff."
-        : "Address only these applicable implementation, documentation, test, or evidence gaps. Commit the scoped work locally on the task branch, but do not push, create a pull request, merge, or expand repository scope. When the requested work is verified and committed locally, report completion and end the turn so Mission Control can re-run the normal handoff.";
-      return `${heading}\n\n${detail}\n\n${workflowEvidenceRequirement(workflowEvidenceEligible)}\n\n${boundary}`;
+        : planning
+          ? "Foreman's completion review held this plan's handoff, so its bound workflow has not started. It found:"
+          : "Foreman's completion review found blocking work that still belongs in this implementation turn:";
+      const registration = workflowEvidenceRequirement(workflowEvidenceEligible);
+      const evidence = workflowEvidenceEligible && earlierContinuationEvidence
+        ? registration + " Evidence was registered before the continuation. Inspect the original packet and current checkout. "
+          + "If current-contract proof is still required, register verified items and criterion links under their existing ids. "
+          + "Address every outstanding verification and standards finding."
+        : registration;
+      // A plan keeps its own handoff rules: it commits and pushes the artifacts its phase tasks
+      // reference, and its workflow - not this turn - owns the pull request and the verdict.
+      return planning
+        ? `${heading}\n\n${detail}\n\n${evidence}\n\nAddress only these applicable plan, phase, scheduling, verification, or evidence gaps, keeping the planning handoff's commit-and-push rule for artifacts phase tasks reference. A gap that asks for the bound workflow's own validation or review result is not yours to close: that workflow starts only after this handoff, so say so rather than waiting for it. This is a planning turn: do not implement the plan. Do not create a pull request, merge, or expand repository scope. When the gaps are addressed, report completion and end the turn so Mission Control can re-run the handoff.`
+        : `${heading}\n\n${detail}\n\n${evidence}\n\nAddress only these applicable implementation, documentation, test, or evidence gaps. Commit the scoped work locally on the task branch, but do not push, create a pull request, merge, or expand repository scope. When the requested work is verified and committed locally, report completion and end the turn so Mission Control can re-run the normal handoff.`;
     }
     case "idle_empty":
       return `This invited task is still open, but its checkout has no changes and the session has been quiet. Re-read the durable task objective and begin or resume the requested implementation. Complete the required documentation and focused verification, commit the scoped work locally on the task branch, then report completion and end the turn. ${workflowEvidenceRequirement(workflowEvidenceEligible)} Do not push, create a pull request, merge, delete work, or expand repository scope.`;

@@ -154,9 +154,11 @@ upstream already pins. The fork's `package.json` differs from upstream's only by
 | `scripts["build:flake-report-action"]` | Regenerates `.github/actions/mission-flake-report/`. |
 | `devDependencies.esbuild` | Used by `scripts/build-flake-report-action.ts`; pinned to the version upstream's lockfile already resolves. |
 | `scripts["docs:links"]` | Docs-only CI: the link check the `docs checks` job runs. |
+| `scripts["build:clone-tree-native"]` | Builds the clone-tree native addon that `build-native.mjs` and the smoke check also cover. |
 | `scripts["test:timings"]` | CI time-to-green: regenerates `test/shard-timings.json` from a CI run. |
 | `scripts.package`, `scripts["prerecover:database"]` (`node scripts/require-macos.mjs && ...`) | Linux support: both are macOS-only and refuse cleanly elsewhere. |
 | `scripts["dev:electron"]` (the `Frame latency is negative` filter) | Drops a Chromium log line that floods the dev console on Linux. |
+| `scripts.typecheck` (`node --max-old-space-size=8192 ...tsc --noEmit`) | Upstream plus the fork no longer typechecks within Node's default 4 GB heap (about 5 GB since the 2026-11-28 sync); CI's `gates` job and local runs both go through this script. |
 
 When `package.json` or `package-lock.json` conflicts, do not resolve it hunk by hunk:
 
@@ -184,14 +186,16 @@ issues (section 2); the highlights are:
 - **Docs-only CI**: `skills/docs-only-ci/` (with its two step scripts in `assets/`),
   `test/docs-only-ci-scripts.test.ts`, `test/docs-only-ci-template.test.ts`, the `changes`,
   `docs checks` and `CI result` jobs in `.github/workflows/ci.yml` with the docs-only condition
-  on `gates`, Node 24 unit, `build-smoke-node-24` and E2E, and the `docs:links` script in
+  on `gates`, `voice-recognizer`, Node 24 unit, `build-smoke-node-24` and E2E, and the `docs:links` script in
   `package.json`.
 - **CI time-to-green**: in `.github/workflows/ci.yml`, the Node 26 jobs' `if:` that keeps them off
   pull requests, the `build-smoke-node-24` and `build-smoke-node-26` jobs, and the missing `Build`
   and `Smoke the built bundles` steps in `.github/actions/run-unit-shard/action.yml`, whose files
   come from `scripts/unit-shard.mjs` (balanced by the generated `test/shard-timings.json`) rather
   than `--test-shard` and which uploads `unit-junit-*` artifacts for `npm run test:timings`, the
-  shard counts set by the "Shard budget" comment (three Node 24 unit and fourteen E2E shards), the
+  shard counts set by the "Shard budget" comment (three Node 24 unit and fourteen E2E shards, a
+  pull request peak of exactly 20 jobs since upstream's `voice-recognizer` job, accepted in the
+  2026-11-28 sync), the
   shared E2E `dist/` (`build-smoke-node-24`'s `Pack dist for E2E` and `Upload dist for E2E` steps,
   and the `e2e` job's need on it and its `Download dist` and `Unpack dist` steps in place of
   `Build`), and tree reuse on `main`: the `changes` job's `actions: read` and `pull-requests: read`,
@@ -199,7 +203,7 @@ issues (section 2); the highlights are:
   output, the `tree_reused` clause in the gated jobs' `if:` and `CI result`'s `DOCS_ONLY` env,
   `scripts/ci-tree-reuse.sh` and `test/ci-tree-reuse.test.ts`. An upstream change that adds build or
   smoke back to the shard, returns it to `--test-shard`, or adds a Node 26 job, needs the same
-  treatment, and an upstream job that joins the gated four takes the `tree_reused` clause too. An
+  treatment, and an upstream job that joins the gated five takes the `tree_reused` clause too. An
   upstream job that runs on pull requests, or a change to either shard count, has to fit the 20-job
   budget. An upstream change that gives the `e2e` job its own `Build` step again drops the shared
   `dist/`.

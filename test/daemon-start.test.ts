@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-
 import type { DaemonCompatibility } from "../src/shared/daemon-protocol.ts";
 import {
   afterDaemonExit,
@@ -14,6 +13,7 @@ import {
   type DaemonStartDeps,
 } from "../src/main/daemon-start.ts";
 import { STATE_CONTENTION_EXIT_STATUS as DAEMON_CONTENTION_EXIT_STATUS } from "../src/server/state-ownership.ts";
+import { tempDir } from "./temp-root.mjs";
 
 /**
  * A fake clock that only moves when the decision sleeps, a health probe that answers from a
@@ -141,10 +141,9 @@ test("a missing systemctl or a failed call reads as no state, which supervises",
 
 test("the default runner reads the state systemctl prints even when it exits non-zero", async (t) => {
   if (process.platform === "win32") return t.skip("POSIX shell fixture");
-  const { mkdtempSync, rmSync, writeFileSync, chmodSync } = await import("node:fs");
-  const { tmpdir } = await import("node:os");
+  const { rmSync, writeFileSync, chmodSync } = await import("node:fs");
   const { join } = await import("node:path");
-  const dir = mkdtempSync(join(tmpdir(), "mission-systemctl-"));
+  const dir = tempDir("mission-systemctl-");
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const fake = join(dir, "systemctl");
   // `is-active` prints the state and exits 3 for an inactive unit.

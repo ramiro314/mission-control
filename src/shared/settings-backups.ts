@@ -14,7 +14,8 @@ export const SETTINGS_BACKUP_LIMITS = {
   fileBytes: 16 * 1024 * 1024,
   ownedFiles: 512,
   listResults: 128,
-  domains: 32,
+  // Fork: the fork's testing-settings domain is the 33rd, so the bound sits above upstream's 32.
+  domains: 48,
   entriesPerCatalog: 5_000,
   errorCharacters: 500,
   previewItems: 64,

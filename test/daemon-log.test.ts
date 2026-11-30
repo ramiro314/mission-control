@@ -1,11 +1,9 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, truncateSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, readFileSync, rmSync, statSync, truncateSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import test from "node:test";
-
 import {
   DAEMON_LOG_KEEP,
   DAEMON_LOG_MAX_BYTES,
@@ -13,12 +11,13 @@ import {
   teeToDaemonLog,
 } from "../src/server/daemon-log.ts";
 import { logMain } from "../src/main/main-log.ts";
+import { tempDir } from "./temp-root.mjs";
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const startModule = pathToFileURL(join(repo, "src", "server", "daemon-log-start.ts")).href;
 
 function scratch(t: test.TestContext): string {
-  const root = mkdtempSync(join(tmpdir(), "mission-daemon-log-"));
+  const root = tempDir("mission-daemon-log-");
   t.after(() => rmSync(root, { recursive: true, force: true }));
   return root;
 }

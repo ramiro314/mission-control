@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { scriptRepository } from "../scripts/checkout-repository.mjs";
+import { tempDir } from "./temp-root.mjs";
 
 // What is at stake: on this fork, a `gh` call that names no repository picks the `upstream`
 // remote, the SAML-enforcing parent. Each repository script must name the checkout's own
@@ -13,7 +13,7 @@ import { scriptRepository } from "../scripts/checkout-repository.mjs";
 
 const root = join(import.meta.dirname, "..");
 const tsx = fileURLToPath(import.meta.resolve("tsx"));
-const scratch = mkdtempSync(join(tmpdir(), "script-checkout-repository-"));
+const scratch = tempDir("script-checkout-repository-");
 test.after(() => rmSync(scratch, { recursive: true, force: true }));
 
 // Records every argv as a JSON line and answers every list with nothing.

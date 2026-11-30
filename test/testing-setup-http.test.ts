@@ -1,17 +1,17 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { basename, join } from "node:path";
+import { tempDir } from "./temp-root.mjs";
 
 // What is at stake: the repository action starts an agent that edits CI, and its one tool writes
 // a Command the daemon will EXECUTE in every later affected-tests gate. So the start refuses
 // before creating anything when the skill that carries the approval step is off, and the tool
 // can reach exactly one slot of exactly one repository: the calling testing-setup task's own.
 
-const home = mkdtempSync(join(tmpdir(), "mission-testing-setup-http-"));
-const repos = mkdtempSync(join(tmpdir(), "mission-testing-setup-repos-"));
+const home = tempDir("mission-testing-setup-http-");
+const repos = tempDir("mission-testing-setup-repos-");
 process.env.HARNESS_HOME = join(home, "state");
 
 const { openDb } = await import("../src/server/db.ts");

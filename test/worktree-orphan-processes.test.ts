@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, realpathSync, symlinkSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { mkdirSync, realpathSync, symlinkSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { after, mock, test } from "node:test";
 import { processInspector, flattenProcessText } from "../src/server/process-inspection/index.ts";
@@ -16,6 +16,7 @@ import {
   type OrphanProcessDeps,
 } from "../src/server/worktrees/orphan-processes.ts";
 import type { WorktreeSlotRow } from "../src/server/worktrees/store.ts";
+import { tempDir } from "./temp-root.mjs";
 
 // Real processes, real `ps` and `lsof`: the monitor's guard is only as good as the
 // inspection it trusts, so these tests never fake the process they are asked to kill.
@@ -26,7 +27,7 @@ after(() => {
 });
 
 function fixture(): { root: string; tree: string; elsewhere: string } {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "mission-orphan-processes-")));
+  const root = realpathSync(tempDir("mission-orphan-processes-"));
   const tree = join(root, "worktrees", "task-tree");
   const elsewhere = join(root, "elsewhere");
   mkdirSync(tree, { recursive: true });
