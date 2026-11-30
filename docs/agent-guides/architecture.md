@@ -184,6 +184,18 @@ the done status and any session closure together. The closure sweep still stops 
 Retention adopts pending `task_worktree_returns` obligations atomically on the first successful
 owner-free observation. An accepted Kill enters retention through normal session eviction.
 
+**Fork, provisional.** The fork still returns a completed task's worktrees at Complete, beside
+upstream's retention. Whether it keeps doing so is an open operator decision from the 2026-11-28
+upstream sync, so this paragraph records what the code does now rather than a settled contract.
+Final completion queues an immediate return through the closure sweep and the shared cleanup
+queue (`TaskManager.enqueueFinishedWorktreeReturn`). A refused return is retried 30 seconds
+later, doubling with each consecutive refusal up to 30 minutes and resetting when ownership
+changes, because every attempt reads the whole process table. Its refusals are recorded on
+`task_worktree_returns` for the `stuck-return` storage problem. Retention covers whatever the
+immediate return leaves: a tree it refused, or one it never reached. Kill no longer returns
+worktrees automatically, because upstream's routes stopped calling the killed-session return.
+`test/task-completion-return.test.ts` pins this behavior.
+
 `session_remove` triggers reclaim for cancelled and failed tasks. When the removed session was bound to a task already in one of those states, or its cwd lies inside a tree such a task holds, `TaskManager` runs `reclaimSettledTreesIfClean` on the cleanup queue, the same reclaim its startup twin, the restart-settle pass, runs. It frees only trees that hold no work and no process, so a dirty tree or a remaining occupant keeps the task's trees. A task this same event settles is left out, which is the rule above, and so is a managed Pipeline task, because its provider owns the outcome.
 
 `TaskManager.stop()` detaches its registry subscriptions and stops retry scheduling, then drains

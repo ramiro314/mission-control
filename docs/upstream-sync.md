@@ -207,6 +207,10 @@ issues (section 2); the highlights are:
   upstream job that runs on pull requests, or a change to either shard count, has to fit the 20-job
   budget. An upstream change that gives the `e2e` job its own `Build` step again drops the shared
   `dist/`.
+- **The sync-branch PR policy skip**: the `if:` on the `gates` job's `Check pull request policy`
+  step that skips a `sync/upstream-*` head, because a sync's range carries upstream's own commits
+  (agent trailers, the release CHANGELOG). `test/init-script.test.ts` pins it; an upstream change
+  to that step keeps the clause.
 - **Shape tasks**: the `shape` task kind, **Shape this**, `src/server/plans/shape.ts`, and
   `skills/grill/`.
 - **Tickets**: `skills/tickets/`, ticket creation and adoption through `create_task`, and

@@ -154,6 +154,9 @@ and product asset locations. The image check permits `docs/images/`, top-level f
 and public web assets in `src/web/public/`. Evidence, verification, and shots folders under
 product asset locations remain subject to the image check.
 Images already tracked at the pull request's merge base are grandfathered by path.
+In this fork the pull request policy step is skipped for a pull request whose head branch starts
+with `sync/upstream-`: an [upstream sync](docs/upstream-sync.md) brings in upstream's own commits
+and release changelog, which upstream's CI already checked. Every other pull request runs it.
 
 `make build`, `make check`, `make test`, `make lint`, and `make smoke` install or
 refresh dependencies through the repository's stamp file. `npm test` uses real

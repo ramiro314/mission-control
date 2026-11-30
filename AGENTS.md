@@ -171,7 +171,8 @@ on a pull request, so neither `package` nor the Node.js 26 jobs are among them; 
 failure on `main` turns that workflow run red instead. Two independent `dependencies` checks use
 GitHub-hosted `ubuntu-latest` to produce exact lockfile-keyed `node_modules` caches for Node.js
 24 and 26. `gates` (typecheck, lint, `konsistent`, the doc-link check and, on a pull request, the
-pull request policy), `docs checks` (`npm run docs:links` plus every unit test that reads the
+pull request policy, which the fork skips for a `sync/upstream-*` head because that range carries
+upstream's own already-policed commits), `docs checks` (`npm run docs:links` plus every unit test that reads the
 repository's real docs, discovered by the pattern its workflow comment names), `voice-recognizer`,
 Node.js 24 unit shards, `build-smoke-node-24` and E2E depend only on the Node.js 24 producer;
 Node.js 26 unit shards and `build-smoke-node-26` depend only on the Node.js 26 producer, so a
