@@ -16,8 +16,19 @@ function remembered(key: string): string[] {
   }
 }
 
+/**
+ * The ids to keep after remembering `ids`: every one of them, newest last, plus as many earlier
+ * ones as fit in `REMEMBERED`. The new ids are never trimmed, or a banner standing more warnings
+ * than the cap would bring the trimmed ones back on every Dismiss.
+ */
+export function rememberedAfter(previous: readonly string[], ids: readonly string[]): string[] {
+  const fresh = [...new Set(ids)];
+  const older = previous.filter((id) => !fresh.includes(id));
+  return [...older.slice(Math.max(0, older.length - (REMEMBERED - fresh.length))), ...fresh];
+}
+
 function remember(key: string, ids: string[]): string[] {
-  const next = [...new Set([...remembered(key), ...ids])].slice(-REMEMBERED);
+  const next = rememberedAfter(remembered(key), ids);
   try {
     localStorage.setItem(key, JSON.stringify(next));
   } catch {
@@ -75,7 +86,9 @@ export function StorageBanner({ health }: { health: StorageHealth | null }): Rea
             type="button"
             className="btn btn-ghost"
             aria-label="Dismiss storage warning"
-            onClick={() => setDismissed(remember(DISMISSED_KEY, warnings.map((problem) => problem.id)))}
+            // Every standing warning, the ones dismissed earlier too: trimming one of those to
+            // make room would bring it back.
+            onClick={() => setDismissed(remember(DISMISSED_KEY, storageWarnings(health).map((problem) => problem.id)))}
           >
             Dismiss
           </button>
