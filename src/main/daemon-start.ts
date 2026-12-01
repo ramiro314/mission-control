@@ -119,3 +119,18 @@ export function unitStateProbe(overrides: Partial<UnitStateDeps> = {}): () => Pr
     }
   };
 }
+
+/**
+ * What the shell adds to the daemon's environment. Electron's `utilityProcess.fork` refuses an
+ * env holding an `undefined` value, so a variable that does not apply is left out, never set to
+ * `undefined`: on Linux, where there is no desktop voice verifier, that refusal kept the daemon
+ * from ever starting.
+ */
+export function daemonEnvOverlay(opts: { voiceVerifier: boolean; webDir: string }): Record<string, string> {
+  return {
+    ...(opts.voiceVerifier ? { MISSION_VOICE_DESKTOP_VERIFIER: "1" } : {}),
+    MISSION_WEB_DIR: opts.webDir,
+    // The launcher appends the daemon's output to its log itself, so the daemon must not.
+    MISSION_DAEMON_LOG_CAPTURED: "1",
+  };
+}
