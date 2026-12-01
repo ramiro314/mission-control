@@ -3,15 +3,10 @@ import type { ProcessSession } from "@shared/storage-health.ts";
 import type { Session } from "@shared/types.ts";
 import { backgroundAgentOf, type Proc } from "../discovery/processes.ts";
 import { getSdkSessionProcess, type SdkProcessLifetime } from "../sdk/store.ts";
+import type { KnownOwner } from "./occupancy.ts";
 
 /** One live session's own process, as PID and start time, so a reused PID is never its. */
 export interface SessionProcess extends SdkProcessLifetime, ProcessSession {}
-
-/** What one occupant is: the words a card shows, and the live session behind them, if any. */
-export interface KnownOwner {
-  label: string;
-  session?: ProcessSession;
-}
 
 const JETBRAINS = "JetBrains IDE helper";
 const VS_CODE = "VS Code helper";

@@ -7,6 +7,14 @@ import { fixtureSupervisorEnv } from "../../test/helpers/voice-supervisor.ts";
 import { beSpeaker, enableVoice, voiceToken } from "../fixtures/voice.ts";
 import { openVoiceTab } from "../fixtures/voice-settings.ts";
 import { voiceHostTimeUs } from "../../src/server/voice/host-clock.ts";
+import { platformKeycap } from "../fixtures/keycaps.ts";
+
+// Fork (Linux primary modifier): off macOS the recorder spells Ctrl as the primary modifier
+// `cmd`, and keycaps print as Ctrl/Alt names.
+const CTRL = process.platform === "darwin" ? "ctrl" : "cmd";
+const VOICE_KEY = platformKeycap("⌘⌃⌥V");
+const CTRL_K = platformKeycap("⌃K");
+const CTRL_J = platformKeycap("⌃J");
 
 test.use({ daemonEnv: fixtureSupervisorEnv });
 
@@ -23,7 +31,7 @@ test("Voice settings records a chord, explains refusal, and follows call and key
       const response = await page.request.post(daemon.baseURL + "/voice/shell-report", {
         headers: { "x-harness-token": voiceToken(daemon) },
         data: { capabilities: { hotkey: { available: true }, "call-detection": { available: true } },
-          registeredHotkey: "ctrl+k", reportedAtHostUs: voiceHostTimeUs(), ...extra },
+          registeredHotkey: `${CTRL}+k`, reportedAtHostUs: voiceHostTimeUs(), ...extra },
       });
       expect(response.ok()).toBe(true);
     };
@@ -38,7 +46,7 @@ test("Voice settings records a chord, explains refusal, and follows call and key
     };
     await expect(row).toContainText("Needs the desktop app");
     await report({ registeredHotkey: "cmd+ctrl+alt+v" });
-    await expect(capture).toHaveText("⌘⌃⌥V");
+    await expect(capture).toHaveText(VOICE_KEY);
     await screenshot("default");
     const voiceOverReason = "macOS refused ⌘⌃⌥V: VoiceOver uses this shortcut for the next visited link. Choose a different mute shortcut.";
     await report({ registeredHotkey: null, hotkeyError: { reason: voiceOverReason, chordInForce: null } });
@@ -50,7 +58,7 @@ test("Voice settings records a chord, explains refusal, and follows call and key
     await page.goto(daemon.baseURL + "/#/settings/setup");
     await openSetupFamily(page, "voice");
     const mic = setupRow(page, "dependency-voice-microphone");
-    await expect(mic).toContainText("Tap ⌘⌃⌥V to mute voice from any app.");
+    await expect(mic).toContainText(`Tap ${VOICE_KEY} to mute voice from any app.`);
     if (captureDir) await mic.screenshot({ path: join(captureDir, "setup.png") });
     await page.goto(daemon.baseURL + "/#/settings/voice");
     // The operator-selected "Tabs by job" layout: the hotkey sits with the other microphone
@@ -100,53 +108,53 @@ test("Voice settings records a chord, explains refusal, and follows call and key
     await screenshot("capture");
     await page.keyboard.press("Escape");
     await expect(capture).toHaveAttribute("aria-pressed", "false");
-    await recordReplacement("Control+k", "ctrl+k");
+    await recordReplacement("Control+k", `${CTRL}+k`);
     expect((await saved()).hotkey).toBe("cmd+ctrl+alt+v");
-    await report({ registeredHotkey: "ctrl+k" });
-    await expect.poll(async () => (await saved()).hotkey).toBe("ctrl+k");
-    await expect(capture).toHaveText("⌃K");
+    await report({ registeredHotkey: `${CTRL}+k` });
+    await expect.poll(async () => (await saved()).hotkey).toBe(`${CTRL}+k`);
+    await expect(capture).toHaveText(CTRL_K);
     await screenshot("configured");
     await beginRecording();
     await page.keyboard.press("Control+k");
     await expect(capture).toHaveAttribute("aria-pressed", "false");
-    await expect(capture).toHaveText("⌃K");
+    await expect(capture).toHaveText(CTRL_K);
     await expect(mode).toContainText("Listening");
-    await recordReplacement("Control+Shift+Space", "ctrl+shift+Space");
-    await report({ registeredHotkey: "ctrl+shift+Space" });
-    await expect.poll(async () => (await saved()).hotkey).toBe("ctrl+shift+Space");
-    await recordReplacement("Control+Shift+Equal", "ctrl+shift++");
-    await report({ registeredHotkey: "ctrl+shift++" });
-    await expect.poll(async () => (await saved()).hotkey).toBe("ctrl+shift++");
-    await recordReplacement("Control+k", "ctrl+k");
-    await report({ registeredHotkey: "ctrl+k" });
+    await recordReplacement("Control+Shift+Space", `${CTRL}+shift+Space`);
+    await report({ registeredHotkey: `${CTRL}+shift+Space` });
+    await expect.poll(async () => (await saved()).hotkey).toBe(`${CTRL}+shift+Space`);
+    await recordReplacement("Control+Shift+Equal", `${CTRL}+shift++`);
+    await report({ registeredHotkey: `${CTRL}+shift++` });
+    await expect.poll(async () => (await saved()).hotkey).toBe(`${CTRL}+shift++`);
+    await recordReplacement("Control+k", `${CTRL}+k`);
+    await report({ registeredHotkey: `${CTRL}+k` });
     const spaceTrial = await recordReplacement("Alt+Space", "alt+Space");
-    expect((await saved()).hotkey).toBe("ctrl+k");
-    const spaceError = { reason: "macOS refused ⌥Space: another app already owns it.", chordInForce: "ctrl+k", trialId: spaceTrial };
+    expect((await saved()).hotkey).toBe(`${CTRL}+k`);
+    const spaceError = { reason: "macOS refused ⌥Space: another app already owns it.", chordInForce: `${CTRL}+k`, trialId: spaceTrial };
     await report({ hotkeyError: spaceError });
-    await expect(row.getByRole("alert")).toHaveText("macOS refused ⌥Space: another app already owns it. ⌃K is still your hotkey.");
-    await expect(capture).toHaveText("⌃K");
+    await expect(row.getByRole("alert")).toHaveText(`macOS refused ⌥Space: another app already owns it. ${CTRL_K} is still your hotkey.`);
+    await expect(capture).toHaveText(CTRL_K);
     await screenshot("refused");
     await page.reload();
-    await expect(capture).toHaveText("⌃K");
-    await expect(row.getByRole("alert")).toContainText("⌃K is still your hotkey.");
-    expect((await saved()).hotkey).toBe("ctrl+k");
+    await expect(capture).toHaveText(CTRL_K);
+    await expect(row.getByRole("alert")).toContainText(`${CTRL_K} is still your hotkey.`);
+    expect((await saved()).hotkey).toBe(`${CTRL}+k`);
     await screenshot("refused-after-reload");
     await page.goto(daemon.baseURL + "/#/settings/setup");
     await openSetupFamily(page, "voice");
-    await expect(mic).toContainText("Tap ⌃K to mute voice from any app.");
+    await expect(mic).toContainText(`Tap ${CTRL_K} to mute voice from any app.`);
     if (captureDir) await mic.screenshot({ path: join(captureDir, "setup-after-refusal.png") });
     await page.goto(daemon.baseURL + "/#/settings/voice");
     const letterTrial = await recordReplacement("v", "v");
     await report({ hotkeyError: spaceError });
     await expect(row.getByRole("status")).toHaveText("Waiting for the desktop to confirm v.");
     await expect(row.getByRole("alert")).toHaveCount(0);
-    await report({ hotkeyError: { reason: "macOS refused v: Use Command, Control, or Option with a typing key.", chordInForce: "ctrl+k", trialId: letterTrial } });
-    await expect(row.getByRole("alert")).toContainText("Use Command, Control, or Option with a typing key. ⌃K is still your hotkey.");
-    expect((await saved()).hotkey).toBe("ctrl+k");
-    await expect(capture).toHaveText("⌃K");
+    await report({ hotkeyError: { reason: "macOS refused v: Use Command, Control, or Option with a typing key.", chordInForce: `${CTRL}+k`, trialId: letterTrial } });
+    await expect(row.getByRole("alert")).toContainText(`Use Command, Control, or Option with a typing key. ${CTRL_K} is still your hotkey.`);
+    expect((await saved()).hotkey).toBe(`${CTRL}+k`);
+    await expect(capture).toHaveText(CTRL_K);
     await beginRecording();
     await page.keyboard.press("Control+k");
-    await expect.poll(async () => (await saved()).hotkey).toBe("ctrl+k");
+    await expect.poll(async () => (await saved()).hotkey).toBe(`${CTRL}+k`);
     await report({ callActive: true });
     await expect(mode).toContainText("Muted for a call");
     await report({ callActive: true, capabilities: { hotkey: { available: true },
@@ -181,17 +189,17 @@ test("Voice settings records a chord, explains refusal, and follows call and key
     await expect(controls.getByRole("checkbox")).toBeDisabled();
     await expect(controls).toContainText("Call detection requires macOS 14.2 or later.");
 
-    await recordReplacement("Control+j", "ctrl+j");
-    await expect(row.getByRole("status")).toHaveText("Waiting for the desktop to confirm ⌃J.");
+    await recordReplacement("Control+j", `${CTRL}+j`);
+    await expect(row.getByRole("status")).toHaveText(`Waiting for the desktop to confirm ${CTRL_J}.`);
     await screenshot("pending-confirmation");
     // Simulate the desktop disconnecting: no more shell reports arrive.
-    const expired = "The desktop did not confirm ⌃J. ⌃K is still saved.";
+    const expired = `The desktop did not confirm ${CTRL_J}. ${CTRL_K} is still saved.`;
     await expect(row.getByRole("alert")).toHaveText(expired, { timeout: 25_000 });
     await expect(row).toContainText("Needs the desktop app");
     await screenshot("confirmation-expired");
     await page.reload();
     await expect(row.getByRole("alert")).toHaveText(expired);
-    expect((await saved()).hotkey).toBe("ctrl+k");
+    expect((await saved()).hotkey).toBe(`${CTRL}+k`);
   } finally {
     await listener.exit();
   }

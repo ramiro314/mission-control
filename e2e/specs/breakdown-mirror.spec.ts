@@ -6,6 +6,7 @@ import type { Locator, Page } from "@playwright/test";
 import { artifactsDir } from "../fixtures/artifacts.ts";
 import type { DaemonHandle } from "../fixtures/daemon.ts";
 import { writeGhIssueCreateScript } from "../fixtures/fake-agents.ts";
+import { taskSourcesRevision } from "../fixtures/task-sources.ts";
 import { expect, test } from "../fixtures/test.ts";
 
 /**
@@ -208,6 +209,7 @@ test("with a source that can push, mirroring opens on yes and each ticket become
   daemon,
 }) => {
   const sources = await api(daemon, "/api/task-sources/config", "PUT", {
+    revision: await taskSourcesRevision(dashboard, daemon),
     sources: [{ id: "gh-mirror", kind: "github-issues", label: "demo issues", repoRoot: daemon.repo, config: {} }],
   });
   expect(sources.ok, await sources.text()).toBe(true);

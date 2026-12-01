@@ -120,7 +120,7 @@ test("a settings search result opens the Voice tab that holds its control and fl
   await expect(tab(page, "Listening")).toHaveAttribute("aria-selected", "true");
 
   const search = async (query: string, option: RegExp) => {
-    await page.keyboard.press("Meta+k");
+    await page.keyboard.press("ControlOrMeta+k");
     await page.getByRole("combobox", { name: "Search everything" }).fill(query);
     await page.getByRole("option", { name: option }).click();
   };
@@ -197,7 +197,7 @@ test("the separator word sits beside End-of-speech delay with its default, valid
 
   // From another tab, a search for the word opens Listening and flashes the row.
   await openVoiceTab(page, "Recently heard");
-  await page.keyboard.press("Meta+k");
+  await page.keyboard.press("ControlOrMeta+k");
   await page.getByRole("combobox", { name: "Search everything" }).fill("bagel");
   await page.getByRole("option", { name: /^Separator word, setting/ }).click();
   await expect(tab(page, "Listening")).toHaveAttribute("aria-selected", "true");

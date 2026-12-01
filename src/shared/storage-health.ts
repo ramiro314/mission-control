@@ -371,8 +371,8 @@ export function storageAlertConditions(input: {
 export const STUCK_RETURN_AFTER_MS = 60 * 60 * 1_000;
 
 /**
- * The latest refusal of a task's or a check's worktree return, as its `last_refusal` column
- * stores it: why the return was refused, and the processes found blocking it, if any.
+ * The latest refusal of a check's worktree return, as its `last_refusal` column stores it:
+ * why the return was refused, and the processes found blocking it, if any.
  */
 export const WorktreeReturnRefusalSchema = z.object({
   reason: z.string(),
@@ -392,11 +392,14 @@ export function parseWorktreeReturnRefusal(stored: string): WorktreeReturnRefusa
   return { reason: stored, processes: [] };
 }
 
-/** One owner whose worktree return is being refused, read from its refusal columns. */
+/**
+ * One check whose worktree return is being refused, read from its refusal columns. A completed
+ * task's trees are kept by retention, which has no return to refuse.
+ */
 export interface RefusedWorktreeReturn {
-  owner: "task" | "check";
+  owner: "check";
   ownerId: string;
-  /** How the message names the owner, such as `Task "Fix login"`. */
+  /** How the message names the owner, such as `Check "unit tests"`. */
   label: string;
   firstRefusedAt: number;
   refusal: WorktreeReturnRefusal;
@@ -411,7 +414,7 @@ export function worktreeReturnRefusalText(refusal: WorktreeReturnRefusal): strin
 }
 
 /**
- * `stuck-return:<task|check>:<owner id>:<first_refused_at>`, for every return refused for at
+ * `stuck-return:check:<owner id>:<first_refused_at>`, for every return refused for at
  * least `STUCK_RETURN_AFTER_MS`. The message carries the latest refusal, so the slot card that
  * shows it says why the tree is still held.
  */

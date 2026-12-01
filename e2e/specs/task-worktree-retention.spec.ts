@@ -321,6 +321,9 @@ test.describe("retention deadline in Worktrees", () => {
     });
     const task = (await taskFor(daemon, intent))!;
     const worktree = task.worktreePath!;
+    // Fork (disk reclaim, D20): a settled task whose every tree is clean is reclaimed at once,
+    // so this checkout holds an uncommitted note to stay under the retention clock.
+    writeFileSync(join(worktree, "returning-session-notes.md"), "kept for the returning session\n");
     const stopped = await dashboard.request.post(`${daemon.baseURL}/api/sessions/${encodeURIComponent(task.sessionId!)}/kill`);
     expect(stopped.ok()).toBe(true);
     await expect.poll(() => taskFor(daemon, intent), { timeout: 60_000 }).toMatchObject({

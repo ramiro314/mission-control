@@ -64,8 +64,9 @@ follow the dashboard's feature and build gates.
 | `voice-spoken-replies` | 3 | Read/write and actions | `voice.speech.voice` stores the choice and `voice.speech.playback` turns spoken output on or off. Sample playback and the model download are operator actions. |
 | `voice-plan-forms` | 3 | Read/write | `voice.planFormsByVoice` controls form filling. Submission still requires a separate operator gesture. |
 | `grill-first-defaults` | 2 | Read/write | `skills.grillFirstKinds`, a versioned replacement of the task-kind list |
-| `worktree-policy` | 2 | Read/write | `worktrees.enabled`, `worktrees.taskRetentionDays` and `worktrees.maxSlots`. Existing repository records expose their enabled and slot-cap leaves under a stable hashed repository key. |
+| `worktree-policy` | 2 | Read/write | `worktrees.enabled`, `worktrees.taskRetentionDays`, `worktrees.maxSlots` and `worktrees.staleLeaseDays`. Existing repository records expose their enabled and slot-cap leaves under a stable hashed repository key. |
 | `native-worktree-pools` | 3 | Status and actions | Worktree manager leases, adopted directories and pool operations. Cache preferences are under Storage |
+| `unowned-worktree-trees` | 3 | Operational | Kill a process holding an unowned tree, or preview and confirm discarding a kept one. No preference to read or write |
 | `legacy-worktree-drain` | 3 | Operational | Legacy worktree manager drains directories and preserves active work |
 | `repository-index-directories` | 3 | Read/write | `repoIndex.directories` is a versioned replacement through the index owner. A launch environment override takes precedence. |
 | `repository-index-add` | 3 | Read/write | Add, remove or restore roots with a versioned edit of `repoIndex.directories`. Rescanning is an action. |
@@ -101,6 +102,7 @@ follow the dashboard's feature and build gates.
 | `workflow-live-delivery` | 3 | Protected | Workflow policy `liveEnabled` requires operator arming |
 | `workflow-judge-passes` | 2 | Read/write | Workflow policy `skipPassedJudges` |
 | `workflow-allowlist` | 3 | Protected | Workflow policy `repoAllowlist` grants execution |
+| `workflow-test-checks` | 3 | Read/write | Workflow policy `checkTestLease` queues test checks machine-wide and `checkTestConcurrency` sets the test concurrency they receive, or `null` to leave it unset. |
 | `workflow-test-evidence` | 3 | Status | Workflow test proof readiness, no preference |
 | `workflow-checks` | 3 | Protected | Workflow policy `checksEnabled` grants branch-authored execution, with operator arming and effective trust |
 | `workflow-check-commands` | 3 | Protected | Workflow command definitions in Library affect executable argv and share the workflow trust boundary |
@@ -141,7 +143,7 @@ follow the dashboard's feature and build gates.
 | Foreman | 3 | Protected | `enabled`, action `mode`, `autoApproveAccess`, repository grants and standing instructions confer authority. |
 | Inspector | 2 | Read/write and operational | `maxCommentsPerRound` is a preference. Per-PR review, posting and resolution are actions. |
 | Local Inspector | 3 | Protected | Manage `localReview` in Inspector settings while the Local Inspector preview is enabled. |
-| Foreman automation | 2 | Protected | `wrapup`, `trackReviewFeedback`, `trackCiFailures`, `keepShipTasksMoving`, `autoBacklog` and `backlogRespectOpenPrs` can enable unattended actions. |
+| Foreman automation | 2 | Protected | `wrapup`, `trackReviewFeedback`, `trackCiFailures`, `ciStrictness`, `trackMergeConflicts`, `keepShipTasksMoving`, `autoBacklog` and `backlogRespectOpenPrs` can enable unattended actions. |
 | Repository worktree overrides | 3 | Read/write and protected | Per-repository enabled and slot limits are writable for registered pools and existing overrides. Resetting an entire override can remove setup argv and dependency claims, which are operator-controlled. |
 | Shipping | 3 | Read/write and protected | `shipping.closeSessionAfterMerge` sets lifecycle behavior after a completed merge. CodeRabbit follow-up and merge grants require the operator. |
 | Task shaping | 3 | Protected and operational | Per-shaper code, environment references, service and timeout policy, imports, selection, enablement and dry runs determine what executes at dispatch. |

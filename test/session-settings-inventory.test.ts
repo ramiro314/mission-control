@@ -51,6 +51,8 @@ const nonPreferenceControls = {
   "voice-roster": "Derived from resident and session call signs.",
   "native-worktree-pools": "Pool status and individual lease operations.",
   "legacy-worktree-drain": "A workstation operation.",
+  // Fork (unowned worktree trees): kill and discard actions, with no preference behind them.
+  "unowned-worktree-trees": "Kill or discard actions on unowned trees.",
   "repository-index-rescan": "Rescans the filesystem.",
   "storage-overview": "Measured usage.",
   "storage-cleanup": "Preview and execute filesystem cleanup.",

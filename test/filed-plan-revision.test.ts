@@ -453,9 +453,14 @@ test("only the agent's own withdrawal makes a settled form a valid target; every
   const answered = await file(app, d.cwd);
   reviews.resolve(answered.id, "answer", "→ eslint", "human", [{ decisionId: "q", selected: ["o1"], other: null }]);
   note("answer", answered.id);
+  // Fork (decision forms): Foreman cannot resolve a plan-decisions review at all, so its
+  // answer is not a way a filed form closes; the form stays open and is closed by the merge below.
   const foreman = await file(app, d.cwd);
-  reviews.resolve(foreman.id, "answer", "→ eslint", "foreman", [{ decisionId: "q", selected: ["o1"], other: null }]);
-  note("foreman answer", foreman.id);
+  assert.throws(
+    () => reviews.resolve(foreman.id, "answer", "→ eslint", "foreman", [{ decisionId: "q", selected: ["o1"], other: null }]),
+    /Foreman cannot resolve a plan-decisions review/,
+  );
+  assert.equal(registry.getReview(foreman.id)?.status, "pending");
   const merged = await file(app, d.cwd); reviews.closeQuestionsForMerge(d.syntheticId, true); note("merge closure", merged.id);
   const transfer = await file(app, d.cwd); reviews.settleRuntimeTransfer(d.syntheticId); note("runtime-transfer settle", transfer.id);
   const evicted = await file(app, d.cwd); registry.emit("event", { type: "session_remove", id: d.syntheticId }); note("eviction", evicted.id);
@@ -467,7 +472,6 @@ test("only the agent's own withdrawal makes a settled form a valid target; every
     "revises": "withdrawn:true",
     "operator dismiss": "dismissed:false",
     "answer": "answered:false",
-    "foreman answer": "answered:false",
     "merge closure": "orphaned:false",
     "runtime-transfer settle": "orphaned:false",
     "eviction": "orphaned:false",

@@ -27,7 +27,6 @@ import { saveSourceSync } from "./task-sources/sync-store.ts";
 import { blockerDependencies } from "./task-sources/relations.ts";
 import { inTransaction, taskOwesWorktreeReturn } from "./db.ts";
 import { isActiveTask } from "@shared/task-status.ts";
-import type { WorktreeReturnRefusal } from "@shared/storage-health.ts";
 import { terminalHomeNames, terminalResourceIds } from "@shared/pane.ts";
 import { observeTaskCreated } from "./telemetry/experience.ts";
 import { randomUUID } from "node:crypto";
@@ -159,16 +158,16 @@ import {
 import {
   claimTaskWorkUnitId,
   clearTaskSessionClosure,
-  clearTaskWorktreeReturnRefusal,
   completeTaskWithSessionClosure,
   getTask as getDurableTask,
   getTaskSessionClosure,
   holdTaskWorktreeRetention,
+  deleteTaskWorktreeRetention,
+  listOrphanedTaskWorktreeRetentionIds,
   listTaskSessionClosures,
   openDb,
   pendingTerminalSubmissions,
   recordTaskSessionClosureAttempt,
-  recordTaskWorktreeReturnRefusal,
   settleTaskWithRetentionAdoption,
   taskSessionClosureForSession,
   historicalTaskWorkEpisodeBindingsForTask,
@@ -201,7 +200,7 @@ import { worktreeRegistrationBlocker, worktreeReturnBlocker, type ReadReturnActi
 import { treeSeed } from "./worktrees/config.ts";
 import { storageProblem, type StorageProblemLink } from "@shared/storage-health.ts";
 import type { StorageProblemObservation } from "./storage-health.ts";
-import { describeWorktreeOccupants, inspectWorktreeOccupancy, pathContains } from "./worktrees/occupancy.ts";
+import { inspectWorktreeOccupancy, pathContains } from "./worktrees/occupancy.ts";
 import { gitInfo } from "./util/git.ts";
 import {
   grillFirstMissionMcpTools,
@@ -753,11 +752,12 @@ class TaskCleanupQueue {
   }
 
   /**
-   * Settles once this task's startup reconcile has left the queue, at once when it has none.
-   * The queue says when, because only it knows the task can be enqueued again.
+   * Settles once this task's startup reconcile has left the queue, or null when it has none.
+   * The queue says when, because only it knows the task can be enqueued again. Null rather
+   * than a resolved promise, so a caller with nothing to wait for enqueues synchronously.
    */
-  startupReconcile(taskId: string): Promise<void> {
-    return this.startupJobs.get(taskId)?.gone ?? Promise.resolve();
+  startupReconcile(taskId: string): Promise<void> | null {
+    return this.startupJobs.get(taskId)?.gone ?? null;
   }
 
   /** How many jobs are queued or running. Retention bounds its own fan-in against this. */
@@ -1326,10 +1326,6 @@ export class TaskManager {
    * are exactly the awaits during which a second caller used to be able to walk in.
    */
   private readonly cleanupReservations = new Set<string>();
-  private readonly nextCompletedReturn = new Map<string, { ownership: string; failures: number; due: number }>();
-  /** Told after every automatic worktree return outcome, so storage health can recompute. */
-  private readonly worktreeReturnListeners = new Set<() => void>();
-  private readonly killedSessionReturns = new Map<string, { taskId: string; ownership: string }>();
   /** Each leaving session's cwd, because `session_remove` carries only the id. */
   private readonly leavingSessionCwds = new Map<string, string>();
   /** Settled tasks whose reclaim the cleanup queue refused, retried by the closure sweep. */
@@ -1584,7 +1580,6 @@ export class TaskManager {
         const reclaimable = this.settledTasksSessionLeft(e.id);
         this.reconcileMergedTasks();
         this.reconcileTasksBoundTo(e.id);
-        this.returnKilledSessionWorktrees(e.id);
         for (const taskId of reclaimable) this.enqueueSettledReclaim(taskId);
         // Recheck promptly after registry removal. Forced retirement still owes runtime
         // cleanup until discovery or the SDK supervisor confirms that it stopped.
@@ -2503,11 +2498,9 @@ export class TaskManager {
       this.closureSweep = null;
       const urgent = this.sweepUrgentlyRequested;
       this.sweepUrgentlyRequested = false;
-      this.resumeCompletedWorktreeReturns();
-      for (const sessionId of this.killedSessionReturns.keys()) this.returnKilledSessionWorktrees(sessionId);
       // A copy, because a refused task is added back and a Set iterator would visit it again.
       for (const taskId of Array.from(this.settledReclaimsOwed)) this.enqueueSettledReclaim(taskId);
-      if (listTaskSessionClosures().length > 0 || this.registry.listTasks().some(taskOwesWorktreeReturn)) {
+      if (listTaskSessionClosures().length > 0) {
         this.scheduleMissionSessionClosureSweep(urgent ? 0 : MISSION_SESSION_CLOSURE_RETRY_MS);
       }
     }
@@ -7003,10 +6996,6 @@ export class TaskManager {
     const merged = this.mergeOutcomeFor(updated);
     if (input.satisfyDependents || merged) this.satisfyDeclaredEdgesTo(id, now, merged?.url, !input.satisfyDependents);
     if (updated.kind === "shape") this.settleShapeTicketsOnCompletion(t);
-    if (taskHasWorktrees(updated) && !closeSessionId && this.completedInitialSessionSweep) {
-      this.enqueueFinishedWorktreeReturn(updated, "complete");
-      this.scheduleMissionSessionClosureSweep();
-    }
     return updated;
   }
 
@@ -8059,7 +8048,10 @@ export class TaskManager {
   async enqueueRetentionCleanup(
     request: AutomaticReclaimRequest,
   ): Promise<AutomaticReclaimOutcome | { kind: "not-queued" }> {
-    await this.cleanupQueue.startupReconcile(request.taskId);
+    // Awaited only when one is pending: upstream's contract is that the job is queued (and,
+    // on an idle repository, started) before this call first yields.
+    const startup = this.cleanupQueue.startupReconcile(request.taskId);
+    if (startup) await startup;
     const task = this.registry.getTask(request.taskId) ?? getDurableTask(request.taskId);
     if (!task) return { kind: "not-queued" };
     type Settled = AutomaticReclaimOutcome | { kind: "not-queued" };
@@ -8104,75 +8096,16 @@ export class TaskManager {
     await this.cleanupQueue.settled();
   }
 
-  private worktreeOwnership(task: Task): string {
-    return JSON.stringify({
-      dispatchedAt: task.dispatchedAt,
-      repos: taskRepoRefs(task).map((ref) => [ref.position, ref.repoRoot, ref.worktreePath,
-        ref.provider, ref.worktreeLeaseId]),
-    });
-  }
-
-  /** Capture before the stop, which can synchronously remove the session and its binding. */
-  prepareKilledSessionReturn(session: Session): () => void {
-    const owners = this.registry.listTasks().filter((task) => taskHasWorktrees(task) &&
-      (task.sessionId === session.id || taskRepoRefs(task).some((ref) =>
-        ref.worktreePath !== null && ref.worktreePath === session.cwd)));
-    if (owners.length !== 1) return () => {};
-    const task = owners[0]!;
-    const intent = { taskId: task.id, ownership: this.worktreeOwnership(task) };
-    return () => {
-      this.killedSessionReturns.set(session.id, intent);
-      if (!this.registry.getSession(session.id)) this.returnKilledSessionWorktrees(session.id);
-    };
-  }
-
-  private returnKilledSessionWorktrees(sessionId: string): void {
-    const intent = this.killedSessionReturns.get(sessionId);
-    if (!intent || this.registry.getSession(sessionId)) return;
-    const task = this.registry.getTask(intent.taskId) ?? getDurableTask(intent.taskId);
-    if (!task || this.worktreeOwnership(task) !== intent.ownership || task.status === "done") {
-      this.killedSessionReturns.delete(sessionId);
-      return;
-    }
-    if (this.enqueueFinishedWorktreeReturn(task, "kill", sessionId)) {
-      this.killedSessionReturns.delete(sessionId);
-    } else {
-      // Startup or retention may already own this queue slot. Keep the exact intent and
-      // retry through the existing sweep instead of requiring another session_remove.
-      this.scheduleMissionSessionClosureSweep();
-    }
-  }
-
-  private taskSessionRuns(task: Task): boolean {
-    return task.sessionId !== null &&
-      Boolean(this.registry.getSession(task.sessionId) || this.supervisor?.handleFor(task.sessionId));
-  }
-
   private sessionUses(paths: readonly string[]): boolean {
     return this.registry.snapshot().sessions.some((session) =>
       session.cwd && paths.some((path) => pathContains(canonicalWorktreePath(path), canonicalWorktreePath(session.cwd!))));
   }
 
-  /** Listen for automatic worktree return outcomes. Returns the unsubscribe. */
-  onWorktreeReturnOutcome(listener: () => void): () => void {
-    this.worktreeReturnListeners.add(listener);
-    return () => this.worktreeReturnListeners.delete(listener);
-  }
-
-  private notifyWorktreeReturnOutcome(): void {
-    for (const listener of this.worktreeReturnListeners) {
-      try {
-        listener();
-      } catch (error) {
-        console.warn("[tasks] worktree return listener failed:", error);
-      }
-    }
-  }
-
   /**
-   * Every completed task still owed its worktree return, with the checkouts and leases it holds.
-   * A task whose session closure is still taking its agent down is not finished yet, exactly as
-   * `retryWorktreeReturn` treats it, so its processes are never listed as orphans.
+   * Every completed task still owed its handoff to retention, with the checkouts and leases it
+   * holds. Retention adopts the return on its first owner-free observation, so a task stays
+   * listed while anything still occupies its trees. A task whose session closure is still
+   * taking its agent down is not finished yet, so its processes are never listed as orphans.
    */
   pendingWorktreeReturns(): Array<{ taskId: string; trees: Array<{ path: string; leaseId: string | null }> }> {
     return this.registry.listTasks()
@@ -8182,169 +8115,6 @@ export class TaskManager {
       trees: taskRepoRefs(task).flatMap((ref) =>
         ref.worktreePath ? [{ path: ref.worktreePath, leaseId: ref.worktreeLeaseId }] : []),
     }));
-  }
-
-  /**
-   * Try a completed task's pending return now, skipping its refusal backoff. Called after an
-   * orphan process blocking it was killed, so the return need not wait up to 15 minutes.
-   */
-  retryWorktreeReturn(taskId: string): boolean {
-    const task = this.registry.getTask(taskId);
-    if (!task || !taskOwesWorktreeReturn(task) || getTaskSessionClosure(task.id)) return false;
-    this.nextCompletedReturn.delete(task.id);
-    return this.enqueueFinishedWorktreeReturn(task, "complete");
-  }
-
-  private resumeCompletedWorktreeReturns(): void {
-    if (this.closuresStopped) return;
-    for (const task of this.registry.listTasks()) {
-      if (taskOwesWorktreeReturn(task) && !getTaskSessionClosure(task.id)) {
-        this.enqueueFinishedWorktreeReturn(task, "complete");
-      }
-    }
-  }
-
-  private enqueueFinishedWorktreeReturn(
-    task: Task, reason: "complete" | "kill", stoppedSessionId?: string,
-  ): boolean {
-    if (this.closuresStopped) return false;
-    if (reason === "complete" && !taskOwesWorktreeReturn(task)) return false;
-    const ownership = this.worktreeOwnership(task);
-    const retry = this.nextCompletedReturn.get(task.id);
-    if (reason === "complete" && retry?.ownership === ownership && retry.due > Date.now()) return false;
-    return this.cleanupQueue.enqueue({
-      taskId: task.id,
-      repoKeys: taskCleanupRepoKeys(task),
-      run: async () => {
-        const context = { taskId: task.id, reason };
-        console.info(`[tasks] ${JSON.stringify({ event: "worktree_return_started", ...context })}`);
-        let outcome: "returned" | "retained" | "failed" = "failed";
-        let detail: string | undefined;
-        let processes: WorktreeReturnRefusal["processes"] = [];
-        try {
-          const result = await this.returnFinishedWorktrees(task.id, ownership, reason, stoppedSessionId);
-          outcome = result.ok ? "returned" : "retained";
-          detail = result.error;
-          processes = result.processes ?? [];
-        } catch (error) {
-          detail = readFailureClass(error);
-          throw error;
-        } finally {
-          let retryAt: number | undefined;
-          if (reason === "complete" && outcome !== "returned") {
-            const current = this.registry.getTask(task.id);
-            if (current && taskOwesWorktreeReturn(current)) {
-              const remaining = this.worktreeOwnership(current);
-              // Progress (including a partial provider return) and a new attempt start fresh.
-              const failures = remaining === ownership && retry?.ownership === ownership
-                ? Math.min(retry.failures + 1, 7) : 1;
-              retryAt = Date.now() + Math.min(30_000 * 2 ** (failures - 1), 1_800_000);
-              this.nextCompletedReturn.set(task.id, { ownership: remaining, failures, due: retryAt });
-            } else this.nextCompletedReturn.delete(task.id);
-          }
-          if (outcome === "returned") {
-            clearTaskWorktreeReturnRefusal(task.id);
-          } else if (reason === "complete") {
-            // Durable, so a return refused across restarts still becomes `stuck-return`.
-            recordTaskWorktreeReturnRefusal(task.id, {
-              reason: detail ?? "the return failed", processes,
-            }, Date.now());
-          }
-          this.notifyWorktreeReturnOutcome();
-          console.info(`[tasks] ${JSON.stringify({ event: "worktree_return_completed", ...context, outcome, detail, retryAt })}`);
-        }
-      },
-    });
-  }
-
-  private async returnFinishedWorktrees(
-    id: string, ownership: string, reason: "complete" | "kill", stoppedSessionId?: string,
-  ): Promise<Ok & { processes?: WorktreeReturnRefusal["processes"] }> {
-    const current = () => this.registry.getTask(id) ?? getDurableTask(id);
-    const owned = (): Task | null => {
-      const task = current();
-      return task && this.worktreeOwnership(task) === ownership &&
-        (reason === "complete" ? taskOwesWorktreeReturn(task) : ["failed", "cancelled"].includes(task.status))
-        ? task : null;
-    };
-    const before = owned();
-    if (!before || !taskHasWorktrees(before)) return { ok: false, error: "task ownership changed" };
-    const paths = taskRepoRefs(before).flatMap((ref) => ref.worktreePath ? [ref.worktreePath] : []);
-    const guard = async (): Promise<string | null> => {
-      blocking = [];
-      const task = owned();
-      if (!task) return "task ownership changed";
-      if (stoppedSessionId && this.supervisor?.handleFor(stoppedSessionId)) {
-        return "killed session runtime has not stopped";
-      }
-      if (this.taskSessionRuns(task)) return "task session has not stopped";
-      if (this.sessionUses(paths)) return "another session still uses a checkout";
-      const occupancy = await (this.startupDeps.occupancy ?? inspectWorktreeOccupancy)(paths);
-      for (const path of paths) {
-        const state = occupancy.get(path);
-        if (!state || state.status === "unknown") return `checkout occupancy is unknown: ${state?.reason.slice(0, 1024) ?? "not observed"}`;
-        if (state.occupants.length) {
-          blocking = state.occupants.map(({ pid, command }) => ({ pid, command }));
-          return `a process still uses a checkout: ${describeWorktreeOccupants(state.occupants)}`;
-        }
-      }
-      return owned() ? null : "task ownership changed";
-    };
-    // The processes behind the latest occupancy refusal, reported with it.
-    let blocking: WorktreeReturnRefusal["processes"] = [];
-    let blocked = await guard();
-    if (blocked) return { ok: false, error: blocked, processes: blocking };
-    const probe = this.startupDeps.returnBlocker ?? worktreeReturnBlocker;
-    if (reason === "kill") {
-      // All repos must pass before the first return. Fresh refs cannot vouch for a branch
-      // deleted upstream; an offline or unreachable origin retains the entire set.
-      for (const path of paths) {
-        blocked = await probe(path, { fetch: true });
-        if (blocked) return { ok: false, error: blocked };
-      }
-    }
-    // Read-only eligibility must not stand in front of a confirmed manual Clean up. In
-    // particular a dirty Kill should not reserve resources it will never be allowed to return.
-    const result = await this.withCleanupReservation<Ok>(
-      id,
-      { ok: false, error: "another cleanup owns the task" },
-      async () => {
-        if (!owned()) return { ok: false, error: "task ownership changed" };
-        const archived = await this.settleArchivesBeforeTeardown(id);
-        if (!archived.ok) return archived;
-        const beforeReturn = async (path: string): Promise<string | null> => {
-          const refusal = await guard();
-          if (refusal) return refusal;
-          // Upstream refs may disappear after eligibility or archive capture. Refresh and
-          // prune here too; non-native providers do not refresh origin before teardown.
-          const unsafe = reason === "kill" ? await probe(path, { fetch: true }) : null;
-          return unsafe ?? (owned() ? null : "task ownership changed");
-        };
-        blocked = await guard();
-        if (blocked) return { ok: false, error: blocked };
-        const target = owned()!;
-        try {
-          await (this.startupDeps.teardown ?? teardownWorktree)(
-            target, this.legacyWorktrees, "background", this.worktrees, beforeReturn,
-          );
-        } catch (error) {
-          const partial = owned();
-          if (partial) this.registry.upsertTask({
-            ...partial, ...releasedTaskResources(partial, reclaimedFrom(error)), updatedAt: Date.now(),
-          });
-          return { ok: false, error: `provider return failed (${readFailureClass(error)})` };
-        }
-        const after = owned();
-        if (!after) return { ok: false, error: "task ownership changed" };
-        this.autoCompleted.delete(id);
-        this.registry.upsertTask({
-          ...after, ...releasedTaskResources(after, null), homeName: null, homeBackend: null,
-          terminalResourceId: null, sessionId: null, updatedAt: Date.now(),
-        });
-        return { ok: true };
-      },
-    );
-    return result.ok ? result : { ...result, processes: blocking };
   }
 
   /**
@@ -8669,7 +8439,12 @@ export class TaskManager {
       if (reason) refused.push({ path, reason });
       return reason;
     }));
-    if (result.ok) return;
+    if (result.ok) {
+      // The clock goes with the tree, as it does when retention's own reclaim finishes
+      // (`completeTaskWorktreeCleanup`), rather than waiting for the next pass's prune.
+      if (listOrphanedTaskWorktreeRetentionIds().includes(id)) deleteTaskWorktreeRetention(id);
+      return;
+    }
     console.warn(`[tasks] could not reclaim settled task ${id}'s clean worktrees: ${result.error}`);
     // The reset's own refusal is what is listed; judging the slot again could answer otherwise.
     // By path, not generation: a sibling tree that did come back changes the generation. A pool

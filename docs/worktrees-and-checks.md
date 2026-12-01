@@ -1249,8 +1249,8 @@ The operations have deliberately narrow meanings:
 
 #### Orphan processes
 
-A tree whose owner has finished is one a completed task still owes a return, a check lease left in
-`returning`, or a quarantined slot. An available slot with no lease, and an unreferenced folder the
+A tree whose owner has finished is one a completed task has not yet handed to
+[retention](#task-worktree-retention), a check lease left in `returning`, or a quarantined slot. An available slot with no lease, and an unreferenced folder the
 [orphan tree sweep](#orphan-tree-sweep) left in place because it is kept or occupied, have no owner
 at all and count the same way. After each maintenance pass (`MISSION_WORKTREE_SWEEP_MS`,
 5 minutes by default), and whenever Settings > Storage is opened, Mission Control runs the same
@@ -1275,9 +1275,10 @@ An SDK session on Linux rarely leaves one, because its
 [scope](harnesses-and-terminals.md#agent-session-scopes) is stopped when its agent exits, before the
 task's return looks at the tree. What still reaches this report is a process from a terminal-runtime
 session, a Pi command or a check, none of which has that scope, and one that ignored the stop for
-longer than a return's first attempt, which the return's next retry clears.
+longer than the first look at the tree.
 
-Such a process blocks the tree's return, because the return guard refuses an occupied tree. In an
+Such a process blocks the tree's return, because retention and the return guard refuse an
+occupied tree. In an
 available slot, which has no return, it keeps the slot from being leased, because acquisition
 passes over an occupied slot. Its problem says the tree is one no task or check owns.
 The Storage problem's Open slot link lands on the slot's card, which lists each orphan process
@@ -1303,9 +1304,10 @@ unless all of these hold:
    restart the sessions are unread, so every Kill is refused.
 
 It then sends `SIGTERM`, and `SIGKILL` 5 seconds later if the same process (same start time) is
-still running. It retries the tree's pending task or check return at once, skipping that
-return's backoff (an available slot has none, and the next acquisition screens it afresh), and
-scans again, so the problem clears with the next `storage_health` event.
+still running. It retries a check's pending return at once, skipping that return's backoff, and
+scans again, so the problem clears with the next `storage_health` event. A completed task's tree
+needs no retry: retention adopts it on its next pass that finds no process in it. An available
+slot has no return, and the next acquisition screens it afresh.
 For an unreferenced folder the retry is another orphan tree sweep. A refusal answers 409 with its
 reason. A tree that is not a pool slot has no slot card, so its Storage link, Open tree, lands on
 its row under [Unowned trees](#unowned-trees), which lists the same processes with the same Kill.
@@ -1468,13 +1470,13 @@ settle-and-retain rule for clean trees only:
   slot (a disposable Git worktree or a Treehouse lease) has no slot card, so its problem links to
   the **Settings > Worktrees** page instead, and **Clean up** on the task still reclaims its trees.
 
-A return that keeps being refused is recorded rather than silent. A completed task's owed
-return and a check's lease return each record when their return was first refused and the
-latest refusal: its reason, plus the processes found occupying the tree when occupancy was the
-cause. A successful return clears both. Once the refusals have lasted an hour, **Settings >
-Storage** lists a bannered `stuck-return` problem whose id,
-`stuck-return:<task|check>:<owner id>:<first refused at>`, comes from that record and so
-survives a daemon restart. Its **Open slot** link opens the slot card in **Settings >
+A check's lease return that keeps being refused is recorded rather than silent. The lease
+records when its return was first refused and the latest refusal: its reason, plus the
+processes found occupying the tree when occupancy was the cause. A successful return clears
+both. Once the refusals have lasted an hour, **Settings > Storage** lists a bannered
+`stuck-return` problem whose id, `stuck-return:check:<attempt id>:<first refused at>`, comes from
+that record and so survives a daemon restart. A completed task's trees have no return to refuse:
+retention keeps them and shows its holds on the task. Its **Open slot** link opens the slot card in **Settings >
 Worktrees**, which shows a `return stuck` chip and the latest refusal until the return
 succeeds. A tree without a native slot links to the Worktrees page instead.
 

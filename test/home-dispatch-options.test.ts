@@ -48,7 +48,8 @@ const ids = (questions: ReturnType<typeof buildDispatchQuestions>) => questions.
 
 test("the kind order holds exactly the home kinds, so a new kind needs a place in it", () => {
   assert.deepEqual([...HOME_DISPATCH_KIND_ORDER].sort(), [...HOME_DISPATCH_KINDS].sort());
-  assert.deepEqual([...HOME_DISPATCH_KIND_ORDER], ["ship", "bugfix", "plan", "scout", "document", "chat"]);
+  // Fork (shape tasks): `shape` is a home kind, ranked after upstream's so it breaks none of their ties.
+  assert.deepEqual([...HOME_DISPATCH_KIND_ORDER], ["ship", "bugfix", "plan", "scout", "document", "chat", "shape"]);
   assert.deepEqual(Object.keys(KIND_HINTS).sort(), [...HOME_DISPATCH_KINDS].sort());
   assert.ok(!HOME_DISPATCH_OFFERED_KINDS.includes("chat"));
   for (const kind of HOME_DISPATCH_KINDS) assert.ok(TASK_KINDS.includes(kind));
@@ -98,17 +99,18 @@ test("the launcher entry asks Start first; the command and conversation do not",
 
 test("the kind page lists every kind but chat, each titled label: blurb, with the recommendation first", () => {
   const pages = buildDispatchQuestions(facts()).filter((q) => q.id === "kind");
-  assert.equal(pages.length, 2, "five kinds are two pages");
+  assert.equal(pages.length, 2, "six kinds are two pages");
   assert.ok(pages.every((q) => q.header === "Kind" && q.question === "What kind of task?"));
   const values = pages.flatMap((q) => q.options).map((o) => o.value).filter((v) => v !== "more");
-  assert.deepEqual(values, ["ship", "bugfix", "plan", "scout", "document"]);
+  // Fork (shape tasks): `shape` is offered last, after upstream's kinds.
+  assert.deepEqual(values, ["ship", "bugfix", "plan", "scout", "document", "shape"]);
   assert.equal(pages[0]!.options[0]!.label, `${TASK_KIND_INFO.ship.label}: ${TASK_KIND_INFO.ship.blurb}`);
   assert.equal(pages[0]!.options.at(-1)!.value, "more");
-  assert.equal(pages[1]!.options.at(-1)!.value, "document");
+  assert.equal(pages[1]!.options.at(-1)!.value, "shape");
 
   const flaky = buildDispatchQuestions(facts({ brief: "fix the flaky test" })).filter((q) => q.id === "kind");
   assert.deepEqual(flaky.flatMap((q) => q.options).map((o) => o.value).filter((v) => v !== "more"),
-    ["bugfix", "ship", "plan", "scout", "document"]);
+    ["bugfix", "ship", "plan", "scout", "document", "shape"]);
   const chatty = buildDispatchQuestions(facts({ brief: "let us brainstorm" })).filter((q) => q.id === "kind");
   assert.equal(chatty[0]!.options[0]!.value, "ship", "a recommended chat counts as none, so the default leads");
 });

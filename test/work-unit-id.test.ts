@@ -78,7 +78,8 @@ test("isWorkUnitId refuses everything that is not exactly the format", () => {
 test("only a plan's session shares its work unit, and only a resident run has none", () => {
   for (const kind of TASK_KINDS) {
     assert.equal(taskKindHasWorkUnit(kind), kind !== "resident", kind);
-    assert.equal(taskKindSessionJoinsWorkUnit(kind), kind === "plan", kind);
+    // Fork (shape tasks): a shape session's tickets are pieces of the work it shaped, like a plan's.
+    assert.equal(taskKindSessionJoinsWorkUnit(kind), kind === "plan" || kind === "shape", kind);
   }
 });
 
