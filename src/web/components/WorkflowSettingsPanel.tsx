@@ -461,7 +461,7 @@ export function WorkflowSettingsPanel({
       return;
     }
     if (value === config.checkTestConcurrency) return;
-    void save({ ...config, checkTestConcurrency: value });
+    void save({ checkTestConcurrency: value });
   };
 
   const openTile = (id: string): void => {
@@ -665,7 +665,7 @@ export function WorkflowSettingsPanel({
                   checked={config?.checkTestLease ?? true}
                   disabled={!config || busy}
                   onChange={(event) => {
-                    if (config) void save({ ...config, checkTestLease: event.target.checked });
+                    if (config) void save({ checkTestLease: event.target.checked });
                   }}
                 />
                 Run one test check at a time on this machine
