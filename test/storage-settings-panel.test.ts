@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { StorageSettingsPanelView } from "../src/web/components/StorageSettingsPanel.tsx";
-import { StorageBanner, storageNotificationsDue, storageWarnings } from "../src/web/components/StorageBanner.tsx";
+import { rememberedAfter, StorageBanner, storageNotificationsDue, storageWarnings } from "../src/web/components/StorageBanner.tsx";
 import { storageDotTone } from "../src/web/lib/settings-dots.ts";
 import {
   backupSaveNotice,
@@ -187,6 +187,17 @@ test("the fleet banner shows standing size warnings unless switched off, and ign
   });
   assert.deepEqual(storageWarnings(backupOnly), []);
   assert.equal(renderToStaticMarkup(createElement(StorageBanner, { health: backupOnly })), "");
+});
+
+test("dismissing more warnings than the remembered cap keeps every one of them dismissed", () => {
+  const shown = Array.from({ length: 25 }, (_, index) => `orphan-process:/tree:${index}:1`);
+  // Every id dismissed now is kept, however many there are, so none comes back on the next pass.
+  assert.deepEqual(rememberedAfter([], shown), shown);
+  // Earlier ids fill whatever room the new ones leave, oldest dropped first.
+  const earlier = Array.from({ length: 20 }, (_, index) => `old:${index}`);
+  assert.deepEqual(rememberedAfter(earlier, ["new:a", "new:b"]), [...earlier.slice(2), "new:a", "new:b"]);
+  // Dismissing an id already remembered moves it to the newest end rather than leaving it to age out.
+  assert.deepEqual(rememberedAfter(earlier, ["old:0"]), [...earlier.slice(1), "old:0"]);
 });
 
 test("a desktop notification is due once per new warning occurrence, and never when off or not permitted", () => {

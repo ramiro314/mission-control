@@ -445,6 +445,24 @@ test("a worktree fault raises the storage banner, its Problems row opens Worktre
   await apply(quarantined, orphan);
   await expect(banner).toContainText("A process outlived /fixture/tree");
 
+  // More warnings than the banner remembers at once (20): one Dismiss still hides them all,
+  // rather than keeping the newest and bringing the rest back on every click.
+  const many = Array.from({ length: 25 }, (_, index) => storageProblem(
+    "orphan-process", "/fixture/many", `${5000 + index}:1000`, `Leftover process ${5000 + index}`,
+    { target: "unowned-tree", path: "/fixture/many" },
+  ));
+  await apply(quarantined, ...many);
+  await expect(banner).toContainText("Leftover process 5000");
+  await expect(banner).toContainText("Leftover process 5024");
+  await banner.getByRole("button", { name: "Dismiss storage warning" }).click();
+  await expect(banner).toHaveCount(0);
+  await apply(quarantined, ...many);
+  await expect(banner).toHaveCount(0);
+  // Every one of them was saved, so a fresh page keeps all 25 hidden too.
+  await dashboard.reload();
+  await apply(quarantined, ...many);
+  await expect(banner).toHaveCount(0);
+
   await row.getByRole("button", { name: "Open slot" }).click();
   await expect(dashboard).toHaveURL(/#\/settings\/worktrees/);
 });
