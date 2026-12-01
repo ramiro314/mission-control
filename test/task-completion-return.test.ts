@@ -70,14 +70,13 @@ test("a completed task whose session closure is still open is not listed as a pe
   assert.equal(taskOwesWorktreeReturn(w.registry.getTask(w.task.id)!), true);
   assert.deepEqual(w.manager.pendingWorktreeReturns(), [], "its processes are not orphans yet");
 
-  // Once the closure settles, the return stays owed for retention, nothing is returned at
-  // Complete, and the task is listed.
-  w.state.occupancy = { status: "known", occupants: [{} as never] };
+  // Once the closure settles, the return stays owed for retention and the task is listed.
+  // Occupancy stays owner-free, so a return on Complete would release the checkout here.
   await w.remove();
   await w.manager.sweepMissionSessionClosures();
   await w.manager.settleWorktreeReturns();
   assert.equal(getTaskSessionClosure(w.task.id), null);
-  assert.deepEqual(w.state.released, []);
+  assert.deepEqual(w.state.released, [], "Complete returns nothing; retention adopts the checkout");
   assert.equal(taskOwesWorktreeReturn(w.registry.getTask(w.task.id)!), true);
   assert.deepEqual(w.manager.pendingWorktreeReturns(), [{ taskId: w.task.id, trees: [{ path: "/pool/one", leaseId: "lease-one" }] }]);
 });
