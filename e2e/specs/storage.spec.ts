@@ -454,8 +454,10 @@ test("a worktree fault raises the storage banner, its Problems row opens Worktre
   await apply(quarantined, ...many);
   await expect(banner).toContainText("Leftover process 5000");
   await expect(banner).toContainText("Leftover process 5024");
+  await shoot(dashboard, "09-many-warnings-before-dismiss");
   await banner.getByRole("button", { name: "Dismiss storage warning" }).click();
   await expect(banner).toHaveCount(0);
+  await shoot(dashboard, "10-many-warnings-after-dismiss");
   await apply(quarantined, ...many);
   await expect(banner).toHaveCount(0);
   // Every one of them was saved, so a fresh page keeps all 25 hidden too.
