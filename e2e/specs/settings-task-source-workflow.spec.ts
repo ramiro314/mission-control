@@ -5,6 +5,7 @@ import type { Page } from "@playwright/test";
 import { expect, test } from "../fixtures/test.ts";
 import { artifactsDir } from "../fixtures/artifacts.ts";
 import type { DaemonHandle } from "../fixtures/daemon.ts";
+import { taskSourcesRevision } from "../fixtures/task-sources.ts";
 import type { Task } from "../../src/shared/types.ts";
 
 /**
@@ -88,6 +89,7 @@ test("a workflow picked for a task source is saved and binds the task a sweep fi
   );
   const configured = await page.request.put(`${daemon.baseURL}/api/task-sources/config`, {
     data: {
+      revision: await taskSourcesRevision(page, daemon),
       sources: [
         { id: "flakes", kind: "github-issues", label: "Flake issues", repoRoot: daemon.repo, config: { repo: "acme/demo" } },
       ],

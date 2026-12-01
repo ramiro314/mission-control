@@ -145,8 +145,8 @@ backup, retention, validation, failure-handling, and offline-restore procedure.
 Backup status appears on the Backups tab of **Settings > Storage**: the interval, the count, age
 and size limits, the copies that are always kept, Back up now, the last success and last failure of
 each kind, and the kept copies with their total size. The Overview tab's Problems list names a failing
-capture until a capture of either kind succeeds, and a worktree return refused for over an hour (see
-[task worktree retention](worktrees-and-checks.md#task-worktree-retention)). See [Storage](storage.md).
+capture until a capture of either kind succeeds, and a workflow check's worktree return refused for over
+an hour (see [task worktree retention](worktrees-and-checks.md#task-worktree-retention)). See [Storage](storage.md).
 
 ## Recovering the product database
 

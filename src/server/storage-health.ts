@@ -1,6 +1,5 @@
 import { APP_CONFIG_ENTRIES } from "@shared/app-config-entries.ts";
 import { databaseBackupStatusFrom, type DatabaseBackupStatus } from "@shared/database-backups.ts";
-import { taskRepoRefs, type TaskRepoSource } from "@shared/task-repos.ts";
 import {
   backupFailedProblems,
   STORAGE_PROBLEM_KINDS,
@@ -78,45 +77,25 @@ interface RefusalRow {
 }
 
 /**
- * `stuck-return` problems, from the refusal columns task returns and check-lease returns
- * record. Each links to the native slot holding the owner's tree, read from its lease id, so
- * the Storage row opens that slot card.
+ * `stuck-return` problems, from the refusal columns check-lease returns record. Each links to
+ * the native slot holding the check's tree, read from its lease id, so the Storage row opens
+ * that slot card. A completed task's trees have no return to refuse: retention keeps them, and
+ * reports its own holds on the task.
  */
 export function stuckReturnSource(deps: {
-  taskRefusals: () => Array<RefusalRow & { taskId: string }>;
-  task: (id: string) => (TaskRepoSource & { title: string }) | undefined;
   checkRefusals: () => Array<RefusalRow & { attemptId: string; nodeId: string; leaseId: string | null }>;
   slotForLease: (leaseId: string) => string | null;
 }): StorageProblemSource {
-  const slotFor = (leaseIds: Array<string | null>): string | null => {
-    for (const leaseId of leaseIds) {
-      const slotId = leaseId ? deps.slotForLease(leaseId) : null;
-      if (slotId) return slotId;
-    }
-    return null;
-  };
-  return (now) => {
-    const tasks = deps.taskRefusals().map((row) => {
-      const task = deps.task(row.taskId);
-      return {
-        owner: "task" as const,
-        ownerId: row.taskId,
-        label: task ? `Task "${task.title}"` : `Task ${row.taskId}`,
-        firstRefusedAt: row.firstRefusedAt,
-        refusal: row.refusal,
-        slotId: task ? slotFor(taskRepoRefs(task).map((ref) => ref.worktreeLeaseId)) : null,
-      };
-    });
-    const checks = deps.checkRefusals().map((row) => ({
+  return (now) => ({
+    problems: stuckReturnProblems(deps.checkRefusals().map((row) => ({
       owner: "check" as const,
       ownerId: row.attemptId,
       label: `Check "${row.nodeId}"`,
       firstRefusedAt: row.firstRefusedAt,
       refusal: row.refusal,
-      slotId: slotFor([row.leaseId]),
-    }));
-    return { problems: stuckReturnProblems([...tasks, ...checks], now) };
-  };
+      slotId: row.leaseId ? deps.slotForLease(row.leaseId) : null,
+    })), now),
+  });
 }
 
 interface StorageHealthDeps {

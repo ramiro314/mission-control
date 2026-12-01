@@ -41,7 +41,12 @@ test("macOS Terminal becomes a multiplexer focus option when the preview is enab
   await setup.goto(`${daemon.baseURL}/#/settings/setup`);
   await openSetupFamily(setup, "terminals");
   const setupTerminal = setupRow(setup, "dependency-macos-terminal");
-  await expect(setupTerminal.getByText("macOS Terminal", { exact: true })).toBeVisible();
+  if (process.platform === "darwin") {
+    await expect(setupTerminal.getByText("macOS Terminal", { exact: true })).toBeVisible();
+  } else {
+    // Fork (Linux setup): Setup lists only the dependencies offered on this platform.
+    await expect(setupTerminal).toHaveCount(0);
+  }
   const focus = setupRow(setup, "dependency-tmux").getByRole("button", {
     name: /^Terminal app for tmux sessions/,
   });

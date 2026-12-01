@@ -38,7 +38,7 @@ test("three placement previews persist across reload, with a toast fallback and 
   await expect(pending.getByRole("button", { name: "Cancel", exact: true })).toBeVisible({ timeout: 3000 });
   await pending.getByRole("button", { name: "Cancel", exact: true }).click();
   await expect(page.getByRole("status")).toContainText("Cancelled");
-  await page.keyboard.press("Meta+k");
+  await page.keyboard.press("ControlOrMeta+k");
   await page.evaluate(() => { location.hash = "#/fleet"; });
   await expect(page.locator(".app")).toBeVisible();
   await expect(page.getByRole("dialog", { name: "Search everything" })).toHaveCount(0);

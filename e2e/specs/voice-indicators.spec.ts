@@ -8,6 +8,11 @@ import { beListener, enableVoice, reportVoiceHold, voiceToken } from "../fixture
 import { voiceHostTimeUs } from "../../src/server/voice/host-clock.ts";
 import { artifactsDir } from "../fixtures/artifacts.ts";
 import { openVoiceTab } from "../fixtures/voice-settings.ts";
+import { platformKeycap } from "../fixtures/keycaps.ts";
+
+// Fork (Linux primary modifier): keycaps print as Ctrl/Alt names off macOS.
+const VOICE_KEY = platformKeycap("⌘⌃⌥V");
+const CTRL_ALT_K = platformKeycap("⌃⌥K");
 
 test("Push-to-talk indicators show hold and release guidance with or without the status line", async ({ dashboard: page, daemon }) => {
   await enableVoice(daemon);
@@ -29,7 +34,7 @@ test("Push-to-talk indicators show hold and release guidance with or without the
       if (held) await expect(indicator.getByText("Release to finish")).toBeVisible();
       else {
         await expect(indicator.getByText(/^Hold .* to talk$/)).toBeVisible();
-        await expect(indicator.locator("kbd")).toHaveText("⌘⌃⌥V");
+        await expect(indicator.locator("kbd")).toHaveText(VOICE_KEY);
       }
       await expect(page.locator("button.vi")).toHaveCount(0);
       if (process.env.MC_E2E_EVIDENCE) {
@@ -43,15 +48,15 @@ test("Push-to-talk indicators show hold and release guidance with or without the
     await page.getByRole("checkbox", { name: "Top-bar segment" }).check();
     await report(false);
     const status = page.locator(".app > .vi-status-line");
-    await expect(status.locator("kbd")).toHaveText("⌘⌃⌥V");
+    await expect(status.locator("kbd")).toHaveText(VOICE_KEY);
     const topbar = page.locator(".pulse .vi-topbar");
     await topbar.focus();
-    await expect(page.locator(".tooltip").filter({ hasText: "Hold ⌘⌃⌥V to talk" })).toBeVisible();
+    await expect(page.locator(".tooltip").filter({ hasText: `Hold ${VOICE_KEY} to talk` })).toBeVisible();
     await expect(topbar).toHaveRole("status");
     if (process.env.MC_E2E_EVIDENCE) {
       const dir = artifactsDir("voice-floating-hold");
       await status.screenshot({ path: join(dir, "status-shortcut.png") });
-      await page.locator(".tooltip").filter({ hasText: "Hold ⌘⌃⌥V to talk" }).screenshot({ path: join(dir, "compact-shortcut.png") });
+      await page.locator(".tooltip").filter({ hasText: `Hold ${VOICE_KEY} to talk` }).screenshot({ path: join(dir, "compact-shortcut.png") });
     }
     await report(true);
     await expect(topbar).toHaveAccessibleDescription("Release to finish");
@@ -112,26 +117,26 @@ test("five selected indicators follow the daemon and advertise only a registered
     }
     await expect(page.locator(".pulse .vi-topbar")).toBeVisible();
     await expect(page.locator("button.vi .kb-hint")).toHaveCount(0);
-    await expect(status).not.toContainText("⌃");
+    await expect(status).not.toContainText(VOICE_KEY);
     const report = (hotkeyError: unknown, callActive = false, pushToTalk = false) => page.request.post(daemon.baseURL + "/voice/shell-report", {
       headers: { "x-harness-token": voiceToken(daemon) }, data: { capabilities: { hotkey: { available: true } }, registeredHotkey: "cmd+ctrl+alt+v", hotkeyError, callActive, pushToTalk, reportedAtHostUs: voiceHostTimeUs() },
     });
     expect((await report(null)).ok()).toBe(true);
-    await expect(status.locator("kbd")).toHaveText("⌘⌃⌥V");
+    await expect(status.locator("kbd")).toHaveText(VOICE_KEY);
     await expect(status).toContainText("Click to mute");
-    await expect(status).toContainText("Hold ⌘⌃⌥V to talk during call auto-mute");
+    await expect(status).toContainText(`Hold ${VOICE_KEY} to talk during call auto-mute`);
     await status.click();
     await expect(status).toContainText("Click to unmute");
-    await expect(status).toContainText("Hold ⌘⌃⌥V to talk during call auto-mute");
+    await expect(status).toContainText(`Hold ${VOICE_KEY} to talk during call auto-mute`);
     if (capture) await status.screenshot({ path: join(capture, "muted-shortcut.png") });
     await status.click();
     expect((await report(null, true)).ok()).toBe(true);
     await expect(status).toHaveAccessibleName("Voice: on a call. Mute");
-    await expect(status).toContainText("Hold ⌘⌃⌥V to talk");
+    await expect(status).toContainText(`Hold ${VOICE_KEY} to talk`);
     expect((await report(null, true, true)).ok()).toBe(true);
     await expect(status).toHaveAccessibleName("Voice: talk. Mute");
     expect((await report({ reason: "Replacement refused", chordInForce: "cmd+ctrl+alt+v" }, true)).ok()).toBe(true);
-    await expect(status).toContainText("Hold ⌘⌃⌥V to talk");
+    await expect(status).toContainText(`Hold ${VOICE_KEY} to talk`);
     expect((await report({ reason: "Already in use", chordInForce: null })).ok()).toBe(true);
     await expect(status.locator("kbd")).toHaveCount(0);
     if (capture) {
@@ -236,7 +241,7 @@ test("a 320 px status line keeps its mode and mute action inside the window with
       expect(await status.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
       expect((await status.boundingBox())?.height).toBe(26);
       await status.focus();
-      await expect(page.locator(".tooltip").filter({ hasText: "Hold ⌘⌃⌥V to talk" })).toBeVisible();
+      await expect(page.locator(".tooltip").filter({ hasText: `Hold ${VOICE_KEY} to talk` })).toBeVisible();
       if (word === "Listening") await status.click();
     }
     await page.mouse.move(1, 1);
@@ -248,7 +253,7 @@ test("a 320 px status line keeps its mode and mute action inside the window with
     }
     await page.setViewportSize({ width: 720, height: 640 });
     await expect(status.locator("kbd")).toBeVisible();
-    await expect(status).toContainText("Hold ⌘⌃⌥V to talk during call auto-mute");
+    await expect(status).toContainText(`Hold ${VOICE_KEY} to talk during call auto-mute`);
   } finally { listener.stop(); }
 });
 
@@ -266,14 +271,14 @@ test("a changed voice shortcut stays hidden in both windows until the shell conf
     await expect(status).toHaveAccessibleName("Voice: on a call. Mute");
     await expect(keycap).toHaveCount(0, { timeout: 3000 });
     expect((await report("cmd+ctrl+alt+v")).ok()).toBe(true);
-    await expect(status).toContainText("Hold ⌘⌃⌥V to talk");
+    await expect(status).toContainText(`Hold ${VOICE_KEY} to talk`);
 
     const peer = await context.newPage();
     const oldConfig = await (await page.request.get(daemon.baseURL + "/api/voice/config")).json();
     await peer.route("**/api/voice/config", route => route.fulfill({ json: oldConfig }));
     await peer.goto(daemon.baseURL);
     const peerStatus = peer.locator("button.vi-status-line");
-    await expect(peerStatus.locator("kbd")).toHaveText("⌘⌃⌥V");
+    await expect(peerStatus.locator("kbd")).toHaveText(VOICE_KEY);
     expect((await page.request.put(daemon.baseURL + "/api/voice/config", { data: { hotkey: "ctrl+alt+k" } })).ok()).toBe(true);
     await expect(peerStatus.locator("kbd")).toHaveCount(0, { timeout: 3000 });
     await expect(keycap).toHaveCount(0, { timeout: 10_000 });
@@ -289,8 +294,8 @@ test("a changed voice shortcut stays hidden in both windows until the shell conf
     }
     if (capture) await status.screenshot({ path: join(capture, "pending.png") });
     expect((await report("ctrl+alt+k")).ok()).toBe(true);
-    await expect(status).toContainText("Hold ⌃⌥K to talk");
-    await expect(peerStatus).toContainText("Hold ⌃⌥K to talk");
+    await expect(status).toContainText(`Hold ${CTRL_ALT_K} to talk`);
+    await expect(peerStatus).toContainText(`Hold ${CTRL_ALT_K} to talk`);
     if (capture) await peerStatus.screenshot({ path: join(capture, "confirmed.png") });
   } finally {
     listener.stop();

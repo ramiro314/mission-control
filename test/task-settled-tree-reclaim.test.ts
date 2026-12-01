@@ -15,6 +15,8 @@ const { StorageHealthService } = await import("../src/server/storage-health.ts")
 const { databaseBackupStatusFrom } = await import("../src/shared/database-backups.ts");
 const { setWorktreesConfig } = await import("../src/server/worktrees/config.ts");
 const { WorktreeClaimSchema } = await import("../src/shared/protocol.ts");
+const { getTaskWorktreeRetention, openDb } = await import("../src/server/db.ts");
+const { taskResourceGeneration } = await import("../src/server/task-resource-generation.ts");
 
 type Manager = InstanceType<typeof TaskManager>;
 
@@ -73,6 +75,8 @@ function restartWith(id: string, tree: Tree, options: {
   occupancy?: StartupDeps["occupancy"];
   returnBlocker?: StartupDeps["returnBlocker"];
   provider?: "git" | "mission" | "treehouse";
+  /** Give the task the retention row an earlier observation would have, for settlement to adopt. */
+  seedRetention?: boolean;
 } = {}): {
   registry: InstanceType<typeof Registry>;
   manager: Manager;
@@ -103,6 +107,12 @@ function restartWith(id: string, tree: Tree, options: {
         }]
       : [],
   }));
+  if (options.seedRetention) {
+    openDb().prepare(`INSERT INTO task_worktree_retention
+      (task_id, generation, fingerprint, last_changed_at, observed_at, cleanup_due_at, cleanup_state, updated_at)
+      VALUES (?, ?, 'seeded', 1, 1, ?, 'observing', 1)`)
+      .run(id, taskResourceGeneration(registry.getTask(id)!), Date.now() + 7 * 24 * 60 * 60 * 1000);
+  }
   const manager = new TaskManager(
     registry,
     undefined,
@@ -146,7 +156,7 @@ test("a settled task whose tree holds only regenerable ignored directories is re
   write(tree.worktree, "node_modules/left-pad/index.js");
   write(tree.worktree, "dist/bundle.js");
   write(tree.worktree, "packages/web/node_modules/react/index.js");
-  const { registry, manager } = restartWith("settled-regenerable", tree);
+  const { registry, manager } = restartWith("settled-regenerable", tree, { seedRetention: true });
 
   await until(() => registry.getTask("settled-regenerable")?.worktreePath === null, "the clean tree was not reclaimed");
   const task = registry.getTask("settled-regenerable")!;
@@ -157,6 +167,9 @@ test("a settled task whose tree holds only regenerable ignored directories is re
   // keeps the local branch, so the settled reclaim does too.
   assert.notEqual(gitIn(tree.repoRoot, "branch", "--list", tree.branch), "", "its harness branch is kept");
   assert.deepEqual(manager.dirtySettledTreeProblems(), { problems: [], firstSeen: [], goneSubjects: [] });
+  // The retention clock the settlement adopted goes with the tree at once, not at the next
+  // retention pass's prune. The kept and occupied cases below keep theirs.
+  assert.equal(getTaskWorktreeRetention("settled-regenerable"), null, "the retention clock is dropped with the tree");
 });
 
 const KEPT: Array<{ name: string; reason: RegExp; dirty: (worktree: string) => void }> = [
@@ -182,13 +195,14 @@ for (const { name, reason, dirty } of KEPT) {
     write(tree.worktree, "node_modules/left-pad/index.js");
     dirty(tree.worktree);
     const id = `settled-${name}`;
-    const { registry, manager } = restartWith(id, tree);
+    const { registry, manager } = restartWith(id, tree, { seedRetention: true });
 
     await until(() => listed(manager, id), "the kept tree was never listed");
     const task = registry.getTask(id)!;
     assert.equal(task.status, "failed");
     assert.equal(task.worktreePath, tree.worktree, "the tree is retained");
     assert.equal(existsSync(tree.worktree), true);
+    assert.notEqual(getTaskWorktreeRetention(id), null, "a kept tree keeps its retention clock");
 
     // Earlier cases' rows persist in this file's database, so a fresh registry settles them too.
     const record = {};
@@ -234,11 +248,12 @@ for (const { name, occupancy } of OCCUPIED) {
     const tree = settledWorktree(`occupied-${name.split(" ")[0]}`);
     write(tree.worktree, "node_modules/left-pad/index.js");
     const id = `settled-occupied-${name.split(" ")[0]}`;
-    const { registry, manager } = restartWith(id, tree, { occupancy });
+    const { registry, manager } = restartWith(id, tree, { occupancy, seedRetention: true });
 
     await settled(registry, manager, id);
     assert.equal(registry.getTask(id)?.worktreePath, tree.worktree, "an occupied tree is kept");
     assert.equal(existsSync(tree.worktree), true);
+    assert.notEqual(getTaskWorktreeRetention(id), null, "a refused reclaim keeps the retention clock");
     assert.equal(registry.getTask(id)?.error, "the agent's session did not survive a restart");
     // Clean, so not a dirty settled tree: the process is the orphan report's to name.
     assert.equal(listed(manager, id), false);

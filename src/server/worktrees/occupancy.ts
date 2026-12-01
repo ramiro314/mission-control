@@ -17,8 +17,18 @@ import {
   OBSERVATION_RETRY_TIMEOUT_SCALE,
   pauseFor,
 } from "./observation-retry.ts";
-import type { KnownOwner } from "./known-owners.ts";
 import { ownWorktreeProcesses } from "./own-processes.ts";
+
+/**
+ * What one occupant is: the words a card shows, and the live session behind them, if any.
+ * Declared here rather than beside its producer in `known-owners.ts`, which imports the SDK
+ * store and so the database: the Foreman worker reaches this module, and its graph must not
+ * name `db.ts` even through a type import (`test/foreman-sdk-transport.test.ts`).
+ */
+export interface KnownOwner {
+  label: string;
+  session?: ProcessSession;
+}
 
 const MAX_TARGETS = 256;
 const MAX_COMMAND_BYTES = 512;

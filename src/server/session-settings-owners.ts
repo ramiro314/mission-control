@@ -250,6 +250,10 @@ export function typedSettings(
       ["wrapup", "Wrap-up action"],
       ["trackReviewFeedback", "Track review feedback"],
       ["trackCiFailures", "Track CI failures"],
+      // Fork (ci-strictness, merge conflicts): which failing checks Foreman acts on, and whether
+      // it drives a conflicting pull request, widen or narrow unattended action like the rest.
+      ["ciStrictness", "Which failing CI checks Foreman acts on"],
+      ["trackMergeConflicts", "Track merge conflicts"],
       ["keepShipTasksMoving", "Keep Ship tasks moving"],
       ["autoBacklog", "Backlog autopilot"],
       ["backlogRespectOpenPrs", "Keep open pull requests out of autopilot"],
@@ -292,9 +296,11 @@ export function typedSettings(
       field("workflows", "skipPassedJudges", "workflow-judge-passes"),
       ...(["rawEvidenceDays", "completedRunDays", "maxCompletedRuns"] as const).map(id =>
         field("workflows", `retention.${id}`, "workflow-retention", { label: `Workflow retention ${id}` })),
-
+      // Fork (workflow test checks): the machine-wide test lease and the concurrency it passes.
+      field("workflows", "checkTestLease", "workflow-test-checks"),
+      field("workflows", "checkTestConcurrency", "workflow-test-checks", { label: "Workflow test check concurrency" }),
     ]),
-    ...worktrees ? bindTypedSettings(worktrees, ["enabled", "taskRetentionDays", "maxSlots"].map(id =>
+    ...worktrees ? bindTypedSettings(worktrees, ["enabled", "taskRetentionDays", "maxSlots", "staleLeaseDays"].map(id =>
       field("worktrees", id, "worktree-policy", { label: `Worktrees ${id}` }))) : [],
     ...owners.storageLimits ? bindTypedSettings({
       schema: StorageLimitsConfigPatchSchema, read: getStorageLimitsConfig, apply: owners.storageLimits,

@@ -43,7 +43,7 @@ const flagToggle = (window: Page) => window.getByRole("button", { name: /^Voice 
 test("Listening mode is searchable and Push-to-talk preserves settings across restart", async ({ dashboard: page, daemon }) => {
   await enableVoice(daemon);
   await page.goto(daemon.baseURL + "/#/fleet");
-  await page.keyboard.press("Meta+k");
+  await page.keyboard.press("ControlOrMeta+k");
   await page.getByRole("combobox", { name: "Search everything" }).fill("push-to-talk");
   await page.getByRole("option", { name: /Listening mode, setting/ }).click();
   await expect(page.locator('[data-anchor="voice/listening-mode"]')).toHaveClass(/settings-flash/);

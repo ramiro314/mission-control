@@ -68,7 +68,10 @@ test("answer, correct, cancel and submit through a question card or its countdow
   await expect(card.getByRole("button", { name: "Submit now" })).toHaveCount(0);
   await captureCard(page, "answer-unavailable-choice");
   await say(daemon, "option B");
-  await expect(b).not.toBeChecked();
+  // Fork (decision forms): the recommended option opens selected, so B is checked before any
+  // speech. An unaddressed "option B" still starts no voice answer.
+  await expect(b).toBeChecked();
+  await expect(card.getByRole("button", { name: "Submit now" })).toHaveCount(0);
   await say(daemon, "Steve, option B");
   await expect(b).toBeChecked();
   const footer = card.getByRole("status").filter({ hasText: "Submit now" });
@@ -129,7 +132,9 @@ test("answer, correct, cancel and submit through a question card or its countdow
   const nameless = await runningAgent(page, daemon, "");
   const free = await file(nameless.cwd, "Which benchmark first?");
   await open();
-  const text = page.getByRole("textbox", { name: "Other answer or context: Which benchmark first?" });
+  // Fork (decision forms): Other is an exclusive choice with its own "Other answer" box.
+  const text = page.locator(".review").filter({ has: page.getByRole("heading", { name: "Which benchmark first?" }) })
+    .getByRole("textbox", { name: "Other answer" });
   await expect(page.locator(".vh-foot")).toContainText("No spoken name");
   await captureCard(page.locator(".inbox-item").filter({ has: text }), "answer-nameless-hint");
   await say(daemon, "reply, neither yet");

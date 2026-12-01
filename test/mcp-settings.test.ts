@@ -274,7 +274,10 @@ test("registered SDK and terminal callers use one real stdio tool and lose live 
       const names = small.map(tool => tool.name);
       // Sorted pre-feature tools as shipped at c683881ac, before Phase 1 added the sole tool.
       const existing = names.filter(name => name !== "mission_settings").sort();
-      assert.equal(createHash("sha256").update(existing.join("\n")).digest("hex"),
+      // Fork: the fork's own tools are left out of the upstream-pinned hash, which names only
+      // the tools upstream shipped; the count below still includes them.
+      const forkTools = new Set(["complete_shape_tickets", "list_backlog_tasks", "propose_command_document", "push_task", "set_affected_tests_command"]);
+      assert.equal(createHash("sha256").update(existing.filter(name => !forkTools.has(name)).join("\n")).digest("hex"),
         "a7b576876d68f5b0844dc22a7055e878be53e6bb47e2cb96b4f8fcea9ebee2b0");
       assert.equal(names.length, existing.length + 1);
       assert.deepEqual(await call(claude, { operation: "find", query: "synthetic preference" }), {

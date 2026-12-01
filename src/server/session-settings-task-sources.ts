@@ -16,6 +16,8 @@ const commonFields = [
 const queryFields: Record<TaskSourceInstance["kind"], readonly string[]> = {
   "github-issues": [
     "config.labelsAny", "config.assignedToMe", "config.unassignedOnly", "config.milestone",
+    // Fork (task source label filters): the all-of and none-of label filters select issues too.
+    "config.labelsAll", "config.labelsNone",
   ],
   jira: ["config.jql"],
 };
@@ -34,7 +36,7 @@ function sourceField(source: TaskSourceInstance, path: string) {
   return field<TaskSourcesConfig>("taskSources", "sources", "task-sources", {
     key: `taskSources.${settingTargetId(source.id)}.${path}`,
     label: `${source.label.slice(0, 64) || "Task source"}: ${path}`,
-    replacement: /\.(labels|labelsAny|priorityFrom)$/.test(path) ? "composite" : undefined,
+    replacement: /\.(labels|labelsAny|labelsAll|labelsNone|priorityFrom)$/.test(path) ? "composite" : undefined,
     read(config) {
       const current = config.sources.find(row => row.id === source.id && row.kind === source.kind);
       if (!current) throw new Error("Task source no longer exists");

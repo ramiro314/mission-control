@@ -42,7 +42,6 @@ import {
   databaseMigratedOnOpen,
   getAppConfig,
   getTask as getDurableTask,
-  listTaskWorktreeReturnRefusals,
   loadFinishedTasksWithCallSign,
   taskNameRetirement,
   openDb,
@@ -698,7 +697,8 @@ let stopShaperSignIns = async () => {};
 // lease stuck in `returning`, a quarantined slot) or that has none (an available slot with no
 // lease, an unreferenced folder the sweep left).
 // Scanned after each maintenance pass, which sweeps first, and reported as `orphan-process`
-// problems; Kill retries the blocked return at once, and sweeps again for an unowned tree.
+// problems; Kill retries a blocked check return at once and sweeps again for an unowned tree.
+// A completed task's tree needs no retry: retention adopts it on its next owner-free pass.
 const orphanProcesses = new OrphanProcessMonitor({
   occupancy: namedOccupancy,
   trees: () => finishedTrees({
@@ -708,7 +708,7 @@ const orphanProcesses = new OrphanProcessMonitor({
     unownedTrees: orphanTrees.unreferenced(),
   }),
   retryReturn: (owner) => {
-    if (owner.kind === "task") return tasks.retryWorktreeReturn(owner.taskId);
+    if (owner.kind === "task") return;
     if (owner.kind === "check") return checkLeases.retryReturning(owner.attemptId, checkRuntime.groupRecovery);
     // A fresh pass: one already running may have read occupancy before the kill.
     if (owner.kind === "unowned") return orphanTrees.sweepFresh().then((): void => recomputeStorageHealth());
@@ -730,9 +730,8 @@ const storageUsage: StorageUsageMonitor = new StorageUsageMonitor({
     return floor === null ? [] : [floor];
   },
 });
-// A task or check return refused for over an hour is a `stuck-return` problem. Its first
-// appearance comes with the maintenance pass that follows the hour; a task return outcome
-// recomputes at once, so a success clears its problem without waiting for one.
+// A check return refused for over an hour is a `stuck-return` problem. Its first appearance
+// comes with the maintenance pass that follows the hour.
 const storageHealth: StorageHealthService = new StorageHealthService({
   backups: databaseBackups,
   usage: storageUsage,
@@ -743,8 +742,6 @@ const storageHealth: StorageHealthService = new StorageHealthService({
     () => leaseActivity.problems(),
     () => orphanTrees.problems(),
     stuckReturnSource({
-      taskRefusals: listTaskWorktreeReturnRefusals,
-      task: (id) => registry.getTask(id),
       checkRefusals: () => checkLeases.refusedReturns(),
       slotForLease: (leaseId) => {
         const found = worktrees.lookupLease({ leaseId });
@@ -757,7 +754,6 @@ const storageHealth: StorageHealthService = new StorageHealthService({
   ],
 });
 databaseBackups.onChange(() => storageHealth.recompute());
-tasks.onWorktreeReturnOutcome(() => storageHealth.recompute());
 tasks.registerSettledTreesListener(() => storageHealth.recompute());
 recomputeStorageHealth = () => storageHealth.recompute();
 onWorktreesChanged = () => storageUsage.forgetRemovedSlots();

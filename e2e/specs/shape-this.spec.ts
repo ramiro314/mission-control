@@ -5,6 +5,7 @@ import type { Locator, Page } from "@playwright/test";
 import { expect, test } from "../fixtures/test.ts";
 import { artifactsDir } from "../fixtures/artifacts.ts";
 import type { DaemonHandle } from "../fixtures/daemon.ts";
+import { taskSourcesRevision } from "../fixtures/task-sources.ts";
 import type { Task } from "../../src/shared/types.ts";
 
 /**
@@ -44,7 +45,8 @@ function upstream(daemon: DaemonHandle): void {
 }
 
 async function putSources(page: Page, daemon: DaemonHandle, sources: Array<Record<string, unknown>>): Promise<void> {
-  const res = await page.request.put(`${daemon.baseURL}/api/task-sources/config`, { data: { sources } });
+  const revision = await taskSourcesRevision(page, daemon);
+  const res = await page.request.put(`${daemon.baseURL}/api/task-sources/config`, { data: { revision, sources } });
   expect(res.ok(), await res.text()).toBe(true);
 }
 

@@ -25,7 +25,7 @@ async function heard(page: Page, daemon: DaemonHandle): Promise<{ id: string; te
 test("the separator word is a Listening setting that persists, validates and is disabled in Push-to-talk", async ({ dashboard: page, daemon }) => {
   await enableVoice(daemon);
   await page.goto(daemon.baseURL + "/#/fleet");
-  await page.keyboard.press("Meta+k");
+  await page.keyboard.press("ControlOrMeta+k");
   await page.getByRole("combobox", { name: "Search everything" }).fill("bagel");
   await page.getByRole("option", { name: /Separator word, setting/ }).click();
   const row = page.locator('[data-anchor="voice/separator"]');

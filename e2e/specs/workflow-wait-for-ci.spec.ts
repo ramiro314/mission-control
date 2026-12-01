@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Page } from "@playwright/test";
 
@@ -209,6 +209,12 @@ async function dispatch(page: Page, daemon: DaemonHandle, branch: string): Promi
     return session?.state ?? "";
   }, { message: "the dispatched session should settle to idle" }).toBe("idle");
   execFileSync("git", ["-C", session!.cwd, "switch", "-q", "-c", branch]);
+  // Upstream #1724: a Pull Request action whose checkout still matches its base has nothing to
+  // publish and completes as no change, so the branch carries one commit of work to publish.
+  writeFileSync(join(session!.cwd, "pull-request-work.md"), "work to publish\n");
+  execFileSync("git", ["-C", session!.cwd, "add", "pull-request-work.md"]);
+  execFileSync("git", ["-C", session!.cwd, "-c", "user.name=E2E", "-c", "user.email=e2e@example.invalid",
+    "commit", "-q", "-m", "work to publish"]);
   await hook(daemon, session!, {});
   await expect.poll(async () =>
     (await api<Array<{ id: string; gitBranch: string | null }>>(daemon, "/api/sessions"))
