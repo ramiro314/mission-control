@@ -1,8 +1,7 @@
 import { after, beforeEach, test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { mkTask } from "./helpers/session-fixture.ts";
 import type { QueueManager } from "../src/server/queue.ts";
@@ -11,6 +10,7 @@ import type { Task } from "../src/shared/types.ts";
 // Pure and browser-safe, so a static import cannot open the DB ahead of the home below.
 import { baseBranchMoveRefusal, movableBaseBranch } from "../src/shared/task.ts";
 import { TASK_STATUSES } from "../src/shared/types.ts";
+import { tempDir } from "./temp-root.mjs";
 
 // The operator's move of an in-flight task's base (`POST /api/tasks/:id/base-branch/move`,
 // `moveBaseBranchNow`), beside the automatic sweep `task-base-branch-move.test.ts` covers. Both
@@ -20,9 +20,9 @@ import { TASK_STATUSES } from "../src/shared/types.ts";
 // merges into `main` from another clone and, unless a test keeps it, is deleted on origin.
 // Origin also carries `feat/mid`, a non-default branch a base can merge into instead.
 
-const home = mkdtempSync(join(tmpdir(), "mission-base-move-home-"));
-const repos = mkdtempSync(join(tmpdir(), "mission-base-move-repos-"));
-const bin = mkdtempSync(join(tmpdir(), "mission-base-move-bin-"));
+const home = tempDir("mission-base-move-home-");
+const repos = tempDir("mission-base-move-repos-");
+const bin = tempDir("mission-base-move-bin-");
 process.env.HARNESS_HOME = home;
 process.env.HARNESS_WORKSPACE_DIRS = repos;
 // `gh` answers `pr list` with whatever `gh-prs.json` holds, fails when `gh-fail` exists, and

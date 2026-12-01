@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import {
@@ -19,6 +18,7 @@ import {
   REQUIRED_ARCH,
 } from "../scripts/init-prerequisites.mjs";
 import { stateLockBuildTarget } from "../scripts/build-state-lock-native.mjs";
+import { tempDir } from "./temp-root.mjs";
 
 test("init prerequisite checks accept supported Node versions", () => {
   assert.equal(nodeMajor("v24.0.0"), 24);
@@ -133,7 +133,7 @@ test("the toolchain is asked for wherever the required state-lock addon builds",
 
 /** Run `make init`'s script in dry-run with only `tools` on PATH, each a stub exiting `status`. */
 function initPreflight(tools: string[], status = 0) {
-  const bin = mkdtempSync(join(tmpdir(), "mission-init-preflight-"));
+  const bin = tempDir("mission-init-preflight-");
   try {
     for (const tool of tools) {
       writeFileSync(join(bin, tool), `#!/bin/sh\nexit ${status}\n`);

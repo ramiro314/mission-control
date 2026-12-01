@@ -116,7 +116,6 @@ test("each Foreman tab reveals one group while the posture and read-only cards s
   }
 
   if (process.env.MC_E2E_EVIDENCE) {
-    // eslint-disable-next-line no-console
     console.log(`OBSERVED Foreman control heights: ${JSON.stringify(Object.fromEntries(heights))}`);
   }
 

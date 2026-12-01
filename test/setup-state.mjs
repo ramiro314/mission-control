@@ -26,7 +26,7 @@ import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { bypassXcrunGitShim, disableAutoMaintenance } from "./git-environment.mjs";
 import { armLeakGuard, listProcesses } from "./leak-guard.mjs";
-import { armTempGuard, openTempParent } from "./temp-guard.mjs";
+import { installTempRoot } from "./temp-root.mjs";
 
 // `node --test` sets this in each test process it spawns, which is the scope wanted: the
 // runner's PARENT process gets `--import` too (it propagates through `execArgv`) and has no
@@ -35,27 +35,22 @@ import { armTempGuard, openTempParent } from "./temp-guard.mjs";
 // child they spawn - `test/db-isolation.test.ts` does, to simulate a worker from the
 // outside - so "the runner set it" is the normal case rather than the only one.
 if (process.env.NODE_TEST_CONTEXT) {
-  // Read before anything below moves `TMPDIR`: these are the machine's temp roots, which the
-  // worker's own temp dir and every home inside it sit under.
-  const temp = resolve(tmpdir());
-
-  // The parent's entries before the process table, because a worker that starts between the two
-  // reads is then either absent from both or present in the table. The reverse order would show
-  // its directory without its process, and the sweep would delete a running worker's files.
-  const tempParent = openTempParent();
-  const processes = listProcesses();
+  // Read before `installTempRoot` moves `TMPDIR`: the temp roots below describe the machine's
+  // temp dir, which is what `db.ts` judges "disposable" against, and the private root made
+  // next is inside it.
+  const machineTemp = resolve(tmpdir());
 
   // Tag the worker before its test file can spawn anything. See `leak-guard.mjs`. Armed before
-  // the temp guard because `exit` listeners run in registration order: a leaked process, such
+  // the temp root because `exit` listeners run in registration order: a leaked process, such
   // as a daemon writing `harness.db` under this worker's home, must be dead before that home is
   // removed, or it can recreate files mid-delete and make the removal fail.
-  armLeakGuard(processes);
+  armLeakGuard(listProcesses());
 
-  // See `temp-guard.mjs`. It owns the directory `root` sits in, so it removes `root` too. A test
-  // file that replaces `HARNESS_HOME` afterwards keeps its own directory.
-  armTempGuard(tempParent, processes);
-
-  const root = mkdtempSync(join(tmpdir(), "mission-test-state-"));
+  // This worker's private temp root, with `TMPDIR` pointed into it for the worker and every
+  // child that inherits the environment. Removed on exit, and swept after a kill. See
+  // docs/test-temp-dirs.md.
+  const tempRoot = installTempRoot({ kind: "node-test" });
+  const root = mkdtempSync(join(tempRoot, "mission-test-state-"));
 
   // A marker `db.ts` can trust for the life of this process, because the environment cannot
   // be trusted for it: `NODE_TEST_CONTEXT` is an ordinary env var, and a test that runs
@@ -81,7 +76,8 @@ if (process.env.NODE_TEST_CONTEXT) {
   //
   // Captured at preload, these describe the machine as it was before any test module ran,
   // which is the only moment the answer is trustworthy.
-  const tempRoots = new Set([temp, tempParent.base]);
+  const temp = machineTemp;
+  const tempRoots = new Set([temp]);
   try {
     tempRoots.add(resolve(realpathSync(temp)));
   } catch {
@@ -163,6 +159,18 @@ if (process.env.NODE_TEST_CONTEXT) {
   // The desktop's `$TERMINAL` is the default-terminal emulator's second launcher, so a
   // developer's value would let a test reaching the real registry open a real window.
   delete process.env.TERMINAL;
+
+  // A decision-model key alone switches voice routing's provider on (voice Phase 4), so a key
+  // the developer has exported for other tools would let a test that routes an ambiguous
+  // sentence reach OpenAI or Jev. No test may: a test that needs a key sets one itself.
+  delete process.env.OPENAI_API_KEY;
+  delete process.env.TYPESAFE_API_KEY;
+  // Voice fixtures select their own backend. An operator override would supersede even an explicit selection.
+  delete process.env.MISSION_VOICE_BACKEND;
+
+  // No exit handler of its own: the state dir is inside the temp root, and the root's removal
+  // takes it along. That removal is tied to the captured root, never to `HARNESS_HOME`
+  // re-read at exit - a test file is free to replace that value.
 
   // Not isolation, but the one preload every worker loads is the place that reaches all of
   // them: fewer git processes per git operation. See `test/git-environment.mjs`.

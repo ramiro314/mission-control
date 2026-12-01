@@ -1,9 +1,7 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
-
 import {
   closeBehavior,
   TRAY_HOST_PROBE_ARGS,
@@ -11,6 +9,7 @@ import {
   trayHostProbe,
   type TrayHostProbeDeps,
 } from "../src/main/tray-host.ts";
+import { tempDir } from "./temp-root.mjs";
 
 const BUSCTL = { path: "/usr/bin/busctl", env: { PATH: "/usr/bin" } };
 
@@ -78,7 +77,7 @@ test("macOS always hides and never probes, whatever the probe would have said", 
 });
 
 test("the default runner kills a busctl that hangs past the timeout and answers no", { skip: process.platform === "win32" }, async () => {
-  const dir = mkdtempSync(join(tmpdir(), "tray-host-"));
+  const dir = tempDir("tray-host-");
   try {
     const hang = join(dir, "busctl");
     writeFileSync(hang, "#!/bin/sh\nexec sleep 5\n");

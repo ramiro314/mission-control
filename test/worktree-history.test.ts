@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { cpSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, mock, test } from "node:test";
 import { openDb } from "../src/server/db.ts";
@@ -32,6 +31,7 @@ import type { Task } from "../src/shared/types.ts";
 import { gitIn, mkOriginAndClone } from "./helpers/git-fixture.ts";
 import { FAIL, OK, fakeMultiplexer } from "./helpers/terminal-fakes.ts";
 import { mkTask } from "./helpers/session-fixture.ts";
+import { testTempRoot } from "./temp-root.mjs";
 
 const db = openDb();
 const store = new WorktreeStore(db);
@@ -1615,7 +1615,7 @@ test("a Warm writes each slot's own result as its turn ends, and a slot never re
   const { clone, sha } = repository("mission-history-op-warm-");
   const m = warmingManager();
   const operations = operationsFor(m, {
-    warmLogsDirectory: join(tmpdir(), "mission-history-warm-logs"),
+    warmLogsDirectory: join(testTempRoot(), "mission-history-warm-logs"),
     claimVariablePresence: async () => [],
   });
   const slotIds = await idleSlots(m, clone, sha, 3);
@@ -1643,7 +1643,7 @@ test("a Warm's failed and cancelled turns each read as that slot's result, and t
   const { clone, sha } = repository("mission-history-op-warm-stops-");
   const m = warmingManager();
   const operations = operationsFor(m, {
-    warmLogsDirectory: join(tmpdir(), "mission-history-warm-stops-logs"),
+    warmLogsDirectory: join(testTempRoot(), "mission-history-warm-stops-logs"),
     claimVariablePresence: async () => [],
   });
   const slotIds = await idleSlots(m, clone, sha, 4);
@@ -1675,7 +1675,7 @@ test("a Warm that throws records failed on the slot it left running, and on no s
   const m = warmingManager();
   let armed = false;
   const operations = operationsFor(m, {
-    warmLogsDirectory: join(tmpdir(), "mission-history-warm-throw-logs"),
+    warmLogsDirectory: join(testTempRoot(), "mission-history-warm-throw-logs"),
     warmTailIntervalMs: 3_600_000,
     claimVariablePresence: async () => [],
     notifyChanged: () => {
@@ -1726,7 +1726,7 @@ test("a Warm whose claim fails is partly done, and neither the claim's value nor
     claimEnvironment: async (names) => claimEnvironment(names),
   });
   const operations = operationsFor(m, {
-    warmLogsDirectory: join(tmpdir(), "mission-history-warm-claim-logs"),
+    warmLogsDirectory: join(testTempRoot(), "mission-history-warm-claim-logs"),
     claimVariablePresence: async () => [],
   });
   const [slotId] = await idleSlots(m, clone, sha, 1);

@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { chmodSync, existsSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { openDb } from "../src/server/db.ts";
@@ -22,13 +22,14 @@ import { ORPHAN_TREE_GRACE_MS, OrphanTreeSweep } from "../src/server/worktrees/o
 import { CheckLeaseManager } from "../src/server/workflows/check-lease.ts";
 import { WorktreeClaimSchema } from "../src/shared/protocol.ts";
 import type { WorktreeActionPreview, WorktreeOperationView } from "../src/shared/worktrees.ts";
+import { tempDir } from "./temp-root.mjs";
 
 // Worktrees > Unowned trees: a folder the orphan sweep kept for its work is discarded only
 // through a preview that names it, and only a folder the sweep keeps right now can be named.
 // A process holding an unreferenced folder is reported like one in a finished slot. Real git,
 // real folders, real processes: what is at stake is deleting the wrong directory.
 
-const root = realpathSync(mkdtempSync(join(tmpdir(), "mission-unowned-trees-")));
+const root = realpathSync(tempDir("mission-unowned-trees-"));
 const worktreesDir = join(root, "state", "worktrees");
 const checksDir = join(root, "state", "check-worktrees");
 mkdirSync(worktreesDir, { recursive: true });

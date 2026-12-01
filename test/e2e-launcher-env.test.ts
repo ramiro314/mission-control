@@ -57,6 +57,18 @@ test("the classification covers whole families, not only the names one incident 
   }
 });
 
+// `playwright.config.ts` sets the run's private temp root just before global setup. Scrubbing it
+// would give every worker a fresh root and move the machine-wide host lease into the run's own
+// directory, where a second run on the machine no longer sees it.
+test("the scrub keeps the run's own temp root, and only those exact names", () => {
+  for (const name of ["MISSION_TEST_TEMP_ROOT", "MISSION_TEST_SYSTEM_TMPDIR"]) {
+    assert.equal(isLauncherSessionVariable(name), false, name);
+  }
+  for (const name of ["MISSION_TEST_TEMP_ROOT_EXTRA", "MISSION_TEST_STATE", "MISSION_TEST_LEAK_TAG"]) {
+    assert.equal(isLauncherSessionVariable(name), true, name);
+  }
+});
+
 // The wiring: Playwright forks its workers from the runner's `process.env` after global
 // setup, so the scrub only protects the daemons if global setup applies it there, and applies
 // it before anything in setup can stop. An over-limit worker count is refused before the host

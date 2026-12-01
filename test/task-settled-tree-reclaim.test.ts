@@ -1,12 +1,12 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { gitIn, mkOriginAndClone } from "./helpers/git-fixture.ts";
 import { mkSession, mkTask } from "./helpers/session-fixture.ts";
+import { tempDir } from "./temp-root.mjs";
 
-const home = mkdtempSync(join(tmpdir(), "mission-settled-tree-"));
+const home = tempDir("mission-settled-tree-");
 process.env.HARNESS_HOME = home;
 
 const { Registry } = await import("../src/server/registry.ts");
@@ -153,7 +153,9 @@ test("a settled task whose tree holds only regenerable ignored directories is re
   assert.equal(task.status, "failed", "reclaim keeps the settled status and outcome");
   assert.equal(task.error, "the agent's session did not survive a restart");
   assert.equal(existsSync(tree.worktree), false, "the checkout is gone from disk");
-  assert.equal(gitIn(tree.repoRoot, "branch", "--list", tree.branch), "", "its harness branch is deleted");
+  // An automatic return passes a `beforeReturn` guard, and upstream #1778's automatic Git removal
+  // keeps the local branch, so the settled reclaim does too.
+  assert.notEqual(gitIn(tree.repoRoot, "branch", "--list", tree.branch), "", "its harness branch is kept");
   assert.deepEqual(manager.dirtySettledTreeProblems(), { problems: [], firstSeen: [], goneSubjects: [] });
 });
 

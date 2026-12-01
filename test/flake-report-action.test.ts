@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { after, describe, test } from "node:test";
 import {
@@ -18,6 +17,7 @@ import { gitHubClient, type FetchLike } from "../src/flake-report-action/github.
 import { publish } from "../src/flake-report-action/publish.ts";
 import { classifyPlaywright, rerunJUnit, type SpawnCommand } from "../src/flake-report-action/rerun.ts";
 import { UNIT_TEST_GLOB } from "../scripts/unit-shard.mjs";
+import { tempDir } from "./temp-root.mjs";
 
 // What is at stake: CI's verdict. A flake must keep its job green and reach its history issue;
 // a real failure, or a job that failed for a reason no test explains, must never be classified
@@ -26,7 +26,7 @@ import { UNIT_TEST_GLOB } from "../scripts/unit-shard.mjs";
 const root = resolve(import.meta.dirname, "..");
 const actionDir = join(root, ".github", "actions", "mission-flake-report");
 const skillAssetDir = join(root, "skills", "testing-setup", "assets", "mission-flake-report");
-const scratch = mkdtempSync(join(tmpdir(), "mission-flake-action-"));
+const scratch = tempDir("mission-flake-action-");
 after(() => rmSync(scratch, { recursive: true, force: true }));
 
 test("both committed copies of the action are exactly what the generator produces", async () => {

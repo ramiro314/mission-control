@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { dirname, join } from "node:path";
@@ -37,6 +36,7 @@ import {
   MONOREPO_TRACKED,
   monorepoTree,
 } from "./helpers/monorepo-testing-fixture.ts";
+import { tempDir } from "./temp-root.mjs";
 
 // The affected-tests executor, end to end through `runCheck`, with only the two things that
 // would need a real pool and a real suite stubbed: the lease manager hands back a fixture tree,
@@ -45,7 +45,7 @@ import {
 const TEMPLATE = ["node", "--test", "--test-reporter=junit", "--test-reporter-destination={junit}", "{files}"];
 
 function tree(testing: unknown | null): string {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "affected-tests-tree-")));
+  const root = realpathSync(tempDir("affected-tests-tree-"));
   if (testing !== null) {
     mkdirSync(join(root, ".mission"));
     writeFileSync(join(root, ".mission/testing.json"), JSON.stringify(testing));

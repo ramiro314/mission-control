@@ -1,10 +1,8 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
-
 import { locateExecutableSync } from "../src/server/executables/locator.ts";
 import { spawnAppServer } from "../src/server/harness/codex/sdk-deps.ts";
 import { socketExists, userManagerReachable } from "../src/server/graphical-session.ts";
@@ -17,6 +15,7 @@ import {
   type SessionScope,
   type SessionScopeDeps,
 } from "../src/server/platform/session-scope.ts";
+import { tempDir } from "./temp-root.mjs";
 
 // Real scopes in the operator's user manager, on purpose. Every one is named under the
 // `<instance>` of this file's own temp home, so they never collide with the operator's daemon's
@@ -42,7 +41,7 @@ const skip =
   : !memoryDelegated() ? "the user manager does not delegate the memory controller"
   : false;
 
-const home = mkdtempSync(join(tmpdir(), "mission-session-scope-linux-"));
+const home = tempDir("mission-session-scope-linux-");
 const instance = scopeInstance(home);
 // A 512 MB ceiling on what any hog here can ask for, so it cannot press on the machine even if
 // the cap were not applied.
@@ -222,7 +221,7 @@ test("a daemon starting up stops the scope a previous run left, and only its own
   const leftExit = exited(spawn(left.bin, left.args, { stdio: "ignore" }));
   await waitFor("the previous run's scope", async () => (await systemctlUser("is-active", left.unit!)).trim() === "active", 10_000);
 
-  const otherHome = mkdtempSync(join(tmpdir(), "mission-session-scope-other-"));
+  const otherHome = tempDir("mission-session-scope-other-");
   const other = scopeFor({ stateHome: otherHome });
   await other.ready();
   const kept = other.wrap("/bin/sleep", ["60"], process.env, "sdk:other-instance");

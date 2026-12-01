@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { tempDir } from "./temp-root.mjs";
 
 const script = fileURLToPath(new URL("../scripts/gen-icons.mjs", import.meta.url));
 
@@ -24,7 +24,7 @@ function pngSize(path: string): [number, number] {
 }
 
 test("renders every PNG from the SVG sources, and off macOS skips iconutil cleanly", { skip: !hasRsvg() && "rsvg-convert is not installed" }, (t) => {
-  const out = mkdtempSync(join(tmpdir(), "gen-icons-"));
+  const out = tempDir("gen-icons-");
   t.after(() => rmSync(out, { recursive: true, force: true }));
 
   const run = spawnSync(process.execPath, [script, out], { encoding: "utf8" });
@@ -38,6 +38,11 @@ test("renders every PNG from the SVG sources, and off macOS skips iconutil clean
     "tray-light@2x.png": 64,
     "tray-badged.png": 32,
     "tray-badged@2x.png": 64,
+    // Upstream's voice tray glyphs, one template image per mode at 1x and 2x.
+    ...Object.fromEntries(["mic", "mic-off", "phone", "ptt"].flatMap((glyph) => [
+      [`voice-${glyph}Template.png`, 16],
+      [`voice-${glyph}Template@2x.png`, 32],
+    ])),
   };
   for (const [name, size] of Object.entries(sizes)) {
     assert.deepEqual(pngSize(join(out, name)), [size, size], name);

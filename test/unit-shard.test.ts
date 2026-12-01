@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { junitFileTimes } from "../src/shared/junit.ts";
@@ -13,6 +12,7 @@ import {
   unitTestFiles,
 } from "../scripts/unit-shard.mjs";
 import { shardTimings } from "../scripts/unit-shard-timings.ts";
+import { tempDir } from "./temp-root.mjs";
 
 // What is at stake: coverage. Timings only steer which shard a file lands in; whatever they
 // say, every unit test file must run in exactly one shard, or CI goes green without it.
@@ -129,7 +129,7 @@ test("the CLI refuses an empty shard rather than let node --test discover its ow
 });
 
 test("reading timings: an absent file is no timings, anything but an object is refused", () => {
-  const root = mkdtempSync(join(tmpdir(), "unit-shard-timings-"));
+  const root = tempDir("unit-shard-timings-");
   try {
     assert.deepEqual(readShardTimings(root), {});
     for (const body of ["[]", "null", "42"]) {

@@ -220,6 +220,18 @@ export interface TaskKindBehavior {
    * Foreman triage, wrap-up and follow-through there would compete with the profile.
    */
   foremanInvite: boolean;
+  /**
+   * Whether a task of this kind is a piece of work with a work unit id (`Task.workUnitId`).
+   * False only for a resident run: a standing agent, not a piece of work (decision D6 in
+   * `docs/plans/work-unit-id/plan.md`). Read through `taskKindHasWorkUnit`.
+   */
+  workUnit: boolean;
+  /**
+   * Whether a task created through MCP by a session running this kind joins that session's
+   * work unit when the caller does not say otherwise. True only for a plan, so its phase tasks
+   * share its id (decision D1). Read through `taskKindSessionJoinsWorkUnit`.
+   */
+  sessionTasksJoinWorkUnit: boolean;
   /** A short, operator-facing explanation of non-default launch constraints. */
   constraint: string | null;
 }
@@ -235,6 +247,8 @@ export const TASK_KIND_BEHAVIOR = {
     launch: "harness",
     autopilot: true,
     foremanInvite: true,
+    workUnit: true,
+    sessionTasksJoinWorkUnit: false,
     constraint: null,
   },
   ship: {
@@ -242,6 +256,8 @@ export const TASK_KIND_BEHAVIOR = {
     launch: "harness",
     autopilot: true,
     foremanInvite: true,
+    workUnit: true,
+    sessionTasksJoinWorkUnit: false,
     constraint: null,
   },
   bugfix: {
@@ -249,6 +265,8 @@ export const TASK_KIND_BEHAVIOR = {
     launch: "harness",
     autopilot: true,
     foremanInvite: true,
+    workUnit: true,
+    sessionTasksJoinWorkUnit: false,
     constraint: null,
   },
   scout: {
@@ -256,6 +274,8 @@ export const TASK_KIND_BEHAVIOR = {
     launch: "harness",
     autopilot: true,
     foremanInvite: true,
+    workUnit: true,
+    sessionTasksJoinWorkUnit: false,
     constraint: null,
   },
   plan: {
@@ -263,6 +283,8 @@ export const TASK_KIND_BEHAVIOR = {
     launch: "harness",
     autopilot: true,
     foremanInvite: true,
+    workUnit: true,
+    sessionTasksJoinWorkUnit: true,
     constraint: null,
   },
   pipeline: {
@@ -270,6 +292,8 @@ export const TASK_KIND_BEHAVIOR = {
     launch: "pipeline",
     autopilot: false,
     foremanInvite: true,
+    workUnit: true,
+    sessionTasksJoinWorkUnit: false,
     constraint:
       "Pipeline tasks use Conductor's configured Engineer host. Conductor owns its downstream agent, model, and effort; attached repos, after-work workflows, and backlog autopilot do not apply.",
   },
@@ -278,6 +302,8 @@ export const TASK_KIND_BEHAVIOR = {
     launch: "harness",
     autopilot: false,
     foremanInvite: true,
+    workUnit: true,
+    sessionTasksJoinWorkUnit: false,
     constraint: null,
   },
   // Never unattended: the work opens with an interview only a human can answer, so Foreman
@@ -287,6 +313,9 @@ export const TASK_KIND_BEHAVIOR = {
     launch: "harness",
     autopilot: false,
     foremanInvite: true,
+    workUnit: true,
+    // Like a plan: the tickets a shape session files are pieces of the work it shaped.
+    sessionTasksJoinWorkUnit: true,
     constraint: null,
   },
   resident: {
@@ -294,6 +323,8 @@ export const TASK_KIND_BEHAVIOR = {
     launch: "resident",
     autopilot: false,
     foremanInvite: false,
+    workUnit: false,
+    sessionTasksJoinWorkUnit: false,
     constraint:
       "Resident tasks launch only from a resident profile, in the Agent SDK, with the profile's harness, model and effort.",
   },
@@ -365,6 +396,19 @@ export function taskKindTerminalHandoffRefusal(kind: TaskKind): string | null {
   return taskKindForcedRuntime(kind) === "sdk"
     ? `A ${TASK_KIND_INFO[kind].label} runs only in the Agent SDK, so it cannot continue in a terminal.`
     : null;
+}
+
+/** Whether a task of this kind has a work unit id. Every kind but a resident run's. */
+export function taskKindHasWorkUnit(kind: TaskKind): boolean {
+  return TASK_KIND_BEHAVIOR[kind].workUnit;
+}
+
+/**
+ * Whether a task created through MCP by a session running this kind joins that session's
+ * work unit by default. A plan's phase tasks do; work any other session files is its own.
+ */
+export function taskKindSessionJoinsWorkUnit(kind: TaskKind): boolean {
+  return TASK_KIND_BEHAVIOR[kind].sessionTasksJoinWorkUnit;
 }
 
 /** Whether Foreman's unattended backlog loop may schedule this kind. */
@@ -877,9 +921,14 @@ export function taskPillParts(session: Pick<Session, "name" | "task">): TaskPill
   };
 }
 
+/** Kinds with an implementation handoff. */
+export function isImplementationTaskKind(kind: TaskKind | null | undefined): boolean {
+  return kind === "ship" || kind === "bugfix";
+}
+
 /** Kinds that defer publication and share PR follow-through and ship recovery. */
 export function isShippingTaskKind(kind: TaskKind | null | undefined): boolean {
-  return kind === "ship" || kind === "bugfix" || kind === "document";
+  return isImplementationTaskKind(kind) || kind === "document";
 }
 
 /**

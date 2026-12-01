@@ -1,15 +1,15 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { DiscoveredSession } from "../src/server/discovery/correlate.ts";
 import type { PrMatch } from "../src/server/registry.ts";
 import type { BranchSnapshot } from "../src/server/github/branch-update.ts";
+import { tempDir } from "./temp-root.mjs";
 
 // Isolate the daemon's SQLite DB before anything reads config/db.
-process.env.HARNESS_HOME = mkdtempSync(join(tmpdir(), "harness-pr-"));
+process.env.HARNESS_HOME = tempDir("harness-pr-");
 const { Registry, prNumberFromUrl } = await import("../src/server/registry.ts");
 const { pollAndReconcilePrs, queryPr } = await import("../src/server/pr.ts");
 const { currentMergeability } = await import("../src/shared/pr-mergeable.ts");
@@ -381,7 +381,7 @@ test("the poller asks gh for mergeable, baseRefName and headRefOid on both paths
     `#!/bin/sh\necho "$*" >> "${argsLog}"\nif [ "$2" = list ]; then cat "${listOut}"; else cat "${viewOut}"; fi\n`,
   );
   chmodSync(join(bin, "gh"), 0o755);
-  const repo = mkdtempSync(join(tmpdir(), "harness-pr-repo-"));
+  const repo = tempDir("harness-pr-repo-");
   const git = (...args: string[]) => execFileSync("git", ["-C", repo, ...args], { stdio: "ignore" });
   git("init", "-q");
   git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "init");
@@ -453,7 +453,7 @@ test("queryPr prefers an open PR, then a merged one, and falls back to a closed 
   const listOut = join(home, "gh-select.json");
   writeFileSync(join(bin, "gh"), `#!/bin/sh\ncat "${listOut}"\n`);
   chmodSync(join(bin, "gh"), 0o755);
-  const repo = mkdtempSync(join(tmpdir(), "harness-pr-select-"));
+  const repo = tempDir("harness-pr-select-");
   const git = (...args: string[]) => execFileSync("git", ["-C", repo, ...args], { stdio: "ignore" });
   git("init", "-q");
   git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "init");

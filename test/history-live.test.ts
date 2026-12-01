@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
-import { appendFileSync, mkdirSync, mkdtempSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { appendFileSync, mkdirSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 
@@ -13,7 +12,7 @@ import test from "node:test";
  * operator's `~/.claude`.
  */
 
-const home = mkdtempSync(join(tmpdir(), "mission-history-live-"));
+const home = tempDir("mission-history-live-");
 process.env.MISSION_HOME = home;
 
 const { createClaudeHistory } = await import("../src/server/harness/claude/history.ts");
@@ -21,6 +20,7 @@ const { HistoryStore } = await import("../src/server/history/store.ts");
 const { HistoryReconciler } = await import("../src/server/history/reconciler.ts");
 const { openDb } = await import("../src/server/db.ts");
 import type { HistoryFile, HistoryParse, HistoryParsePoint, HistorySpec } from "../src/server/harness/types.ts";
+import { tempDir } from "./temp-root.mjs";
 
 let ordinal = 0;
 
@@ -44,7 +44,7 @@ function opening(id: string, cwd: string, prompt: string): string {
 }
 
 function freshProjects(): string {
-  return mkdtempSync(join(tmpdir(), "mission-history-live-projects-"));
+  return tempDir("mission-history-live-projects-");
 }
 
 function writeSession(projects: string, id: string, body: string, folder = "-w"): string {

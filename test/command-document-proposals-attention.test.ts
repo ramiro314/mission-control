@@ -8,6 +8,7 @@ import { foldAttention } from "../src/web/lib/attention.ts";
 import { AttentionInbox } from "../src/web/components/AttentionInbox.tsx";
 import { mkSession } from "./helpers/session-fixture.ts";
 import { withOverlayHost } from "./helpers/overlay-host.ts";
+import { mkReportControls } from "./helpers/report-fixture.ts";
 
 // The Proposed Command documents section: an agent's pending proposal for a repository. The
 // daemon holds the set; the fold only places one row per proposal and counts it as one answer.
@@ -66,6 +67,7 @@ test("the row names the repository and who proposed it, and offers the review", 
         onDismiss: async () => null,
         onOpenEnsemble: () => {},
         onOpenSession: () => {},
+        reports: mkReportControls().controls,
       }),
     ),
   );

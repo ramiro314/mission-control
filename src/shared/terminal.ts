@@ -35,7 +35,7 @@ export type MultiplexerId = (typeof MULTIPLEXER_IDS)[number];
 
 /**
  * Terminal emulators we can drive - windows and tabs, with nothing that survives them
- * closing. (wezterm, Ghostty, iTerm2, the Linux desktop's default terminal)
+ * closing. (WezTerm, Ghostty, iTerm2, macOS Terminal, the Linux desktop's default terminal)
  *
  * Ordered like `MULTIPLEXER_IDS`, and ranked BELOW every multiplexer for naming: a tmux
  * pane lives inside a wezterm pane, so the multiplexer is the inner, more specific answer
@@ -47,7 +47,9 @@ export type MultiplexerId = (typeof MULTIPLEXER_IDS)[number];
  * Linux fallback, whatever terminal the desktop names as its default, so it is tried only
  * after every emulator Mission Control can drive more precisely.
  */
-export const EMULATOR_IDS = ["wezterm", "ghostty", "iterm", "xdg-terminal"] as const;
+export const MACOS_TERMINAL_ID = "macos-terminal" as const;
+
+export const EMULATOR_IDS = ["wezterm", "ghostty", "iterm", MACOS_TERMINAL_ID, "xdg-terminal"] as const;
 
 export type EmulatorId = (typeof EMULATOR_IDS)[number];
 

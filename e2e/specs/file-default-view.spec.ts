@@ -14,13 +14,11 @@ async function shoot(page: Page, name: string): Promise<void> {
   mkdirSync(EVIDENCE, { recursive: true });
   await page.mouse.move(0, 0);
   await page.screenshot({ path: `${EVIDENCE}${name}.png` });
-  // eslint-disable-next-line no-console
   console.log(`CAPTURED e2e/.artifacts/file-default-view/${name}.png`);
 }
 
 function observed(what: string): void {
   if (!process.env.MC_E2E_EVIDENCE) return;
-  // eslint-disable-next-line no-console
   console.log(`OBSERVED ${what}`);
 }
 
@@ -175,7 +173,7 @@ test("Preview focus returns to the file list with Shift+Tab or Escape", async ({
   // later, and joining the report session's Idle group regroups the rail, which remounts the
   // focused row and drops the keyboard to <body>. On a loaded runner that landed just after
   // the click below, and the focus assertion then waited on a row nobody had focused.
-  await expect(neighbour).toHaveAccessibleName(/\bidle\b/);
+  await expect(neighbour).toHaveAccessibleDescription(/\bidle\b/);
 
   // Put real DOM focus back on the session rail while leaving its Files tab open. This is
   // the reported boundary: before the fix, the next arrow selected the neighbouring session.

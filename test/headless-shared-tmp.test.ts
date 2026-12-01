@@ -1,8 +1,8 @@
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { tempDir } from "./temp-root.mjs";
 
 // The two harms of running headless calls in Linux's shared `/tmp`, reproduced the way the
 // operator hits them: through the real runners and the pruner's own defaults, with no seam
@@ -18,7 +18,7 @@ import { join } from "node:path";
 
 const linuxOnly = process.platform !== "linux" && "the shared-/tmp harm is Linux's; macOS keeps tmpdir()";
 
-const base = mkdtempSync(join(tmpdir(), "headless-shared-tmp-"));
+const base = tempDir("headless-shared-tmp-");
 const sharedTmp = join(base, "tmp");
 const home = join(base, "home");
 mkdirSync(sharedTmp, { recursive: true });

@@ -1,10 +1,10 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Registry } from "../src/server/registry.ts";
+import { tempDir } from "./temp-root.mjs";
 
 // `inspector-diff-large-pr.test.ts` stops at what `fetchDiff` returns. This one is the behavior
 // the fallback exists for: the REAL worker takes a pull request GitHub refuses to diff through
@@ -14,7 +14,7 @@ import type { Registry } from "../src/server/registry.ts";
 //
 // Environment overrides must be installed before importing the worker: its runner and poll
 // interval are resolved at module load.
-const temp = mkdtempSync(join(tmpdir(), "mission-inspector-large-pr-round-"));
+const temp = tempDir("mission-inspector-large-pr-round-");
 const binDir = join(temp, "bin");
 const claudePath = join(binDir, "claude");
 const ghPath = join(binDir, "gh");

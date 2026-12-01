@@ -1,11 +1,10 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, realpathSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:net";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
-
 import { expect, test } from "../fixtures/test.ts";
 import { scopeArgvs } from "../fixtures/records.ts";
+import { tempDir } from "../../test/temp-root.mjs";
 
 /**
  * A starting daemon stops the session scopes a previous run of it left behind.
@@ -18,7 +17,7 @@ import { scopeArgvs } from "../fixtures/records.ts";
  */
 
 // Short, because a Unix socket path is capped near 108 bytes.
-const runtimeDir = mkdtempSync(join(tmpdir(), "mc-scope-"));
+const runtimeDir = tempDir("mc-scope-");
 mkdirSync(join(runtimeDir, "systemd"));
 const sockets: Server[] = [join(runtimeDir, "systemd", "private"), join(runtimeDir, "bus")].map((path) =>
   createServer((client) => client.end()).listen(path),

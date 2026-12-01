@@ -2,7 +2,6 @@ import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type {
   CommandDocumentApplied,
@@ -10,13 +9,14 @@ import type {
   CommandDocumentProposal,
   CommandDocumentProposed,
 } from "../src/shared/command-document.ts";
+import { tempDir } from "./temp-root.mjs";
 
 // `propose_command_document` over its real route, and the two ways a proposal leaves. What is at
 // stake: a proposal writes no live row, only the calling session's own task repository can be
 // proposed for, applying the reviewed proposal clears it while a newer one survives an apply of
 // the older, and every change reaches the browser as one `command_document_proposals` frame.
 
-const home = mkdtempSync(join(tmpdir(), "mission-command-document-proposals-http-"));
+const home = tempDir("mission-command-document-proposals-http-");
 process.env.HARNESS_HOME = join(home, "state");
 
 const { openDb } = await import("../src/server/db.ts");

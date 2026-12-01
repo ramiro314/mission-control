@@ -21,7 +21,7 @@ const WORKFLOW = repoFile(".github/workflows/ci.yml");
 const DETECT = repoFile("skills/docs-only-ci/assets/detect-docs-only.sh");
 const CI_RESULT = repoFile("skills/docs-only-ci/assets/ci-result.sh");
 
-const GATED = ["gates", "unit-node-24", "build-smoke-node-24", "e2e"];
+const GATED = ["gates", "voice-recognizer", "unit-node-24", "build-smoke-node-24", "e2e"];
 /** Docs-only, beside tree reuse on a push to `main`; nothing else in ci.yml may read either. */
 const GATED_IF = "if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.tree_reused != 'true'";
 /** Never run on a pull request, so `CI result` cannot need them, as it cannot need `package`. */

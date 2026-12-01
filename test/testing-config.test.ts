@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   TESTING_CONFIG_DEFAULTS,
@@ -10,6 +9,7 @@ import {
   parseTestingLocalConfig,
 } from "../src/shared/testing-config.ts";
 import { readTestingConfig } from "../src/server/testing-config.ts";
+import { tempDir } from "./temp-root.mjs";
 
 function committed(text: string) {
   const parsed = parseTestingConfig(text);
@@ -67,8 +67,8 @@ test("the local file overrides key by key, a list replaces a list, and provenanc
 });
 
 test("the committed file is read from the check tree and the override from the operator's checkout", () => {
-  const tree = mkdtempSync(join(tmpdir(), "testing-config-tree-"));
-  const checkout = mkdtempSync(join(tmpdir(), "testing-config-checkout-"));
+  const tree = tempDir("testing-config-tree-");
+  const checkout = tempDir("testing-config-checkout-");
   const missing = readTestingConfig(tree, checkout);
   assert.equal(missing.ok, false);
   if (!missing.ok) {

@@ -1,11 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { KeepAwakeStatus } from "../src/shared/types.ts";
 import { KeepAwakeManager } from "../src/server/keep-awake.ts";
+import { tempDir } from "./temp-root.mjs";
 
 /**
  * The Linux provider against real processes: the manager's own spawn, the real
@@ -25,7 +25,7 @@ wait $!
 const linuxOnly = { skip: process.platform !== "linux" && "systemd-inhibit is Linux-only" };
 
 function fixture() {
-  const dir = mkdtempSync(join(tmpdir(), "keep-awake-linux-"));
+  const dir = tempDir("keep-awake-linux-");
   const bin = join(dir, "systemd-inhibit");
   writeFileSync(bin, FAKE_INHIBIT);
   chmodSync(bin, 0o755);

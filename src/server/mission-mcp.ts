@@ -71,6 +71,9 @@ export const MISSION_MCP_SERVER_NAME = "mission-control";
  * reads the server's own `registerTool` calls and fails if the two drift.
  */
 export const MISSION_MCP_TOOLS = [
+  "create_schedule",
+  "preview_schedule",
+  "list_schedules",
   "list_workflow_runs",
   "get_workflow_run",
   "read_workflow_command_output",
@@ -95,10 +98,16 @@ export const MISSION_MCP_TOOLS = [
   "publish_plan",
   "get_pull_request_policy",
   "request_input",
+  "list_open_questions",
+  "withdraw_question",
+  "post_report",
   "report_product_issue",
   "report_status",
   "report_blocker",
   "clear_blocker",
+  "mission_settings",
+  "report_awaiting",
+  "clear_awaiting",
   "list_backlog_tasks",
   "push_task",
   // `COMPLETE_SHAPE_TICKETS_TOOL` in `plans/tools.ts`, spelled as a literal for the reason below.

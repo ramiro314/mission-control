@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, existsSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { mkTask } from "./helpers/session-fixture.ts";
+import { tempDir } from "./temp-root.mjs";
 
 // What is at stake: the orphan sweep skips a tree only while it is registered in flight, and
 // both fallback creation paths run `git worktree add` before any row names the tree. A path
@@ -12,7 +12,7 @@ import { mkTask } from "./helpers/session-fixture.ts";
 // its tree from the sweep for the life of the daemon. Each case watches the daemon's one
 // registry while a slowed `git worktree add` is running, then again once the creation settled.
 
-const home = realpathSync(mkdtempSync(join(tmpdir(), "mission-in-flight-pins-")));
+const home = realpathSync(tempDir("mission-in-flight-pins-"));
 process.env.HARNESS_HOME = home;
 // A binary that exists, so bin resolution cannot be what fails a dispatch below.
 process.env.MISSION_CLAUDE_BIN = "/bin/echo";

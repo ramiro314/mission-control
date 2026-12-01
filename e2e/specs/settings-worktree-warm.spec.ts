@@ -1,5 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Locator, Page } from "@playwright/test";
 import type { WorktreeInventory } from "../../src/shared/worktrees.ts";
@@ -7,6 +6,7 @@ import { expect, test } from "../fixtures/test.ts";
 import type { DaemonHandle } from "../fixtures/daemon.ts";
 import { artifactsDir } from "../fixtures/artifacts.ts";
 import { expectContentClearsBorder } from "../fixtures/modal-inset.ts";
+import { tempDir } from "../../test/temp-root.mjs";
 
 // Settings > Worktrees: Warm on an available slot's card, and Warm idle slots on the pool row.
 // The pool's claim really runs. Its one step is a small Node program that prints a line every
@@ -108,7 +108,7 @@ test("a Warm's card keeps advancing while every inventory read is slower than it
   daemon,
 }) => {
   test.setTimeout(120_000);
-  const dir = mkdtempSync(join(tmpdir(), "mc-e2e-warm-slow-"));
+  const dir = tempDir("mc-e2e-warm-slow-");
   const gate = join(dir, "gate");
   const pool = await openWarmablePool(dashboard, daemon, gate, join(dir, "pid"));
 
@@ -131,7 +131,7 @@ test("a Warm's card keeps advancing while every inventory read is slower than it
 
 test("an inventory read that never answers cannot freeze a Warm's card", async ({ dashboard, daemon }) => {
   test.setTimeout(150_000);
-  const dir = mkdtempSync(join(tmpdir(), "mc-e2e-warm-hung-"));
+  const dir = tempDir("mc-e2e-warm-hung-");
   const gate = join(dir, "gate");
   const pool = await openWarmablePool(dashboard, daemon, gate, join(dir, "pid"));
 
@@ -160,7 +160,7 @@ test("Warm and Warm idle slots prepare idle slots with a live tail, Cancel, and 
   daemon,
 }) => {
   test.setTimeout(240_000);
-  const dir = mkdtempSync(join(tmpdir(), "mc-e2e-warm-gate-"));
+  const dir = tempDir("mc-e2e-warm-gate-");
   const gate = join(dir, "gate");
   const pidFile = join(dir, "pid");
 

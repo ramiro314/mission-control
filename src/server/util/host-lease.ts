@@ -52,6 +52,8 @@ export interface HostLeaseOptions<Details extends object = Record<never, never>>
   name: HostLeaseName;
   /** How messages name this lease, for example "Mission Control E2E host lease". */
   label: string;
+  /** The bracketed tag on this lease's log lines, for example "e2e". Defaults to `name`. */
+  logTag?: string;
   /** How long to wait for another holder before failing. */
   waitMs: number;
   /** Extra fields published in the owner metadata beside the standard ones. */
@@ -92,8 +94,8 @@ export function hostLeasePort(name: HostLeaseName): number {
   return range.base + (identityNumber(userIdentity()) % range.span);
 }
 
-export function hostLeaseMetadataPath(name: HostLeaseName): string {
-  return join(tmpdir(), `${name}-${userIdentity()}.json`);
+export function hostLeaseMetadataPath(name: HostLeaseName, dir: string = tmpdir()): string {
+  return join(dir, `${name}-${userIdentity()}.json`);
 }
 
 function protocolPrefix(name: HostLeaseName): string {
@@ -135,8 +137,12 @@ async function publishOwner(metadataPath: string, owner: HostLeaseOwner): Promis
   }
 }
 
-async function tryListen(port: number, greeting: string): Promise<Server | null> {
-  const server = createServer((socket) => socket.end(greeting));
+async function tryListen(port: number, greeting: string, logTag: string): Promise<Server | null> {
+  const server = createServer((socket) => {
+    // A waiter can disconnect during the write or reset after reading the reply.
+    socket.on("error", (error) => console.warn(`[${logTag}] host lease probe socket failed:`, error));
+    socket.end(greeting);
+  });
   return await new Promise((resolve, reject) => {
     server.once("error", (error) => {
       if ((error as NodeJS.ErrnoException).code === "EADDRINUSE") resolve(null);
@@ -223,7 +229,7 @@ export async function acquireHostLease<Details extends object = Record<never, ne
 
   for (;;) {
     const token = randomUUID();
-    const server = await tryListen(requestedPort, `${protocol}${token}\n`);
+    const server = await tryListen(requestedPort, `${protocol}${token}\n`, options.logTag ?? options.name);
     if (server) {
       const address = server.address();
       if (!address || typeof address === "string") {

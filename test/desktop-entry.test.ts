@@ -1,15 +1,14 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import test from "node:test";
-
 import {
   desktopEntry,
   desktopEntryPaths,
   linuxAutostart,
 } from "../scripts/desktop-entry.mjs";
 import { DESKTOP_ENTRY_HINT, startAtLogin, type LoginItemPort } from "../src/main/login-item.ts";
+import { tempDir } from "./temp-root.mjs";
 
 test("the desktop entry runs the checkout's Electron against the checkout, with the app icon and no dev server", () => {
   assert.equal(
@@ -51,7 +50,7 @@ test("the entry and its autostart copy follow XDG_DATA_HOME and XDG_CONFIG_HOME,
 });
 
 function sandbox(t: test.TestContext) {
-  const root = mkdtempSync(join(tmpdir(), "mission-desktop-entry-"));
+  const root = tempDir("mission-desktop-entry-");
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const paths = desktopEntryPaths({ env: { XDG_DATA_HOME: join(root, "data"), XDG_CONFIG_HOME: join(root, "config") }, home: root });
   const installEntry = () => {

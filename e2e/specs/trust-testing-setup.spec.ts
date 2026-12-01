@@ -1,13 +1,11 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
-
+import { mkdirSync, realpathSync, rmSync } from "node:fs";
+import { basename } from "node:path";
 import type { Locator, Page } from "@playwright/test";
 import type { Task } from "../../src/shared/types.ts";
-
 import { expect, test } from "../fixtures/test.ts";
 import { artifactsDir } from "../fixtures/artifacts.ts";
+import { tempDir } from "../../test/temp-root.mjs";
 
 const EVIDENCE = artifactsDir("trust-testing-setup");
 
@@ -213,7 +211,7 @@ test("a request in flight on one row leaves every other row's action usable and 
 }) => {
   await setSkill(dashboard, daemon.baseURL, false);
   // A second real repository, so both rows resolve and stage.
-  const other = realpathSync(mkdtempSync(join(tmpdir(), "mc-e2e-setup-other-")));
+  const other = realpathSync(tempDir("mc-e2e-setup-other-"));
   execFileSync("git", ["-C", other, "init", "-q"]);
   await openTrustWith(dashboard, daemon.repo);
   await addByPath(dashboard, other);

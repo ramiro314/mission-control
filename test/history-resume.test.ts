@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 
@@ -11,7 +10,7 @@ import test from "node:test";
  * every transcript is a fixture in a temp projects directory.
  */
 
-const home = mkdtempSync(join(tmpdir(), "mission-history-resume-"));
+const home = tempDir("mission-history-resume-");
 process.env.MISSION_HOME = home;
 
 const { createClaudeHistory } = await import("../src/server/harness/claude/history.ts");
@@ -33,6 +32,7 @@ import type { TerminalLaunchOutcome } from "../src/server/terminal/targets.ts";
 import type { QueueManager } from "../src/server/queue.ts";
 import type { ReviewManager } from "../src/server/reviews.ts";
 import type { TaskManager } from "../src/server/tasks.ts";
+import { tempDir } from "./temp-root.mjs";
 
 const LOOPBACK = { host: "127.0.0.1:7317", "content-type": "application/json" };
 const GRACE = 10_000;
@@ -52,7 +52,7 @@ function reset(): void {
 
 /** A directory that exists, under the worker's temp dir. */
 function directory(name: string): string {
-  const dir = join(mkdtempSync(join(tmpdir(), "mission-history-resume-dir-")), name);
+  const dir = join(tempDir("mission-history-resume-dir-"), name);
   mkdirSync(dir, { recursive: true });
   return realpathSync(dir);
 }
@@ -130,7 +130,7 @@ async function fixture(
   pool: { repository?: string | null; slots?: HistoryResumeSlots } = {},
 ) {
   reset();
-  const projects = mkdtempSync(join(tmpdir(), "mission-history-resume-projects-"));
+  const projects = tempDir("mission-history-resume-projects-");
   const history = new HistoryService({
     readers: [{ agent: "claude", spec: createClaudeHistory(projects) }],
     resolveRepository: () => pool.repository ?? null,

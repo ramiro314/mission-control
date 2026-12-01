@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -22,6 +21,7 @@ import {
   type Desired,
   type Write,
 } from "../scripts/fork-migrate.mjs";
+import { tempDir } from "./temp-root.mjs";
 
 // What is at stake: a one-off migration that writes 18 issues, 24 labels and about 70 PR labels
 // into the fork, and is rerun right before its PR merges. A rerun that rewrites what is already
@@ -497,7 +497,7 @@ type FakeState = {
 };
 
 function fakeRepo() {
-  const dir = mkdtempSync(join(tmpdir(), "fork-migrate-"));
+  const dir = tempDir("fork-migrate-");
   const gh = join(dir, "gh");
   writeFileSync(gh, `#!/bin/sh\nexec "${process.execPath}" "${FAKE_GH}" "$@"\n`, { mode: 0o755 });
   const statePath = join(dir, "state.json");

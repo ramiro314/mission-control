@@ -1,8 +1,7 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { lstatSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, writeFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, writeFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { WorktreesConfigSchema } from "../src/shared/protocol.ts";
 import { treeSeed } from "../src/server/worktrees/config.ts";
@@ -24,9 +23,10 @@ import {
   type WorktreeWork,
 } from "../src/server/git/worktree-return-safety.ts";
 import { run, type RunResult } from "../src/server/util/exec.ts";
+import { tempDir } from "./temp-root.mjs";
 
 function fixture(t: TestContext) {
-  const root = mkdtempSync(join(tmpdir(), "mission-return-git-"));
+  const root = tempDir("mission-return-git-");
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const path = join(root, "repo");
   mkdirSync(path);
@@ -45,6 +45,64 @@ function fixture(t: TestContext) {
 test("a clean published checkout qualifies, including after a fresh origin fetch", async (t) => {
   const { path } = fixture(t);
   assert.equal(await worktreeReturnBlocker(path, { fetch: true }), null);
+});
+
+test("publication fetch refreshes origin refs without applying a configured local branch mapping", async (t) => {
+  const { path, git } = fixture(t);
+  const pinned = git("rev-parse", "HEAD");
+  git("branch", "local-pin");
+  git("commit", "--allow-empty", "-m", "new origin head");
+  git("push", "origin", "main");
+  const published = git("rev-parse", "HEAD");
+  git("update-ref", "refs/remotes/origin/main", pinned);
+  git("config", "--add", "remote.origin.fetch", "+refs/heads/main:refs/heads/local-pin");
+
+  assert.equal(await worktreeReturnBlocker(path, { fetch: true }), null);
+  assert.equal(git("rev-parse", "refs/remotes/origin/main"), published);
+  assert.equal(git("rev-parse", "refs/heads/local-pin"), pinned);
+});
+
+test("final safety preserves a linked checkout with a clean merge in progress", async (t) => {
+  const { path, git } = fixture(t);
+  git("switch", "-c", "merge-side");
+  git("commit", "--allow-empty", "-m", "merge side");
+  git("switch", "main");
+  git("commit", "--allow-empty", "-m", "main side");
+  git("push", "origin", "main");
+  const linked = join(path, "..", "linked");
+  git("worktree", "add", "-b", "task", linked, "main");
+
+  const blocked = await worktreeReturnBlocker(linked, {
+    strictIndex: true,
+    expectedBranch: "task",
+    execute: async (command, args, options) => {
+      const result = await run(command, args, options);
+      if (args.includes("rev-list")) git("-C", linked, "merge", "--no-commit", "merge-side");
+      return result;
+    },
+  });
+  assert.equal(git("-C", linked, "status", "--porcelain"), "");
+  assert.ok(existsSync(git("-C", linked, "rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD")));
+  assert.match(blocked ?? "", /Git operation is in progress/);
+  git("-C", linked, "merge", "--abort");
+  assert.equal(await worktreeReturnBlocker(linked, { strictIndex: true, expectedBranch: "task" }), null);
+});
+
+test("disposable checkout eligibility reports initialized submodules", async (t) => {
+  const { path, git } = fixture(t);
+  const submodule = fixture(t).path;
+  git("-c", "protocol.file.allow=always", "submodule", "add", submodule, "dep with spaces");
+  git("commit", "-m", "track a submodule");
+  git("push", "origin", "main");
+  const linked = join(path, "..", "linked");
+  git("worktree", "add", "-b", "task", linked, "main");
+
+  const options = { strictIndex: true, expectedBranch: "task" };
+  assert.equal(await worktreeReturnBlocker(linked, options), null);
+  git("-C", linked, "-c", "protocol.file.allow=always", "submodule", "update", "--init");
+  assert.equal(git("-C", linked, "status", "--porcelain"), "");
+  assert.match(await worktreeReturnBlocker(linked, options) ?? "", /initialized submodule/);
+  assert.match(await worktreeReturnBlocker(linked, { ...options, fetch: true }) ?? "", /initialized submodule/);
 });
 
 test("Kill preserves ignored local files even when ordinary Git status is clean", async (t) => {
@@ -155,7 +213,8 @@ test("offline origin, missing checkout, nested path and malformed evidence fail 
   mkdirSync(join(path, "nested"));
   assert.match((await worktreeReturnBlocker(join(path, "nested")))!, /identity/);
   assert.match((await worktreeReturnBlocker(path, { execute: async (_cmd, args) => ({
-    code: 0, stderr: "", outcomeUnknown: false, overflowed: false, stdout: args.includes("rev-parse") ? path : args.includes("rev-list") ? "not a count" : "",
+    code: 0, stderr: "", outcomeUnknown: false, overflowed: false, stdout: args.includes("--show-toplevel") ? path : args.includes("rev-parse") ? "a".repeat(40) :
+      args.includes("rev-list") ? "not a count" : "",
   }) }))!, /compared/);
 });
 
@@ -166,7 +225,9 @@ test("the discard list names uncommitted work and unpushed commits together, whe
   git("commit", "-qam", "local only");
   assert.deepEqual(await worktreeDiscardedWork(path), [UNPUBLISHED_COMMITS]);
   writeFileSync(join(path, "notes"), "untracked\n");
-  assert.equal(await worktreeReturnBlocker(path), UNCOMMITTED_WORK, "the blocker reports only the first");
+  // Upstream's blocker reads reachability before the final status (so the status confirms the
+  // same commit), so of the two it reports the unpublished commits.
+  assert.equal(await worktreeReturnBlocker(path), UNPUBLISHED_COMMITS, "the blocker reports only the first");
   assert.deepEqual(await worktreeDiscardedWork(path), [UNCOMMITTED_WORK, UNPUBLISHED_COMMITS]);
   // An unreadable tree states nothing: the discard list is never a refusal.
   assert.deepEqual(await worktreeDiscardedWork(join(path, "missing")), []);
@@ -313,7 +374,7 @@ test("delete rule: a pool with no claim, and a folder with no repository, get on
     repositories: { "/elsewhere/.git": { claim: { steps: [{ argv: ["yarn"] }], seed: { paths: [".yarn/install-state.gz"] } } } },
   });
   assert.deepEqual(treeSeed(tree, elsewhere), NO_SEED);
-  const bare = mkdtempSync(join(tmpdir(), "mission-no-repo-"));
+  const bare = tempDir("mission-no-repo-");
   t.after(() => rmSync(bare, { recursive: true, force: true }));
   assert.deepEqual(treeSeed(bare, claimed([".yarn/install-state.gz"])), NO_SEED, "no .git of its own, and no walking up");
 });
@@ -334,7 +395,7 @@ test("a checkout whose .git is a directory maps to its own pool; a .git file nam
   writeFileSync(join(path, ".yarn", "install-state.gz"), "state\n");
   assert.deepEqual(await worktreeWork(path, { regenerableIgnored: true, seed }), { status: "clean" });
 
-  const malformed = mkdtempSync(join(tmpdir(), "mission-malformed-git-"));
+  const malformed = tempDir("mission-malformed-git-");
   t.after(() => rmSync(malformed, { recursive: true, force: true }));
   writeFileSync(join(malformed, ".git"), "not a gitdir pointer\n");
   assert.equal(treeGitCommonDirectory(malformed), null);
@@ -725,3 +786,47 @@ test("reset rule: an entry ignored only by the working tree's own .gitignore edi
     assert.deepEqual(snapshot(repo.path), before, `${each.name}: the slot's files are unchanged`);
   }
 });
+
+test("the final clean status must describe the commit checked for publication", async (t) => {
+  const { path, git } = fixture(t);
+  const published = git("rev-parse", "HEAD");
+  const blocked = await worktreeReturnBlocker(path, {
+    execute: async (command, args, options) => {
+      const result = await run(command, args, options);
+      if (args.includes("rev-list")) {
+        assert.ok(args.includes(published));
+        git("commit", "--allow-empty", "-m", "unpublished commit after reachability check");
+      }
+      return result;
+    },
+  });
+  assert.equal(git("status", "--porcelain"), "");
+  assert.match(blocked ?? "", /HEAD changed/);
+});
+
+test("publication of a different HEAD cannot satisfy the final activity check", async (t) => {
+  const { path, git } = fixture(t);
+  const expectedHead = git("rev-parse", "HEAD");
+  git("commit", "--allow-empty", "-m", "new published commit");
+  git("push", "origin", "main");
+  assert.match(await worktreeReturnBlocker(path, { readActivity: async () => ({ head: expectedHead }) }) ?? "", /Git activity changed/);
+});
+
+for (const flag of ["assume-unchanged", "skip-worktree"] as const) {
+  test(`final safety refuses ${flag} edits after publication has been checked`, async (t) => {
+    const { path, git } = fixture(t);
+    const blocked = await worktreeReturnBlocker(path, {
+      strictIndex: true,
+      execute: async (command, args, options) => {
+        const result = await run(command, args, options);
+        if (args.includes("rev-list")) {
+          git("update-index", `--${flag}`, "tracked");
+          writeFileSync(join(path, "tracked"), "keep this hidden edit");
+        }
+        return result;
+      },
+    });
+    assert.equal(git("status", "--porcelain"), "");
+    assert.match(blocked ?? "", /index has hidden changes/);
+  });
+}

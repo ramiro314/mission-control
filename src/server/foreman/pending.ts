@@ -1,4 +1,4 @@
-import type { PaneDialog, PlanDecision, ReviewItem, Session } from "@shared/types.ts";
+import type { PlanDecision, ReviewItem, Session } from "@shared/types.ts";
 import { activePaneDialog, dialogMarker } from "@shared/session.ts";
 import { canMessage } from "@shared/pane.ts";
 import { planDecisionsQuestion } from "./decision-draft.ts";

@@ -6,13 +6,14 @@ import type {
   ClaudeSdkOneShotDeps,
   ClaudeSdkUserMessage,
 } from "../harness/claude/sdk-types.ts";
-import { CLAUDE_DEFAULT_TIMEOUT_MS } from "../claude-cli.ts";
+import { CLAUDE_AI_CONNECTORS_ENV, CLAUDE_DEFAULT_TIMEOUT_MS } from "../claude-cli.ts";
 import { ensureHeadlessCwd } from "../headless-cwd.ts";
 import { CLAUDE_SANDBOX, claudeGrantDenyRules } from "./claude-grant.ts";
 import { claudeImageUserMessage } from "./claude-input.ts";
 import { validateLlmImages } from "./images.ts";
 import { claudeProviderFailure, ProviderFailure } from "./provider-failure.ts";
 import { cleanupAgentSubprocessEnv } from "../agent-subprocess-env.ts";
+import { setAwakeTimeout } from "../host-suspend.ts";
 
 // One fresh SDK query for one app-owned model call. This is deliberately separate from
 // `harness/claude/sdk.ts`: that adapter owns a long-lived, human-reachable conversation,
@@ -162,6 +163,7 @@ export async function runClaudeSdkOneShot(
   // prompt untouched.
   const images = validateLlmImages(opts.images);
 
+  opts.signal?.throwIfAborted();
   const controller = new AbortController();
   let cancelError: Error | null = null;
   let rejectCancelled: (error: Error) => void = () => {};
@@ -177,14 +179,16 @@ export async function runClaudeSdkOneShot(
       rejectCancelled(error);
     },
   };
+  const onAbort = (): void => run.cancel(new Error("Claude Agent SDK run aborted"));
+  opts.signal?.addEventListener("abort", onAbort, { once: true });
   live.add(run);
   hookExitOnce();
 
   const timeoutMs = opts.timeoutMs ?? CLAUDE_DEFAULT_TIMEOUT_MS;
-  const timer = setTimeout(() => {
+  // Awake time, not wall time (see `host-suspend.ts`).
+  const timer = setAwakeTimeout(() => {
     run.cancel(new Error("Claude Agent SDK one-shot timed out"));
   }, timeoutMs);
-  timer.unref?.();
 
   let stderr = "";
   let subprocessEnv: NodeJS.ProcessEnv | undefined;
@@ -300,13 +304,21 @@ export async function runClaudeSdkOneShot(
         // one. Strip every inherited pane identity and add the independent marker that
         // lets a current hook decline the event entirely. Both layers matter because the
         // installed hook may come from an older checkout.
-        env: { ...subprocessEnv, MISSION_HEADLESS: "1" },
+        //
+        // claude.ai connectors are off for the same reason built-in tools are, and also
+        // because their schemas alone can exceed a small model's context (see
+        // `CLAUDE_AI_CONNECTORS_ENV`). A grant holds only built-in tools, so no run here needs
+        // a connector.
+        env: { ...subprocessEnv, MISSION_HEADLESS: "1", [CLAUDE_AI_CONNECTORS_ENV]: "false" },
         abortController: controller,
         stderr: (data) => {
           stderr = (stderr + data).slice(-4_096);
         },
         ...(opts.model ? { model: opts.model } : {}),
         ...(opts.effort ? { effort: opts.effort } : {}),
+        ...(opts.thinking === "off" ? { thinking: { type: "disabled" as const } } : {}),
+        // A string replaces Claude Code's own system prompt for this one-shot.
+        ...(opts.systemPrompt !== undefined ? { systemPrompt: opts.systemPrompt } : {}),
         ...(opts.maxBudgetUsd !== undefined ? { maxBudgetUsd: opts.maxBudgetUsd } : {}),
         ...(opts.schema
           ? { outputFormat: { type: "json_schema" as const, schema: opts.schema } }
@@ -333,7 +345,8 @@ export async function runClaudeSdkOneShot(
     if (cancelError) throw cancelError;
     throw diagnostic(error, stderr);
   } finally {
-    clearTimeout(timer);
+    timer.clear();
+    opts.signal?.removeEventListener("abort", onAbort);
     live.delete(run);
     cleanupAgentSubprocessEnv(subprocessEnv);
   }

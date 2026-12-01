@@ -1,12 +1,11 @@
 import assert from "node:assert/strict";
 import { after, test, type TestContext } from "node:test";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { rmSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { tempDir } from "./temp-root.mjs";
 
 // `propose_command_document` through its REAL registered handler: a stdio MCP client talks to
 // `src/mcp/server.ts`, which talks HTTP to a stub daemon that records every request and answers
@@ -14,7 +13,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 // which would otherwise be free to call the wrong endpoint, drop `repository`, read a refusal as
 // success, or lose the preview's problems on the way back to the agent.
 
-const home = mkdtempSync(join(tmpdir(), "mission-mcp-propose-"));
+const home = tempDir("mission-mcp-propose-");
 after(() => rmSync(home, { recursive: true, force: true }));
 
 const TOKEN = "propose-tool-token";

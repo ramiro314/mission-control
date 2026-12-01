@@ -1,5 +1,6 @@
+import type { NamedAgentEnvironment } from "../../executables/named-variable.ts";
 import { spawn } from "node:child_process";
-import { agentSubprocessEnv, dropPaneIdentityEnv } from "../../agent-subprocess-env.ts";
+import { agentSubprocessEnv, dropTerminalIdentityEnv } from "../../agent-subprocess-env.ts";
 import { locateExecutable } from "../../executables/locator.ts";
 import { sessionScope, watchScopeExit, type SessionScope } from "../../platform/session-scope.ts";
 import type { SdkExitCause } from "../types.ts";
@@ -52,10 +53,12 @@ export function sdkSubprocessEnv(
   base: NodeJS.ProcessEnv = process.env,
   cwd?: string,
   stateHome?: string,
+  namedEnvironment?: NamedAgentEnvironment,
 ): Record<string, string | undefined> {
-  const env = agentSubprocessEnv(base, { loopbackAccess: true, cwd, stateHome });
-  dropPaneIdentityEnv(env);
-  delete env.TERM_PROGRAM;
+  const inherited = { ...base };
+  for (const name of namedEnvironment?.missing ?? []) delete inherited[name];
+  const env = agentSubprocessEnv(inherited, { loopbackAccess: true, cwd, stateHome, extraEnv: namedEnvironment?.extraEnv });
+  dropTerminalIdentityEnv(env);
   return env;
 }
 
@@ -175,7 +178,7 @@ export async function startClaudeModelQuery(params: {
 export const defaultClaudeSdkDeps: ClaudeSdkDeps = {
   query: createClaudeSdkQuery(sessionScope),
   executable: claudeExecutable,
-  env: (cwd, stateHome) => sdkSubprocessEnv(process.env, cwd, stateHome),
+  env: (cwd, stateHome, named) => sdkSubprocessEnv(process.env, cwd, stateHome, named),
 };
 
 /** The same lazy vendor import and binary/env answers, narrowed for one fresh query. */

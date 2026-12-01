@@ -2,7 +2,6 @@ import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { trackedTaskManagers } from "./helpers/task-manager.ts";
 import { mkTask } from "./helpers/session-fixture.ts";
@@ -17,14 +16,15 @@ import {
   type WorkflowContextSnapshot,
 } from "../src/shared/workflow.ts";
 import { FIXTURE_RUN_INTENT } from "./helpers/workflow-run-intent.ts";
+import { tempDir } from "./temp-root.mjs";
 
 // What follows a task's base branch once it has one, after dispatch: the diff its checks and
 // Personas measure, the tests its affected-tests check selects, the conflict fix its reactions
 // ask for, and the merge watcher that completes it and releases its dependents. Every fixture
 // has `release/2.0` one change apart from `main`, so measuring from the wrong one shows.
 
-const home = mkdtempSync(join(tmpdir(), "mission-base-branch-followers-home-"));
-const repos = mkdtempSync(join(tmpdir(), "mission-base-branch-followers-repos-"));
+const home = tempDir("mission-base-branch-followers-home-");
+const repos = tempDir("mission-base-branch-followers-repos-");
 process.env.HARNESS_HOME = home;
 
 const { Registry, noteKeyFor } = await import("../src/server/registry.ts");

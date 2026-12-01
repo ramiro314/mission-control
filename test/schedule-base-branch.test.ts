@@ -1,14 +1,14 @@
 import { after, beforeEach, test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { QueueManager } from "../src/server/queue.ts";
 import type { ReviewManager } from "../src/server/reviews.ts";
 import type { MissionSchedule } from "../src/shared/schedules.ts";
 // Pure and browser-safe, so a static import cannot open the DB ahead of the home below.
 import { CreateScheduleSchema } from "../src/shared/protocol.ts";
+import { tempDir } from "./temp-root.mjs";
 
 // A recurring mission's task template can name a base branch. It is checked against the
 // repository's real origin when the mission is saved, carried by every task a run files, and
@@ -16,8 +16,8 @@ import { CreateScheduleSchema } from "../src/shared/protocol.ts";
 // bare origin carrying `main` and `release/2.0`, and the default origin check runs for
 // real against it, so a refusal here is git's answer and not a stub's.
 
-const home = mkdtempSync(join(tmpdir(), "mission-schedule-base-home-"));
-const repos = mkdtempSync(join(tmpdir(), "mission-schedule-base-repos-"));
+const home = tempDir("mission-schedule-base-home-");
+const repos = tempDir("mission-schedule-base-repos-");
 process.env.HARNESS_HOME = home;
 process.env.HARNESS_WORKSPACE_DIRS = repos;
 process.env.HARNESS_REPOS_CACHE_MS = "0";

@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 
@@ -12,7 +11,7 @@ import test from "node:test";
  * Every transcript is a fixture in a temp projects directory; nothing reads `~/.claude`.
  */
 
-const home = mkdtempSync(join(tmpdir(), "mission-history-detail-"));
+const home = tempDir("mission-history-detail-");
 process.env.MISSION_HOME = home;
 
 const { createClaudeHistory } = await import("../src/server/harness/claude/history.ts");
@@ -24,6 +23,7 @@ import type { HistoryMessagesPage, HistoryPage, HistorySessionDetail } from "../
 import type { QueueManager } from "../src/server/queue.ts";
 import type { ReviewManager } from "../src/server/reviews.ts";
 import type { TaskManager } from "../src/server/tasks.ts";
+import { tempDir } from "./temp-root.mjs";
 
 const LOOPBACK = { host: "127.0.0.1:7317" };
 let ordinal = 0;
@@ -57,7 +57,7 @@ function writeConversation(projects: string, id: string, turns: number, pad = 0)
 
 async function fixture(registry = new Registry()) {
   openDb().exec("DELETE FROM history_sessions");
-  const projects = mkdtempSync(join(tmpdir(), "mission-history-detail-projects-"));
+  const projects = tempDir("mission-history-detail-projects-");
   const history = new HistoryService({ readers: [{ agent: "claude", spec: createClaudeHistory(projects) }], resolveRepository: () => null });
   const app = buildApp({ registry, reviews: {} as ReviewManager, tasks: {} as TaskManager, queues: {} as QueueManager, history });
   const get = (path: string) => app.request(path, { headers: LOOPBACK });
@@ -189,7 +189,7 @@ test("a catalog path outside every harness root is never read", async () => {
   const id = sessionId();
   writeConversation(f.projects, id, 1);
   await f.history.reconciler.trigger();
-  const elsewhere = mkdtempSync(join(tmpdir(), "mission-history-elsewhere-"));
+  const elsewhere = tempDir("mission-history-elsewhere-");
   const outside = writeConversation(elsewhere, id, 1);
   openDb().prepare("UPDATE history_sessions SET transcript_path = ? WHERE agent_session_id = ?").run(outside, id);
 

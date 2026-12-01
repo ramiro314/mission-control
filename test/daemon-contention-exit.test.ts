@@ -1,16 +1,15 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createRequire } from "node:module";
 import { setTimeout as delay } from "node:timers/promises";
 import { build } from "esbuild";
 import test from "node:test";
-
 import type { superviseUtilityProcess } from "../src/main/utility-supervisor.ts";
 import type { startDaemon } from "../src/main/daemon.ts";
 import { DAEMON_PROTOCOL_CAPABILITIES } from "../src/shared/daemon-protocol.ts";
+import { tempDir } from "./temp-root.mjs";
 
 const require = createRequire(import.meta.url);
 
@@ -47,7 +46,7 @@ async function loadSupervisor(root: string) {
 }
 
 function scratch(t: test.TestContext) {
-  const root = mkdtempSync(join(tmpdir(), "mission-contention-exit-"));
+  const root = tempDir("mission-contention-exit-");
   t.after(() => rmSync(root, { recursive: true, force: true }));
   return root;
 }

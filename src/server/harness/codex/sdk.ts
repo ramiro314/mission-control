@@ -123,7 +123,9 @@ const FINAL_ANSWER_COMPLETION_GRACE_MS = 250;
 const MISSION_CONTROL_REVIEW_INSTRUCTION =
   "Whenever you need a decision, a clarification or a choice from the operator, call the " +
   "Mission Control request_input MCP tool. Pass discrete choices through the tool's options " +
-  "field and wait for the structured response before continuing. Never end a turn by asking for a numbered " +
+  "field. Its result either carries the operator's answer, or says the question is filed and the " +
+  "answer will arrive later as a message; then keep working on what does not depend on it, and if " +
+  "nothing else remains, say what is waiting on the answer and end your turn. Never end a turn by asking for a numbered " +
   "or prose reply when the MCP tool is available. " +
   DECISION_CONTEXT_RULE +
   " If you are waiting on someone or " +
@@ -472,12 +474,13 @@ class CodexSdkSession implements SdkSessionHandle {
     const input = turnInput(turn);
     const active = this.activeTurnId;
     if (active) {
-      const params: TurnSteerParams = { threadId, input, expectedTurnId: active };
+      const params: TurnSteerParams = { threadId, input, expectedTurnId: active,
+        ...(turn.clientMessageId && { clientUserMessageId: turn.clientMessageId }) };
       await this.client.request<TurnSteerResponse>("turn/steer", params);
       this.foldSubagents(finished);
       return "steered";
     }
-    await this.startTurn(threadId, input);
+    await this.startTurn(threadId, input, turn.clientMessageId);
     this.foldSubagents(finished);
     return "started";
   }
@@ -507,7 +510,7 @@ class CodexSdkSession implements SdkSessionHandle {
     const threadId = this.requireThread();
     if (this.activeTurnId) return null;
     const finished = this.subagents.finishedRuns();
-    await this.startTurn(threadId, turnInput(turn));
+    await this.startTurn(threadId, turnInput(turn), turn.clientMessageId);
     this.foldSubagents(finished);
     return "started";
   }
@@ -528,10 +531,11 @@ class CodexSdkSession implements SdkSessionHandle {
    * one this file invented. See `setPermissionMode` for what that costs and why it is the
    * right trade.
    */
-  private async startTurn(threadId: string, input: UserInput[]): Promise<void> {
+  private async startTurn(threadId: string, input: UserInput[], clientUserMessageId?: string): Promise<void> {
     const posture = codexPosture(this.config.permissionMode);
     const effort = codexEffort(this.config.effort);
     const params: TurnStartParams = {
+      ...(clientUserMessageId && { clientUserMessageId }),
       threadId,
       input,
       ...(this.config.model ? { model: this.config.model } : {}),
@@ -1545,6 +1549,7 @@ const CODEX_ANSWERS_REQUESTS = true;
 
 export function codexSdkSpec(deps: CodexSdkDeps = defaultCodexSdkDeps): SdkSpec {
   return {
+    clientMessageIds: true,
     answersRequests: CODEX_ANSWERS_REQUESTS,
     async launch(opts: SdkLaunchOptions): Promise<SdkSessionHandle> {
       // Launch-scoped `-c` config, in the SAME grammar a dispatched terminal Codex takes,
@@ -1602,10 +1607,12 @@ export function codexSdkSpec(deps: CodexSdkDeps = defaultCodexSdkDeps): SdkSpec 
         opts.cwd,
         opts.stateHome,
         {
+          ...(opts.namedEnvironment ? { namedEnvironment: opts.namedEnvironment } : {}),
           ...(overlay ? { codexHome: overlay } : {}),
           ...(opts.residentStateDir ? { residentStateDir: opts.residentStateDir } : {}),
           traceContext: opts.traceContext ?? null,
           sessionLabel: opts.sessionId,
+          workUnitId: opts.workUnitId ?? null,
         },
       );
       const config: LaunchConfig = {

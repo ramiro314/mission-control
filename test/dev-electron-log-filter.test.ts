@@ -16,9 +16,9 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { tempDir } from "./temp-root.mjs";
 
 const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 const shellCommand = (pkg.scripts["dev:electron"] as string).match(/"([^"]*electronmon[^"]*)"/)?.[1];
@@ -26,7 +26,7 @@ const shellCommand = (pkg.scripts["dev:electron"] as string).match(/"([^"]*elect
 const NOISE = "[2904504:1011/171816.587641:ERROR:components/viz/service/display/display.cc:273] Frame latency is negative: -0.008 ms";
 const REAL_ERROR = "[2904504:1011/171816.600000:ERROR:ui/ozone/platform/wayland/gpu/wayland_surface_factory.cc:249] a real error";
 
-const dir = mkdtempSync(join(tmpdir(), "mission-dev-electron-"));
+const dir = tempDir("mission-dev-electron-");
 after(() => rmSync(dir, { recursive: true, force: true }));
 writeFileSync(
   join(dir, "electronmon"),

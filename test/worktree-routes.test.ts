@@ -2,10 +2,10 @@ import { after, test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { CHECK_WORKTREES_DIR } from "../src/server/config.ts";
 import { openDb } from "../src/server/db.ts";
 import { Registry } from "../src/server/registry.ts";
 import { ReviewManager } from "../src/server/reviews.ts";
@@ -16,7 +16,7 @@ import { NativeWorktreeGit } from "../src/server/worktrees/git.ts";
 import { LeaseActivityObserver } from "../src/server/worktrees/lease-activity.ts";
 import { WorktreeManager } from "../src/server/worktrees/manager.ts";
 import { WorktreeOperationsService } from "../src/server/worktrees/operations.ts";
-import { CheckLeaseManager } from "../src/server/workflows/check-lease.ts";
+import { CheckLeaseManager, CheckLeaseStore } from "../src/server/workflows/check-lease.ts";
 import { LegacyTreehouseService } from "../src/server/worktrees/legacy-treehouse.ts";
 import { WORKTREE_POOL_MARKER } from "../src/server/worktrees/marker.ts";
 import { nativeWorktreeOwnerReferenced } from "../src/server/worktrees/owners.ts";
@@ -27,7 +27,8 @@ import type { TerminalBackendId } from "../src/shared/terminal.ts";
 import { WorktreeActionRequestSchema, WorktreeClaimSchema, type WorktreeClaim } from "../src/shared/protocol.ts";
 import type { WorktreeLeaseActivity } from "../src/shared/storage-health.ts";
 import { WORKTREE_INVENTORY_LIMITS, type WorktreeInventory } from "../src/shared/worktrees.ts";
-import { gitIn, mkOriginAndClone } from "./helpers/git-fixture.ts";
+import { gitIn, mkLinkedWorktree, mkOriginAndClone } from "./helpers/git-fixture.ts";
+import { tempDir } from "./temp-root.mjs";
 
 const db = openDb();
 const registry = new Registry();
@@ -169,6 +170,44 @@ test("inventory/config routes are bounded, validated, future-only, and content-f
     body: JSON.stringify({ maxSlots: 0 }),
   });
   assert.equal(invalid.status, 400);
+});
+
+test("GET /api/worktrees reports disposable check-lease provenance and retention diagnostics", async (t) => {
+  const { root, clone } = mkOriginAndClone("mission-worktree-check-route-");
+  const attemptId = "census-check-attempt";
+  const path = join(CHECK_WORKTREES_DIR, attemptId);
+  const store = new CheckLeaseStore(db);
+  t.after(() => {
+    store.delete(attemptId);
+    rmSync(path, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true });
+  });
+  mkdirSync(CHECK_WORKTREES_DIR, { recursive: true });
+  const leasePath = mkLinkedWorktree(clone, "census-check", path);
+  store.insertHeld({
+    attemptId, submissionId: "census-submission", nodeId: "check", repoRoot: clone,
+    leasePath, holderToken: "census-check-holder", provider: "git", now: 100,
+  });
+  store.setState(attemptId, "returning", 200);
+
+  const response = await app.request("/api/worktrees", { headers: HEADERS });
+  assert.equal(response.status, 200);
+  const { disposable, retention } = await response.json();
+  assert.equal(disposable.checkRoot, "complete");
+  assert.deepEqual(disposable.entries.find((entry: { root: string; name: string }) =>
+    entry.root === "check" && entry.name === attemptId), {
+    root: "check", name: attemptId, taskId: null, checkState: "returning", gitMetadata: "readable", orphanEvidence: null,
+  });
+  // The diagnostics name checkouts by root, name, task and position - never by location.
+  const diagnostics = JSON.stringify({ disposable, retention });
+  assert.ok(!diagnostics.includes(CHECK_WORKTREES_DIR), "no check checkout path in the response");
+  assert.ok(!diagnostics.includes(path));
+  assert.ok(!diagnostics.includes(root), "no repository path in the response");
+  assert.ok(["configured", "report-only", "enforce"].includes(retention.mode));
+  assert.ok(["off", "report-only", "enforce"].includes(retention.orphanReclaim));
+  assert.ok(Array.isArray(retention.entries));
+  assert.ok(Number.isInteger(retention.total));
+  assert.equal(store.get(attemptId)?.cleanupState, "returning");
 });
 
 test("preview/execute status vocabulary and injected terminal launcher stay exact", async () => {
@@ -329,7 +368,7 @@ test("Open terminal leases an idle available slot as it stands, and refuses one 
 });
 
 test("Open terminal runs no claim on a slot whose next claim would really run", async () => {
-  const ran = join(mkdtempSync(join(tmpdir(), "mission-worktree-open-claim-")), "ran");
+  const ran = join(tempDir("mission-worktree-open-claim-"), "ran");
   // Configured only now, so the slot has no fingerprint that would let a claim skip its step.
   const { clone, head, slotId, open, row } = await availableSlot();
   poolClaim = WorktreeClaimSchema.parse({
@@ -366,7 +405,7 @@ test("Open terminal runs no claim on a slot whose next claim would really run", 
 });
 
 test("Open terminal answers at once while a running claim holds the slot lock", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "mission-worktree-open-held-"));
+  const dir = tempDir("mission-worktree-open-held-");
   const started = join(dir, "started");
   const release = join(dir, "release");
   // Bounded by its own exit as well, so a test that fails before releasing it leaks no process.

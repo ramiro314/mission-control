@@ -5,6 +5,7 @@ import {
   type HostLease,
   type HostLeaseOwner,
 } from "../src/server/util/host-lease.ts";
+import { systemTempDir } from "../test/temp-root.mjs";
 
 // The Playwright suite's machine-wide lease: one E2E run per user per host. The mechanism
 // lives in `src/server/util/host-lease.ts`; this keeps the E2E name, port, metadata path,
@@ -39,7 +40,9 @@ export function defaultE2eLeasePort(): number {
 }
 
 export function defaultE2eLeaseMetadataPath(): string {
-  return hostLeaseMetadataPath(LEASE_NAME);
+  // The machine temp dir, not this run's private root: the lease is shared by every run on
+  // the host, which is the point of it.
+  return hostLeaseMetadataPath(LEASE_NAME, systemTempDir());
 }
 
 export function assertE2eWorkerLimit(workers: number): void {
@@ -59,6 +62,7 @@ export async function acquireE2eHostLease(options: AcquireOptions): Promise<E2eH
   return await acquireHostLease({
     name: LEASE_NAME,
     label: LEASE_LABEL,
+    logTag: "e2e",
     waitMs: options.waitTimeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS,
     details: { workers: options.workers },
     // Validated, so the cast below is sound: a file without an integer `workers` is no owner.
@@ -67,7 +71,7 @@ export async function acquireE2eHostLease(options: AcquireOptions): Promise<E2eH
       ? (owner) => options.onWait!(owner as E2eLeaseOwner | null)
       : undefined,
     port: options.port,
-    metadataPath: options.metadataPath,
+    metadataPath: options.metadataPath ?? defaultE2eLeaseMetadataPath(),
     pollMs: options.pollMs,
     metadataGraceMs: options.metadataGraceMs,
     beforeReleaseMetadataRemoval: options.beforeReleaseMetadataRemoval,

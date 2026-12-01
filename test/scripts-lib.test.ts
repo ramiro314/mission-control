@@ -1,16 +1,16 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, existsSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { have } from "../scripts/lib.mjs";
+import { tempDir } from "./temp-root.mjs";
 
 const repo = join(import.meta.dirname, "..");
 
 /** A PATH directory holding only `tools`: each a symlink to the real binary, or a stub script. */
 function pathWith(tools: Record<string, string>) {
-  const bin = mkdtempSync(join(tmpdir(), "mission-scripts-lib-"));
+  const bin = tempDir("mission-scripts-lib-");
   for (const [name, target] of Object.entries(tools)) {
     if (target.startsWith("#!")) {
       writeFileSync(join(bin, name), target);
@@ -51,7 +51,7 @@ test("have() treats its argument as a name, never as shell", () => {
 });
 
 test("worktree setup still installs dependencies on a system without `which`", () => {
-  const worktree = mkdtempSync(join(tmpdir(), "mission-worktree-setup-"));
+  const worktree = tempDir("mission-worktree-setup-");
   const marker = join(worktree, "npm-ran");
   const git = execFileSync("/bin/sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
   const bin = pathWith({

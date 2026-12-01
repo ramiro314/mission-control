@@ -1,14 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { claudeSdkSpec } from "../src/server/harness/claude/sdk.ts";
 import { createClaudeSdkQuery, defaultClaudeSdkDeps } from "../src/server/harness/claude/sdk-deps.ts";
 import type { SessionScope } from "../src/server/platform/session-scope.ts";
+import { tempDir } from "./temp-root.mjs";
 
 test("the real Claude SDK transport exposes its child lifetime and still drains on stop", { timeout: 15_000 }, async (t) => {
-  const root = mkdtempSync(join(tmpdir(), "mission-sdk-process-"));
+  const root = tempDir("mission-sdk-process-");
   let childPid: number | null = null;
   t.after(() => {
     if (childPid) { try { process.kill(childPid, "SIGKILL"); } catch { /* Already reaped. */ } }
@@ -55,7 +55,7 @@ lines.on("close", () => { writeFileSync("drained", "stdin closed"); process.exit
 });
 
 test("the Claude spawn hook runs the scope-wrapped argv, awaits ready first, and reads outcome on exit", { timeout: 15_000 }, async (t) => {
-  const root = mkdtempSync(join(tmpdir(), "mission-sdk-scope-"));
+  const root = tempDir("mission-sdk-scope-");
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const executable = join(root, "fake-claude.mjs");
   writeFileSync(executable, `
@@ -114,7 +114,7 @@ lines.on("close", () => process.exit(0));
 });
 
 test("a catalog probe installs no spawn hook, so it is never wrapped", { timeout: 15_000 }, async (t) => {
-  const root = mkdtempSync(join(tmpdir(), "mission-sdk-probe-"));
+  const root = tempDir("mission-sdk-probe-");
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const executable = join(root, "fake-claude.mjs");
   writeFileSync(executable, `
@@ -156,7 +156,7 @@ async function warnsAcrossOneSession(
   scope: SessionScope,
   outcomeRead: () => boolean,
 ): Promise<string[]> {
-  const root = mkdtempSync(join(tmpdir(), "mission-sdk-oom-line-"));
+  const root = tempDir("mission-sdk-oom-line-");
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const executable = join(root, "fake-claude.mjs");
   writeFileSync(executable, `
@@ -238,7 +238,7 @@ test("a session that got no scope never reads an outcome on exit", { timeout: 15
  * would, and return the driver's `exited` event.
  */
 async function exitAfterKill(t: import("node:test").TestContext, scope: SessionScope) {
-  const root = mkdtempSync(join(tmpdir(), "mission-sdk-oom-cause-"));
+  const root = tempDir("mission-sdk-oom-cause-");
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const executable = join(root, "fake-claude.mjs");
   writeFileSync(executable, `

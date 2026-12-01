@@ -1,11 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 
 // A real app for the route half, so the state home is set before anything resolves it.
-process.env.MISSION_HOME = mkdtempSync(join(tmpdir(), "mission-foreman-decision-draft-"));
+process.env.MISSION_HOME = tempDir("mission-foreman-decision-draft-");
 
 const { createElement } = await import("react");
 const { renderToStaticMarkup } = await import("react-dom/server");
@@ -26,6 +23,7 @@ const { DecisionForm, draftedAnswers, draftAfterEdit, draftOnChange, openingDraf
 );
 import type { Verdict } from "../src/server/foreman/verdict.ts";
 import type { PlanDecision, PlanDecisionAnswer, ReviewItem, Session } from "../src/shared/types.ts";
+import { tempDir } from "./temp-root.mjs";
 
 const decisions: PlanDecision[] = [
   {

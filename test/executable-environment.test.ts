@@ -1,9 +1,7 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
-
 import { executableSpec } from "../src/server/executables/catalog.ts";
 import { ExecutableLocator, probeLoginShellPath } from "../src/server/executables/locator.ts";
 import {
@@ -12,6 +10,7 @@ import {
   linuxExecutableEnvironment,
   posixExecutableEnvironment,
 } from "../src/server/platform/executable-environment.ts";
+import { tempDir } from "./temp-root.mjs";
 
 const HOME = "/fixture/home";
 const POSIX_PLATFORMS = ["darwin", "linux"] as const;
@@ -161,7 +160,7 @@ test("linux cargo and bun rungs follow CARGO_HOME and BUN_INSTALL", () => {
 });
 
 test("the login-shell probe spawns the table's command with the table's arguments", async () => {
-  const root = mkdtempSync(join(tmpdir(), "mission-executable-environment-"));
+  const root = tempDir("mission-executable-environment-");
   const shell = join(root, "shell");
   const argv = join(root, "argv");
   writeFileSync(

@@ -1,5 +1,4 @@
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
   StoredTestingSettingsSchema,
@@ -10,6 +9,7 @@ import {
   type StoredTestingLayer,
   type TestingScopes,
 } from "../../src/shared/testing-config.ts";
+import { tempDir } from "../temp-root.mjs";
 
 // A fixture monorepo for affected-test selection with subdirectory testing scopes: two apps, a
 // shared package with no testing scope of its own, and some root tooling, and deliberately NO root
@@ -83,7 +83,7 @@ export function monorepoScopes(): TestingScopes {
 
 /** Write the fixture into a fresh directory and return it. No git: selection deps are stubbed. */
 export function monorepoTree(): string {
-  const root = mkdtempSync(join(tmpdir(), "testing-scopes-monorepo-"));
+  const root = tempDir("testing-scopes-monorepo-");
   for (const [path, text] of Object.entries(MONOREPO_FILES)) {
     mkdirSync(dirname(join(root, path)), { recursive: true });
     writeFileSync(join(root, path), text);

@@ -25,7 +25,7 @@ import { compileStages, projectStages, stageBlockers } from "../src/shared/workf
 import type { EvaluationStage, Stage } from "../src/shared/workflow-stages.ts";
 import { WORKFLOW_CHECK_SLOTS } from "../src/shared/workflow.ts";
 import { BUILTIN_PERSONAS } from "../src/server/workflows/builtin-personas.ts";
-import { BUILTIN_SESSION_ACTIONS } from "../src/server/workflows/builtin-session-actions.ts";
+import { BUILTIN_SESSION_ACTIONS, PULL_REQUEST_SESSION_ACTION_ID } from "../src/server/workflows/builtin-session-actions.ts";
 import {
   BUILTIN_WORKFLOWS,
   BUILTIN_WORKFLOW_ID_PREFIX,
@@ -245,7 +245,7 @@ test("new tasks default to the newest immutable No-Mistakes Review version", () 
   assert.equal(builtin.definition.id, builtinWorkflowId(NO_MISTAKES_REVIEW_WORKFLOW_SLUG));
   assert.equal(
     builtin.definition.currentVersionId,
-    builtinWorkflowVersionId(NO_MISTAKES_REVIEW_WORKFLOW_SLUG, 23),
+    builtinWorkflowVersionId(NO_MISTAKES_REVIEW_WORKFLOW_SLUG, 24),
   );
   assert.equal(
     builtin.definition.currentVersionId,
@@ -286,7 +286,7 @@ const shapeOf = (graph: WorkflowDraftGraph) => {
 test("No-Mistakes Review ships the adopted graph, defaults and Inspector completion", () => {
   const builtin = noMistakesReview();
   assert.equal(builtin.definition.name, "No-Mistakes Review (High Rigor)");
-  assert.equal(builtin.versions.length, 23);
+  assert.equal(builtin.versions.length, 24);
   assert.deepEqual(builtin.versions[0]!.bindingDefaults, {
     triggerMode: "manual",
     deliveryMode: "preview",
@@ -412,7 +412,7 @@ test("version 1 of No-Mistakes Review is frozen, asserted against a literal", ()
 
 test("version 5 adds automatic PR preparation after the Inspector-only repair policy", () => {
   const builtin = noMistakesReview();
-  assert.equal(builtin.versions.length, 23, "one workflow, twenty-three versions");
+  assert.equal(builtin.versions.length, 24, "one workflow, twenty-four versions");
   for (const priorVersion of builtin.versions.slice(0, 3)) {
     assert.deepEqual(priorVersion.completionPolicy, {
       kind: "inspector",
@@ -709,7 +709,7 @@ test("version 9 judges code quality before the verified PR action and completes 
 
 test("appending version 9 rewrote no earlier version", () => {
   const builtin = noMistakesReview();
-  assert.equal(builtin.versions.length, 23);
+  assert.equal(builtin.versions.length, 24);
   for (const [index, version] of builtin.versions.slice(0, 8).entries()) {
     assert.equal(
       version.graph.nodes.some((node) => node.id === "nmr-code-quality-judge"),
@@ -882,7 +882,7 @@ test("version 11 reviews design alongside risk and quality in stage 3", () => {
 
 test("appending version 11 rewrote no earlier version", () => {
   const builtin = noMistakesReview();
-  assert.equal(builtin.versions.length, 23);
+  assert.equal(builtin.versions.length, 24);
   for (const [index, version] of builtin.versions.slice(0, 10).entries()) {
     assert.equal(
       version.graph.nodes.some((node) => node.id === "nmr-code-design"),
@@ -1379,7 +1379,10 @@ const PULL_REQUEST_ACTION_BEFORE_ISSUE_CLOSING_LINE_SHA256 =
 const PULL_REQUEST_ACTION_WITH_ISSUE_CLOSING_LINE_SHA256 =
   "38a31167eead7cd3ffaf0b501ee95113c10adff06f3dc86db1e08426799621fb";
 
-/** The built-ins the fork appended an issue closing line version to, after their last upstream one. */
+/**
+ * The built-ins the fork appended an issue closing line version to, after their last upstream one
+ * at the time. No-Mistakes Review has since gained upstream's Local Inspector on top of it.
+ */
 const ISSUE_CLOSING_LINE_SLUGS = [
   "no-mistakes-review", "general-review", "bug-fix-review", "plan-validation", "no-mistakes-review-affected-tests",
   "documentation-review",
@@ -1390,11 +1393,16 @@ test("the issue closing line version changes only the Pull Request action's prom
     node.kind === "session_action" ? [node.action.promptMarkdown] : []);
   for (const slug of ISSUE_CLOSING_LINE_SLUGS) {
     const builtin = BUILTIN_WORKFLOWS.find((item) => item.definition.id === builtinWorkflowId(slug))!;
-    const previous = builtin.versions.at(-2)!;
-    const current = builtin.versions.at(-1)!;
+    // The closing line is No-Mistakes Review's version 23, below upstream's Local Inspector (24),
+    // and every other slug's last version.
+    const closing = slug === "no-mistakes-review" ? 22 : builtin.versions.length - 1;
+    const previous = builtin.versions[closing - 1]!;
+    const current = builtin.versions[closing]!;
     assert.equal(current.version, previous.version + 1);
     assert.equal(current.sourceDraftRevision, previous.sourceDraftRevision + 1);
-    assert.equal(builtin.definition.currentVersionId, current.id);
+    for (const later of builtin.versions.slice(closing)) {
+      assert.deepEqual(prompts(later).map(sha256), [PULL_REQUEST_ACTION_WITH_ISSUE_CLOSING_LINE_SHA256], later.id);
+    }
     assert.deepEqual(prompts(current).map(sha256), [PULL_REQUEST_ACTION_WITH_ISSUE_CLOSING_LINE_SHA256],
       builtin.definition.id);
     assert.match(prompts(current)[0]!, /"Closing the issue the work came from" rule/);
@@ -1412,7 +1420,7 @@ test("the issue closing line version changes only the Pull Request action's prom
       },
     }, previous);
     // Every earlier version keeps the action text it was published with.
-    for (const historical of builtin.versions.slice(0, -1)) {
+    for (const historical of builtin.versions.slice(0, closing)) {
       for (const prompt of prompts(historical)) {
         assert.equal(sha256(prompt), PULL_REQUEST_ACTION_BEFORE_ISSUE_CLOSING_LINE_SHA256, historical.id);
       }
@@ -1465,10 +1473,11 @@ test("No-Mistakes Review (Affected tests) is No-Mistakes Review with affected te
   ]);
 
   const flagship = noMistakesReview();
-  // Upstream's CodeRabbit stage (No-Mistakes Review version 22) has not been carried into this
-  // variant, whose versions are frozen; compare against the flagship without it.
+  // Upstream's CodeRabbit stage (No-Mistakes Review version 22) and Local Inspector stage
+  // (version 24 in the fork) have not been carried into this variant, whose versions are frozen; compare
+  // against the flagship without them.
   const flagshipShape = shapeOf(flagship.definition.draft)
-    .filter((stage) => !(stage.length === 1 && stage[0] === "check:coderabbit"));
+    .filter((stage) => !(stage.length === 1 && (stage[0] === "check:coderabbit" || stage[0] === "check:inspector")));
   const expected = [
     ...flagshipShape.map((stage) => stage.map((member) => member === "check:test" ? "check:affected-tests" : member)),
     ["wait_for_ci"],
@@ -1556,9 +1565,9 @@ for (const [slug, previousCount, historicalDigest] of [
 ] as const) {
   test(`documentation guidelines append a version without rewriting ${slug} bindings`, () => {
     const builtin = BUILTIN_WORKFLOWS.find((item) => item.definition.id === builtinWorkflowId(slug))!;
-    // Upstream's CodeRabbit version follows this one on No-Mistakes Review, and the fork's issue
-    // closing line version follows every upstream one.
-    const followers = (slug === "no-mistakes-review" ? 1 : 0) + 1;
+    // No-Mistakes appended CodeRabbit (22), the fork's issue closing line (23) and upstream's
+    // Local Inspector (24) after this one; every other slug gets only the closing line.
+    const followers = (slug === "no-mistakes-review" ? 2 : 0) + 1;
     assert.equal(builtin.versions.length, previousCount + 1 + followers);
     assert.equal(createHash("sha256").update(JSON.stringify(builtin.versions.slice(0, previousCount)))
       .digest("hex"), historicalDigest, "a previously published snapshot changed");
@@ -1589,3 +1598,58 @@ for (const [slug, previousCount, historicalDigest] of [
     ]);
   });
 }
+
+// Captured from the catalog before upstream's Local Inspector version was appended. Versions 1 to
+// 22 are what existing bindings run, so appending it must leave every byte of them alone. In the
+// fork the Local Inspector is version 24: the fork's issue closing line already held 23.
+const NO_MISTAKES_REVIEW_V1_TO_V22_DIGEST = "88dd18da7d70d5b869f76c019a649ae139c2159447ae49a0d64532e436a3a509";
+
+test("version 24 runs the Local Inspector last before the Pull Request action and rewrites no earlier version", () => {
+  const builtin = noMistakesReview();
+  assert.equal(builtin.versions.length, 24);
+  assert.equal(
+    createHash("sha256").update(JSON.stringify(builtin.versions.slice(0, 22))).digest("hex"),
+    NO_MISTAKES_REVIEW_V1_TO_V22_DIGEST,
+    "a previously published No-Mistakes version changed",
+  );
+  // The fork's issue closing line version (23) is the one the Local Inspector builds on.
+  const previous = builtin.versions[22]!;
+  const current = builtin.versions[23]!;
+  assert.equal(previous.id, builtinWorkflowVersionId(NO_MISTAKES_REVIEW_WORKFLOW_SLUG, 23));
+  assert.equal(current.id, builtinWorkflowVersionId(NO_MISTAKES_REVIEW_WORKFLOW_SLUG, 24));
+  assert.equal(builtin.definition.currentVersionId, current.id);
+  assert.equal(current.sourceDraftRevision, previous.sourceDraftRevision + 1);
+  // The completion policy is version 23's: the gate after the pull request stays, and is what
+  // confirms the pushed content is the content the local review passed.
+  assert.deepEqual(current.completionPolicy, previous.completionPolicy);
+  assert.deepEqual(current.completionPolicy, { kind: "inspector", onFindings: "inspector_only", missingPrAction: "wait" });
+  assert.deepEqual(current.bindingDefaults, previous.bindingDefaults);
+  assert.equal(current.resumptionPolicy, previous.resumptionPolicy);
+  assert.equal(current.evidenceReadinessPolicy, previous.evidenceReadinessPolicy);
+
+  const before = shapeOf(asDraft(previous.graph));
+  const after = shapeOf(asDraft(current.graph));
+  assert.deepEqual(after, [...before.slice(0, -1), ["check:inspector"], before.at(-1)!],
+    "one stage, holding only the Local Inspector, immediately before the Pull Request action");
+  assert.deepEqual(after.at(-1), [`action:${PULL_REQUEST_SESSION_ACTION_ID}`]);
+
+  // A new node id, and every earlier node keeps its id and Persona snapshot.
+  const inspectorNodes = current.graph.nodes.filter((node) => node.kind === "check" && node.slot === "inspector");
+  assert.deepEqual(inspectorNodes.map((node) => node.id), ["nmr-check-local-inspector"]);
+  for (const version of builtin.versions.slice(0, 23)) {
+    assert.equal(version.graph.nodes.some((node) => node.id === "nmr-check-local-inspector"), false);
+    assert.equal(version.graph.nodes.some((node) => node.kind === "check" && node.slot === "inspector"), false);
+  }
+  for (const node of previous.graph.nodes) {
+    const same = current.graph.nodes.find((candidate) => candidate.id === node.id);
+    assert.ok(same, `node ${node.id} survives into version 24`);
+    if (node.kind === "persona") assert.deepEqual(same.kind === "persona" ? same.persona : null, node.persona);
+  }
+  // The stage's pass reaches the action and its fail returns to the session for repair, so a
+  // run that spends its rounds on the Local Inspector never opens a pull request.
+  const route = (port: string) => current.graph.edges
+    .filter((edge) => edge.source === "nmr-check-local-inspector" && edge.sourcePort === port)
+    .map((edge) => `${edge.target}:${edge.targetPort}`);
+  assert.deepEqual(route("pass"), ["nmr-pull-request:activate"]);
+  assert.deepEqual(route("fail"), ["nmr-session:return_for_changes"]);
+});

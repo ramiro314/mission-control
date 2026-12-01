@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 
@@ -16,7 +15,7 @@ import test from "node:test";
  * Every transcript is a fixture in a temp projects directory; nothing reads `~/.claude`.
  */
 
-const home = mkdtempSync(join(tmpdir(), "mission-history-tool-results-"));
+const home = tempDir("mission-history-tool-results-");
 process.env.MISSION_HOME = home;
 
 const { createClaudeHistory } = await import("../src/server/harness/claude/history.ts");
@@ -29,6 +28,7 @@ import { HISTORY_TOOL_INPUT_CAP, HISTORY_TOOL_RESULT_CAP, type HistoryMessagesPa
 import type { QueueManager } from "../src/server/queue.ts";
 import type { ReviewManager } from "../src/server/reviews.ts";
 import type { TaskManager } from "../src/server/tasks.ts";
+import { tempDir } from "./temp-root.mjs";
 
 /** A detail that carries a catalog row, failing when the route answered with Mission Control's record alone. */
 function catalogDetail(detail: HistorySessionDetail | null): Extract<HistorySessionDetail, { subagents: unknown }> {
@@ -97,8 +97,8 @@ function persisted(projects: string, id: string, name: string): string {
 
 async function fixture() {
   openDb().exec("DELETE FROM history_sessions");
-  const projects = mkdtempSync(join(tmpdir(), "mission-history-tool-results-projects-"));
-  const outside = mkdtempSync(join(tmpdir(), "mission-history-tool-results-outside-"));
+  const projects = tempDir("mission-history-tool-results-projects-");
+  const outside = tempDir("mission-history-tool-results-outside-");
   const history = new HistoryService({ readers: [{ agent: "claude", spec: createClaudeHistory(projects) }], resolveRepository: () => null });
   const app = buildApp({ registry: new Registry(), reviews: {} as ReviewManager, tasks: {} as TaskManager, queues: {} as QueueManager, history });
   const get = (path: string) => app.request(path, { headers: LOOPBACK });
@@ -437,7 +437,7 @@ test("the detail lists subagent runs from the session's own listing, and each pa
 
 test("paging a subagent run looks up its one file, without reading every run to label it", async () => {
   openDb().exec("DELETE FROM history_sessions");
-  const projects = mkdtempSync(join(tmpdir(), "mission-history-tool-results-projects-"));
+  const projects = tempDir("mission-history-tool-results-projects-");
   const claude = createClaudeHistory(projects);
   let labelled = 0;
   const spec = { ...claude, subagents: (...args: Parameters<typeof claude.subagents>) => { labelled += 1; return claude.subagents(...args); } };

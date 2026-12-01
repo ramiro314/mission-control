@@ -70,6 +70,8 @@ export const STATE_DENY_FILES = [
   "repo-index-cache.json",
   "foreman-spend-outbox.*",
   "foreman-spend-quarantine.*",
+  // The desktop shell's voice endpoint for one port, which carries its connection details.
+  "desktop-voice-*.json",
 ] as const;
 
 export const STATE_DENY_DIRS = [
@@ -99,6 +101,10 @@ export const STATE_DENY_DIRS = [
   // Warm logs (`logs/worktree-warm/`): claim step output, which is the operator's, not the
   // reviewed worktree's.
   "logs",
+  // Voice: the decision key, the signing material, speech models and recognized speech.
+  "voice",
+  // Sealed repository snapshots submitted for Persona review, other tasks' content.
+  "workflow-repositories",
 ] as const;
 
 /** Dispatched worktrees live in the state dir, and the Inspector reviews one of them. */

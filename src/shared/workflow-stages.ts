@@ -1,3 +1,4 @@
+import { workflowCommandName } from "./workflow.ts";
 import { withExecutionOverride, withRecheckAfterRepair } from "./workflow.ts";
 import { storedWaitForCiSettings, type WaitForCiStoredSettings } from "./wait-for-ci.ts";
 import type {
@@ -287,7 +288,7 @@ function baseLabel(
 export const WAIT_FOR_CI_LABEL = "Wait for CI";
 
 export function checkLabel(slot: WorkflowCheckSlot): string {
-  return `Command · ${slot}`;
+  return `Command · ${workflowCommandName(slot)}`;
 }
 
 /** Published snapshots win over the live list, which is empty for a published graph anyway. */

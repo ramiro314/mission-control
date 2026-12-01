@@ -2,18 +2,17 @@ import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { COMMAND_DOCUMENT_BODY_MAX_BYTES, type CommandDocumentPreview } from "../src/shared/command-document.ts";
 import type { WorkflowCommandView } from "../src/shared/workflow.ts";
-
+import { tempDir } from "./temp-root.mjs";
 
 // The Command document routes: preview, apply and export over the Command catalog and the stored
 // testing settings catalog, for one repository. What is at stake is that apply writes exactly
 // what the operator previewed, in one transaction, or nothing at all; that a preview gone stale
 // is refused with a fresh one; and that a repository's own export imports back as no change.
 
-const home = mkdtempSync(join(tmpdir(), "mission-command-documents-http-"));
+const home = tempDir("mission-command-documents-http-");
 process.env.HARNESS_HOME = join(home, "state");
 
 const { openDb } = await import("../src/server/db.ts");

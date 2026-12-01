@@ -2,15 +2,15 @@ import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { tempDir } from "./temp-root.mjs";
 
 // The stored testing settings catalog: the store's compare-and-swap, the HTTP write boundary,
 // and the lookup the affected-tests gate reads through. What is at stake is that an invalid row
 // can never be stored, that two windows cannot silently overwrite one another, and that a row
 // lands under the same canonical path the gate later asks about.
 
-const home = mkdtempSync(join(tmpdir(), "mission-testing-settings-catalog-"));
+const home = tempDir("mission-testing-settings-catalog-");
 process.env.HARNESS_HOME = join(home, "state");
 
 const { openDb } = await import("../src/server/db.ts");
@@ -166,7 +166,7 @@ test("the route refuses flakes, unknown keys, a non-canonical spelling, and a no
   }));
   assert.equal(missing.status, 400);
   const outside = await request("/api/testing-settings", put({
-    repoRoot: realpathSync(mkdtempSync(join(tmpdir(), "not-a-repo-"))), expectedRevision: 0, settings: {},
+    repoRoot: realpathSync(tempDir("not-a-repo-")), expectedRevision: 0, settings: {},
   }));
   assert.equal(outside.status, 400);
   assert.deepEqual(s.list(), [], "no refusal stored anything");

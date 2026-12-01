@@ -1,6 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Locator, Page, Route } from "@playwright/test";
 import type { WorktreeInventory } from "../../src/shared/worktrees.ts";
@@ -8,6 +7,7 @@ import { expect, test } from "../fixtures/test.ts";
 import type { DaemonHandle } from "../fixtures/daemon.ts";
 import { withDaemonDb } from "../fixtures/daemon-db.ts";
 import { artifactsDir } from "../fixtures/artifacts.ts";
+import { tempDir } from "../../test/temp-root.mjs";
 
 // Settings > Worktrees: the pool's dependency claim editor, each variable name's presence, and
 // every slot dependency state. The claim really runs: a dispatched task leases a slot, and the
@@ -29,7 +29,7 @@ const SHELL_VALUE = `login-shell-value-${process.pid}-${Date.now()}`;
  * handed and one variable the daemon's own environment does not have. Written at module scope
  * because the daemon boots, with this as its SHELL, before a test body runs.
  */
-const shellDir = mkdtempSync(join(tmpdir(), "mc-e2e-claim-shell-"));
+const shellDir = tempDir("mc-e2e-claim-shell-");
 const LOGIN_SHELL = join(shellDir, "login-shell");
 writeFileSync(
   LOGIN_SHELL,
@@ -114,7 +114,7 @@ test("the claim editor saves through the settings route and every slot shows its
   // Two real dispatches into a pool, each waiting on a real claim. The default thirty seconds
   // covers the browser, not the disk underneath it.
   test.setTimeout(240_000);
-  const gate = join(mkdtempSync(join(tmpdir(), "mc-e2e-claim-gate-")), "gate");
+  const gate = join(tempDir("mc-e2e-claim-gate-"), "gate");
   try {
     // Manual leases create the pool before any claim is configured, so each is answered at once
     // with 201 and no slot has ever been installed; the second is later recorded as interrupted.

@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test, { after } from "node:test";
 import { fileURLToPath } from "node:url";
+import { tempDir } from "./temp-root.mjs";
 
 // The leak guard in `test/leak-guard.mjs`, pinned through real processes under the real
 // preload: a fixture test file run by a nested `node --test`, and plain scripts that load the
@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 // it. Nothing here is stubbed, because what the guard reads is other processes' environments.
 
 const PRELOAD = fileURLToPath(new URL("./setup-state.mjs", import.meta.url));
-const dir = mkdtempSync(join(tmpdir(), "mission-leak-guard-"));
+const dir = tempDir("mission-leak-guard-");
 after(() => rmSync(dir, { recursive: true, force: true }));
 
 const supported = process.platform === "darwin" || process.platform === "linux";

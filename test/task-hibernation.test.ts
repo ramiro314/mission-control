@@ -1,10 +1,11 @@
+import { reserveWorktreeCleanup } from "../src/server/worktrees/use-reservation.ts";
 import { MISSION_TEST_MCP_DEPS } from "./helpers/mission-mcp-deps.ts";
 import { ensureNativeStateLockAddon } from "./helpers/native-state-lock.ts";
 import { test, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, renameSync, rmSync, mkdirSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { renameSync, rmSync, mkdirSync } from "node:fs";
 import { basename, join } from "node:path";
+import { tempDir } from "./temp-root.mjs";
 
 // Hibernating a task (issue #1547): what is at stake is the operator's work. A hibernated task
 // must keep its conversation, worktree, blocker and workflow binding through its agent leaving,
@@ -13,7 +14,7 @@ import { basename, join } from "node:path";
 
 ensureNativeStateLockAddon();
 
-const home = mkdtempSync(join(tmpdir(), "mission-hibernation-"));
+const home = tempDir("mission-hibernation-");
 // Set before importing anything that resolves the state dir (see db-isolation.test.ts).
 process.env.HARNESS_HOME = join(home, "state");
 
@@ -24,6 +25,7 @@ const { getSdkSession, setSdkSessionStatus } = await import("../src/server/sdk/s
 const { HARNESSES } = await import("../src/server/harness/index.ts");
 const { TaskManager } = await import("../src/server/tasks.ts");
 const { HibernationManager } = await import("../src/server/hibernation/manager.ts");
+const { ReviewManager } = await import("../src/server/reviews.ts");
 const { applyFeatureFlagIntent } = await import("../src/server/feature-flags/index.ts");
 const {
   hibernateRefusal,
@@ -238,6 +240,8 @@ test("only an idle session of a running task, with a known conversation, can be 
   assert.match(hibernateRefusal({ ...base, state: "exited" }) ?? "", /already ending/);
   assert.match(hibernateRefusal({ ...base, agentSessionId: null }) ?? "", /could not reopen/);
   assert.match(hibernateRefusal({ ...base, pendingReviews: 1 }) ?? "", /question waiting/);
+  // A question filed without stopping (async-input) is in `openQuestions`, not `pendingReviews`.
+  assert.match(hibernateRefusal({ ...base, openQuestions: 1 }) ?? "", /question waiting/);
   assert.match(hibernateRefusal({ ...base, pendingTurns: [{} as never] }) ?? "", /Messages/);
   void task;
 });
@@ -371,6 +375,44 @@ async function hibernated(f: Fleet, t: import("node:test").TestContext, id: stri
   assert.equal(f.registry.getSession(sessionId), undefined);
   return sessionId;
 }
+
+test("hibernate is refused while a snoozed question filed without stopping is outstanding (async-input)", async (t) => {
+  const handle = fakeHandle();
+  const fake = withFakeDriver(async () => handle);
+  t.after(fake.restore);
+  const f = fleet();
+  t.after(() => f.tasks.stopMissionSessionClosures());
+  const { sessionId } = await idleTask(f, handle, "snoozed-ask", checkout("snoozed-ask"));
+  const reviews = new ReviewManager(f.registry);
+  const asked = reviews.create(sessionId, "input", "Which linter?", "Which linter?", [
+    { id: "q", question: "Which linter?", options: [{ id: "o0", label: "biome" }, { id: "o1", label: "eslint" }] },
+  ], { snoozable: true, waitMode: "message" });
+  reviews.snooze(asked.id, 60 * 60_000);
+  // Parked: in neither session count, so the shared predicate alone would allow it.
+  assert.equal(hibernateRefusal(f.registry.getSession(sessionId)!), null);
+
+  const refused = await f.hibernation.hibernate(sessionId);
+  assert.match(refused.ok ? "" : refused.error, /question waiting/);
+  assert.equal(f.registry.getTask("snoozed-ask")?.status, "running");
+  assert.equal(f.registry.getReview(asked.id)?.status, "snoozed", "the question is still answerable");
+  reviews.resolve(asked.id, "dismiss", null, "human");
+});
+
+test("hibernation resume refuses a checkout reserved by cleanup", async (t) => {
+  const f = fleet();
+  t.after(() => f.tasks.stopMissionSessionClosures());
+  const path = checkout("cleanup-reserved-wake");
+  await hibernated(f, t, "cleanup-reserved-wake", path);
+  const fake = withFakeDriver(async () => boundTo(fakeHandle(), "conv-cleanup-reserved-wake"));
+  t.after(fake.restore);
+  const before = f.registry.getTask("cleanup-reserved-wake");
+  using cleanup = reserveWorktreeCleanup([path]);
+  assert.ok(cleanup);
+  const result = await f.hibernation.resume("cleanup-reserved-wake");
+  assert.deepEqual(result, { ok: false, status: 409, error: "Automatic cleanup currently owns this checkout." });
+  assert.equal(fake.calls.length, 0);
+  assert.deepEqual(f.registry.getTask("cleanup-reserved-wake"), before);
+});
 
 test("resume reopens the same conversation under the same session id and binds the task back", async (t) => {
   const f = fleet();
@@ -633,6 +675,11 @@ interface TerminalFleet {
   };
 }
 
+/** Resume's appear budget in `terminalFleet` when the launch will come up and be proven. */
+const PROVEN_LAUNCH_MS = 15_000;
+/** And when nothing provable comes up, so the test is waiting for the budget to run out. */
+const ABSENT_LAUNCH_MS = 300;
+
 /**
  * A terminal task whose agent is idle at `cwd`. `appears` decides what a resume's launch does:
  * bring up a new agent on the conversation, or nothing.
@@ -671,8 +718,14 @@ function terminalFleet(
   const closed: string[] = [];
   const prepared: TerminalFleet["prepared"] = [];
   const disposed: string[] = [];
+  // Whether the launched agent comes up on the conversation; `controls.appear` reads and writes it.
+  let appear = options.appears !== false;
   const controls: TerminalFleet["controls"] = {
-    appear: options.appears !== false,
+    get appear() { return appear; },
+    set appear(value: boolean) {
+      appear = value;
+      setAppearBudget();
+    },
     competitor: options.competitor ?? false,
     closeFailures: options.closeFailures ?? 0,
     live: false,
@@ -763,9 +816,21 @@ function terminalFleet(
       exited: async (session) =>
         registry.getSession(session.id)?.state === "exited" || !registry.getSession(session.id) || controls.gone.has(session.id),
       backendFor: () => "tmux",
-      appearMs: 300,
+      appearMs: ABSENT_LAUNCH_MS,
     },
   });
+  // How long Resume waits for the launch to be proven, which is only ever a wall-clock budget.
+  // A launch that will come up on the conversation gets a long one: it is proven within a few
+  // ticks, and the budget only has to outlast a loaded host stalling this process, which a
+  // 300 ms window did not (the "after its proof" test once read its own launch as a competitor
+  // under the full suite). A test where nothing provable comes up is waiting for the budget to
+  // run out, so it keeps the short one. The manager copies its seams once, so the budget is set
+  // on that copy, again whenever a test switches `controls.appear`.
+  const seams = (hibernation as unknown as { terminal: { appearMs: number } }).terminal;
+  function setAppearBudget(): void {
+    seams.appearMs = appear && options.reports === undefined ? PROVEN_LAUNCH_MS : ABSENT_LAUNCH_MS;
+  }
+  setAppearBudget();
   registry.applyDiscovery([discovered(old, cwd, "%1", 1), ...resident]);
   started(registry, cwd, "%1", "conv-t");
   if (options.switcher) started(registry, cwd, "%5", "conv-other");

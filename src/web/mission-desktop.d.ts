@@ -4,7 +4,8 @@
 
 import type { UpdateApplyOutcome, UpdateSnapshot } from "@shared/update.ts";
 import type { UpdateDialogChoice, UpdateDialogRequest } from "@shared/update-dialog.ts";
-import type { ResidentLaunchAuthorization, SessionControlAuthorization } from "@shared/session-control-authorization.ts";
+import type { VoiceCardNotice, VoiceCardNoticeResult } from "@shared/voice-routing.ts";
+import type { ResidentLaunchAuthorization, SessionControlAuthorization, SessionSettingsAuthorization } from "@shared/session-control-authorization.ts";
 
 export {};
 
@@ -16,6 +17,12 @@ declare global {
      * none, and `src/web/lib/platform.ts` falls back to the browser's own answer.
      */
     platform?: string;
+    showVoiceCardNotice?(input: VoiceCardNotice): Promise<VoiceCardNoticeResult>;
+    dismissVoiceCardNotice?(id: string): void;
+    onRecentlyHeard?(callback: () => void): () => void;
+    revealVoiceDashboard?(): void;
+    fixVoiceMicrophone?(): Promise<"checked" | "unavailable">;
+    checkVoiceMicrophone?(): Promise<"checked" | "unavailable">;
     version(): Promise<string>;
     openExternal(url: string): Promise<void>;
     installIntegrations(): Promise<{ ok: boolean; message: string }>;
@@ -28,6 +35,7 @@ declare global {
     claimProductIssueAuthorization?(): string | null;
     claimSessionControlAuthorization?(): string | null;
     authorizeSessionControl?(capability: string, input: SessionControlAuthorization): boolean;
+    authorizeSessionSettings?(capability: string, input: SessionSettingsAuthorization): boolean;
     /**
      * Arm one resident launch - request, profile and revision - for the session-control grant,
      * only inside a trusted Launch click and only for the module holding the session-control

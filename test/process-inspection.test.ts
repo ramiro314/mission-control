@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { processInspectorFor } from "../src/server/process-inspection/index.ts";
@@ -14,6 +13,7 @@ import {
 import { stubRun, type RunResult } from "../src/server/util/exec.ts";
 import { listProcessesSnapshot } from "../src/server/discovery/processes.ts";
 import { readProcCwdsSnapshot } from "../src/server/discovery/proc-cwd.ts";
+import { tempDir, testTempRoot } from "./temp-root.mjs";
 
 interface Call {
   sync: boolean;
@@ -176,7 +176,7 @@ test("the default runner reads through the catalog's ps, and answers null when i
   );
 
   const previous = process.env.MISSION_PS_BIN;
-  process.env.MISSION_PS_BIN = join(tmpdir(), "mission-no-such-ps", "ps");
+  process.env.MISSION_PS_BIN = join(testTempRoot(), "mission-no-such-ps", "ps");
   try {
     assert.equal(
       defaultCommandRunner.runSync("ps", ["-o", "lstart=", "-p", String(process.pid)], { timeoutMs: 5000, maxBuffer: 4096 }),
@@ -190,7 +190,7 @@ test("the default runner reads through the catalog's ps, and answers null when i
 
 /** Points the catalog's ps at a script that prints the locale it was started with. */
 function withLocaleEchoingPs(t: test.TestContext): void {
-  const root = mkdtempSync(join(tmpdir(), "mission-locale-ps-"));
+  const root = tempDir("mission-locale-ps-");
   const ps = join(root, "ps");
   writeFileSync(ps, "#!/bin/sh\nprintf '%s' \"$LC_ALL\"\n");
   chmodSync(ps, 0o755);

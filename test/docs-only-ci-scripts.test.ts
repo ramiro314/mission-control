@@ -12,18 +12,18 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ciCheckRunsFromRollup, decideWaitForCi, initialWaitForCiState } from "../src/shared/wait-for-ci.ts";
 import { FLAKY_TESTS_CHECK_NAME, parseFlakeSummary, renderFlakeSummary } from "../src/shared/flake-report.ts";
+import { tempDir } from "./temp-root.mjs";
 
 const ASSETS = fileURLToPath(new URL("../skills/docs-only-ci/assets/", import.meta.url));
 const DETECT = join(ASSETS, "detect-docs-only.sh");
 const CI_RESULT = join(ASSETS, "ci-result.sh");
 
-const dir = mkdtempSync(join(tmpdir(), "mission-docs-only-ci-"));
+const dir = tempDir("mission-docs-only-ci-");
 after(() => rmSync(dir, { recursive: true, force: true }));
 const argsFile = join(dir, "git-args");
 writeFileSync(

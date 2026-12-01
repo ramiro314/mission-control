@@ -1,15 +1,15 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { SessionScope, SessionScopeOutcome } from "../src/server/platform/session-scope.ts";
+import { tempDir } from "./temp-root.mjs";
 
 // The Codex seam of the session scope: `spawnAppServer` wraps a session's server, and only a
 // session's, and reads its scope's verdict when it exits. Every scope here is a fake; the real
 // systemd path is `session-scope-linux.test.ts`.
 
-const root = mkdtempSync(join(tmpdir(), "mission-codex-scope-"));
+const root = tempDir("mission-codex-scope-");
 process.on("exit", () => rmSync(root, { recursive: true, force: true }));
 
 // Stands in for `codex`: records its argv, then serves until its stdin closes, which is

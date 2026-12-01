@@ -1,18 +1,17 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-
 import {
   loadNativeCloneTreeBinding,
   nativeCloneTreeAddonPath,
   validateNativeCloneTreeBinding,
 } from "../src/server/clone-tree-native.ts";
 import { copyOnWriteClone } from "../src/server/worktrees/seed.ts";
+import { tempDir } from "./temp-root.mjs";
 
 test("native tree clone loader resolves the same dist artifact from source and bundled module URLs", () => {
   assert.equal(
@@ -85,7 +84,7 @@ function describeTree(root: string): string[] {
 
 /** A tree with nesting, an empty directory, non-default modes, and live and dangling symlinks. */
 function fixtureTree(): string {
-  const root = join(mkdtempSync(join(tmpdir(), "mission-clone-tree-")), "node_modules");
+  const root = join(tempDir("mission-clone-tree-"), "node_modules");
   mkdirSync(join(root, "pkg", "lib"), { recursive: true });
   mkdirSync(join(root, "empty"));
   writeFileSync(join(root, "pkg", "lib", "index.js"), "module.exports = 1;\n");
@@ -105,13 +104,13 @@ test("the real addon clones a tree that matches its source", { skip: !onMac && "
   ensureNativeCloneTreeAddon();
   const binding = loadNativeCloneTreeBinding();
   const source = fixtureTree();
-  const destination = join(mkdtempSync(join(tmpdir(), "mission-clone-tree-dest-")), "node_modules");
+  const destination = join(tempDir("mission-clone-tree-dest-"), "node_modules");
   await binding.clone(source, destination);
   assert.deepEqual(describeTree(destination), describeTree(source));
   assert.equal(lstatSync(join(destination, "dangling")).isSymbolicLink(), true, "a symlink is cloned, never followed");
 
   // The production clone through the real loader reaches the same addon.
-  const viaSeed = join(mkdtempSync(join(tmpdir(), "mission-clone-tree-seed-")), "node_modules");
+  const viaSeed = join(tempDir("mission-clone-tree-seed-"), "node_modules");
   const result = await copyOnWriteClone({ platform: "darwin" })({
     source,
     destination: viaSeed,
@@ -125,7 +124,7 @@ test("the real addon clones a tree that matches its source", { skip: !onMac && "
 test("the real addon rejects a refusal with a positive errno and refuses bad arguments", { skip: !onMac && "the clone-tree addon is darwin-only" }, async () => {
   ensureNativeCloneTreeAddon();
   const binding = loadNativeCloneTreeBinding();
-  const holder = mkdtempSync(join(tmpdir(), "mission-clone-tree-refuse-"));
+  const holder = tempDir("mission-clone-tree-refuse-");
   await assert.rejects(binding.clone(join(holder, "missing"), join(holder, "copy")), (error: unknown) => {
     assert.ok(error instanceof Error);
     const errno = (error as { errno?: unknown }).errno;

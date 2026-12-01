@@ -1,5 +1,4 @@
 import { join } from "node:path";
-import { tmpdir } from "node:os";
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -33,10 +32,11 @@ import { FIXED_OS_EXECUTABLES } from "../src/server/executables/catalog.ts";
 import { MUX_BIN, OK, FAIL, fakeEmulator, fakeMultiplexer } from "./helpers/terminal-fakes.ts";
 import { PLAIN_NAMES } from "../src/server/terminal/names.ts";
 import { homeBackends, launchHome, type HomeDeps } from "../src/server/terminal/home.ts";
+import { testTempRoot } from "./temp-root.mjs";
 
 // The catalog override names a file that does not exist, so a developer's installed
 // xdg-terminal-exec cannot decide what this file observes. Read at resolve time, never at import.
-process.env.MISSION_XDG_TERMINAL_EXEC_BIN = join(tmpdir(), "mission-test-missing-xdg-terminal-exec");
+process.env.MISSION_XDG_TERMINAL_EXEC_BIN = join(testTempRoot(), "mission-test-missing-xdg-terminal-exec");
 
 const ATTACH = ["/usr/bin/tmux", "attach", "-t", "work"];
 
@@ -70,8 +70,10 @@ function resolved(path: string): ResolvedExecutable {
   };
 }
 
+// Ids are persisted as strings, so each keeps its meaning wherever it sits. Upstream's
+// `macos-terminal` sits before `xdg-terminal`, because the Linux fallback is tried last.
 test("emulator ids grow at their end, so every persisted id keeps its meaning", () => {
-  assert.deepEqual([...EMULATOR_IDS], ["wezterm", "ghostty", "iterm", "xdg-terminal"]);
+  assert.deepEqual([...EMULATOR_IDS], ["wezterm", "ghostty", "iterm", "macos-terminal", "xdg-terminal"]);
   assert.deepEqual(TERMINAL_BACKEND_IDS.slice(-EMULATOR_IDS.length), [...EMULATOR_IDS]);
   assert.equal(TERMINAL_BACKEND_IDS.at(-1), "xdg-terminal");
 });
@@ -152,7 +154,7 @@ test("a dispatch is rooted in its worktree whichever terminal runs it", async ()
 test("the rooting wrapper really runs the command in the directory", async () => {
   const { execFileSync } = await import("node:child_process");
   const { realpathSync } = await import("node:fs");
-  const dir = tmpdir();
+  const dir = testTempRoot();
   const out = execFileSync(rootedArgv(["pwd"], dir)[0]!, rootedArgv(["pwd"], dir).slice(1), {
     cwd: "/",
     encoding: "utf8",
@@ -271,6 +273,8 @@ function targets(platform: NodeJS.Platform, over: Partial<TerminalTargetDeps> = 
       wezterm: recordingEmu("wezterm", "WezTerm"),
       ghostty: recordingEmu("ghostty", "Ghostty"),
       iterm: recordingEmu("iterm", "iTerm2"),
+      // Upstream's Terminal.app driver, macOS-only and flag-gated, so it hosts nothing here.
+      "macos-terminal": EMULATORS["macos-terminal"],
       "xdg-terminal": emulator,
     },
     // Only tmux and the default terminal are on this machine.
@@ -301,6 +305,7 @@ test("it comes after Ghostty in the attempt order, and the preference still wins
     "wezterm",
     "ghostty",
     "iterm",
+    "macos-terminal",
     "xdg-terminal",
   ]);
 
@@ -356,7 +361,7 @@ test("the detached launch reports a refusal, a missing command, and an open wind
     outcomeUnknown: false,
   });
   const missing = await launchDetached(
-    { ...sh, name: "ghost", path: join(tmpdir(), "mission-test-no-such-terminal") },
+    { ...sh, name: "ghost", path: join(testTempRoot(), "mission-test-no-such-terminal") },
     [],
     { cwd: null, settleMs: 5_000 },
   );
@@ -379,6 +384,7 @@ test("it never hosts a dispatched agent: dispatch skips it and its chooser row s
       wezterm: deps.emulators.wezterm!,
       ghostty: deps.emulators.ghostty!,
       iterm: deps.emulators.iterm!,
+      "macos-terminal": deps.emulators["macos-terminal"]!,
       "xdg-terminal": deps.emulators["xdg-terminal"]!,
     },
     installed: deps.installed,

@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import {
   buildTestingScopes,
@@ -11,6 +10,7 @@ import {
   type TestingScopes,
 } from "../src/shared/testing-config.ts";
 import { scanImportSpecifiers, selectAffectedTests } from "../src/server/test-selection.ts";
+import { tempDir } from "./temp-root.mjs";
 
 function git(cwd: string, ...args: string[]): void {
   execFileSync("git", ["-C", cwd, "-c", "user.email=t@example.com", "-c", "user.name=t", ...args], { stdio: "ignore" });
@@ -32,7 +32,7 @@ function config(value: unknown): TestingScopes {
 
 /** A repository whose `main` is the base and whose checked-out branch is the change. */
 function fixture(): string {
-  const root = mkdtempSync(join(tmpdir(), "test-selection-"));
+  const root = tempDir("test-selection-");
   git(root, "init", "-q", "-b", "main");
   write(root, {
     "tsconfig.json": `{
@@ -145,7 +145,7 @@ const JSON_FILE = (value: unknown) => JSON.stringify(value, null, 2);
 
 /** Files on disk without git: `tracked` is every key, and selection's git reads are stubbed. */
 function onDisk(files: Record<string, string>): { root: string; tracked: string[] } {
-  const root = mkdtempSync(join(tmpdir(), "test-selection-apps-"));
+  const root = tempDir("test-selection-apps-");
   write(root, files);
   return { root, tracked: Object.keys(files) };
 }
@@ -223,7 +223,7 @@ test("each file resolves through its nearest tsconfig or jsconfig, with relative
 });
 
 test("a config selection cannot follow is a diagnostic, never fatal, and nothing resolves outside the tree", async () => {
-  const outside = mkdtempSync(join(tmpdir(), "test-selection-outside-"));
+  const outside = tempDir("test-selection-outside-");
   write(outside, {
     "outside.json": JSON_FILE({ compilerOptions: { paths: { "@out/*": ["./*"] } } }),
     "elsewhere/x.ts": "export {};\n",
@@ -355,7 +355,7 @@ test("every * in a target receives the capture literally, replacement tokens inc
 });
 
 test("a tracked source symlinked out of the tree is neither resolved nor read; one pointing inside still is", async () => {
-  const outside = mkdtempSync(join(tmpdir(), "test-selection-outside-src-"));
+  const outside = tempDir("test-selection-outside-src-");
   write(outside, {
     "secret.ts": "export const s = 1;\n",
     // A test whose real file lives outside: if it were read, its import would select it.
