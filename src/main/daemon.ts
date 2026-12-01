@@ -27,6 +27,7 @@ import { superviseUtilityProcess } from "./utility-supervisor.ts";
 import { serveDesktopVoiceVerifier } from "../server/voice/desktop-verifier.ts";
 import {
   afterDaemonExit,
+  daemonEnvOverlay,
   decideDaemonStart,
   unitStateProbe,
   type DaemonStartDeps,
@@ -109,8 +110,7 @@ export async function startDaemon(opts: StartDaemonOptions): Promise<DaemonContr
     entry: opts.serverEntry,
     serviceName: "mission-control-daemon",
     logPath: opts.logPath,
-    // This launcher appends the daemon's output to `logPath` itself, so the daemon must not.
-    env: executableChildEnv({ ...process.env, MISSION_VOICE_DESKTOP_VERIFIER: opts.voiceVerifier ? "1" : undefined, MISSION_WEB_DIR: opts.webDir, MISSION_DAEMON_LOG_CAPTURED: "1" }),
+    env: executableChildEnv({ ...process.env, ...daemonEnvOverlay({ voiceVerifier: Boolean(opts.voiceVerifier), webDir: opts.webDir }) }),
     // A Report click is armed in the shell over IPC and consumed here over the private
     // utility-process port. A loopback caller has access to neither side of that handoff.
     onSpawn: (child) => {

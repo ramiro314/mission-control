@@ -4,6 +4,7 @@ import type { DaemonCompatibility } from "../src/shared/daemon-protocol.ts";
 import {
   afterDaemonExit,
   DAEMON_UNIT,
+  daemonEnvOverlay,
   decideDaemonStart,
   STATE_CONTENTION_EXIT_STATUS,
   UNIT_ADOPT_POLL_MS,
@@ -151,4 +152,16 @@ test("the default runner reads the state systemctl prints even when it exits non
   chmodSync(fake, 0o755);
   const probe = unitStateProbe({ locate: () => ({ path: fake, env: { PATH: "/usr/bin:/bin" } }) });
   assert.equal(await probe(), "inactive");
+});
+
+test("the daemon env overlay leaves out the voice verifier instead of setting it to undefined", () => {
+  // Electron's utilityProcess.fork refuses an env holding undefined, so the daemon never starts.
+  const linux = daemonEnvOverlay({ voiceVerifier: false, webDir: "/app/web" });
+  assert.equal(Object.hasOwn(linux, "MISSION_VOICE_DESKTOP_VERIFIER"), false);
+  assert.deepEqual(linux, { MISSION_WEB_DIR: "/app/web", MISSION_DAEMON_LOG_CAPTURED: "1" });
+  const darwin = daemonEnvOverlay({ voiceVerifier: true, webDir: "/app/web" });
+  assert.equal(darwin.MISSION_VOICE_DESKTOP_VERIFIER, "1");
+  for (const env of [linux, darwin]) {
+    for (const [key, value] of Object.entries(env)) assert.equal(typeof value, "string", key);
+  }
 });
