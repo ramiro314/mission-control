@@ -1,6 +1,7 @@
 // Fork-only (Disk reclaim): what the orphan-process report reads from a completed task. A
-// completed task's trees go to upstream's seven-day retention (#1778; the fork dropped its
-// immediate return on Complete in the 2026-11-28 sync, decision D1). Until retention adopts the
+// completed task's trees go to upstream's retention (#1778): `worktrees.taskRetentionDays`, 30 days
+// by default, or seven with the Seven-day worktree cleanup preview on. The fork dropped its
+// immediate return on Complete in the 2026-11-28 sync, decision D1. Until retention adopts the
 // return on an owner-free observation, `pendingWorktreeReturns` lists the task, so a process
 // left in its trees is reported as an orphan.
 import { after, test } from "node:test";

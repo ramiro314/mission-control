@@ -1475,10 +1475,10 @@ records when its return was first refused and the latest refusal: its reason, pl
 processes found occupying the tree when occupancy was the cause. A successful return clears
 both. Once the refusals have lasted an hour, **Settings > Storage** lists a bannered
 `stuck-return` problem whose id, `stuck-return:check:<attempt id>:<first refused at>`, comes from
-that record and so survives a daemon restart. A completed task's trees have no return to refuse:
-retention keeps them and shows its holds on the task. Its **Open slot** link opens the slot card in **Settings >
+that record and so survives a daemon restart. Its **Open slot** link opens the slot card in **Settings >
 Worktrees**, which shows a `return stuck` chip and the latest refusal until the return
-succeeds. A tree without a native slot links to the Worktrees page instead.
+succeeds. A tree without a native slot links to the Worktrees page instead. A completed task's
+trees have no return to refuse: retention keeps them and shows its holds on the task.
 
 At release, the daemon rechecks task and provider ownership, Git registration and activity,
 and process occupancy. After occupancy and publication verification, it fingerprints
