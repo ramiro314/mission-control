@@ -955,7 +955,7 @@ test.describe("line comments in the Files editor", () => {
     mkdirSync(join(cwd, dirname(SOURCE)), { recursive: true });
     writeFileSync(join(cwd, SOURCE), CONTENTS);
 
-    await useConsoleLayout(page, daemon);
+    await selectConsoleLayout(page, daemon);
     await openTheFileInEditor(page);
     await page.getByRole("button", { name: "Comment mode" }).click();
 

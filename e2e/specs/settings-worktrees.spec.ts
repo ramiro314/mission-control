@@ -1037,7 +1037,7 @@ test("History lists a Kill's outcome, refused and done, by PID and never by comm
  * preference to a new slot, so a real hit is a race, and copy-on-write needs a volume that can
  * clone. `test/worktree-history.test.ts` drives a real seed, and proves the summary's arithmetic.
  */
-test("a slot card shows its last timings and seed outcome, and the pool row its median and hit rate", async ({
+test("a slot card shows its last timings, and the pool row its median new slot", async ({
   dashboard,
   daemon,
 }) => {
@@ -1080,8 +1080,9 @@ test("a slot card shows its last timings and seed outcome, and the pool row its 
   const timings = slot.getByLabel(/^Slot \d+ timings$/);
   await expect(timings.getByRole("definition").nth(0)).toHaveText(/^new slot in \d+/);
   await expect(timings.getByRole("definition").nth(1)).toHaveText(/^succeeded in \d+/);
-  await expect(timings.getByRole("definition").nth(2)).toHaveText("none: the pool's claim configures no seed");
-  await expect(repo.getByText(/^Median new slot \d+.* · seed hit rate 0% \(0 of last 2 new slots\)$/)).toBeVisible();
+  // Dependency seeding was removed (2026-12-02 sync, upstream #1898): no Last seed, no hit rate.
+  await expect(timings.getByRole("definition")).toHaveCount(2);
+  await expect(repo.getByText(/^Median new slot \d+.* \(last 2 new slots\)$/)).toBeVisible();
 
   const history = slot.getByRole("region", { name: /^Slot \d+ history$/ });
   await history.getByRole("button", { name: "History" }).click();
@@ -1089,8 +1090,7 @@ test("a slot card shows its last timings and seed outcome, and the pool row its 
   await expect(entries.nth(0)).toContainText(/Provisioned: new slot in \d+/);
   await expect(entries.nth(0)).toContainText("by its owner");
   await expect(entries.filter({ hasText: /Claim: succeeded in \d+/ })).toHaveCount(1);
-  const noSeed = entries.filter({ hasText: "Seed: none" });
-  await expect(noSeed).toContainText("the pool's claim configures no seed");
+  await expect(entries.filter({ hasText: "Seed:" })).toHaveCount(0);
 
   withDaemonDb(daemon, (db) => {
     const row = db.prepare(`SELECT id, pool_id, ordinal FROM worktree_slots WHERE path = ?`).get(leasePath) as
@@ -1102,16 +1102,16 @@ test("a slot card shows its last timings and seed outcome, and the pool row its 
     const now = Date.now();
     for (let index = 1; index <= 10; index += 1) {
       const slotId = `written-slot-${index}`;
-      if (index <= 3) insert.run(row.pool_id, slotId, 50 + index, now, "seed", "placed", 1_000, null);
       insert.run(row.pool_id, slotId, 50 + index, now, "provisioning", "new", index * 60_000, null);
     }
+    // A seed row an older build wrote stays readable in History, and counts toward nothing.
     insert.run(row.pool_id, row.id, row.ordinal, now, "seed", "placed", 12_000, JSON.stringify({ sourceOrdinal: 7 }));
   });
   // These writes moved no slot, so only the newest row's id can tell the open list to read again.
   await dashboard.getByRole("button", { name: "Refresh", exact: true }).click();
-  await expect(timings.getByRole("definition").nth(2)).toHaveText("from slot 7 in 12s");
-  await expect(repo.getByText("Median new slot 5m 30s · seed hit rate 30% (3 of last 10 new slots)")).toBeVisible();
+  await expect(repo.getByText("Median new slot 5m 30s (last 10 new slots)")).toBeVisible();
   await expect(entries.nth(0)).toContainText("Seed: from slot 7 in 12s");
+  await expect(timings.getByRole("definition")).toHaveCount(2);
   await slot.scrollIntoViewIfNeeded();
   await shoot(dashboard, "26-slot-timings");
   await repo.getByText("Median new slot 5m 30s").scrollIntoViewIfNeeded();

@@ -106,9 +106,9 @@ test("the shipped No-Mistakes Review gates on intent and test coverage before de
     });
   }
 
-  // Version 24 freezes no provider or model, so each reviewer resolves through its Persona
-  // default and the app-wide provider when it runs.
-  await dashboard.getByRole("button", { name: /Version 24/ }).click();
+  // Version 25 (upstream's 24) freezes no provider or model, so each reviewer resolves through
+  // its Persona default and the app-wide provider when it runs.
+  await dashboard.getByRole("button", { name: /Version 25/ }).click();
   const inherited = dashboard.locator(".workflow-version-detail");
   await expect(inherited).toBeVisible();
   const inheritedReviewer = inherited.locator("details.workflow-version-persona").first();
@@ -120,7 +120,7 @@ test("the shipped No-Mistakes Review gates on intent and test coverage before de
     mkdirSync(EVIDENCE, { recursive: true });
     await dashboard.mouse.move(0, 0);
     await inheritedReviewer.screenshot({
-      path: `${EVIDENCE}version-24-inherited-routing.png`,
+      path: `${EVIDENCE}version-25-inherited-routing.png`,
       animations: "disabled",
     });
   }
