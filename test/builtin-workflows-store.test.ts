@@ -585,7 +585,11 @@ test("a binding the pre-sync fork pinned to No-Mistakes Review v21 resolves to u
   const latest = afterSync.getWorkflowVersionById(v24);
   assert.ok(latest, "upstream's Local Inspector version exists as v24");
   assert.deepEqual(prompts(latest).map(sha256), [WITH_CLOSING_LINE], "v24 keeps the closing line");
-  assert.equal(afterSync.getWorkflow(builtinWorkflowId("no-mistakes-review"))?.currentVersionId, v24, "new bindings take v24");
+  // Upstream's inherited routing (2026-12-02 sync) follows as v25, keeping the closing line.
+  const routed = afterSync.getWorkflowVersionById(builtinWorkflowVersionId("no-mistakes-review", 25));
+  assert.ok(routed, "upstream's inherited routing version exists as v25");
+  assert.deepEqual(prompts(routed).map(sha256), [WITH_CLOSING_LINE], "v25 keeps the closing line");
+  assert.equal(afterSync.getWorkflow(builtinWorkflowId("no-mistakes-review"))?.currentVersionId, routed.id, "new bindings take v25");
 
   assert.equal(afterSync.getBinding("b-v21")?.workflowVersionId, v21);
   assert.equal(afterSync.runSummary("r-v21")?.workflowVersion, 21);

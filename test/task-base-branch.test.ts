@@ -203,6 +203,9 @@ function dispatchingTask(id: string, repoRoot: string, baseBranch: string | null
 function piDispatcher(registry: InstanceType<typeof Registry>, launched: { cwd: string; argv: string[] }[]) {
   return new Dispatcher(registry, undefined, {
     resolveRuntime: () => "terminal",
+    // Every dispatch needs Mission's operator-input tools since upstream #1924, and Pi carries
+    // them through its installed extension, as upstream's own Pi fixtures declare.
+    piExtensionInstalled: () => true,
     missionMcpDescriptor: async () => null,
     spawn: async (label, _short, cwd, _bin, args) => {
       launched.push({ cwd, argv: [...(args ?? [])] });

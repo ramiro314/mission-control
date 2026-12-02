@@ -71,7 +71,10 @@ test("the row names the repository and who proposed it, and offers the review", 
       }),
     ),
   );
-  assert.match(html, /Proposed Command documents/);
+  // Upstream retired the split-view preview (2026-12-02 sync): the inbox is always the split
+  // list, where a proposal is listed under "Opens elsewhere" and its pane names its kind.
+  assert.match(html, /Opens elsewhere/);
+  assert.match(html, /<span class="inbox-split-kind">Proposed Commands<\/span>/);
   assert.match(html, /monorepo/);
   assert.match(html, /Configure the monorepo/);
   assert.match(html, /\(1 entry\)/);

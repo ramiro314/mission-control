@@ -28,7 +28,7 @@ const { WORKFLOW_DELIVERY_KINDS } = await import("../src/shared/workflow.ts");
 const noMistakes = () => BUILTIN_WORKFLOWS.find((item) => item.definition.id === "builtin-workflow:no-mistakes-review")!;
 
 before(() => {
-  assert.equal(noMistakes().versions.length, 24, "this file is written against twenty-four versions");
+  assert.equal(noMistakes().versions.length, 25, "this file is written against twenty-five versions");
 });
 
 test("both delivery kinds remain in the durable vocabulary, and neither replaced the other", () => {
@@ -72,7 +72,7 @@ test("legacy versions keep their post-End handoff policies while versions 9 thro
     "wait",
     // Version 24 (upstream's 23) adds the Local Inspector stage and keeps version 23's Inspector gate.
     "wait",
-    // Version 24 drops only the reviewer routing pin.
+    // Version 25 (upstream's 24) drops only the reviewer routing pin.
     "wait",
   ]);
 });
