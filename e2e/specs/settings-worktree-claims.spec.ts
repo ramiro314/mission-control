@@ -25,9 +25,12 @@ const DAEMON_VALUE = `daemon-value-${process.pid}-${Date.now()}`;
 const SHELL_VALUE = `login-shell-value-${process.pid}-${Date.now()}`;
 
 /**
- * The daemon's login shell, replaced so the snapshot is hermetic: it prints the PATH it was
- * handed and one variable the daemon's own environment does not have. Written at module scope
- * because the daemon boots, with this as its SHELL, before a test body runs.
+ * The daemon's login shell, replaced so the snapshot is hermetic: it exports one variable the
+ * daemon's own environment does not have and runs the read it is handed (`-ilc <script>`), so it
+ * prints the PATH and every variable it was asked for, an unset one as empty, as a real login
+ * shell does. A read missing any asked-for variable's markers counts as incomplete since upstream
+ * #1874. Written at module scope because the daemon boots, with this as its SHELL, before a test
+ * body runs.
  */
 const shellDir = tempDir("mc-e2e-claim-shell-");
 const LOGIN_SHELL = join(shellDir, "login-shell");
@@ -35,8 +38,9 @@ writeFileSync(
   LOGIN_SHELL,
   [
     "#!/bin/sh",
-    `printf '__MISSION_PATH__%s__MISSION_PATH__' "$PATH"`,
-    `printf '__MISSION_VAR:MC_E2E_CLAIM_SHELL_TOKEN:__%s__MISSION_VAR:MC_E2E_CLAIM_SHELL_TOKEN:__' '${SHELL_VALUE}'`,
+    `MC_E2E_CLAIM_SHELL_TOKEN='${SHELL_VALUE}'`,
+    "export MC_E2E_CLAIM_SHELL_TOKEN",
+    'eval "$2"',
     "",
   ].join("\n"),
 );
@@ -218,7 +222,7 @@ test("the claim editor saves through the settings route and every slot shows its
       .toContainText("No claim has run in this slot. Its next task lease runs every step.");
     await expect(pool.getByRole("region", { name: "Slot 2 dependencies" })).toContainText("interrupted");
     await expect(pool.getByRole("region", { name: "Slot 2 dependencies" }))
-      .toContainText("A restart, or a stop during a seed, cut off this slot’s last claim. Its next claim removes the seed paths and starts cold.");
+      .toContainText("A restart cut off this slot’s last claim. Its next claim runs every step.");
     // That earlier build's output is withheld, whatever it holds: only its summary line shows.
     const legacy = pool.getByRole("region", { name: "Slot 3 dependencies" });
     await expect(legacy).toContainText("failed");

@@ -23,7 +23,6 @@ import {
 } from "../src/server/worktrees/quarantine-reasons.ts";
 import { describeTreeDiscard } from "../src/server/worktrees/orphan-sweep.ts";
 import { diagnoseRegistration, forgetCause } from "../src/server/worktrees/registration-repair.ts";
-import { NO_SEED } from "../src/server/worktrees/seed.ts";
 import { repairStagingRoot, stageSlotEntries } from "../src/server/worktrees/repair-staging.ts";
 import { CheckLeaseManager } from "../src/server/workflows/check-lease.ts";
 import { run } from "../src/server/util/exec.ts";
@@ -1322,28 +1321,18 @@ test("a prune cut off after Git dropped its registration is quarantined for it, 
   assert.equal(m.store.slot(slot.slotId), null);
 });
 
-test("Forget's preview applies the delete rule with the pool's seed paths when Git can read the tree", async () => {
-  const { clone, sha } = repository("mission-forget-seed-", "node_modules/\n.yarn/install-state.gz\n.env\n");
-  const m = new WorktreeManager(db, {
-    ...deps,
-    resolvePolicy: () => ({
-      enabled: true,
-      maxSlots: 8,
-      setupArgv: null,
-      claim: { steps: [{ argv: ["true"] }], seed: { paths: [".yarn/install-state.gz"], exclude: [] }, fingerprintPaths: [] } as never,
-    }),
-  });
+test("Forget's preview applies the delete rule with the built-in regenerable directories when Git can read the tree", async () => {
+  const { clone, sha } = repository("mission-forget-regenerable-", "node_modules/\n.env\n");
+  const m = managerWith();
   const service = operationsFor(m);
-  const slot = await quarantinedSlot(m, clone, sha, "task-forget-seed", REMOVAL_UNFINISHED.interrupted);
-  mkdirSync(join(slot.path, ".yarn"));
-  writeFileSync(join(slot.path, ".yarn", "install-state.gz"), "state\n");
+  const slot = await quarantinedSlot(m, clone, sha, "task-forget-regenerable", REMOVAL_UNFINISHED.interrupted);
 
-  const seededOnly = await service.preview({ action: "forget", slotId: slot.slotId });
-  assert.equal(seededOnly.allowed, true, seededOnly.blockers.join("; "));
-  assert.deepEqual(seededOnly.requiredAcknowledgements, ["dirty"]);
-  assert.equal(seededOnly.risks.find((entry) => entry.key === "dirty")?.label, FILES_ACKNOWLEDGED);
-  assert.equal(seededOnly.consequences.some((line) => line.startsWith("Discards the slot's work")), false, seededOnly.consequences.join("\n"));
-  assert.ok(seededOnly.consequences.some((line) => line.includes(".yarn/install-state.gz (regenerable)")), seededOnly.consequences.join("\n"));
+  const installOnly = await service.preview({ action: "forget", slotId: slot.slotId });
+  assert.equal(installOnly.allowed, true, installOnly.blockers.join("; "));
+  assert.deepEqual(installOnly.requiredAcknowledgements, ["dirty"]);
+  assert.equal(installOnly.risks.find((entry) => entry.key === "dirty")?.label, FILES_ACKNOWLEDGED);
+  assert.equal(installOnly.consequences.some((line) => line.startsWith("Discards the slot's work")), false, installOnly.consequences.join("\n"));
+  assert.ok(installOnly.consequences.some((line) => line.includes("node_modules/ (regenerable)")), installOnly.consequences.join("\n"));
 
   writeFileSync(join(slot.path, ".env"), "SECRET=1\n");
   const withWork = await service.preview({ action: "forget", slotId: slot.slotId });
@@ -1664,7 +1653,7 @@ test("a tree whose git status fails is described by its files", async () => {
   for (let index = 0; index < 12; index += 1) writeFileSync(join(tree, `file-${index}.txt`), "work\n");
   const execute = (async () => ({ code: 128, stdout: "", stderr: "fatal: not a git repository", outcomeUnknown: false, overflowed: false })) as unknown as typeof run;
 
-  const described = await describeTreeDiscard(tree, NO_SEED, execute);
+  const described = await describeTreeDiscard(tree, execute);
   assert.equal(described.worktree, true, "its marker still names a worktree");
   assert.deepEqual(described.work, []);
   assert.equal(described.files.length, 10);
@@ -1904,7 +1893,7 @@ test("a folder that cannot be described blocks Forget, because its work cannot b
   const { clone, sha } = repository("mission-forget-undescribed-");
   const execute = (async () => { throw new Error("spawn git EAGAIN"); }) as unknown as typeof run;
   const m = managerWith();
-  const service = operationsFor(m, { describeTree: (path, seed) => describeTreeDiscard(path, seed, execute) });
+  const service = operationsFor(m, { describeTree: (path) => describeTreeDiscard(path, execute) });
   const slot = await quarantinedSlot(m, clone, sha, "task-forget-undescribed", REMOVAL_UNFINISHED.interrupted);
 
   const preview = await service.preview({ action: "forget", slotId: slot.slotId });
@@ -2765,7 +2754,7 @@ test("a Repair preview whose commit to register at cannot be read is blocked, an
   assert.equal(registered(slot.clone, slot.path), false);
 });
 
-test("a slot whose files are still staged is never recovered or seeded from, though its registration reads healthy", async () => {
+test("a slot whose files are still staged is never recovered, though its registration reads healthy", async () => {
   // Ignored content written into the folder during Git's add takes a staged entry's name.
   class WritesAnInstall extends NativeWorktreeGit {
     override async add(...args: Parameters<NativeWorktreeGit["add"]>) {
@@ -2786,7 +2775,7 @@ test("a slot whose files are still staged is never recovered or seeded from, tho
   assert.equal(existsSync(slot.install), false, "the slot's own install is still staged");
   const row = m.store.slot(slot.slotId)!;
 
-  // A pass, an operator's Recover and a seed each refuse, by the staging, not by work.
+  // A pass and an operator's Recover each refuse, by the staging, not by work.
   await m.reconcile();
   await m.recoverQuarantines();
   const after = m.store.slot(slot.slotId)!;
@@ -2795,16 +2784,6 @@ test("a slot whose files are still staged is never recovered or seeded from, tho
   const recovered = await m.recoverSlot({ slotId: slot.slotId, allowDirty: true, automatic: false });
   assert.equal(recovered.outcome, "refused");
   assert.match((recovered as { reason: string }).reason, /still in .*\.repair-staging/);
-  db.prepare("UPDATE worktree_slots SET deps_state = 'current' WHERE id = ?").run(slot.slotId);
-  const pool = m.store.poolForSlot(slot.slotId)!;
-  const internals = m as unknown as {
-    identity(root: string): unknown;
-    quarantinedSourceProof(input: object, slotId: string): Promise<WorktreeSlotRow | string>;
-  };
-  const proof = await internals.quarantinedSourceProof({
-    pool, identity: internals.identity(pool.mainCheckoutRoot), targetSlotId: null, fingerprint: null, exactOnly: false,
-  }, slot.slotId);
-  assert.match(String(proof), /still in .*\.repair-staging/);
   assert.equal(existsSync(slot.install), false);
 
   // Once nothing in the slot holds that name, reconcile moves the install back and a pass recovers it.

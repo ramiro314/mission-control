@@ -6,7 +6,6 @@ import { HEADLESS_CWD } from "../src/server/headless-cwd.ts";
 import { codexRunner, configureCodexRunnerTransport } from "../src/server/llm/codex.ts";
 import { killLiveCodexSdkRuns, runCodexSdkOneShot, runWithProviderEvents } from "../src/server/llm/codex-sdk.ts";
 import { ProviderFailure } from "../src/server/llm/provider-failure.ts";
-import { testTempRoot } from "./temp-root.mjs";
 
 /**
  * What is at stake: this transport is a PARSING change, not a fetching one. `@openai/codex-sdk`

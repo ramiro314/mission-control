@@ -181,10 +181,6 @@ export const FIXED_OS_EXECUTABLES = {
   // Keep Awake's Linux inhibitor runs this as its command, so `systemd-inhibit` exits, and
   // releases its lock, when the daemon does. GNU coreutils; `--pid` is a GNU extension.
   tail: "/usr/bin/tail",
-  // Seeding's copy-on-write clone. Pinned rather than searched because its flags are the
-  // platform's own: `-c` is macOS clonefile and `--reflink=always` is GNU coreutils, so a PATH
-  // that put GNU `cp` first on a Mac would turn the clone into a refusal or something else.
-  cp: "/bin/cp",
   // Binary update platform checks use the OS tools, never an operator override.
   swVers: "/usr/bin/sw_vers",
   lipo: "/usr/bin/lipo",

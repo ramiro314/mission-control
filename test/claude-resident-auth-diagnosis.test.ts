@@ -41,7 +41,7 @@ function resident(names: string[]): ResidentMcpLaunch {
 
 function sdkOptions(over: Partial<SdkLaunchOptions> = {}): SdkLaunchOptions {
   return {
-    cwd: "/wt", stateHome: "/tmp/state", prompt: "go", model: null, effort: null, permissionMode: null,
+    sessionId: "sdk:resident-auth", cwd: "/wt", stateHome: "/tmp/state", prompt: "go", model: null, effort: null, permissionMode: null,
     mcp: { serverName: "mission-control", command: "/usr/bin/node", args: ["/mcp.mjs"], env: { MISSION_PORT: "1" } },
     extraDirs: [], standingInstructions: "", standingInstructionsPrompt: "", resume: null,
     residentMcp: resident(["linear"]),

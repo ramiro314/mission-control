@@ -131,7 +131,7 @@ test("a settings search result opens the Voice tab that holds its control and fl
   await expect(planForms).toBeVisible();
   await expect(planForms).toHaveClass(/settings-flash/);
 
-  await page.keyboard.press("Meta+k");
+  await page.keyboard.press("ControlOrMeta+k");
   await page.getByRole("combobox", { name: "Search everything" }).fill("answer aloud");
   const spokenReplies = page.getByRole("option", { name: /^Spoken replies, setting/ });
   await expect(spokenReplies).toContainText("Choose when sessions and residents answer aloud and which inbox items they announce.");

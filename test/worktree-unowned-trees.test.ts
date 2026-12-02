@@ -462,70 +462,34 @@ test("the signature stops at regenerable directories, which a discard deletes ei
   assert.equal(existsSync(path), false);
 });
 
-test("the preview and its signature take the delete rule: the pool's seed paths are regenerable", async () => {
-  const commonDirectory = realpathSync(join(repo, ".git"));
-  writeFileSync(join(commonDirectory, "info", "exclude"), ".yarn/install-state.gz\nvendor-cache/\n");
-  setWorktreesConfig({
-    repositories: {
-      [commonDirectory]: {
-        claim: WorktreeClaimSchema.parse({ steps: [{ argv: ["yarn", "install"] }], seed: { paths: [".yarn/install-state.gz", "vendor-cache"] } }),
-      },
-    },
-  });
-  try {
-    // Kept for its unpushed commit; the install state and the seeded cache lose no work.
-    const path = join(worktreesDir, `seeded-${trees++}`);
-    git(repo, "worktree", "add", "-q", "-b", `harness/seeded-${trees}`, path);
-    writeFileSync(join(path, "README.md"), "local only\n");
-    git(path, "commit", "-qam", "local only");
-    mkdirSync(join(path, ".yarn"));
-    writeFileSync(join(path, ".yarn", "install-state.gz"), "state\n");
-    const cached = join(path, "vendor-cache", "pkg", "index.js");
-    mkdirSync(join(path, "vendor-cache", "pkg"), { recursive: true });
-    writeFileSync(cached, "1\n");
-    await sweep.sweep();
-
-    const shown = await preview(path);
-    assert.ok(shown.body.consequences.includes(`Discards the work in ${path}: checkout has unpublished commits.`), shown.body.consequences.join("\n"));
-    assert.equal(await filesLine(path), "Files it deletes include: .yarn/install-state.gz (regenerable), vendor-cache/ (regenerable).");
-    // A write inside a seed path is not walked, so it does not stale the preview.
-    writeFileSync(cached, "2 // reinstalled\n");
-    const done = await execute(shown.body.token, ["dirty"]);
-    assert.equal(done.failed, null, done.failed?.error ?? "");
-    assert.equal(existsSync(path), false);
-  } finally {
-    setWorktreesConfig({ repositories: { [commonDirectory]: null } });
-    writeFileSync(join(commonDirectory, "info", "exclude"), "");
-  }
-});
-
-test("the preview and its signature never treat what the seed excludes as regenerable", async () => {
+test("the preview and its signature take the delete rule: only the built-in directories are regenerable", async () => {
   const commonDirectory = realpathSync(join(repo, ".git"));
   writeFileSync(join(commonDirectory, "info", "exclude"), "vendor-cache/\n");
+  // A claim an older build stored with a seed is read without it, so the cache it named is work.
   setWorktreesConfig({
     repositories: {
       [commonDirectory]: {
-        claim: WorktreeClaimSchema.parse({ steps: [{ argv: ["yarn", "install"] }], seed: { paths: ["vendor-cache"], exclude: ["vendor-cache/secrets/*"] } }),
+        claim: WorktreeClaimSchema.parse({ steps: [{ argv: ["yarn", "install"] }], seed: { paths: ["vendor-cache"] } }),
       },
     },
   });
   try {
-    const path = join(worktreesDir, `excluded-${trees++}`);
-    git(repo, "worktree", "add", "-q", "-b", `harness/excluded-${trees}`, path);
-    const token = join(path, "vendor-cache", "secrets", "token");
-    mkdirSync(join(path, "vendor-cache", "secrets"), { recursive: true });
-    writeFileSync(token, "first\n");
+    const path = join(worktreesDir, `cached-${trees++}`);
+    git(repo, "worktree", "add", "-q", "-b", `harness/cached-${trees}`, path);
+    const cached = join(path, "vendor-cache", "pkg", "index.js");
+    mkdirSync(join(path, "vendor-cache", "pkg"), { recursive: true });
+    writeFileSync(cached, "first\n");
     await sweep.sweep();
 
     const shown = await preview(path);
     assert.equal(shown.status, 200, "the sweep kept the tree for it");
     assert.ok(shown.body.consequences.includes(`Discards the work in ${path}: checkout has uncommitted, untracked or ignored work.`), shown.body.consequences.join("\n"));
     assert.equal(await filesLine(path), "Files it deletes include: vendor-cache/ (ignored).");
-    // The walk goes on past the seed path, so a later write to the excluded file stales the preview.
-    writeFileSync(token, "first\nsecond\n");
+    // The walk goes into an ignored directory outside the built-in list, so a later write stales the preview.
+    writeFileSync(cached, "first\nsecond\n");
     const done = await execute(shown.body.token, ["dirty"]);
     assert.notEqual(done.status === 202 && done.failed === null, true, "Execute must refuse");
-    assert.ok(existsSync(token));
+    assert.ok(existsSync(cached));
   } finally {
     setWorktreesConfig({ repositories: { [commonDirectory]: null } });
     writeFileSync(join(commonDirectory, "info", "exclude"), "");

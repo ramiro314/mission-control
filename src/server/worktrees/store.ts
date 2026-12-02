@@ -516,35 +516,28 @@ export class WorktreeStore {
     return row.id;
   }
 
-  /** The newest provisioning, claim and seed rows of a slot, for its card. */
+  /** The newest provisioning and claim rows of a slot, for its card. */
   slotTimings(slotId: string): WorktreeSlotTimingsView {
-    const last = (kind: "provisioning" | "claim" | "seed") =>
+    const last = (kind: "provisioning" | "claim") =>
       timingView(this.db
         .prepare(`SELECT * FROM worktree_slot_history WHERE slot_id = ? AND kind = ? ORDER BY id DESC LIMIT 1`)
         .get(slotId, kind) as Record<string, unknown> | undefined);
-    return { provisioning: last("provisioning"), claim: last("claim"), seed: last("seed") };
+    return { provisioning: last("provisioning"), claim: last("claim") };
   }
 
-  /**
-   * A pool's newest new slots, read from history alone. A new slot has one `new` provisioning row
-   * and it is that slot's first, so any seed row before it belongs to the same provisioning.
-   */
+  /** A pool's newest new slots, read from history alone: each has one `new` provisioning row. */
   poolTimings(poolId: string): WorktreePoolTimingsView {
     const rows = this.db
       .prepare(
-        `SELECT p.duration_ms AS duration, EXISTS (
-           SELECT 1 FROM worktree_slot_history s
-           WHERE s.slot_id = p.slot_id AND s.kind = 'seed' AND s.outcome = 'placed' AND s.id < p.id
-         ) AS seeded
+        `SELECT p.duration_ms AS duration
          FROM worktree_slot_history p
          WHERE p.pool_id = ? AND p.kind = 'provisioning' AND p.outcome = 'new'
          ORDER BY p.id DESC LIMIT ?`,
       )
-      .all(poolId, WORKTREE_HISTORY_LIMITS.timingWindowSlots) as Array<{ duration: number; seeded: number }>;
+      .all(poolId, WORKTREE_HISTORY_LIMITS.timingWindowSlots) as Array<{ duration: number }>;
     return {
       newSlots: rows.length,
       medianProvisioningMs: median(rows.map((row) => Number(row.duration))),
-      seededSlots: rows.filter((row) => row.seeded === 1).length,
     };
   }
 

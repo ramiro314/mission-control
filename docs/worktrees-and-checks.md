@@ -469,7 +469,7 @@ the slot. The occupancy check therefore sees it, and the slot is never handed ou
 
 **Maintenance and shutdown.** The manager keeps an in-memory registry of the claims running
 right now. Periodic maintenance skips a slot whose claim is running instead of waiting for it,
-because a claim may run for hours, and likewise a quarantined slot a seed is copying from. The
+because a claim may run for hours. The
 pool's reconciliation record names the skipped slot, and the next pass retries it. Shutdown kills every running claim's process group before anything
 else stops, and grants no claimed lease from then on. The slot is left `provisioning` with
 `deps_state = claiming`, and the next startup recovers it as above.
@@ -515,12 +515,9 @@ edit its claim under **Dependency claim, run on every task lease**:
   separated by spaces, commas or newlines, which no name can contain.
 - **Save claim** sends the whole claim through `PUT /api/worktrees/config`. The daemon's schema
   is the only validator. A refusal is placed beside the field it names: a variable name under
-  its step, a glob under the fingerprint paths or the seed field that holds it, a timeout under
+  its step, a glob under the fingerprint paths, a timeout under
   the timeout. Nothing is saved while any field is refused. **Remove claim** sends
   `"claim": null`.
-- **Seed paths** and **Seed exclusions** take one glob per line. Leaving both blank saves a claim
-  that never seeds. Exclusions with no seed paths are refused beside the seed paths, rather than
-  dropped.
 - Each saved variable name shows **present** or **missing**, and where a present one was found:
   in the daemon's environment, or in the login shell. This is the same rule a step's
   environment uses, so the two cannot disagree. The value itself never leaves the daemon. A
@@ -554,7 +551,7 @@ Worktrees**:
 
 - **Warm** on an available slot's card warms that slot.
 - **Warm idle slots** among a pool's maintenance actions warms every available slot of the pool,
-  one at a time, so a later slot can seed from one warmed before it.
+  one at a time.
 
 Both are ordinary worktree actions (`"action": "warm"`, with a `slot` or `pool` target) and go
 through the same preview and execute as Return and Destroy. The preview lists the slots it will
@@ -578,9 +575,8 @@ For each slot, in order, a Warm:
    and `finalizeLease`, so nothing else can lease, reset or quarantine it, and the claim's own
    processes never count as occupancy of an available slot;
 3. fetches origin and resets the slot to its current default branch;
-4. runs the pool's claim under its usual rules: a matching fingerprint skips the steps, a cold
-   slot (or a stale one a sibling matches exactly) is seeded copy-on-write, and the steps
-   run otherwise;
+4. runs the pool's claim under its usual rules: a matching fingerprint skips the steps, and the
+   steps run otherwise;
 5. proves the tree exactly as an acquired slot is proved before its grant, and quarantines it if
    a step modified a tracked file or attached a branch;
 6. returns it through the ordinary owner-authorized return: the occupancy check, a fresh fetch,
@@ -610,9 +606,7 @@ included: only that Warm's own step ran there since the slot was held idle and c
 still proves the reset tree clean and detached, and quarantines the slot if it cannot. (A claim
 that changes a tracked file and finishes on its own, uncancelled, still fails the proof and is
 quarantined, exactly as at acquisition.) Its
-`deps_state` follows the Stop rule: `failed` when the Cancel landed during a step, so the next
-claim reruns the steps in place, and `interrupted` when it landed during a seed, so the next claim
-removes the seed paths and starts cold. Slots the Warm had not reached are listed as cancelled.
+`deps_state` follows the Stop rule: `failed`, so the next claim reruns the steps in place. Slots the Warm had not reached are listed as cancelled.
 The slot card's **Stop** stops the same claim, but the Warm then carries on with its next slot.
 
 **The full log.** Each Warm writes everything it did and every line of claim output, redacted,
@@ -676,7 +670,7 @@ this order:
   **Copy path** stays in the browser.
   A slot that an operation or a dependency claim holds when the page looks is marked **busy**,
   and its card names the holder: a running dependency claim and its step, or the lease
-  acquisition, seed source lease, Warm, Return, Recover, Repair, Forget, Destroy or
+  acquisition, Warm, Return, Recover, Repair, Forget, Destroy or
   reconciliation holding its slot lock. The inventory runs no Git in a busy slot, so it never races that operation for the
   index: the card shows the slot's last recorded state, owner and HEAD, and its cleanliness and
   default relationship read unknown until the slot is free. A preview that names a busy slot is
@@ -744,29 +738,21 @@ this order:
   dialog and writes nothing, and a return a task or check makes on its own is recorded by its
   transitions.
 
-  History also holds the timed steps, and the card shows the last of each as **Last provisioning**,
-  **Last claim** and **Last seed**:
+  History also holds the timed steps, and the card shows the last of each as **Last provisioning**
+  and **Last claim**:
 
   - A **provisioning** entry runs from reservation to granted lease, for a new slot and for a reused
     one. An acquisition that never reached a lease has none, and neither has a Warm or Open
     terminal's lease, which provision nothing.
-  - A **claim** entry records the claim's duration, its seed included, and its outcome: succeeded,
+  - A **claim** entry records the claim's duration and its outcome: succeeded,
     failed, skipped on a matching fingerprint, or stopped by a shutdown. A failed one keeps the
     failing step's command and reason, never its output.
-  - A **seed** entry names its source slot and duration, and says when that source was quarantined:
-    "from quarantined slot 4 in 12s". A seed abandoned or cut off during its copy names the source
-    too. One that placed nothing says why: no idle sibling held a current install or matched a stale
-    slot's commit, its siblings could not be read, none could be held (naming why each quarantined
-    sibling was passed over), the clone was abandoned or cut off, the paths of an earlier cut-off
-    seed could not be removed, or the pool's claim configures no seed. A slot that wants no seed, because
-    its install still matches, adds no entry, so the last seed stays readable.
+  - A **seed** entry, written by an older build before dependency seeding was removed, stays in
+    History as it was recorded, with its source slot and duration.
 
-  The pool row shows the **median new slot** provisioning time and the **seed hit rate** over the
-  pool's last 10 new slots, computed from history whenever it is read, so retention can shorten
-  the window. A new slot counts once it is granted, a claim that failed included, and it is a hit
-  when a seed placed anything in it before the grant. Acquisition leases an idle sibling before it
-  makes a new slot, so a new slot rarely finds a seed source, and a low rate there is the fault
-  this number exists to show. A reused slot's seed is in its History and not in the rate.
+  The pool row shows the **median new slot** provisioning time over the pool's last 10 new slots,
+  computed from history whenever it is read, so retention can shorten the window. A new slot
+  counts once it is granted, a claim that failed included.
 
   The group states loading, empty, and unavailable separately, and never renders a heading over
   nothing. An inventory that could not be observed says so and offers Refresh; it is never drawn as
@@ -835,8 +821,9 @@ The operations have deliberately narrow meanings:
   unknown. An owner that is gone leaves the slot to Recover instead.
 
   A `warm` lease is the one owner neither Return nor Destroy can act on, whatever its state. While
-  its seed runs, the preview says the seed returns the slot when its copy ends. A seed interrupted
-  by a restart is not coming back: reconcile returns its lease, the preview says so until then,
+  its Warm runs, the preview says worktree maintenance returns the slot when it ends. A Warm, or
+  an older build's seed source, interrupted by a restart is not coming back: reconcile returns its
+  lease, the preview says so until then,
   and if the lease cannot be returned the slot is quarantined with that dead owner still on it.
   Its preview then points at Recover, which clears it.
 - **Prune** removes only the clean, merged, process-free, unreferenced available slots enumerated in
@@ -1063,8 +1050,7 @@ The operations have deliberately narrow meanings:
   No maintenance pass runs Forget: it runs only from the card.
 
   The preview names the path and states that the folder and the slot's row are deleted. It lists
-  the work it can see: the delete rule, with the pool's `seed.paths` counted as regenerable, when
-  Git can read the tree, and otherwise up to ten files, as Unowned trees does. Execute always
+  the work it can see: the delete rule, when Git can read the tree, and otherwise up to ten files, as Unowned trees does. Execute always
   requires the discard acknowledgement, even with nothing listed, because a tree Git cannot read
   cannot be proven empty and the row does not come back.
 
@@ -1083,14 +1069,13 @@ The operations have deliberately narrow meanings:
   reason keeps Forget on the card however far the delete got, a restart included, so the slot can
   always be finished. No maintenance pass clears it or repairs the slot, and the card stops offering
   Recover, which refuses it: a reset keeps ignored files and the slot's dependency state, so it could
-  hand a partly deleted install to the next lease as a warm one. A seed refuses it as a source for
-  the same reason. Forget or Destroy finishes it. The
+  hand a partly deleted install to the next lease as a warm one. Forget or Destroy finishes it. The
   reason stays through any later quarantine, so a Destroy that is itself cut off does not bring
   Recover back, and the card shows the newer reason as its detail.
 - **Return legacy lease** delegates to the task or check owner and then the conditional Treehouse
   adapter. There is no force action for unverifiable or foreign resources.
 - **Warm** prepares idle slots ahead of time: it holds each under a `warm` lease, fetches, resets
-  it to origin's default branch, seeds or claims it under the pool's claim, and returns it. It is
+  it to origin's default branch, claims it under the pool's claim, and returns it. It is
   offered on an available slot's card and, as **Warm idle slots**, among a pool's maintenance
   actions. It never touches a leased or quarantined slot. See [Warm](#warm).
 - **Kill** stops one orphan process: a process still running inside a tree whose owner has
@@ -1246,7 +1231,7 @@ resets or removes it on this signal, because a live owner may simply be waiting 
   raises the dashboard's storage banner.
 - The threshold is read whenever the aggregate is recomputed, including on save, so raising it
   above a lease's quiet time clears the chip and the problem at once, and lowering it flags one
-  at once. A `warm` owner (a Warm or seed running inside the daemon) is not a live lease and is
+  at once. A `warm` owner (a Warm running inside the daemon) is not a live lease and is
   never flagged.
 
 ### Task worktree retention
@@ -1300,18 +1285,8 @@ settle-and-retain rule for clean trees only:
 - **A tree that is deleted takes the delete rule.** A disposable Git worktree or a Treehouse lease
   is removed rather than reset, so **clean** means nothing uncommitted, untracked or unpushed, and
   no ignored file except under the regenerable directories `node_modules/`, `dist/`, `build/`,
-  `coverage/`, `.cache/`, `.turbo/` and `.next/`, at any depth, or what its pool claim's
-  `seed.paths` bring back (see "Seeding" under [Dependency claims](#dependency-claims)), matched as
-  repository-relative patterns exactly as a seed matches them. In a pool whose seed paths list
-  `.yarn/install-state.gz`, a tree holding it is still clean, while `.idea/` and `.env` stay
-  work, as does workflow evidence under `.evidence/` or `e2e/.artifacts/`. A path `seed.exclude`
-  could reach is not regenerable: a seed strips it from every clone, so it never comes back. That
-  covers an excluded path, anything inside one, and a directory an exclusion could match under,
-  so `**` in an exclusion takes a seeded directory out of the set (the built-in directories stay
-  in it). An exclusion with a group spanning a slash, such as `.yarn/{secrets/*,keys/*}`, takes
-  every seed path out. The tree is mapped to its pool by the Git common directory its `.git` file
-  names. A pool with no claim or no seed, and a folder with no repository, get only the built-in
-  directories.
+  `coverage/`, `.cache/`, `.turbo/` and `.next/`, at any depth. `.idea/` and `.env` stay work, as
+  does workflow evidence under `.evidence/` or `e2e/.artifacts/`.
 - A clean task whose trees no process occupies is reclaimed through the same path as **Clean
   up**, keeping its status and outcome.
 - **Anything else keeps the retention window.** So does a tree Git cannot read. The task is listed as a `dirty-settled-tree` problem in **Settings > Storage**, named
@@ -1957,7 +1932,7 @@ the handoff and starting removal. Git resolves the checkout path in the removal
 process. If an external process replaces the checkout after the daemon starts Git
 and before Git resolves the path, Git can delete the replacement and its local
 files.
-A partial prune carries the observed fingerprint of the remaining checkouts forward so their deadline survives. A later edit starts the usual new retention window. The completion handoff remains task-wide until retention verifies departure. If Git unregisters a checkout but leaves files behind, Reconcile records the partial removal and points the operator to explicit Destroy.
+A partial prune carries the observed fingerprint of the remaining checkouts forward so their deadline survives. A later edit starts the usual new retention window. The completion handoff remains task-wide until retention verifies departure. If Git unregisters a checkout but leaves files behind, Reconcile quarantines the slot as an interrupted removal, which Forget finishes.
 The next dispatch can provision fresh capacity. Session discovery, process occupancy, workflow
 ownership, task archives and cleanup reservations must all permit removal.
 Report-only mode holds the slot. Existing retention deadlines still apply to other checkouts.

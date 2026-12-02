@@ -508,6 +508,8 @@ function leasedSlot(overrides: Partial<WorktreeSlotRow> = {}): WorktreeSlotRow {
     activeOwnerKind: "manual",
     activeOwnerKey: "manual-1",
     leasedAt: 0,
+    killedTaskAttempt: null,
+    releasedTaskDispatch: null,
     lastReleasedLeaseId: null,
     lastReleasedOwnerKind: null,
     lastReleasedOwnerKey: null,

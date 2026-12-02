@@ -16,7 +16,6 @@ import {
   REMOVAL_UNFINISHED,
   RESERVATION_NOT_HANDED_BACK,
   splitObservationFailure,
-  untrustedTreeQuarantine,
   withObservationFailure,
   withoutObservationFailure,
 } from "../src/server/worktrees/quarantine-reasons.ts";
@@ -124,7 +123,6 @@ test("Forget's write-ahead is a reason no pass may clear or repair", () => {
   assert.equal(clearableQuarantineReason(INTERRUPTED_FORGET), false);
   assert.equal(isObservationFailure(INTERRUPTED_FORGET), false);
   assert.equal(registrationRepairQuarantine(INTERRUPTED_FORGET), false);
-  assert.equal(untrustedTreeQuarantine(INTERRUPTED_FORGET), true, "a seed never copies what a Forget may have half deleted");
 });
 
 test("an orphaned slot's release quarantine is one Repair answers, and no pass clears it as a failed read", () => {

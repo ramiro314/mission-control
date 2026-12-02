@@ -205,8 +205,6 @@ export function pipelineAgentForKindTransition(
   return agent;
 }
 
-const dependencyKey = dependencyInputKey;
-
 /**
  * What a fresh dispatch form holds: nothing, except the repo the last one went to.
  *

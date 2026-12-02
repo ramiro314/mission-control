@@ -4,7 +4,6 @@ import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { isConductorScratchPath } from "../pipelines/conductor/scratch.ts";
 import { run } from "../util/exec.ts";
-import { NO_SEED, seedRegenerates, type RegenerableSeed } from "../worktrees/seed.ts";
 import { isolatedGitEnvironment } from "./worktree-tree.ts";
 import { NativeWorktreeGit } from "../worktrees/git.ts";
 import { worktreeRepositoryIdentity } from "../util/git.ts";
@@ -120,12 +119,11 @@ export function worktreeWorkBlocker(work: WorktreeWork): string | null {
 /**
  * Whether an ignored entry, as Git's status names it, is regenerable: a directory on the
  * built-in list itself, at any depth, which is how `--ignored=matching` reports one (a file
- * merely under a tracked `build/`, `!! build/.env`, is not), or a path
- * the owning pool claim's seed regenerates (`seedRegenerates`). The caller has already
- * established that the entry is ignored.
+ * merely under a tracked `build/`, `!! build/.env`, is not). The caller has already established
+ * that the entry is ignored.
  */
-export function regenerableIgnoredPath(path: string, seed: RegenerableSeed = NO_SEED): boolean {
-  return regenerableDirectory(path) || seedRegenerates(path, seed);
+export function regenerableIgnoredPath(path: string): boolean {
+  return regenerableDirectory(path);
 }
 
 /** The built-in regenerable set, as a predicate on an ignored entry's status path. */
@@ -160,14 +158,11 @@ function entryKind(code: string): WorktreeWorkKind {
 
 /**
  * The return rule's options: Kill, reclaim and sweep, which `worktreeReturnBlocker` serves.
- * `regenerableIgnored` is for reclaim and sweep only. `seed` widens that discount to what the
- * owning pool claim's seed regenerates, which is the delete rule an action that removes the
- * folder applies (`treeSeed` resolves it); it has no effect without `regenerableIgnored`.
+ * `regenerableIgnored` is for reclaim and sweep only.
  */
 export interface ReturnBlockerOptions {
   fetch?: boolean;
   regenerableIgnored?: boolean;
-  seed?: RegenerableSeed;
   execute?: typeof run;
   /** Refuse index entries hidden by `assume-unchanged` or `skip-worktree`. */
   strictIndex?: boolean;
@@ -200,7 +195,7 @@ type ReturnRuleOptions = ReturnBlockerOptions;
 /**
  * Kill is permission to stop, not to discard work. Every uncertain read retains the checkout.
  * `regenerableIgnored` is for reclaim and sweep only: it discounts ignored files under
- * `REGENERABLE_IGNORED_PATHS` (and what `seed` regenerates), while every other ignored file
+ * `REGENERABLE_IGNORED_PATHS`, while every other ignored file
  * (evidence, `.env`) still blocks. This is always the return rule; the reset rule is asked of
  * `worktreeWork` by name.
  */
@@ -251,7 +246,7 @@ export async function worktreeReturnBlocker(
     if (status.code !== 0 || status.outcomeUnknown || status.overflowed) return "working tree could not be read";
     const records = status.stdout.split("\0").filter(Boolean);
     if (options.localWork !== "preserved" && records.some((record) => !record.startsWith("# ") &&
-        !(options.regenerableIgnored && record.startsWith("! ") && regenerableIgnoredPath(record.slice(2), options.seed)))) {
+        !(options.regenerableIgnored && record.startsWith("! ") && regenerableIgnoredPath(record.slice(2))))) {
       return options.ignoredFiles === "allow" ? "checkout has uncommitted or untracked work" : UNCOMMITTED_WORK;
     }
     if (!records.includes(`# branch.oid ${oid}`)) return "checkout HEAD changed during publication verification";
@@ -316,7 +311,7 @@ export async function worktreeWork(path: string, options: WorktreeWorkOptions = 
   if (!Array.isArray(read)) return read;
   try {
     const blocking = read.find((entry) =>
-      !(options.regenerableIgnored && entry.code === "!!" && regenerableIgnoredPath(entry.path, options.seed)));
+      !(options.regenerableIgnored && entry.code === "!!" && regenerableIgnoredPath(entry.path)));
     if (blocking) return { status: "work", entry: { kind: entryKind(blocking.code), path: blocking.path } };
     const unpublished = await hasUnpublishedCommits(git);
     if (unpublished === null) return unknownWork("commits could not be compared against origin");

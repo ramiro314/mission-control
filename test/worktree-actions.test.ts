@@ -635,7 +635,7 @@ test("an owned quarantine names its owner, offers the owner's own Return, and re
   assert.equal(existsSync(primary.lease.path), true, "the slot is kept as warm capacity");
 });
 
-test("a quarantined slot under a warm lease offers no Return, and the preview names the way out for a live seed or a dead one", async () => {
+test("a quarantined slot under a warm lease offers no Return, and the preview names the way out for a live Warm or a dead one", async () => {
   const seedManager = new WorktreeManager(db, {
     occupancy,
     resolvePolicy: () => ({ enabled: true, maxSlots: 2, setupArgv: null }),
@@ -648,9 +648,9 @@ test("a quarantined slot under a warm lease offers no Return, and the preview na
   });
   assert.equal(acquired.outcome, "acquired");
   if (acquired.outcome !== "acquired") return;
-  // A seed's own `warm` lease, quarantined while the seed still runs: the manager calls a warm
+  // A Warm's own `warm` lease, quarantined while the Warm still runs: the manager calls a warm
   // owner referenced exactly while its operation is live in this daemon, which nothing outside
-  // a real seed can arrange, so the test marks it live directly.
+  // a real Warm can arrange, so the test marks it live directly.
   db.prepare(
     "UPDATE worktree_slots SET active_owner_kind = 'warm', active_owner_key = 'warm-op-1' WHERE id = ?",
   ).run(acquired.lease.slotId);
@@ -667,10 +667,10 @@ test("a quarantined slot under a warm lease offers no Return, and the preview na
   const listed = (await seeded.inventory()).repositories.flatMap((repo) => repo.slots)
     .find((slot) => slot.id === acquired.lease.slotId)!;
   assert.equal(listed.owner?.kind, "warm");
-  assert.equal(listed.actions.includes("return"), false, "the seed returns its own lease when its copy ends");
+  assert.equal(listed.actions.includes("return"), false, "worktree maintenance returns its own lease when it ends");
   const preview = await seeded.preview({ action: "return", slotId: acquired.lease.slotId });
   assert.equal(preview.allowed, false);
-  assert.ok(preview.blockers.some((blocker) => /^A dependency seed holds slot \d+ and returns it when its copy ends\.$/.test(blocker)), preview.blockers.join("; "));
+  assert.ok(preview.blockers.some((blocker) => /^Worktree maintenance holds slot \d+ and returns it when it ends\.$/.test(blocker)), preview.blockers.join("; "));
   assert.equal(preview.consequences.some((line) => line.includes("manual lease")), false);
 
   // A restart ends the seed, so nothing is coming back for the slot: the preview must not say
@@ -684,7 +684,7 @@ test("a quarantined slot under a warm lease offers no Return, and the preview na
   const refused = await seeded.preview({ action: "return", slotId: acquired.lease.slotId });
   assert.equal(refused.allowed, false);
   assert.deepEqual(refused.blockers.filter((line) => line.includes(gone)).length, 1, refused.blockers.join("; "));
-  assert.equal(refused.blockers.some((line) => line.includes("dependency seed holds")), false);
+  assert.equal(refused.blockers.some((line) => line.includes("Worktree maintenance holds")), false);
   const destroy = await seeded.preview({ action: "destroy", target: { kind: "slot", slotId: acquired.lease.slotId } });
   assert.equal(destroy.allowed, true, destroy.blockers.join("; "));
   assert.ok(destroy.consequences.some((line) => /^Clears the stale lease for slot \d+/.test(line)), destroy.consequences.join("\n"));
@@ -694,7 +694,7 @@ test("a quarantined slot under a warm lease offers no Return, and the preview na
     .run(acquired.lease.slotId);
   const leased = await seeded.preview({ action: "destroy", target: { kind: "slot", slotId: acquired.lease.slotId } });
   assert.equal(leased.allowed, false);
-  assert.match(leased.blockers.join(" "), /The seed that held slot \d+ is gone; Reconcile returns its lease\./);
+  assert.match(leased.blockers.join(" "), /The maintenance that held slot \d+ is gone; Reconcile returns its lease\./);
   assert.equal(leased.blockers.join(" ").includes("Recover"), false);
 
   // An incomplete lease identity is unknown, not a seed at work.

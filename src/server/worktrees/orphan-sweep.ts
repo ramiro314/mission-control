@@ -14,11 +14,9 @@ import {
 } from "../git/worktree-return-safety.ts";
 import type { StorageProblemObservation } from "../storage-health.ts";
 import { commandFailureText, run } from "../util/exec.ts";
-import { treeSeed } from "./config.ts";
 import { inFlightTrees, type InFlightTrees } from "./in-flight.ts";
 import { inspectWorktreeOccupancy, pathContains, type WorktreeOccupancy } from "./occupancy.ts";
 import { canonicalWorktreePath } from "./path.ts";
-import { NO_SEED, seedRegenerates, type RegenerableSeed } from "./seed.ts";
 
 // The orphan tree sweep: folders under the overflow and check-fallback directories that no
 // live owner references. A referenced child is never touched. An unreferenced one is removed
@@ -85,11 +83,6 @@ export interface OrphanTreeSweepDeps {
   sourceRepositories: () => string[];
   inFlight: InFlightTrees;
   occupancy: (paths: readonly string[]) => Promise<Map<string, WorktreeOccupancy>>;
-  /**
-   * The owning pool claim's seed for a worktree: what it regenerates, the delete rule counts as
-   * regenerable alongside the built-in list.
-   */
-  seed: (path: string) => RegenerableSeed;
   /** Why a worktree is not clean enough to remove, or null when it is: the delete rule. */
   blocker: (path: string) => Promise<string | null>;
   execute: typeof run;
@@ -180,12 +173,11 @@ const SIGNATURE_STAT_BATCH = 64;
 
 /**
  * Every entry under `path`, in a stable order, with its kind, size and modification time. A
- * regenerable directory such as `node_modules/`, or one the owning pool's seed regenerates
- * (never one an exclusion could reach), contributes its own stat only: a warmed tree can hold hundreds of thousands of entries
+ * regenerable directory such as `node_modules/` contributes its own stat only: a warmed tree can hold hundreds of thousands of entries
  * there, and they are deleted either way. An entry that vanishes mid-walk is recorded as gone
  * rather than thrown, so the tree reads as changed.
  */
-async function treeSignature(path: string, seed: RegenerableSeed): Promise<string> {
+async function treeSignature(path: string): Promise<string> {
   const hash = createHash("sha256");
   const pending = [path];
   while (pending.length > 0) {
@@ -206,7 +198,7 @@ async function treeSignature(path: string, seed: RegenerableSeed): Promise<strin
           hash.update(`${name}\0gone\n`);
           return;
         }
-        if (stat.isDirectory() && !REGENERABLE_DIRECTORIES.has(basename(child)) && !seedRegenerates(`${name}/`, seed)) {
+        if (stat.isDirectory() && !REGENERABLE_DIRECTORIES.has(basename(child))) {
           pending.push(child);
         }
         hash.update(`${name}\0${stat.isDirectory() ? "d" : stat.isFile() ? "f" : "o"}\0${stat.size}\0${stat.mtimeMs}\n`);
@@ -244,7 +236,6 @@ async function listedFiles(path: string): Promise<{ files: string[]; moreFiles: 
  */
 async function statusFiles(
   path: string,
-  seed: RegenerableSeed,
   execute: typeof run,
 ): Promise<{ files: string[]; moreFiles: boolean } | null> {
   const status = await execute(
@@ -257,7 +248,7 @@ async function statusFiles(
     const code = line.slice(0, 2);
     const name = line.slice(3);
     if (code === "??") return `${name} (untracked)`;
-    if (code === "!!") return `${name} (${regenerableIgnoredPath(name, seed) ? "regenerable" : "ignored"})`;
+    if (code === "!!") return `${name} (${regenerableIgnoredPath(name) ? "regenerable" : "ignored"})`;
     return `${name} (changed)`;
   });
   return { files: lines.slice(0, DESCRIBED_FILES), moreFiles: lines.length > DESCRIBED_FILES };
@@ -268,14 +259,14 @@ export type TreeDiscard = Pick<UnownedTreeDescription, "worktree" | "work" | "fi
 
 /**
  * What deleting this folder loses, by the delete rule when Git can read it, and otherwise up to
- * `DESCRIBED_FILES` of its files. `seed` is the owning pool's; a tree with no pool gets `NO_SEED`.
+ * `DESCRIBED_FILES` of its files.
  */
-export async function describeTreeDiscard(path: string, seed: RegenerableSeed, execute: typeof run = run): Promise<TreeDiscard> {
+export async function describeTreeDiscard(path: string, execute: typeof run = run): Promise<TreeDiscard> {
   const worktree = (await gitMarker(path)).kind === "worktree";
-  const status = worktree ? await statusFiles(path, seed, execute) : null;
-  const work = worktree ? await worktreeDiscardedWork(path, { regenerableIgnored: true, seed, execute }) : [];
+  const status = worktree ? await statusFiles(path, execute) : null;
+  const work = worktree ? await worktreeDiscardedWork(path, { regenerableIgnored: true, execute }) : [];
   const { files, moreFiles } = status ?? await listedFiles(path);
-  return { worktree, work, files, moreFiles, signature: await treeSignature(path, seed) };
+  return { worktree, work, files, moreFiles, signature: await treeSignature(path) };
 }
 
 /**
@@ -304,8 +295,7 @@ export class OrphanTreeSweep implements UnownedTreeDiscards {
       sourceRepositories: () => knownSourceRepositories(),
       inFlight: inFlightTrees,
       occupancy: inspectWorktreeOccupancy,
-      seed: (path) => treeSeed(path),
-      blocker: (path) => worktreeReturnBlocker(path, { regenerableIgnored: true, seed: this.deps.seed(path) }),
+      blocker: (path) => worktreeReturnBlocker(path, { regenerableIgnored: true }),
       execute: run,
       now: Date.now,
       graceMs: ORPHAN_TREE_GRACE_MS,
@@ -343,10 +333,7 @@ export class OrphanTreeSweep implements UnownedTreeDiscards {
     if (!tree) return null;
     const stat = await lstat(tree.path).catch(() => null);
     if (!stat?.isDirectory() || stat.ino !== tree.inode) return null;
-    const worktree = (await gitMarker(tree.path)).kind === "worktree";
-    // The delete rule: a folder with no repository has no pool, so only the built-in list applies.
-    const seed = worktree ? this.deps.seed(tree.path) : NO_SEED;
-    return { ...tree, ...await describeTreeDiscard(tree.path, seed, this.deps.execute) };
+    return { ...tree, ...await describeTreeDiscard(tree.path, this.deps.execute) };
   }
 
   discard(path: string): Promise<string | null> {

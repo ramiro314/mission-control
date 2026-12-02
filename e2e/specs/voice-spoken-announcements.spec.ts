@@ -467,7 +467,7 @@ test("direct answers follow explicit scope and addressed intent, and signed fina
     await expect(copied).toContainText(marker);
     await capture(copied, "literal-operator-request-line");
     await page.locator(".detail-body").focus();
-    await page.keyboard.press("Meta+f");
+    await page.keyboard.press("ControlOrMeta+f");
     const find = page.getByRole("searchbox", { name: "Find in conversation" });
     await find.fill(marker);
     const results = page.getByRole("complementary", { name: "Search results" });

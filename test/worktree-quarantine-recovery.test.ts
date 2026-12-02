@@ -15,6 +15,7 @@ import {
   observeWorktreePoolMarker,
 } from "../src/server/worktrees/marker.ts";
 import { quarantineAutoRecoverable, quarantineRecoverable } from "../src/server/worktrees/store.ts";
+import { REMOVAL_UNFINISHED } from "../src/server/worktrees/quarantine-reasons.ts";
 import { WorktreeOperationsService } from "../src/server/worktrees/operations.ts";
 import { LegacyTreehouseService } from "../src/server/worktrees/legacy-treehouse.ts";
 import { CheckLeaseManager } from "../src/server/workflows/check-lease.ts";
@@ -1740,7 +1741,9 @@ test("terminal task quarantine records the operator recovery when Git unregister
   await f.manager.reconcile();
   const held = f.manager.store.slot(f.lease.slotId);
   assert.equal(held?.state, "quarantined");
-  assert.match(held.quarantineReason ?? "", /explicit Destroy/);
+  // Fork (slot resilience): a prune cut off with its files still present is quarantined as an
+  // interrupted removal, which Forget finishes, rather than upstream's "use explicit Destroy".
+  assert.equal(held.quarantineReason, REMOVAL_UNFINISHED.interrupted);
   await f.tasks.destroyTerminalQuarantines();
   assert.equal(readFileSync(join(f.lease.path, "local.txt"), "utf8"), "uncommitted");
 });

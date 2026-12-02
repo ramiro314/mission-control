@@ -410,7 +410,7 @@ test("a probe remedy overrides the catalog remedy on the row it repairs", async 
 });
 
 /** One Setup row by dependency id, or undefined when the host leaves it out. */
-function dependencyRow(view: Awaited<ReturnType<typeof setupChecksView>>, id: SetupDependencyId) {
+function dependencyRow(view: Awaited<ReturnType<typeof setupChecksView>>, id: ActiveSetupDependencyId) {
   return view.rows.find((row) => row.rowId.source === "dependency" && row.rowId.id === id);
 }
 
@@ -469,7 +469,7 @@ test("macOS keeps every row and its Homebrew remedies", async () => {
     installedBackend: async () => null,
     resolveBinPath: async () => null,
   }));
-  for (const id of SETUP_DEPENDENCY_IDS) {
+  for (const id of ACTIVE_SETUP_DEPENDENCY_IDS) {
     if (id === "lsof") assert.equal(dependencyRow(view, id), undefined, "macOS ships lsof, so Setup does not list it");
     else assert.ok(dependencyRow(view, id), id);
   }

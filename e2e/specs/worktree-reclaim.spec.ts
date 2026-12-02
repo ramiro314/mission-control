@@ -67,7 +67,7 @@ import { mkSession } from "../../test/helpers/session-fixture.ts";
  * so its fixes live in Worktrees > Unowned trees. A process holding one is reported and killed
  * from its row; the sweep then keeps the folder for its work, and Discard and remove previews the
  * path and the work before it deletes the folder for real. Removing a folder takes the delete
- * rule, so an ignored path the pool's claim seeds is regenerable there, never work.
+ * rule, so an ignored regenerable directory such as `node_modules/` is never work there.
  */
 
 const EVIDENCE = artifactsDir("worktree-reclaim");
@@ -985,8 +985,9 @@ test("a slot a dead seed left quarantined offers a Destroy that clears its stale
   expect(acquired.status()).toBe(201);
   const lease = await acquired.json() as { path: string; leaseId: string };
 
-  // What a restart leaves when it interrupts a seed and reconcile cannot return its lease: the
-  // `warm` owner stays on the row, and no seed by that key is running in this daemon.
+  // What an older build's restart left when it interrupted a dependency seed (since removed) and
+  // reconcile could not return its lease: the `warm` owner stays on the row, and nothing by that
+  // key is running in this daemon.
   withDaemonDb(daemon, (db) => {
     const changed = db.prepare(
       `UPDATE worktree_slots
@@ -1013,7 +1014,7 @@ test("a slot a dead seed left quarantined offers a Destroy that clears its stale
   await card.getByRole("button", { name: "Destroy", exact: true }).click();
   const destroy = dashboard.getByRole("dialog", { name: "destroy worktree preview" });
   await expect(destroy.getByText(/Clears the stale lease/)).toBeVisible();
-  await expect(destroy.getByText(/A dependency seed holds slot/)).toHaveCount(0);
+  await expect(destroy.getByText(/holds slot \d+ and returns it when it ends/)).toHaveCount(0);
   await expect(destroy.getByRole("button", { name: "Execute" })).toBeEnabled();
   await expectContentClearsBorder(destroy);
   await card.scrollIntoViewIfNeeded();
@@ -1638,7 +1639,7 @@ test("an unowned tree: Kill its process from its row, then Discard and remove it
   }
 });
 
-test("an unowned tree's discard preview treats its pool's seed path as regenerable, not as work", async ({
+test("an unowned tree's discard preview treats a regenerable directory as regenerable, not as work", async ({
   dashboard,
   daemon,
 }) => {
@@ -1647,29 +1648,19 @@ test("an unowned tree's discard preview treats its pool's seed path as regenerab
   const commonDirectory = realpathSync(execFileSync(
     "git", ["-C", daemon.repo, "rev-parse", "--path-format=absolute", "--git-common-dir"], { encoding: "utf8" },
   ).trim());
-  // The repository ignores the yarn install state, and its pool's claim seeds it.
-  appendFileSync(join(commonDirectory, "info", "exclude"), "\n.yarn/install-state.gz\n");
-  const saved = await dashboard.request.put(`${daemon.baseURL}/api/worktrees/config`, {
-    data: {
-      repositories: {
-        [commonDirectory]: {
-          claim: { steps: [{ argv: ["true"] }], seed: { paths: ["node_modules", ".yarn/install-state.gz"] } },
-        },
-      },
-    },
-  });
-  expect(saved.status()).toBe(200);
+  // The repository ignores its installed dependencies.
+  appendFileSync(join(commonDirectory, "info", "exclude"), "\nnode_modules/\n");
 
-  // An overflow tree a crash left behind: kept for a commit it never pushed, and holding the
-  // install state its pool would seed.
-  const tree = join(daemon.home, "worktrees", "seeded-left-behind");
+  // An overflow tree a crash left behind: kept for a commit it never pushed, and holding an
+  // installed dependency tree an install brings back.
+  const tree = join(daemon.home, "worktrees", "installed-left-behind");
   mkdirSync(join(daemon.home, "worktrees"), { recursive: true });
-  execFileSync("git", ["-C", daemon.repo, "worktree", "add", "-q", "-b", "harness/seeded-left-behind", tree]);
+  execFileSync("git", ["-C", daemon.repo, "worktree", "add", "-q", "-b", "harness/installed-left-behind", tree]);
   writeFileSync(join(tree, "local.md"), "A commit nobody pushed.\n");
   execFileSync("git", ["-C", tree, "add", "local.md"]);
   execFileSync("git", ["-C", tree, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "local only"]);
-  mkdirSync(join(tree, ".yarn"));
-  writeFileSync(join(tree, ".yarn", "install-state.gz"), "install state\n");
+  mkdirSync(join(tree, "node_modules", "pkg"), { recursive: true });
+  writeFileSync(join(tree, "node_modules", "pkg", "index.js"), "module.exports = 1;\n");
   const hoursAgo = new Date(Date.now() - 2 * 60 * 60_000);
   utimesSync(tree, hoursAgo, hoursAgo);
   utimesSync(join(tree, ".git"), hoursAgo, hoursAgo);
@@ -1680,17 +1671,17 @@ test("an unowned tree's discard preview treats its pool's seed path as regenerab
   await daemon.restart({ MISSION_WORKTREE_SWEEP_MS: String(60 * 60_000) });
   await dashboard.goto(`${daemon.baseURL}/#/settings/worktrees`);
   const row = dashboard.getByRole("article", { name: `Unowned tree ${tree}` });
-  // Kept for the commit alone: the install state is not the work that kept it.
+  // Kept for the commit alone: the installed dependencies are not the work that kept it.
   await expect(row).toContainText(`Unowned tree ${tree} was kept: checkout has unpublished commits`, { timeout: 60_000 });
 
   await row.getByRole("button", { name: "Discard and remove" }).click();
   const preview = dashboard.getByRole("dialog", { name: "removeUnowned worktree preview" });
   await expect(preview.getByText(`Discards the work in ${tree}: checkout has unpublished commits.`)).toBeVisible();
-  await expect(preview.getByText("Files it deletes include: .yarn/install-state.gz (regenerable).")).toBeVisible();
+  await expect(preview.getByText("Files it deletes include: node_modules/ (regenerable).")).toBeVisible();
   await expect(preview).not.toContainText("uncommitted, untracked or ignored work");
-  await shoot(dashboard, "13-discard-preview-seed-path-regenerable");
+  await shoot(dashboard, "13-discard-preview-regenerable-directory");
 
   await preview.getByRole("button", { name: "Cancel" }).click();
   await expect(preview).toHaveCount(0);
-  expect(existsSync(join(tree, ".yarn", "install-state.gz"))).toBe(true);
+  expect(existsSync(join(tree, "node_modules", "pkg", "index.js"))).toBe(true);
 });

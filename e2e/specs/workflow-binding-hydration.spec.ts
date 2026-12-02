@@ -121,7 +121,7 @@ test("the bind dialog seeds its controls from each binding it opens, and never f
 
   // Unpinned, from the palette, so the dialog's own Session control decides which binding is open.
   await dashboard.goto(`${daemon.baseURL}/#/fleet`);
-  await dashboard.keyboard.press("Meta+k");
+  await dashboard.keyboard.press("ControlOrMeta+k");
   await dashboard.getByRole("combobox", { name: "Search everything" }).fill("bind a workflow");
   await dashboard.getByRole("option", { name: /Bind a workflow to a session…, command/ }).click();
   const dialog = dashboard.getByRole("dialog", { name: "Bind workflow" });

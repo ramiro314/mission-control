@@ -327,7 +327,7 @@ function WarmOperation({
         </ul>
       )}
       {warm && (pending || warm.tail) && (
-        <pre ref={tail} className="wt-deps-tail wt-warm-tail" aria-label={`${title} output`} tabIndex={0}>
+        <pre ref={tail} className="wt-deps-tail wt-warm-tail" role="region" aria-label={`${title} output`} tabIndex={0}>
           {warm.tail ? warm.tail.replace(/\n+$/, "") : pending ? "Waiting for output…" : ""}
         </pre>
       )}
@@ -501,7 +501,7 @@ function DependencyDetail({
             </p>
           )}
           {failure.tail && (
-            <pre className="wt-deps-tail" aria-label={`Slot ${ordinal} dependency output tail`} tabIndex={0}>{failure.tail.replace(/\n+$/, "")}</pre>
+            <pre className="wt-deps-tail" role="region" aria-label={`Slot ${ordinal} dependency output tail`} tabIndex={0}>{failure.tail.replace(/\n+$/, "")}</pre>
           )}
         </>
       );
@@ -509,8 +509,7 @@ function DependencyDetail({
     case "interrupted":
       return (
         <p className="wt-deps-detail">
-          A restart, or a stop during a seed, cut off this slot&rsquo;s last claim. Its next claim
-          removes the seed paths and starts cold.
+          A restart cut off this slot&rsquo;s last claim. Its next claim runs every step.
         </p>
       );
     default: {
@@ -896,7 +895,7 @@ function SlotCard({
           <button className="btn btn-ghost" type="button" disabled={!terminal} onClick={() => void openTerminal()}>Open terminal</button>
         </Tooltip>
         {!pending && slot.actions.includes("warm") && (
-          <Tooltip label="Preview preparing this idle slot ahead of time: fetch, reset to origin's default branch, and seed or run the pool's claim">
+          <Tooltip label="Preview preparing this idle slot ahead of time: fetch, reset to origin's default branch, and run the pool's claim">
             <button className="btn btn-ghost" type="button" onClick={(event) => onAction({ action: "warm", target: { kind: "slot", slotId: slot.id } }, event.currentTarget)}>
               Warm
             </button>
@@ -951,10 +950,9 @@ function SlotCard({
 const TIMED_STEPS = [
   { step: "provisioning", label: "Last provisioning" },
   { step: "claim", label: "Last claim" },
-  { step: "seed", label: "Last seed" },
 ] as const;
 
-/** The last of each timed step in this slot's history, with why a seed had no source. */
+/** The last of each timed step in this slot's history. */
 function SlotTimings({ ordinal, timings }: { ordinal: number; timings: WorktreeSlotTimingsView }): React.JSX.Element | null {
   const facts = TIMED_STEPS.flatMap(({ step, label }) => {
     const timing = timings[step];
@@ -966,7 +964,7 @@ function SlotTimings({ ordinal, timings }: { ordinal: number; timings: WorktreeS
       {facts.map(({ step, label, timing }) => (
         <div key={step}>
           <dt>{label}</dt>
-          <dd>{timingSummary(step, timing)}{step === "seed" && timing.reason ? `: ${timing.reason}` : ""}</dd>
+          <dd>{timingSummary(step, timing)}</dd>
         </div>
       ))}
     </dl>
@@ -1450,43 +1448,6 @@ function ClaimEditor({
         />
         <FieldErrors id={`${base}-fingerprint-errors`} messages={errors.fingerprintPaths} />
         <p className="wt-claim-note">With no fingerprint paths the claim runs on every lease.</p>
-        <label htmlFor={`${base}-seed-paths`}>Seed paths, one repository-relative glob per line</label>
-        <textarea
-          id={`${base}-seed-paths`}
-          rows={Math.min(8, Math.max(2, draftLines(draft.seedPaths).length + 1))}
-          spellCheck={false}
-          placeholder={"node_modules\napps/*/node_modules"}
-          value={draft.seedPaths}
-          aria-invalid={errors.seedPaths.length > 0 ? true : undefined}
-          aria-describedby={errors.seedPaths.length > 0 ? `${base}-seed-paths-errors` : undefined}
-          onChange={(event) => {
-            setSaved(null);
-            setDraft((current) => ({ ...current, seedPaths: event.target.value }));
-          }}
-        />
-        <FieldErrors id={`${base}-seed-paths-errors`} messages={errors.seedPaths} />
-        <label htmlFor={`${base}-seed-exclude`}>Seed exclusions, one repository-relative glob per line</label>
-        <textarea
-          id={`${base}-seed-exclude`}
-          rows={Math.min(6, Math.max(2, draftLines(draft.seedExclude).length + 1))}
-          spellCheck={false}
-          placeholder="**/node_modules/.cache"
-          value={draft.seedExclude}
-          aria-invalid={errors.seedExclude.length > 0 ? true : undefined}
-          aria-describedby={errors.seedExclude.length > 0 ? `${base}-seed-exclude-errors` : undefined}
-          onChange={(event) => {
-            setSaved(null);
-            setDraft((current) => ({ ...current, seedExclude: event.target.value }));
-          }}
-        />
-        <FieldErrors id={`${base}-seed-exclude-errors`} messages={errors.seedExclude} />
-        <p className="wt-claim-note">
-          A cold slot (new, never claimed, failed or interrupted) clones these ignored paths
-          copy-on-write from an idle sibling, or a quarantined one when none is idle, before its
-          steps run. A slot whose last claim succeeded seeds only when it is stale and a sibling
-          matches its commit exactly. Where the disk cannot clone, there is no seed. With no seed
-          paths, a slot never seeds.
-        </p>
       </div>
       <FieldErrors id={`${base}-general`} messages={errors.general} />
       {invalid && (

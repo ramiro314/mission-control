@@ -261,34 +261,6 @@ async function smokeNativeKeepAwake() {
 }
 
 /**
- * The Darwin tree clone loads without cloning anything. A seed would fall back to `cp -c -R`
- * without it, so a build that should have produced it fails here rather than seeding slowly.
- */
-async function smokeNativeCloneTree() {
-  if (process.platform !== "darwin") {
-    console.log(`[smoke] native tree clone addon deliberately skipped on ${process.platform}`);
-    return;
-  }
-  const addonPath = resolve("dist/native/clone-tree.node");
-  if (!existsSync(addonPath)) {
-    fail(`the Darwin build is missing ${addonPath}`);
-    return;
-  }
-  let binding;
-  try {
-    binding = createRequire(import.meta.url)(addonPath);
-  } catch (err) {
-    fail(`the native tree clone addon could not load (${err instanceof Error ? err.message : err})`);
-    return;
-  }
-  if (typeof binding?.clone !== "function") {
-    fail("the native tree clone addon does not export a clone function");
-    return;
-  }
-  console.log("[smoke] native tree clone addon loads without cloning anything");
-}
-
-/**
  * The shaper sign-in Keychain addon, checked the same way: load it and check its four
  * functions, without one Keychain call, so smoke never reads or writes an item.
  */
@@ -936,7 +908,6 @@ async function smokeDetachedUpdateHelper() {
 
 await smokeDetachedUpdateHelper();
 await smokeNativeKeepAwake();
-await smokeNativeCloneTree();
 await smokeNativeKeychain();
 await smokeDesktopBackgroundPaths();
 await smokeDaemon();

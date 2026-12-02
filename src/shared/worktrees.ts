@@ -72,7 +72,10 @@ export interface WorktreeTimingView {
   outcome: string | null;
   durationMs: number | null;
   reason: string | null;
-  /** The sibling a seed copied from. Null on every other row, and on a seed that had none. */
+  /**
+   * The sibling a seed copied from, on a seed row an older build wrote (seeding was removed).
+   * Null on every other row.
+   */
   sourceOrdinal: number | null;
   /** Whether that sibling was quarantined, so the seed held its slot lock rather than a lease. */
   sourceQuarantined: boolean;
@@ -81,7 +84,6 @@ export interface WorktreeTimingView {
 export interface WorktreeSlotTimingsView {
   provisioning: WorktreeTimingView | null;
   claim: WorktreeTimingView | null;
-  seed: WorktreeTimingView | null;
 }
 
 /** A pool's newest new slots, at most `timingWindowSlots` of them, read from history. */
@@ -89,8 +91,6 @@ export interface WorktreePoolTimingsView {
   newSlots: number;
   /** Null when no new slot is on record, since the table arrived or retention dropped them. */
   medianProvisioningMs: number | null;
-  /** How many of `newSlots` had a seed placed: the seed hit rate's numerator. */
-  seededSlots: number;
 }
 
 export type WorktreeRiskKey =
@@ -321,7 +321,7 @@ export interface NativeWorktreeSlotView {
    * reachable after a restart. Null when no Warm has held it, or that log is gone.
    */
   warmLog: WorktreeWarmLogView | null;
-  /** The last provisioning, claim and seed in this slot's history. */
+  /** The last provisioning and claim in this slot's history. */
   timings: WorktreeSlotTimingsView;
   /** This slot's newest history row, which is what tells an open History to read again. */
   lastHistoryId: number | null;
@@ -437,8 +437,8 @@ export type WorktreeActionRequest =
   | {
       /**
        * Prepare idle slots ahead of time: one available slot, or every available slot of a pool.
-       * Each is held under a `warm` lease, fetched, reset to origin's default branch, seeded or
-       * claimed under the pool's claim, and returned as available.
+       * Each is held under a `warm` lease, fetched, reset to origin's default branch, claimed
+       * under the pool's claim, and returned as available.
        */
       action: "warm";
       target: { kind: "slot"; slotId: string } | { kind: "pool"; poolId: string };

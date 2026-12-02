@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { cp } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
 import { WorktreeClaimSchema, type WorktreeClaim } from "../src/shared/protocol.ts";
@@ -19,16 +18,13 @@ import { LegacyTreehouseService } from "../src/server/worktrees/legacy-treehouse
 import { CheckLeaseManager } from "../src/server/workflows/check-lease.ts";
 import { inspectWorktreeOccupancy, type WorktreeOccupancy, type WorktreeOccupant } from "../src/server/worktrees/occupancy.ts";
 import { finishedTrees, OrphanProcessMonitor } from "../src/server/worktrees/orphan-processes.ts";
-import type { CloneTree } from "../src/server/worktrees/seed.ts";
 import { NativeWorktreeGit } from "../src/server/worktrees/git.ts";
 import { gitIn, mkOriginAndClone } from "./helpers/git-fixture.ts";
 import { tempDir } from "./temp-root.mjs";
 
 // Warm, through the real operations service, the real manager, real Git and real claim steps.
-// Only the copy-on-write clone is faked (a plain copy), as in the seed suite, so the suite
-// behaves the same on a disk that can clone and one that cannot. A crash is a second manager
-// opened on the same database while the first one's Warm is still in flight: it has none of
-// the first one's memory, which is exactly what a restarted daemon has.
+// A crash is a second manager opened on the same database while the first one's Warm is still in
+// flight: it has none of the first one's memory, which is exactly what a restarted daemon has.
 
 const db = openDb();
 
@@ -43,7 +39,7 @@ function emptyOccupancy(paths: readonly string[]): Promise<Map<string, WorktreeO
   return Promise.resolve(new Map(paths.map((path) => [path, { status: "known" as const, occupants: [] }])));
 }
 
-/** The install step: print, install `deps/marker` unless a seed placed one, count every run. */
+/** The install step: print, install `deps/marker` unless one is there, count every run. */
 const INSTALL = [
   process.execPath,
   "-e",
@@ -69,13 +65,10 @@ function gatedStep(gate: string, pidFile: string): string[] {
   ];
 }
 
-const SEED = { paths: ["deps", "more"], exclude: [] as string[] };
-
-function claimOf(argv: string[], seed: WorktreeClaim["seed"] | null = null): WorktreeClaim {
+function claimOf(argv: string[]): WorktreeClaim {
   return WorktreeClaimSchema.parse({
     steps: [{ argv }],
     fingerprintPaths: ["lock.txt"],
-    ...(seed ? { seed } : {}),
   });
 }
 
@@ -97,11 +90,6 @@ function advance(fixture: { origin: string }, content: string): string {
   return gitIn(fixture.origin, "rev-parse", "HEAD");
 }
 
-const copyClone: CloneTree = async (request) => {
-  await cp(request.source, request.destination, { recursive: true, verbatimSymlinks: true });
-  return { outcome: "cloned" };
-};
-
 /** A policy whose claim a test can change between operations. */
 interface Policy {
   claim: WorktreeClaim | null;
@@ -113,7 +101,6 @@ function manager(policy: Policy, deps: Partial<WorktreeManagerDeps> = {}, maxSlo
     resolvePolicy: () => ({ enabled: true, maxSlots, setupArgv: null, claim: policy.claim }),
     claimEnvironment: async (names) =>
       buildClaimEnvironment({ names, daemonEnv: process.env, daemonToken: "warm-daemon-token", loginShell: {} }),
-    cloneTree: copyClone,
     ...deps,
   });
 }
@@ -491,43 +478,6 @@ test("Cancel during a step kills its process group and returns the slot with a f
   assert.equal(ops.cancel(id), false, "a finished Warm cannot be cancelled");
 });
 
-test("Cancel during a seed returns the slot interrupted, so its next claim starts cold", async () => {
-  const fixture = repository("mission-warm-cancel-seed-");
-  const policy: Policy = { claim: claimOf(INSTALL, SEED) };
-  let ops!: WorktreeOperationsService;
-  let opId = "";
-  const m = manager(policy, {
-    // Cancelled once `deps` is renamed into the target, before `more`.
-    afterSeedRename: (path) => {
-      if (path === "deps" && opId) ops.cancel(opId);
-    },
-  });
-  // Two slots claimed for real, so each is an idle sibling with a current fingerprint.
-  const held = [];
-  for (const key of ["a", "b"]) {
-    const acquired = await m.acquire({ repositoryPath: fixture.clone, baseSha: fixture.sha, owner: { kind: "task", key: `${key}:0` }, runClaim: true });
-    assert.equal(acquired.outcome, "acquired");
-    if (acquired.outcome === "acquired") held.push(acquired.lease);
-  }
-  for (const lease of held) await m.release(lease, { ownerAuthorized: true });
-  const target = held[0]!;
-  db.prepare("UPDATE worktree_slots SET deps_state = 'failed', deps_fingerprint = NULL WHERE id = ?").run(target.slotId);
-  ops = service(m, logsDirectory());
-
-  opId = await warm(ops, { kind: "slot", slotId: target.slotId });
-  await ops.idle();
-
-  const row = m.store.slot(target.slotId)!;
-  assert.equal(row.state, "available");
-  assert.equal(row.depsState, "interrupted", "a Cancel during a seed leaves the seed paths untrusted");
-  assert.equal(row.depsFingerprint, null);
-  const view = await operation(ops, opId);
-  assert.equal(view.warm?.targets[0]?.outcome, "cancelled");
-  assert.match(view.warm?.tail ?? "", /Seeding copy-on-write from the idle sibling/);
-  assert.equal(m.store.slot(held[1]!.slotId)!.state, "available", "the source went back to the pool");
-  assert.equal(m.store.slot(held[1]!.slotId)!.depsState, "current");
-});
-
 /**
  * A step that rewrites the tracked `lock.txt` and leaves an untracked, unignored file before it
  * waits on its gate, as a misbehaving install might.
@@ -642,53 +592,6 @@ test("startup returns a slot a crashed Warm held mid-step as interrupted, and qu
       assert.equal(row.currentHeadSha, fixture.sha);
     }
     // The "crashed" daemon is still this process: let its claim go, as a shutdown would.
-    crashed.stopClaims();
-    db.exec("DELETE FROM worktree_slots; DELETE FROM worktree_pools;");
-  }
-});
-
-test("startup returns a crashed seed's target as interrupted and its held source with its fingerprint", async () => {
-  for (const phase of ["between renames", "mid-copy"] as const) {
-    const fixture = repository(`mission-warm-crash-seed-${phase.replace(" ", "-")}-`);
-    const policy: Policy = { claim: claimOf(INSTALL, SEED) };
-    const setup = manager(policy);
-    const held = [];
-    for (const key of ["a", "b"]) {
-      const acquired = await setup.acquire({ repositoryPath: fixture.clone, baseSha: fixture.sha, owner: { kind: "task", key: `${key}:0` }, runClaim: true });
-      assert.equal(acquired.outcome, "acquired");
-      if (acquired.outcome === "acquired") held.push(acquired.lease);
-    }
-    for (const lease of held) await setup.release(lease, { ownerAuthorized: true });
-    const [target, source] = held;
-    db.prepare("UPDATE worktree_slots SET deps_state = 'failed', deps_fingerprint = NULL WHERE id = ?").run(target!.slotId);
-    const sourceFingerprint = setup.store.slot(source!.slotId)!.depsFingerprint;
-    assert.ok(sourceFingerprint);
-
-    // The crash point is reached, and nothing after it ever runs.
-    let reached = false;
-    const hang = (): Promise<never> => {
-      reached = true;
-      return new Promise(() => {});
-    };
-    const crashed = manager(policy, phase === "mid-copy" ? { cloneTree: hang } : { afterSeedRename: hang });
-    const ops = service(crashed, logsDirectory());
-    void warm(ops, { kind: "slot", slotId: target!.slotId });
-    await waitFor(() => reached, `the crash point ${phase}`);
-    assert.equal(crashed.store.slot(target!.slotId)?.depsState, "seeding");
-    assert.equal(crashed.store.slot(target!.slotId)?.activeOwnerKind, "warm");
-    if (phase === "mid-copy") assert.equal(crashed.store.slot(source!.slotId)?.activeOwnerKind, "warm", "the source is held");
-
-    const restarted = manager(policy);
-    await restarted.reconcile();
-    const targetRow = restarted.store.slot(target!.slotId)!;
-    assert.equal(targetRow.state, "available", `${phase}: the target is returned`);
-    assert.equal(targetRow.depsState, "interrupted", `${phase}: and its next claim starts cold`);
-    const sourceRow = restarted.store.slot(source!.slotId)!;
-    assert.equal(sourceRow.state, "available", `${phase}: the source is returned`);
-    assert.equal(sourceRow.depsState, "current", `${phase}: a source was only read`);
-    assert.equal(sourceRow.depsFingerprint, sourceFingerprint);
-    // The "crashed" daemon is still this process. A hung clone races the claim's deadline, and
-    // that timer would hold the test open for the claim's whole limit: stop it, as a shutdown would.
     crashed.stopClaims();
     db.exec("DELETE FROM worktree_slots; DELETE FROM worktree_pools;");
   }

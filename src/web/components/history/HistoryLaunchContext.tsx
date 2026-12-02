@@ -175,14 +175,14 @@ function Mcp({ mcp }: { mcp: HistoryMcp | null }): React.JSX.Element {
 function Environment({ env }: { env: HistoryEnvironment }): React.JSX.Element {
   const flag = (value: boolean | null) => (value === null ? null : value ? "Yes" : "No");
   const rows: [string, React.ReactNode][] = [
-    ["Working directory", env.cwd ? <span className="mono">{env.cwd}</span> : null],
-    ["Branch", env.branch ? <span className="mono">{env.branch}</span> : null],
+    ["Working directory", env.cwd ? <span key="cwd" className="mono">{env.cwd}</span> : null],
+    ["Branch", env.branch ? <span key="branch" className="mono">{env.branch}</span> : null],
     ["Worktree", flag(env.isWorktree)],
     ["Git repository", flag(env.isGitRepo)],
     ["Additional directories", env.additionalDirectories === null ? null
       : env.additionalDirectories.length === 0 ? "None"
-      : <Names label="Additional directories" names={env.additionalDirectories} />],
-    ["Model", env.model ? <span className="mono">{env.model}</span> : null],
+      : <Names key="dirs" label="Additional directories" names={env.additionalDirectories} />],
+    ["Model", env.model ? <span key="model" className="mono">{env.model}</span> : null],
     ["Effort", env.effort],
     ["Permission mode", env.permissionMode],
     ["Platform", [env.platform, env.osVersion, env.shell].filter(Boolean).join(" · ") || null],

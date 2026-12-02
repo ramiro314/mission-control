@@ -90,7 +90,6 @@ import {
 import { describeRegistrationFix } from "./registration-repair.ts";
 import { describeTreeDiscard, type TreeDiscard, type UnownedTreeDiscards } from "./orphan-sweep.ts";
 import type { OrphanKillRecord } from "./orphan-processes.ts";
-import { NO_SEED } from "./seed.ts";
 import {
   inspectWorktreeOccupancy,
   describeWorktreeOccupants,
@@ -428,8 +427,8 @@ function manualLabel(key: string, historyResumeLabel: (ownerKey: string) => stri
 
 /**
  * A quarantined slot its active owner still references. That owner's ordinary Return brings it
- * back, so the card names the owner and offers Return. A `warm` lease is the seed's own, and the
- * seed returns it when its copy ends.
+ * back, so the card names the owner and offers Return. A `warm` lease is a Warm's own, and the
+ * Warm returns it when it ends.
  */
 function ownerReturns(status: NativeSlotStatus, owner: WorktreeOwnerView | null): boolean {
   return status.slot.state === "quarantined" && status.ownerReferenced === true &&
@@ -510,19 +509,20 @@ function ownerUnknownBlocker(status: NativeSlotStatus): string {
 }
 
 /**
- * Why a slot under a `warm` lease cannot be acted on, and what gets it back. A seed interrupted
- * by a restart is not coming back: reconcile returns its lease, and when it cannot, the slot is
- * quarantined with the dead owner still on it, which Recover clears.
+ * Why a slot under a `warm` lease cannot be acted on, and what gets it back. A Warm interrupted
+ * by a restart, or an older build's seed source, is not coming back: reconcile returns its lease,
+ * and when it cannot, the slot is quarantined with the dead owner still on it, which Recover
+ * clears.
  */
 function warmOwnerBlocker(status: NativeSlotStatus): string {
   if (status.ownerReferenced === true) {
-    // Upstream's wording for a live seed, which names the slot.
-    return `A dependency seed holds slot ${status.slot.ordinal} and returns it when its copy ends.`;
+    // Upstream's wording for live worktree maintenance, which names the slot.
+    return `Worktree maintenance holds slot ${status.slot.ordinal} and returns it when it ends.`;
   }
   if (status.ownerReferenced === null) return ownerUnknownBlocker(status);
   return status.slot.state === "quarantined"
     ? ownerGoneBlocker(status)
-    : `The seed that held slot ${status.slot.ordinal} is gone; Reconcile returns its lease.`;
+    : `The maintenance that held slot ${status.slot.ordinal} is gone; Reconcile returns its lease.`;
 }
 
 /**
@@ -644,8 +644,7 @@ export class WorktreeOperationsService {
   /**
    * Warms run one after another on their own queue. A Warm can run for as long as its claim's
    * limit, and a cleanup queued behind it would wait all that time for nothing: the two never
-   * share a target, because each one's targets are pending to the other. One after another, a
-   * pool's later slots can seed from the ones warmed before them.
+   * share a target, because each one's targets are pending to the other.
    */
   private warmQueue: Promise<void> = Promise.resolve();
 
@@ -1349,7 +1348,7 @@ export class WorktreeOperationsService {
         consequences.push("Uses check process-group recovery and the recorded provider before releasing the lease.");
       } else if (owner.kind === "warm") {
         // Execute refuses every `warm` owner; saying so here keeps a preview from promising a
-        // manual return. Only a live seed comes back for its slot, so the way out depends on it.
+        // manual return. Only a live Warm comes back for its slot, so the way out depends on it.
         blockers.push(warmOwnerBlocker(slot));
       } else {
         consequences.push("Returns the exact durable manual lease before any slot removal.");
@@ -1631,10 +1630,10 @@ export class WorktreeOperationsService {
     }
     if (target.kind === "pool" && affected.length === 0) blockers.push("No slot in this pool is idle to warm.");
     consequences.push(
-      "Holds each slot under a warm lease, fetches origin, resets the slot to origin's default branch, then seeds it from a sibling or runs the pool's claim under its usual rules, and returns it as available.",
+      "Holds each slot under a warm lease, fetches origin, resets the slot to origin's default branch, then runs the pool's claim under its usual rules, and returns it as available.",
     );
     if (target.kind === "pool") {
-      consequences.push("Slots are warmed one at a time, so a later slot can seed from one warmed before it. A slot leased before its turn comes is skipped and listed as skipped.");
+      consequences.push("Slots are warmed one at a time. A slot leased before its turn comes is skipped and listed as skipped.");
       if (leftOut.length > 0) {
         consequences.push(`${leftOut.length} ${leftOut.length === 1 ? "slot is" : "slots are"} left alone: ${leftOut.join(" ")}`);
       }
@@ -1877,13 +1876,12 @@ export class WorktreeOperationsService {
     const { ordinal, path } = slot.slot;
     const read = await this.manager.slotForgetFacts(slot.slot);
     const facts = read?.ok ? read.value : null;
-    const seed = pool.policy.claim?.seed ?? NO_SEED;
     let tree: TreeDiscard | null = null;
     // Only with the path proven, so nothing here ever reads a folder a row merely names. A folder
     // that cannot be described has no work to name and no signature to bind, so it is refused.
     if (facts?.directory && slot.nativePath) {
       try {
-        tree = await this.deps.describeTree(path, seed);
+        tree = await this.deps.describeTree(path);
       } catch (error) {
         blockers.push(`What the folder holds could not be read, so its work cannot be named; try again: ${compact(String(error))}.`);
       }

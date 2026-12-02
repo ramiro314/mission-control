@@ -28,12 +28,13 @@ writes one row for every slot transition in the same transaction as the change, 
 transition writes nothing and a row that cannot be written rolls the transition back. A slot's
 failed-read state adds a row only when it starts or clears, never on each pass. Each finished
 worktree operation adds one `operation` row per slot it targeted, naming the operation, its outcome
-(`done`, `refused`, `partial` or `failed`), who ran it and how long it took. A provisioning, claim
-or seed row reports a step that already ended, with its duration and outcome. Either kind stands
+(`done`, `refused`, `partial` or `failed`), who ran it and how long it took. A provisioning or
+claim row, or a seed row an older build wrote before dependency seeding was removed, reports a
+step that already ended, with its duration and outcome. Either kind stands
 alone: it commits after the work it reports, so a row that cannot be written is logged and changes
 no result, neither the lease nor the claim. Text is bounded to 2 KB and a row's JSON meta likewise,
-and no row holds a claim variable's value or a claim step's output. A pool's median and seed hit
-rate are computed from these rows on read. Rows have no foreign key, so a destroyed slot's rows stay
+and no row holds a claim variable's value or a claim step's output. A pool's median new-slot time is
+computed from these rows on read. Rows have no foreign key, so a destroyed slot's rows stay
 until retention ages them out: each maintenance pass drops rows
 older than 90 days, then anything beyond 2,000 rows per pool, oldest first. Retention is the table's
 only delete. The table arrived with a fork schema entry, now part of fork version 28: the migration is

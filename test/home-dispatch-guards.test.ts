@@ -108,9 +108,9 @@ test("guard 2: the regenerated oracle adds /dispatch entries and changes no othe
   const others = Object.entries(oracle).filter(([key]) => !isDispatch(key)).sort(([a], [b]) => (a < b ? -1 : 1));
   // Fork: the fork's oracle also holds its own 30 routes (History, Commands, PR conflicts,
   // disk reclaim and the rest), so the count and digest are the fork's, re-pinned each sync.
-  assert.equal(others.length, 533);
+  assert.equal(others.length, 542);
   assert.equal(createHash("sha256").update(JSON.stringify(others)).digest("hex"),
-    "49d60337fb68423900a74168f64ab6f1703cdd14cddee15007584a2081a42b7c");
+    "8d3ca87d20b2a507f161e4324de51f751994e78be8bd1b8d758f006f71041921");
 });
 
 function sourceFiles(dir: string): string[] {

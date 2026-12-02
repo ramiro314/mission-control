@@ -22,7 +22,11 @@ export function refreshedSlotHistory(
   };
 }
 
-export type WorktreeTimedStep = keyof WorktreeSlotTimingsView;
+/**
+ * A step a timing row can name. `seed` rows were written by an older build, before dependency
+ * seeding was removed; they stay readable in History, but no slot card shows one.
+ */
+export type WorktreeTimedStep = keyof WorktreeSlotTimingsView | "seed";
 
 const STEP_HEADLINES: Record<WorktreeTimedStep, string> = {
   provisioning: "Provisioned",
@@ -66,8 +70,7 @@ export function timingHeadline(entry: WorktreeSlotHistoryEntry): string | null {
 }
 
 /** The pool row's line, or null while history holds no new slot to say anything about. */
-export function poolTimingSummary({ newSlots, medianProvisioningMs, seededSlots }: WorktreePoolTimingsView): string | null {
+export function poolTimingSummary({ newSlots, medianProvisioningMs }: WorktreePoolTimingsView): string | null {
   if (medianProvisioningMs === null) return null;
-  const rate = Math.round((seededSlots / newSlots) * 100);
-  return `Median new slot ${duration(medianProvisioningMs)} · seed hit rate ${rate}% (${seededSlots} of last ${newSlots} new ${newSlots === 1 ? "slot" : "slots"})`;
+  return `Median new slot ${duration(medianProvisioningMs)} (last ${newSlots} new ${newSlots === 1 ? "slot" : "slots"})`;
 }

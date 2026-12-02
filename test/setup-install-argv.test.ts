@@ -3,7 +3,7 @@ import test from "node:test";
 
 import { isSetupInstallArgv, setupSignInCommand } from "../src/server/setup/install.ts";
 import {
-  SETUP_DEPENDENCY_IDS,
+  ACTIVE_SETUP_DEPENDENCY_IDS,
   SETUP_DEPENDENCY_INFO,
   setupRemedy,
 } from "../src/shared/setup-catalog.ts";
@@ -91,7 +91,7 @@ test("the setup install grammar accepts only the catalog's complete invocation s
 
 test("every catalog command fits its grammar, and Homebrew commands exist only under darwin", () => {
   for (const platform of ["darwin", "linux"] as const) {
-    for (const id of SETUP_DEPENDENCY_IDS) {
+    for (const id of ACTIVE_SETUP_DEPENDENCY_IDS) {
       const remedy = setupRemedy(SETUP_DEPENDENCY_INFO[id], platform);
       if (remedy.kind !== "command") continue;
       if (remedy.purpose === "install") assert.equal(isSetupInstallArgv(remedy.argv), true, `${platform} ${id}`);

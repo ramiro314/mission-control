@@ -29,7 +29,6 @@ const {
   openDb,
   listTasks,
   getTask,
-  openDb,
 } = await import("../src/server/db.ts");
 const { Registry } = await import("../src/server/registry.ts");
 const { TaskManager, MISSION_SESSION_CLOSURE_RETRY_MS } = await import("./helpers/task-manager-fixture.ts");

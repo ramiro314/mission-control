@@ -47,7 +47,7 @@ function writeSession(daemon: DaemonHandle): void {
     n += 1;
     return { ...base, timestamp: new Date(start + n * 1_000).toISOString(), uuid: `r-${n}` };
   };
-  const use = (id: string, name: string, input: Record<string, unknown>) => ({
+  const toolUse = (id: string, name: string, input: Record<string, unknown>) => ({
     ...next(),
     type: "assistant",
     message: { id: `m-${n}`, role: "assistant", model: "claude-opus-5-5", content: [{ type: "tool_use", id, name, input }] },
@@ -61,9 +61,9 @@ function writeSession(daemon: DaemonHandle): void {
   const lines = [
     { ...base, timestamp: new Date(start).toISOString(), type: "custom-title", customTitle: "Tool results and subagents" },
     { ...next(), type: "user", message: { role: "user", content: "Run the checks and fix what fails" } },
-    use("toolu_inline", "Bash", { command: "git status --short" }),
+    toolUse("toolu_inline", "Bash", { command: "git status --short" }),
     result("toolu_inline", " M src/server/registry.ts"),
-    use("toolu_saved", "Bash", { command: "npm test" }),
+    toolUse("toolu_saved", "Bash", { command: "npm test" }),
     result("toolu_saved", [
       "<persisted-output>",
       `Output too large (48.2KB). Full output saved to: ${saved}`,
@@ -72,13 +72,13 @@ function writeSession(daemon: DaemonHandle): void {
       "running 412 tests",
       "</persisted-output>",
     ].join("\n")),
-    use("toolu_long", "Write", { file_path: "/projects/alpha-service/notes.md", content: `${"retry ".repeat(600)}${LONG_TAIL}` }),
+    toolUse("toolu_long", "Write", { file_path: "/projects/alpha-service/notes.md", content: `${"retry ".repeat(600)}${LONG_TAIL}` }),
     result("toolu_long", "File written"),
     // Never answered: its sidecar is on disk, but no record names it.
-    use("toolu_orphan", "Bash", { command: "sleep 600" }),
+    toolUse("toolu_orphan", "Bash", { command: "sleep 600" }),
     { ...next(), type: "system", subtype: "compact_boundary", compactMetadata: { trigger: "auto", preTokens: 167_000 } },
     { ...next(), type: "user", isCompactSummary: true, message: { role: "user", content: "Earlier: the checks ran and one test failed." } },
-    use("toolu_agent", "Agent", { description: "Find the retry loop", prompt: "Find where login retries", subagent_type: "Explore" }),
+    toolUse("toolu_agent", "Agent", { description: "Find the retry loop", prompt: "Find where login retries", subagent_type: "Explore" }),
     result("toolu_agent", "Found it in src/server/auth.ts"),
     { ...next(), type: "assistant", message: { id: "m-done", role: "assistant", model: "claude-opus-5-5", content: [{ type: "text", text: "All fixed." }] } },
   ];

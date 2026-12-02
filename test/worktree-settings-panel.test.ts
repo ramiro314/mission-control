@@ -29,7 +29,7 @@ const overCapacityPool: WorktreeRepositoryView = {
   diskBytes: 4096,
   lastReconciledAt: 1,
   reconciliationError: "one slot needs attention",
-  timings: { newSlots: 0, medianProvisioningMs: null, seededSlots: 0 },
+  timings: { newSlots: 0, medianProvisioningMs: null },
   status: "attention",
   slots: [{
     id: "slot-1",
@@ -59,7 +59,7 @@ const overCapacityPool: WorktreeRepositoryView = {
     actions: ["return", "destroy"],
     dependencies: null,
     warmLog: null,
-    timings: { provisioning: null, claim: null, seed: null },
+    timings: { provisioning: null, claim: null },
     lastHistoryId: null,
   }],
 };
@@ -77,7 +77,7 @@ const roomToGrowPool: WorktreeRepositoryView = {
   diskBytes: 8192,
   lastReconciledAt: 1,
   reconciliationError: null,
-  timings: { newSlots: 0, medianProvisioningMs: null, seededSlots: 0 },
+  timings: { newSlots: 0, medianProvisioningMs: null },
   status: "ready",
   slots: [],
 };
@@ -498,7 +498,6 @@ test("a pool with a claim shows its editor, each name's presence, and every slot
         steps: [{ argv: ["pnpm", "install", "--frozen-lockfile"], env: ["ARTIFACTORY_AUTH_TOKEN", "NPM_TOKEN"] }],
         timeoutMinutes: 15,
         fingerprintPaths: ["pnpm-lock.yaml", "apps/*/package.json"],
-        seed: { paths: ["node_modules", "apps/*/node_modules"], exclude: ["**/node_modules/.cache"] },
       },
     },
     claimVariables: [
@@ -559,8 +558,7 @@ test("a pool with a claim shows its editor, each name's presence, and every slot
   assert.match(html, /value="ARTIFACTORY_AUTH_TOKEN NPM_TOKEN"/);
   assert.match(html, /value="15"/);
   assert.match(html, />pnpm-lock.yaml\napps\/\*\/package.json<\/textarea>/);
-  assert.match(html, /Seed paths, one repository-relative glob per line<\/label><textarea[^>]*>node_modules\napps\/\*\/node_modules<\/textarea>/);
-  assert.match(html, /Seed exclusions, one repository-relative glob per line<\/label><textarea[^>]*>\*\*\/node_modules\/\.cache<\/textarea>/);
+  assert.doesNotMatch(html, /Seed paths|Seed exclusions/);
   assert.match(html, /<code>ARTIFACTORY_AUTH_TOKEN<\/code><span class="wt-chip wt-chip-ready">present<\/span><span class="wt-claim-var-where">in the login shell<\/span>/);
   assert.match(html, /<code>NPM_TOKEN<\/code><span class="wt-chip wt-chip-danger">missing<\/span>/);
 
@@ -572,7 +570,7 @@ test("a pool with a claim shows its editor, each name's presence, and every slot
   // Only the installing slot offers Stop, named for its slot.
   assert.match(html, /aria-label="Slot 4 dependencies"[\s\S]*?aria-label="Stop slot 4 dependency claim"[^>]*>Stop<\/button>/);
   assert.equal(html.match(/dependency claim"/g)?.length, 1);
-  assert.match(html, /aria-label="Slot 6 dependencies"[\s\S]*?>interrupted<[\s\S]*?a stop during a seed[\s\S]*?removes the seed paths and starts cold/);
+  assert.match(html, /aria-label="Slot 6 dependencies"[\s\S]*?>interrupted<[\s\S]*?cut off this slot.s last claim\. Its next claim runs every step\./);
   const legacy = html.slice(html.indexOf('aria-label="Slot 7 dependencies"'));
   assert.match(legacy, /^[\s\S]*?>failed<[\s\S]*?<p class="wt-deps-detail">legacy summary line<\/p>/);
   const legacyCard = legacy.slice(0, legacy.indexOf("</section>"));
@@ -883,30 +881,29 @@ function cardHtml(slot: Partial<WorktreeRepositoryView["slots"][number]> = {}): 
   });
 }
 
-test("a slot card shows the last timings and why a seed had no source, and nothing until it has some", () => {
+test("a slot card shows the last timings, and nothing until it has some", () => {
   assert.doesNotMatch(cardHtml(), /Last provisioning|Last claim|Last seed/);
   const html = cardHtml({
     timings: {
       provisioning: { at: 1, outcome: "new", durationMs: 662_000, reason: null, sourceOrdinal: null, sourceQuarantined: false },
       claim: { at: 2, outcome: "succeeded", durationMs: 640_000, reason: null, sourceOrdinal: null, sourceQuarantined: false },
-      seed: { at: 3, outcome: "none", durationMs: 0, reason: "no idle sibling holds a current install", sourceOrdinal: null, sourceQuarantined: false },
     },
   });
   assert.match(html, /<dl class="wt-facts" aria-label="Slot 1 timings">/);
   assert.match(html, /<dt>Last provisioning<\/dt><dd>new slot in 11m 02s<\/dd>/);
   assert.match(html, /<dt>Last claim<\/dt><dd>succeeded in 10m 40s<\/dd>/);
-  assert.match(html, /<dt>Last seed<\/dt><dd>none: no idle sibling holds a current install<\/dd>/);
+  assert.doesNotMatch(html, /Last seed/);
 });
 
-test("the pool row shows the median and hit rate once history holds a new slot", () => {
-  assert.equal(poolTimingSummary({ newSlots: 0, medianProvisioningMs: null, seededSlots: 0 }), null);
+test("the pool row shows the median once history holds a new slot", () => {
+  assert.equal(poolTimingSummary({ newSlots: 0, medianProvisioningMs: null }), null);
   assert.equal(
-    poolTimingSummary({ newSlots: 10, medianProvisioningMs: 662_000, seededSlots: 3 }),
-    "Median new slot 11m 02s · seed hit rate 30% (3 of last 10 new slots)",
+    poolTimingSummary({ newSlots: 10, medianProvisioningMs: 662_000 }),
+    "Median new slot 11m 02s (last 10 new slots)",
   );
   assert.equal(
-    poolTimingSummary({ newSlots: 1, medianProvisioningMs: 5_000, seededSlots: 1 }),
-    "Median new slot 5s · seed hit rate 100% (1 of last 1 new slot)",
+    poolTimingSummary({ newSlots: 1, medianProvisioningMs: 5_000 }),
+    "Median new slot 5s (last 1 new slot)",
   );
 });
 

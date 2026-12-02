@@ -15,13 +15,17 @@ const CODEX = { id: "codex", source: "config", unknown: null } as const;
 // every version before it, captured from the catalog before it was appended. Versions are
 // looked up by number, never by position, so a later appended version leaves this contract
 // and its digests valid. Bindings pinned to the earlier versions must keep every byte.
+// Fork: every built-in but Local Plan Validation carries the fork's issue closing line version,
+// so inherited routing is one version later than upstream's, the fork-only No-Mistakes Review
+// (Affected tests) takes it too, and the digests are the fork's (2026-12-02 sync).
 const INHERITED_ROUTING: Record<string, { version: number; pinnedDigest: string }> = {
-  "builtin-workflow:no-mistakes-review": { version: 24, pinnedDigest: "4de70914c0dde66e69ba9afbd14aaeb9dbb5561de0cf779f669128841e6e0790" },
-  "builtin-workflow:general-review": { version: 4, pinnedDigest: "3622b8955b625334d54afcc3ffc5e920ad7c9e5fc83c21e98805c56d49089599" },
-  "builtin-workflow:bug-fix-review": { version: 4, pinnedDigest: "6fcb1de96f3e890c7721e6bc79aa2c0e0b7c7721d411c9224ae2982f6509a6db" },
-  "builtin-workflow:plan-validation": { version: 4, pinnedDigest: "66fe5c3d95f053444c30d6d213fbc864a54cd0e813557e3a5469fac3f04ddb30" },
+  "builtin-workflow:no-mistakes-review": { version: 25, pinnedDigest: "bfa604cdf50741fc87814c5490e60b216cedc800e76860748dba8d81e5edbf0d" },
+  "builtin-workflow:general-review": { version: 5, pinnedDigest: "2c1be6cc40912248ab40203e0f478992bd96516df4f52057278094a1826a3b58" },
+  "builtin-workflow:bug-fix-review": { version: 5, pinnedDigest: "744288d47d21ff2aeec526a2e15702a583e6aa43f679388e89068497dbd026fb" },
+  "builtin-workflow:plan-validation": { version: 5, pinnedDigest: "f4cfbc7c8e5c45122eff27539ece28df30028e3b6d0295f585cd54377296d976" },
+  "builtin-workflow:no-mistakes-review-affected-tests": { version: 4, pinnedDigest: "8f68c987d0e519ead4bffcfa4b4d4ac4b0aabeaf9fbebe5a13857c9417118468" },
   "builtin-workflow:local-plan-validation": { version: 2, pinnedDigest: "55229a7b57a7d204ea2a3ccd99d4b2193d23ab747f63c1ffaddcb0faf9cf36ed" },
-  "builtin-workflow:documentation-review": { version: 3, pinnedDigest: "87c7208a3a82c952bdae0d8073db8dee51f0243acf36ebe9a80bc2f59c75ecf0" },
+  "builtin-workflow:documentation-review": { version: 4, pinnedDigest: "b883aa0804e7e2f370c380cf520da72efd2c57cc5d8705730f38d1be8c042466" },
 };
 
 const personaNodes = (nodes: readonly PublishedWorkflowNode[]): PersonaNode[] =>

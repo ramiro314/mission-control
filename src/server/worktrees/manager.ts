@@ -79,7 +79,6 @@ import {
   RESERVATION_NOT_HANDED_BACK,
   sameObservationFailure,
   splitObservationFailure,
-  untrustedTreeQuarantine,
   withObservationFailure,
   withoutObservationFailure,
 } from "./quarantine-reasons.ts";
@@ -310,7 +309,6 @@ export const SLOT_SETTLE_MS = 10_000;
 /** The operation holding a slot lock, as the slot card names it. */
 type SlotLockHolder =
   | "lease acquisition"
-  | "seed source lease"
   | "Warm"
   | "Return"
   | "Recover"
@@ -482,21 +480,6 @@ const DEFAULT_DEPS: WorktreeManagerDeps = {
   fileHolders: defaultFileHolders,
   pause: pauseFor,
 };
-
-/**
- * A claim that failed before its first step ran, worded as that step not running, so the slot
- * row, the task card and the agent's note read it the way they read any other failed claim.
- */
-function notRunWarning(claim: WorktreeClaim, reason: string): WorktreeClaimWarning {
-  return {
-    step: 1,
-    stepCount: claim.steps.length,
-    argv: [...claim.steps[0]!.argv],
-    reason,
-    tail: "",
-    truncatedBytes: 0,
-  };
-}
 
 /** How a claim runs beyond its slot and commit. */
 interface ClaimOptions {
@@ -674,6 +657,7 @@ function automaticRecoveryCandidate(slot: WorktreeSlotRow): boolean {
   return lockCausedQuarantine(slot.lastError) || clearableQuarantineReason(slot.quarantineReason);
 }
 
+
 /** Why a reset-rule answer refuses a reset that may not discard work, or null when it does not. */
 function resetWorkRefusal(
   work: WorktreeResetWork,
@@ -829,8 +813,8 @@ export interface IdleSlotRefusal {
 }
 
 /**
- * The one definition of an idle slot, which acquisition, seed-source selection, Warm's own
- * check when a slot's turn comes, the Warm preview and the slot card's Warm action all share.
+ * The one definition of an idle slot, which acquisition, Warm's own check when a slot's turn
+ * comes, the Warm preview and the slot card's Warm action all share.
  * Null when every rule passes (and, with `inspection` left out, every rule before it).
  */
 export function idleSlotRefusal(facts: IdleSlotFacts): IdleSlotRefusal | null {
@@ -2186,11 +2170,10 @@ export class WorktreeManager {
     sha: string,
     control: AbortController,
     onClaimStart: (() => void) | undefined,
-    where: { pool: WorktreePoolRow; identity: WorktreeRepositoryIdentity; enabled: boolean },
     options: ClaimOptions = {},
   ): Promise<ClaimRun> {
     const startedAt = this.deps.now();
-    const run = await this.runClaim(reservation, claim, sha, control, onClaimStart, where, options);
+    const run = await this.runClaim(reservation, claim, sha, control, onClaimStart, options);
     const at = this.deps.now();
     this.recordTiming(reservation, {
       kind: "claim",
@@ -2215,11 +2198,9 @@ export class WorktreeManager {
     sha: string,
     control: AbortController,
     onClaimStart: (() => void) | undefined,
-    where: { pool: WorktreePoolRow; identity: WorktreeRepositoryIdentity; enabled: boolean },
     options: ClaimOptions = {},
   ): Promise<ClaimRun> {
     const slotState = options.slotState ?? "provisioning";
-    const actor = options.actor ?? "owner";
     const say = sayTo(options.output);
     const fingerprint = await this.commitFingerprint(reservation.path, claim, sha);
     const recorded = this.store.slot(reservation.id);
@@ -2283,11 +2264,6 @@ export class WorktreeManager {
     return { kind: "succeeded" };
   }
 
-  /** A slot that wanted a seed and never reached a search for a source. */
-  private recordNoSeed(slot: WorktreeSlotRow, actor: WorktreeHistoryActor, reason: string): void {
-    this.recordTiming(slot, { kind: "seed", at: this.deps.now(), durationMs: 0, outcome: "none", reason, actor });
-  }
-
   /**
    * The claim's fingerprint at `sha`, read from objects. Null when the claim lists no
    * fingerprint paths or the tree cannot be read: then the steps run, and nothing a later lease
@@ -2314,8 +2290,7 @@ export class WorktreeManager {
    * reservation and `finalizeLease`, so nothing can lease, reset or quarantine it meanwhile and
    * the occupancy rule never sees the claim's processes inside an available slot. Then origin is
    * fetched, the slot is reset to its current default branch, the pool's claim runs under its
-   * ordinary rules (skip on a matching fingerprint, seed when cold or exactly matched, else the
-   * steps), the tree gets the same proof an acquired slot gets, and the slot goes back through
+   * ordinary rules (skip on a matching fingerprint, else the steps), the tree gets the same proof an acquired slot gets, and the slot goes back through
    * the ordinary owner-authorized return.
    *
    * The claim runs in the leased state, so a crash leaves the slot leased to a `warm` owner with
@@ -2325,8 +2300,8 @@ export class WorktreeManager {
    * else, including one that was leased after the Warm was queued, is skipped untouched.
    *
    * `signal` is Cancel. Before the slot is held it skips the slot; while the claim runs it stops
-   * the step's process group (during a seed the slot records `interrupted`, during a step
-   * `failed`, the Stop rule), and either way the slot is returned as available.
+   * the step's process group (the slot records `failed`, the Stop rule), and either way the slot
+   * is returned as available.
    */
   async warmSlot(input: {
     slotId: string;
@@ -2539,7 +2514,6 @@ export class WorktreeManager {
       sha,
       input.control,
       undefined,
-      { pool, identity, enabled: input.policy.enabled },
       { slotState: "leased", output: say, actor: "operator" },
     );
     if (claimed.kind === "shutdown") {
@@ -3021,7 +2995,6 @@ export class WorktreeManager {
     expectedWork?: string;
   }): Promise<WorktreeRecoverResult> {
     if (!this.store.poolForSlot(input.slotId)) return { outcome: "refused", reason: "native slot no longer exists" };
-    if (this.heldSeedSources.has(input.slotId)) return { outcome: "refused", reason: SEED_SOURCE_HELD };
     return this.withSlot(input.slotId, "Recover", () => this.recoverLocked(input));
   }
 
@@ -3153,7 +3126,6 @@ export class WorktreeManager {
   async repairSlot(input: RepairInput): Promise<WorktreeRepairResult> {
     if (!this.store.poolForSlot(input.slotId)) return { outcome: "refused", reason: "native slot no longer exists" };
     if (this.claims.has(input.slotId)) return { outcome: "refused", reason: "a dependency claim is running in this slot" };
-    if (this.heldSeedSources.has(input.slotId)) return { outcome: "refused", reason: SEED_SOURCE_HELD };
     return this.withSlot(input.slotId, "Repair", () => this.repairLocked(input));
   }
 
@@ -3238,7 +3210,6 @@ export class WorktreeManager {
   async forgetSlot(input: { slotId: string; expectedVersion?: number }): Promise<WorktreeForgetResult> {
     if (!this.store.poolForSlot(input.slotId)) return { outcome: "refused", reason: "native slot no longer exists" };
     if (this.claims.has(input.slotId)) return { outcome: "refused", reason: "a dependency claim is running in this slot" };
-    if (this.heldSeedSources.has(input.slotId)) return { outcome: "refused", reason: SEED_SOURCE_HELD };
     return this.withSlot(input.slotId, "Forget", () => this.forgetLocked(input));
   }
 
@@ -3399,8 +3370,8 @@ export class WorktreeManager {
   /**
    * Why this slot's install is incomplete because some of its files are still in repair staging,
    * or null when no `repair.json` names it. A registration Git finished reads healthy even while
-   * files are staged, so this, not the registration, is what keeps a reset, and a seed copying
-   * from the slot, away from it until reconcile can move them back.
+   * files are staged, so this, not the registration, is what keeps a reset away from it until
+   * reconcile can move them back.
    */
   private async stagedRepairBlocker(pool: WorktreePoolRow, slot: WorktreeSlotRow): Promise<string | null> {
     let staged: Awaited<ReturnType<typeof stagedRepairs>>;
@@ -3672,7 +3643,7 @@ export class WorktreeManager {
    */
   async recoverQuarantines(): Promise<void> {
     const candidates = this.store.slots().filter((slot) =>
-      slot.state === "quarantined" && !this.claims.has(slot.id) && !this.heldSeedSources.has(slot.id) &&
+      slot.state === "quarantined" && !this.claims.has(slot.id) &&
       (registrationRepairQuarantine(slot.quarantineReason) || automaticRecoveryCandidate(slot)));
     // A slot that is no longer a candidate keeps no refusal: it left that quarantine, or is gone.
     const ids = new Set(candidates.map((slot) => slot.id));
@@ -3871,7 +3842,7 @@ export class WorktreeManager {
         continue;
       }
       // Skipped, never waited on, for the reason the per-slot pass skips them; the next pass retries.
-      if (this.claims.has(slot.id) || this.heldSeedSources.has(slot.id)) continue;
+      if (this.claims.has(slot.id)) continue;
       const releaseSlot = await this.acquireSlotLock(slot.id, "reconciliation");
       try {
         if ((await realpath(dirname(slot.path))) !== dirname(slot.path)) {
@@ -4145,14 +4116,10 @@ export class WorktreeManager {
     const now = this.deps.now();
     const identity = this.identity(pool.mainCheckoutRoot);
     const slots = this.store.slots(pool.id);
-    // A slot whose claim or seed copy holds its lock is skipped, never waited on: a claim may run
-    // for hours, and maintenance reschedules only once a pass finishes. The next pass retries it.
+    // A slot whose claim holds its lock is skipped, never waited on: a claim may run for hours,
+    // and maintenance reschedules only once a pass finishes. The next pass retries it.
     const skipped: string[] = [];
     const skipHeld = (slot: WorktreeSlotRow): boolean => {
-      if (this.heldSeedSources.has(slot.id)) {
-        skipped.push(`slot ${slot.ordinal}: skipped while a seed copies from it`);
-        return true;
-      }
       if (!this.claims.has(slot.id)) return false;
       skipped.push(`slot ${slot.ordinal}: skipped while its dependency claim runs`);
       return true;
@@ -4639,7 +4606,6 @@ export class WorktreeManager {
     // `occupancyBlocker`). The Git removal itself is not under it: a slow `git worktree
     // remove` must never make an unrelated preview wait. Lock order is slot, then
     // observation; nothing holding the observation lock takes a slot lock.
-    if (this.heldSeedSources.has(input.slotId)) return { outcome: "refused", reason: SEED_SOURCE_HELD };
     return this.withSlot(input.slotId, "Destroy", async () => {
       const slot = this.store.slot(input.slotId);
       if (!slot) return { outcome: "alreadyRemoved" };

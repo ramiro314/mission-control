@@ -125,7 +125,6 @@ test("every native builder publishes through the one place that knows why", () =
     "build-keep-awake-native.mjs",
     "build-keychain-native.mjs",
     "build-voice-hardware.mjs",
-    "build-clone-tree-native.mjs",
   ]) {
     const { imports, calls, copies } = publishesThroughTheHelper(script);
     assert.ok(imports, `${script} must import the shared publisher`);
