@@ -68,7 +68,7 @@ answer within 10 seconds counts as failed, so Retry is never stuck behind a stal
 
 Declare flags in `src/shared/feature-flag-registry.ts`. It exports `FEATURE_FLAGS`,
 `RETIRED_FEATURE_FLAG_IDS` and one `<FLAG>_ID` constant for each flag whose gates need to name it
-(for example `HEADLESS_MODE_FLAG_ID`, `HEADLESS_PANE_EXTRAS_FLAG_ID` and `SHAPER_SIGN_IN_FLAG_ID`), so a gate imports the id instead
+(for example `HEADLESS_MODE_FLAG_ID`, `LOCAL_INSPECTOR_FLAG_ID` and `SHAPER_SIGN_IN_FLAG_ID`), so a gate imports the id instead
 of respelling it. It holds data
 only, so a test build can substitute it without replacing logic; a substitute keeps those constants.
 Each definition has `id`, `label`, `description`, `stage` and `keywords`. An id is kebab-case,

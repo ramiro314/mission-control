@@ -599,8 +599,9 @@ deadlines on successful observation. The observation cadence is independent of
 The same retention clock also covers disposable task checkouts Git no longer recognizes and tasks
 whose terminal home is proved absent. See
 [orphaned task checkouts](worktrees-and-checks.md#orphaned-task-checkouts). For a finished task's
-native pool slots, the window works differently: they can return before it ends, and local files
-no longer hold them past it. See
+native pool slots, the window works differently: they can return before it ends, and past it
+their local files are archived rather than holding them, except an ignored file the reset would
+overwrite, which still holds the slot. See
 [Pool slots of finished tasks](worktrees-and-checks.md#pool-slots-of-finished-tasks).
 
 `MISSION_WORKTREE_CLEANUP_PREVIEW=report-only` selects a read-only trial: retention evaluates

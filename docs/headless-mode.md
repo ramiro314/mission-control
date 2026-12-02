@@ -10,16 +10,16 @@ Run `node dist/cli/mctl.mjs setup --off` to turn off the preview without uninsta
 
 ## The Mission Control pane
 
-With the preview on and the mod installed, Claude Code opens a Mission Control pane beside the conversation (or above the prompt in a narrow window). It has two tabs, and two more behind a second preview:
+With the preview on and the mod installed, Claude Code opens a Mission Control pane beside the conversation (or above the prompt in a narrow window). It has four tabs:
 
 | Tab | Key | Shows |
 |---|---|---|
 | Needs you | `i` | Every question, plan and review that waits on you, oldest first, then blocked runs. |
 | Tasks | `t` | Running and ready tasks, a slot meter, cost and age, and each task's stage rail `start > work > review > pr > merge`, then one queued and shelved summary line. |
-| Workflows | `w` | Each run's stage rail, checks, reviewers and any blocked reason. Preview. |
-| Residents | `r` | Each resident loop's state, with Run now and Pause or Resume. Preview. |
+| Workflows | `w` | Each run's stage rail, checks, reviewers and any blocked reason. |
+| Residents | `r` | Each resident loop's state, with Run now and Pause or Resume. |
 
-**Answering happens in place.** The focused row in Needs you opens under itself with its question and its answer buttons on one row. `1` to `9` answer that item, and focus then moves to the next item. A plan is approved with the focused `Approve rev {hash}` button and Enter, and has no hotkey, so one stray key cannot approve it. `m` asks for changes. A request raised by a resident run opens exactly like a question: its options, the text field when it takes text, and chat when it is on. Reviews that only the dashboard can decide, including a resident request with several decisions, are shown with a pointer to it. Each view ends in a line of key hints, for example `↑↓ move · 1-9 answer · c chat`.
+**Answering happens in place.** The focused row in Needs you opens under itself with its question and its answer buttons on one row. `1` to `9` answer that item, and focus then moves to the next item. A plan is approved with the focused `Approve rev {hash}` button and Enter, and has no hotkey, so one stray key cannot approve it. `m` asks for changes. A request raised by a resident run opens exactly like a question: its options, the text field when it takes text, and chat. Reviews that only the dashboard can decide, including a resident request with several decisions, are shown with a pointer to it. Each view ends in a line of key hints, for example `↑↓ move · 1-9 answer · c chat`.
 
 **Names and colour.** A worker is named by its title in bold with its call sign quoted beside it, and a task id is never shown. Colour goes on text only, by your theme's roles (waiting warning, blocked error, running claude, ready success, workflow names suggestion, quiet text dim). The glyphs `▲` waiting, `✗` blocked, `●` running, `✓` ready and `◌` queued say the same thing without colour.
 
@@ -33,7 +33,7 @@ With the preview on and the mod installed, Claude Code opens a Mission Control p
 
 **Going back in the dispatch dialogs.** Every dialog after the first ends with a `Back` option that the mod adds, and no dialog shows more than four options, `Back` and `More...` included. The daemon's own options are shown word for word and in the daemon's order. To make room for `Back`, a daemon page of four is dealt out again as pages of two plus `More...`, then a last page of up to three: the same options in the same order, with only the page breaks moved. `Back` is always last, from any page. Back returns to the question before, keeps the answers you already gave, and never creates, starts or files anything. A kind, after work or repository you picked is asked again; text you typed (a repository, the description) is offered back as `Keep what I typed`, so nothing is retyped. Going back past a draft discards that draft at the daemon, and the next step makes a fresh one from your answers. At Confirm, `Change something` goes back to Kind and then After work on the same path (so `Back` from Kind returns to the same Confirm), and `Back` returns to the question before Confirm; because `Back` takes the fourth place there, Cancel at Confirm is Esc, and a Confirm with nothing before it keeps its `Cancel` option. Esc is separate: it only ever leaves the flow, as above, and is never Back. Back is not offered on the first dialog shown, nor when the description is typed into the prompt box (that is not a dialog); there, press Enter on a blank `/mission-dispatch` once to be reminded and a second time to drop the waiting draft.
 
-**Chat (preview).** `c chat` on an open item turns the pane into that worker's conversation, with the question pinned on top and the header naming the worker. Your words go to the worker unchanged. `b Back` always returns to the list. Esc also goes back, but Esc is best effort: if it does nothing, use `b Back`. What you typed is kept for that worker either way.
+**Chat.** `c chat` on an open item turns the pane into that worker's conversation, with the question pinned on top and the header naming the worker. Your words go to the worker unchanged. `b Back` always returns to the list. Esc also goes back, but Esc is best effort: if it does nothing, use `b Back`. What you typed is kept for that worker either way.
 
 Workflows, Residents and chat need no flag of their own: they are available exactly when Headless mode is on. With it off the daemon refuses every dispatch route, including the residents, transcript and send routes, and the pane draws nothing.
 

@@ -239,7 +239,8 @@ and [configuration reference](../configuration.md#task-worktree-retention).
 A terminal task that holds only native pool leases may be claimed before its deadline (`RetentionClaimInput.early`, after a verified departure and a
 read-only proof that every slot is clean and published), and past its deadline
 `reclaimForRetention` archives each slot's uncommitted and untracked files before the provider
-resets it. Both go through the one reclaim core, so the retention module still imports no
+resets it. Just before that reset, the fork's reset rule (`WorktreeManager.slotIgnoredResetBlocker`)
+still holds a slot whose ignored file the reset would overwrite. Both go through the one reclaim core, so the retention module still imports no
 teardown path. A refused early attempt releases its claim without backoff and leaves the
 deadline alone. `TaskWorktreeRetentionObserver.nudge` runs a targeted pass when a task ends or
 a session leaves and never overlaps a full pass. See
