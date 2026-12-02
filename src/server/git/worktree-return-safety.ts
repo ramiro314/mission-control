@@ -358,6 +358,11 @@ export interface ResetRuleOptions {
    */
   regenerable?: (path: string) => boolean;
   execute?: typeof run;
+  /**
+   * Count only the ignored entries the reset would lose, for a caller that has already judged
+   * tracked, untracked and unpublished work its own way (upstream's pool-slot return, #1864).
+   */
+  ignoredOnly?: boolean;
 }
 
 /** A reset-rule entry, with why the reset would discard it when that is not self-evident. */
@@ -430,11 +435,11 @@ export async function worktreeResetWork(path: string, options: ResetRuleOptions)
     for (const entry of read) {
       if (entry.code === "!!") {
         if (!isRegenerable(entry.path)) ignored.push(entry.path);
-      } else if (!(entry.code === "??" && await conductorScratch(path, entry.path))) {
+      } else if (!options.ignoredOnly && !(entry.code === "??" && await conductorScratch(path, entry.path))) {
         all.push({ kind: entryKind(entry.code), path: entry.path, because: null });
       }
     }
-    const unpublished = await hasUnpublishedCommits(git);
+    const unpublished = options.ignoredOnly ? false : await hasUnpublishedCommits(git);
     if (unpublished === null) return unknownWork("commits could not be compared against origin");
     if (unpublished) all.push({ kind: "unpushed", path: "HEAD", because: null });
     // Status classified `!!` under the working tree's ignore files. When any of them is not

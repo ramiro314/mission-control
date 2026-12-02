@@ -3625,6 +3625,22 @@ export class WorktreeManager {
     return work.status === "unknown" ? work.reason : describeWorktreeResetWork(work.entries[0]!);
   }
 
+  /**
+   * Fork (slot resilience, decided in the 2026-12-02 sync): the ignored files a reset of the pool
+   * slot at `path` to `target` would overwrite, by the reset rule, or null. Upstream's automatic
+   * return of a finished task's slots (#1864) lets every ignored file through
+   * (`ignoredFiles: "allow"`) and archives its tracked and untracked work itself, so this asks
+   * the reset rule only about the ignored entries it would lose: one the target tracks, or no
+   * longer ignores. Regenerable directories and every other ignored cache still pass.
+   */
+  async slotIgnoredResetBlocker(path: string, target: string): Promise<string | null> {
+    const slot = this.store.slotByPath(path);
+    if (!slot) return "native slot no longer exists";
+    const work = await worktreeResetWork(slot.path, { targetCommit: target, execute: trackedRun, ignoredOnly: true });
+    if (work.status === "clean") return null;
+    return work.status === "unknown" ? work.reason : describeWorktreeResetWork(work.entries[0]!);
+  }
+
   /** The reset rule against `target`, else the last fetched default; null when there is none here. */
   private async resetWorkAgainst(slot: WorktreeSlotRow, target: string | undefined): Promise<WorktreeResetWork | null> {
     if (target !== undefined) return this.resetWork(slot.path, target);

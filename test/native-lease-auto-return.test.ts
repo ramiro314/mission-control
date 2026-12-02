@@ -55,6 +55,10 @@ interface WorldOptions {
   /** The library refuses to hold the archive through the reset, as it does for one that was deleted. */
   holdRefusal?: string;
   deps?: TaskManagerStartupDeps;
+  /** The commit the provider stub hands its boundary check as the reset target, as the allocator does. */
+  resetTarget?: () => string;
+  /** More of the allocator slice `TaskManager` reads. */
+  worktrees?: Record<string, unknown>;
 }
 
 /**
@@ -119,6 +123,10 @@ function world(t: TestContext, options: WorldOptions = {}) {
         for (const checkout of held) {
           const refusal = await beforeReturn?.(checkout);
           if (refusal) throw new Error(refusal);
+          // The allocator asks again with the commit it fetched, just before it resets.
+          const target = options.resetTarget?.();
+          const resetRefusal = target === undefined ? null : await beforeReturn?.(checkout, target);
+          if (resetRefusal) throw new Error(resetRefusal);
           options.duringTeardown?.(checkout);
           // What the allocator's return does: discard uncommitted and untracked work, keep
           // ignored files, and leave the branch ref where it was.
@@ -132,7 +140,8 @@ function world(t: TestContext, options: WorldOptions = {}) {
     },
     // The slice of the allocator `TaskManager` reads: construction subscribes to claim changes,
     // and the safety check asks whether the recorded lease is still the slot's active one.
-    { store: { slots: () => [] }, lookupLease: () => ({ state: "active" }), onClaimChange: () => () => {}, stopTaskClaims: () => {} } as never,
+    { store: { slots: () => [] }, lookupLease: () => ({ state: "active" }), onClaimChange: () => () => {}, stopTaskClaims: () => {},
+      ...options.worktrees } as never,
   );
   registry.applyDiscovery([]);
   registry.upsertTask(mkTask({
@@ -277,6 +286,55 @@ test("after the window, a slot with local work is archived first and only then r
     assert.equal(w.row(), null);
     assert.equal(existsSync(join(w.path, "docs", "reports", "scout.md")), false, "the reset did discard them");
     assert.ok(existsSync(join(w.path, "node_modules", "warm.js")));
+  }
+});
+
+// Fork (slot resilience, decided in the 2026-12-02 sync): upstream lets every ignored file through
+// a pool slot's automatic return, so the fork's reset rule still holds one the reset would lose.
+test("an automatic return holds a pool slot whose reset target tracks a file the slot ignores", async (t) => {
+  enable(t);
+  const { worktreeResetWork, describeWorktreeResetWork } = await import("../src/server/git/worktree-return-safety.ts");
+  for (const tracksIt of [true, false]) {
+    let target = "";
+    const w = world(t, {
+      prepare: (path) => {
+        warm(path);
+        writeFileSync(join(path, ".gitignore"), "node_modules/\ndist/\nsettings.local.json\n");
+        gitIn(path, "commit", "-qam", "ignore local settings");
+        gitIn(path, "push", "-q", "origin", "HEAD:refs/heads/published");
+        // The commit the reset moves to: one that tracks the file the slot ignores, or one that
+        // changes nothing about it.
+        const head = gitIn(path, "rev-parse", "HEAD");
+        if (tracksIt) {
+          writeFileSync(join(path, "settings.local.json"), "{}\n");
+          gitIn(path, "add", "-f", "settings.local.json");
+          gitIn(path, "commit", "-qm", "track the settings");
+        } else {
+          gitIn(path, "commit", "-q", "--allow-empty", "-m", "unrelated");
+        }
+        target = gitIn(path, "rev-parse", "HEAD");
+        gitIn(path, "push", "-q", "origin", "HEAD:refs/heads/target");
+        gitIn(path, "reset", "-q", "--hard", head);
+      },
+      leave: (path) => writeFileSync(join(path, "settings.local.json"), "{\"token\":\"mine\"}\n"),
+      resetTarget: () => target,
+      worktrees: {
+        slotIgnoredResetBlocker: async (path: string, commit: string) => {
+          const work = await worktreeResetWork(path, { targetCommit: commit, ignoredOnly: true });
+          return work.status === "clean" ? null : work.status === "unknown" ? work.reason : describeWorktreeResetWork(work.entries[0]!);
+        },
+      },
+    });
+    const pass = await w.observer.runPass();
+    if (tracksIt) {
+      assert.notDeepEqual(pass.cleanups, { reclaimed: 1 }, "the early return is held");
+      assert.deepEqual(w.state.teardowns, []);
+      assert.equal(w.task().worktreePath, w.path);
+      assert.equal(readFileSync(join(w.path, "settings.local.json"), "utf8"), "{\"token\":\"mine\"}\n");
+    } else {
+      assert.deepEqual(pass.cleanups, { reclaimed: 1 }, "an ignored file the target leaves ignored passes");
+      assert.equal(w.task().worktreePath, null);
+    }
   }
 });
 

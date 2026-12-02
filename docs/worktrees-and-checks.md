@@ -1474,7 +1474,10 @@ them.
 **What a slot's return keeps.** The allocator's return resets to the remote default and cleans
 without `-x`, so ignored dependency and build caches survive it, and the previous occupant's
 branch ref stays where it was. For a pool slot, retention therefore stops counting ignored files
-as local work, so a slot with an installed `node_modules` can still be returned.
+as local work, so a slot with an installed `node_modules` can still be returned. The one ignored
+file that still holds the slot is one the reset would lose: just before it resets, the return
+asks the **reset rule** about the commit it fetched, and an ignored file that
+commit tracks, or no longer ignores, keeps the slot where it is, named as the reason.
 
 **Early return.** Once the daemon has verified, as for any retention clock, that the last
 tracked user has left, it proves each slot read-only and right now:

@@ -8186,7 +8186,17 @@ export class TaskManager {
 
         // The aggregate probe covers the whole task before any provider runs. Per-checkout
         // probes let the provider recheck activity even after a sibling has already returned.
-        const beforeReturn = request.claimIsCurrent ? async (path: string): Promise<string | null> => {
+        const beforeReturn = request.claimIsCurrent ? async (path: string, target?: string): Promise<string | null> => {
+          // Fork (slot resilience, decided in the 2026-12-02 sync): a pool slot this return lets
+          // every ignored file through (`nativeReturnOptions`) is still held when its reset to the
+          // fetched target would overwrite an ignored file the fork's reset rule counts as work.
+          if (target !== undefined) {
+            const ref = taskRepoRefs(current).find((entry) => entry.worktreePath === path);
+            if (ref && this.nativeReturnOptions(current, ref, backstop).ignoredFiles === "allow" && this.worktrees) {
+              const lost = await this.worktrees.slotIgnoredResetBlocker(path, target);
+              if (lost) return (blocked = lost);
+            }
+          }
           const refusal = checkOwner();
           if (refusal) return (blocked = refusal);
           const safety = await this.backgroundWorktreeSafety(current, path, true, undefined, true, backstop);
