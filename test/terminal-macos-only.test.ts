@@ -65,10 +65,9 @@ test("terminal pickers keep the fixed list and disable iTerm2 and cmux with the 
       focusEmulator: automaticFocusEmulator,
     });
     const unavailable = Object.fromEntries(views.map((view) => [view.id, view.unavailable]));
-    // Fixed, except the Linux default terminal, which macOS does not list at all, and upstream's
-    // macOS Terminal, which is listed only while its preview flag is on (off here).
-    const listed = EMULATOR_IDS.filter((id) => id !== "macos-terminal")
-      .filter((id) => platform !== "darwin" || id !== "xdg-terminal");
+    // Fixed, except the Linux default terminal, which macOS does not list at all. Upstream's
+    // macOS Terminal is always listed since its preview flag was retired (2026-12-02 sync).
+    const listed = EMULATOR_IDS.filter((id) => platform !== "darwin" || id !== "xdg-terminal");
     assert.deepEqual(views.map((view) => view.id), [...MULTIPLEXER_IDS, ...listed]);
     if (platform === "darwin") {
       assert.equal(unavailable.iterm, "iTerm2 is not installed");
@@ -76,6 +75,7 @@ test("terminal pickers keep the fixed list and disable iTerm2 and cmux with the 
     } else {
       assert.equal(unavailable.iterm, MACOS_ONLY_REASON);
       assert.equal(unavailable.cmux, MACOS_ONLY_REASON);
+      assert.ok(unavailable["macos-terminal"], "macOS Terminal is listed but never offered off macOS");
     }
     assert.equal(unavailable.ghostty, "Ghostty is not installed");
   }

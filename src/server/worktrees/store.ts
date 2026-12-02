@@ -16,7 +16,7 @@ import {
 import { clipUtf8Bytes } from "../util/utf8.ts";
 import { INTERRUPTED_FORGET, splitObservationFailure } from "./quarantine-reasons.ts";
 import type { WorktreeOwnerReference } from "./manager.ts";
-import { nativeWorktreeOwnerReferenced } from "./owners.ts";
+import { nativeWorktreeOwnerReferenced, releasedTaskDispatch } from "./owners.ts";
 
 export const WORKTREE_SLOT_STATES = [
   "provisioning",
@@ -36,10 +36,10 @@ export type WorktreeSlotState = (typeof WORKTREE_SLOT_STATES)[number];
  * - `claiming`: the write-ahead before a claim's first step. Only a live claim holds it, so
  *   startup finding it means the claim was interrupted.
  * - `failed`: the last claim failed, timed out or was stopped; it left no fingerprint.
- * - `interrupted`: startup found `claiming` or `seeding`, or a seed was stopped or timed out.
- *   The next claim removes the seed paths and starts cold.
- * - `seeding`: the write-ahead before a seed renames anything into the tree. Like `claiming`,
- *   only a live claim holds it.
+ * - `interrupted`: startup found `claiming` or `seeding`. The next claim reruns every step.
+ * - `seeding`: retired. Dependency seeding, which held it as its write-ahead, was removed; the
+ *   value stays because an older build may have written it, and startup marks such a row
+ *   `interrupted` like a cut-off `claiming`.
  */
 export const WORKTREE_DEPS_STATES = ["current", "claiming", "failed", "interrupted", "seeding"] as const;
 export type WorktreeDepsState = (typeof WORKTREE_DEPS_STATES)[number];
@@ -52,8 +52,8 @@ export function isDepsWriteAhead(state: string | null): boolean {
 }
 
 /**
- * Whether a slot's last claim or seed was cut off, so its seed paths may be half renamed and
- * its next claim must start cold: `interrupted`, a write-ahead, or a state a later build wrote.
+ * Whether a slot's last claim was cut off, so nothing about its dependencies can be trusted:
+ * `interrupted`, a write-ahead, or a state a later build wrote.
  * Only no state at all, `current` and `failed` are settled.
  */
 export function depsCutOff(state: string | null): boolean {
@@ -118,6 +118,12 @@ export function quarantineAutoRecoverable(slot: Pick<WorktreeSlotRow,
     slot.activeLeaseId === null && slot.activeOwnerKind === null && slot.activeOwnerKey === null;
 }
 
+export interface TerminalTaskHandoff {
+  current(): boolean;
+  /** Apply inside the prune transaction. Return any publication due after commit. */
+  releaseInTransaction(db: DatabaseSync): (() => void) | void;
+}
+
 export interface WorktreePoolRow {
   id: string;
   gitCommonDirectory: string;
@@ -144,6 +150,8 @@ export interface WorktreeSlotRow {
   activeOwnerKind: string | null;
   activeOwnerKey: string | null;
   leasedAt: number | null;
+  killedTaskAttempt: string | null;
+  releasedTaskDispatch: number | null;
   lastReleasedLeaseId: string | null;
   lastReleasedOwnerKind: string | null;
   lastReleasedOwnerKey: string | null;
@@ -206,6 +214,8 @@ function slotRow(row: Record<string, unknown>): WorktreeSlotRow {
     activeOwnerKind: row.active_owner_kind === null ? null : String(row.active_owner_kind),
     activeOwnerKey: row.active_owner_key === null ? null : String(row.active_owner_key),
     leasedAt: row.leased_at === null ? null : Number(row.leased_at),
+    killedTaskAttempt: nullableString(row.killed_task_attempt),
+    releasedTaskDispatch: row.released_task_dispatch == null ? null : Number(row.released_task_dispatch),
     lastReleasedLeaseId:
       row.last_released_lease_id === null ? null : String(row.last_released_lease_id),
     lastReleasedOwnerKind:
@@ -506,35 +516,28 @@ export class WorktreeStore {
     return row.id;
   }
 
-  /** The newest provisioning, claim and seed rows of a slot, for its card. */
+  /** The newest provisioning and claim rows of a slot, for its card. */
   slotTimings(slotId: string): WorktreeSlotTimingsView {
-    const last = (kind: "provisioning" | "claim" | "seed") =>
+    const last = (kind: "provisioning" | "claim") =>
       timingView(this.db
         .prepare(`SELECT * FROM worktree_slot_history WHERE slot_id = ? AND kind = ? ORDER BY id DESC LIMIT 1`)
         .get(slotId, kind) as Record<string, unknown> | undefined);
-    return { provisioning: last("provisioning"), claim: last("claim"), seed: last("seed") };
+    return { provisioning: last("provisioning"), claim: last("claim") };
   }
 
-  /**
-   * A pool's newest new slots, read from history alone. A new slot has one `new` provisioning row
-   * and it is that slot's first, so any seed row before it belongs to the same provisioning.
-   */
+  /** A pool's newest new slots, read from history alone: each has one `new` provisioning row. */
   poolTimings(poolId: string): WorktreePoolTimingsView {
     const rows = this.db
       .prepare(
-        `SELECT p.duration_ms AS duration, EXISTS (
-           SELECT 1 FROM worktree_slot_history s
-           WHERE s.slot_id = p.slot_id AND s.kind = 'seed' AND s.outcome = 'placed' AND s.id < p.id
-         ) AS seeded
+        `SELECT p.duration_ms AS duration
          FROM worktree_slot_history p
          WHERE p.pool_id = ? AND p.kind = 'provisioning' AND p.outcome = 'new'
          ORDER BY p.id DESC LIMIT ?`,
       )
-      .all(poolId, WORKTREE_HISTORY_LIMITS.timingWindowSlots) as Array<{ duration: number; seeded: number }>;
+      .all(poolId, WORKTREE_HISTORY_LIMITS.timingWindowSlots) as Array<{ duration: number }>;
     return {
       newSlots: rows.length,
       medianProvisioningMs: median(rows.map((row) => Number(row.duration))),
-      seededSlots: rows.filter((row) => row.seeded === 1).length,
     };
   }
 
@@ -833,12 +836,18 @@ export class WorktreeStore {
     );
   }
 
+  /**
+   * `registration` is the checkout registration the grant proved, which terminal cleanup later
+   * requires to match (`matchesLeaseRegistration`). It follows `actor` so that a caller passing
+   * one where the other belongs is a type error rather than a silently wrong history row.
+   */
   finalizeLease(
     slotId: string,
     version: number,
     currentHeadSha: string,
     now: number,
     actor?: WorktreeHistoryActor,
+    registration: string | null = null,
   ): WorktreeSlotRow | null {
     return this.transition(
       slotId,
@@ -846,19 +855,28 @@ export class WorktreeStore {
       () => this.db
         .prepare(
           `UPDATE worktree_slots SET
-             state = 'leased', version = version + 1, current_head_sha = ?, last_used_at = ?,
+             state = 'leased', terminal_registration = ?,
+             task_claim_lease_id = CASE WHEN active_owner_kind = 'task' THEN active_lease_id END, task_claim_dispatch = NULL,
+             released_task_dispatch = NULL, killed_task_attempt = NULL, version = version + 1, current_head_sha = ?, last_used_at = ?,
              last_released_lease_id = NULL, last_released_owner_kind = NULL,
              last_released_owner_key = NULL, quarantine_reason = NULL, quarantine_category = NULL,
              quarantined_at = NULL, last_error = NULL,
              updated_at = ?
            WHERE id = ? AND state = 'provisioning' AND version = ?`,
         )
-        .run(currentHeadSha, now, now, slotId, version),
+        .run(registration, currentHeadSha, now, now, slotId, version),
       (before) => ({
         reason: `lease granted to ${ownerName(before.activeOwnerKind, before.activeOwnerKey)}`,
         actor: actor ?? leaseActor(before.activeOwnerKind),
       }),
     );
+  }
+
+  /** Only the lease grant can establish this identity. Legacy grants have no proof. */
+  matchesLeaseRegistration(slot: WorktreeSlotRow, registration: string): boolean {
+    return !!this.db.prepare(`SELECT 1 FROM worktree_slots
+      WHERE id = ? AND version = ? AND state = 'quarantined' AND terminal_registration = ?`)
+      .get(slot.id, slot.version, registration);
   }
 
   markReturning(
@@ -902,7 +920,7 @@ export class WorktreeStore {
              state = 'available', version = version + 1, current_head_sha = ?,
              last_released_lease_id = active_lease_id,
              last_released_owner_kind = active_owner_kind,
-             last_released_owner_key = active_owner_key,
+             last_released_owner_key = active_owner_key, released_task_dispatch = ${releasedTaskDispatch},
              active_lease_id = NULL, active_owner_kind = NULL, active_owner_key = NULL,
              leased_at = NULL, last_used_at = ?, quarantine_reason = NULL, quarantine_category = NULL,
              quarantined_at = NULL, last_error = NULL,
@@ -1004,7 +1022,7 @@ export class WorktreeStore {
         `UPDATE worktree_slots SET state = 'quarantined', version = version + 1,
            last_released_lease_id = active_lease_id,
            last_released_owner_kind = active_owner_kind,
-           last_released_owner_key = active_owner_key,
+           last_released_owner_key = active_owner_key, released_task_dispatch = ${releasedTaskDispatch},
            active_lease_id = NULL, active_owner_kind = NULL, active_owner_key = NULL,
            leased_at = NULL, last_used_at = ?,
            quarantine_reason = ?, quarantine_category = 'state',
@@ -1026,28 +1044,42 @@ export class WorktreeStore {
   markPruning(slotId: string, version: number, now: number,
     unreferenced: readonly WorktreeOwnerReference[],
     staleLease?: { leaseId: string; ownerKind: string; ownerKey: string },
-  ): WorktreeSlotRow | null {
-    return this.transition(
+    handoff?: TerminalTaskHandoff,
+  ): { slot: WorktreeSlotRow; publish?: () => void } | null {
+    let publish: (() => void) | undefined;
+    const slot = this.transition(
       slotId,
       now,
       () => {
+        if (handoff && !handoff.current()) return { changes: 0 };
         if (unreferenced.some((reference) => nativeWorktreeOwnerReferenced(reference, this.db))) return { changes: 0 };
-        return this.db
+        const changed = this.db
           .prepare(
             // From here on files may be gone, so nothing may trust this tree's install again.
             `UPDATE worktree_slots SET state = 'pruning', version = version + 1,
                last_error = NULL, deps_state = NULL, deps_fingerprint = NULL, deps_fingerprint_sha = NULL,
-               active_lease_id = NULL, active_owner_kind = NULL, active_owner_key = NULL, leased_at = NULL,
-               updated_at = ?
+               updated_at = ?,
+               ${handoff && staleLease ? `last_released_lease_id = active_lease_id,
+               last_released_owner_kind = active_owner_kind, last_released_owner_key = active_owner_key,
+               released_task_dispatch = ${releasedTaskDispatch},` : ""}
+               active_lease_id = NULL, active_owner_kind = NULL, active_owner_key = NULL, leased_at = NULL
              WHERE id = ? AND state IN ('available', 'quarantined') AND version = ?
                AND ${staleLease
                  ? "state = 'quarantined' AND active_lease_id = ? AND active_owner_kind = ? AND active_owner_key = ?"
                  : "active_lease_id IS NULL AND active_owner_kind IS NULL AND active_owner_key IS NULL"}`,
           )
           .run(now, slotId, version, ...(staleLease ? [staleLease.leaseId, staleLease.ownerKind, staleLease.ownerKey] : []));
+        if (Number(changed.changes) === 1) publish = handoff?.releaseInTransaction(this.db) || undefined;
+        return changed;
       },
-      () => ({ reason: staleLease ? "removal started; a stale lease no owner references was cleared" : "removal started", actor: "operator" }),
+      () => ({
+        reason: handoff
+          ? "removal started for a finished task's quarantined slot"
+          : staleLease ? "removal started; a stale lease no owner references was cleared" : "removal started",
+        actor: handoff ? "automatic" : "operator",
+      }),
     );
+    return slot ? { slot, publish } : null;
   }
 
   /**
@@ -1156,68 +1188,13 @@ export class WorktreeStore {
     return Number(changed.changes) === 1;
   }
 
-  /**
-   * The seed's write-ahead, before anything is renamed into the tree. The same shape as
-   * `beginClaim`: one write that records the intent and clears the fingerprint.
-   */
-  beginSeed(slotId: string, version: number, now: number, slotState: WorktreeClaimSlotState = "provisioning"): boolean {
-    const changed = this.db
-      .prepare(
-        `UPDATE worktree_slots SET deps_state = 'seeding', deps_fingerprint = NULL,
-           deps_fingerprint_sha = NULL, updated_at = ?
-         WHERE id = ? AND state = ? AND version = ?`,
-      )
-      .run(now, slotId, slotState, version);
-    return Number(changed.changes) === 1;
-  }
-
-  /**
-   * Settle a seed that held the write-ahead. `current` is a seed whose source's fingerprint is
-   * this commit's, so the steps are skipped and the inherited fingerprint is trusted.
-   * `interrupted` is a seed that was stopped, timed out, or could not be placed whole: its
-   * paths may be half renamed, so the next claim removes them and starts cold.
-   */
-  finishSeed(
-    slotId: string,
-    version: number,
-    outcome:
-      | { state: "current"; fingerprint: string; sha: string }
-      | { state: "interrupted"; error: string | null },
-    now: number,
-    slotState: WorktreeClaimSlotState = "provisioning",
-  ): boolean {
-    const current = outcome.state === "current";
-    const changed = this.db
-      .prepare(
-        `UPDATE worktree_slots SET deps_state = ?, deps_fingerprint = ?, deps_fingerprint_sha = ?,
-           deps_claimed_at = ?, deps_last_error = ?, updated_at = ?
-         WHERE id = ? AND state = ? AND version = ? AND deps_state = 'seeding'`,
-      )
-      .run(
-        outcome.state,
-        current ? outcome.fingerprint : null,
-        current ? outcome.sha : null,
-        now,
-        current ? null : outcome.error,
-        now,
-        slotId,
-        slotState,
-        version,
-      );
-    return Number(changed.changes) === 1;
-  }
-
-  /**
-   * Settle a claim that held the write-ahead. A failure records no fingerprint. `interrupted`
-   * is a claim whose cleanup of an interrupted seed did not finish: the obligation to remove
-   * the seed paths stays with the slot, so its next claim tries again.
-   */
+  /** Settle a claim that held the write-ahead. A failure records no fingerprint. */
   finishClaim(
     slotId: string,
     version: number,
     outcome:
       | { state: "current"; fingerprint: string | null; sha: string }
-      | { state: "failed" | "interrupted"; error: string },
+      | { state: "failed"; error: string },
     now: number,
     slotState: WorktreeClaimSlotState = "provisioning",
   ): boolean {
@@ -1243,7 +1220,7 @@ export class WorktreeStore {
   }
 
   /**
-   * Startup found a claim's or a seed's write-ahead with no live claim behind it. The
+   * Startup found a claim's write-ahead with no live claim behind it. The
    * fingerprint was already cleared by the write-ahead; clearing it again here keeps that true
    * for a row an older build might have touched.
    */

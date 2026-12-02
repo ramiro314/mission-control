@@ -102,7 +102,10 @@ function render(prs: BlockedPr[]): string {
 
 test("the row names the PR, repository, base, owner and why it needs you, with both links", () => {
   const html = render([mkBlocked({ since: Date.now() - 4 * 60_000 })]);
-  assert.match(html, /Blocked pull requests/);
+  // Upstream retired the split-view preview (2026-12-02 sync): the inbox is always the split
+  // list, where a blocked PR is listed under "Opens elsewhere" and its pane names its kind.
+  assert.match(html, /Opens elsewhere/);
+  assert.match(html, /<span class="inbox-split-kind">Blocked pull request<\/span>/);
   assert.match(html, /acme\/app #31/);
   assert.match(html, /into main · Rename the field/);
   assert.match(html, /Foreman can&#x27;t drive this session/);

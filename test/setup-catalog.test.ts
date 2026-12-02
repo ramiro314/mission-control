@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  ACTIVE_SETUP_DEPENDENCY_IDS,
   ENVIRONMENT_ROW_METADATA,
+  RETIRED_SETUP_DEPENDENCY_IDS,
   SETUP_DEPENDENCY_DISPLAY_ORDER,
   SETUP_DEPENDENCY_IDS,
   SETUP_DEPENDENCY_INFO,
@@ -16,25 +18,22 @@ import {
 const PLATFORMS: readonly SetupPlatform[] = ["darwin", "linux"];
 
 test("the setup catalog is exhaustive, append-only, and carries usable remedies", () => {
-  assert.deepEqual(Object.keys(SETUP_DEPENDENCY_INFO), [...SETUP_DEPENDENCY_IDS]);
+  assert.deepEqual(Object.keys(SETUP_DEPENDENCY_INFO), [...ACTIVE_SETUP_DEPENDENCY_IDS]);
   assert.deepEqual(SETUP_DEPENDENCY_IDS.slice(-12), ["node-runtime", "lsof", "coderabbit-cli", "claude-mcp-trust", "codex-mcp-trust", "acli-cli", "acli-auth", "coderabbit-auth", "voice-previews", "voice-model", "voice-microphone", "macos-terminal"], "new persisted ids append after existing entries");
-  // The speech model and the microphone are Voice rows too, optional like the previews row, with
-  // remedies the dashboard runs itself rather than a command.
+  // The speech model and the microphone are optional Voice rows, with remedies the dashboard
+  // runs itself rather than a command.
   for (const id of ["voice-model", "voice-microphone"] as const) {
     assert.equal(SETUP_DEPENDENCY_INFO[id].family, "voice", id);
     assert.equal(SETUP_DEPENDENCY_INFO[id].requirement, "optional", id);
   }
   assert.equal(SETUP_DEPENDENCY_INFO["voice-model"].remedies.darwin.kind, "voice-model-download");
   assert.equal(SETUP_DEPENDENCY_INFO["voice-microphone"].remedies.darwin.kind, "microphone-access");
-  // Voice's previews row turns flags on, naming exactly the flags voice depends on.
-  assert.deepEqual(SETUP_DEPENDENCY_INFO["voice-previews"].remedies.darwin, {
-    kind: "feature-flags",
-    flags: ["async-input", "inbox", "filed-plan-decisions"],
-    label: "Turn on the previews voice needs",
-    note: "Turn on Ask without stopping, Reports and inbox upgrades and File plan decisions in Settings > Feature flags.",
-  });
-  assert.equal(SETUP_DEPENDENCY_INFO["voice-previews"].family, "voice");
-  assert.equal(SETUP_DEPENDENCY_INFO["voice-previews"].requirement, "optional");
+  // The previews row stays in the append-only tuple only as a retired id.
+  // A retired id keeps its place in the append-only tuple and nothing else: no entry, no row.
+  assert.ok((RETIRED_SETUP_DEPENDENCY_IDS as readonly string[]).includes("voice-previews"));
+  assert.equal((ACTIVE_SETUP_DEPENDENCY_IDS as readonly string[]).includes("voice-previews"), false);
+  assert.equal(Object.hasOwn(SETUP_DEPENDENCY_INFO, "voice-previews"), false);
+  assert.deepEqual(Object.keys(SETUP_DEPENDENCY_INFO).sort(), [...ACTIVE_SETUP_DEPENDENCY_IDS].sort());
   assert.equal(SETUP_DEPENDENCY_INFO["gh-cli"].requirement, "required");
   assert.equal(SETUP_DEPENDENCY_INFO["gh-auth"].requirement, "required");
   assert.deepEqual(setupRemedy(SETUP_DEPENDENCY_INFO.iterm, "darwin"), {
@@ -59,7 +58,7 @@ test("the setup catalog is exhaustive, append-only, and carries usable remedies"
   const signInRemedy = setupRemedy(signIn, "darwin");
   assert.equal(signInRemedy.kind, "command");
   assert.deepEqual(signInRemedy.kind === "command" && [signInRemedy.purpose, signInRemedy.argv], ["sign-in", ["coderabbit", "auth", "login"]]);
-  for (const id of SETUP_DEPENDENCY_IDS) {
+  for (const id of ACTIVE_SETUP_DEPENDENCY_IDS) {
     for (const platform of PLATFORMS) {
       const remedy = setupRemedy(SETUP_DEPENDENCY_INFO[id], platform);
       if (remedy.kind === "command") {
@@ -75,7 +74,7 @@ test("the setup catalog is exhaustive, append-only, and carries usable remedies"
 });
 
 test("macOS keeps its Homebrew remedies, unchanged", () => {
-  const darwin = Object.fromEntries(SETUP_DEPENDENCY_IDS.flatMap((id) => {
+  const darwin = Object.fromEntries(ACTIVE_SETUP_DEPENDENCY_IDS.flatMap((id) => {
     const remedy = setupRemedy(SETUP_DEPENDENCY_INFO[id], "darwin");
     return remedy.kind === "command" ? [[id, remedy.argv.join(" ")]] : [];
   }));
@@ -97,7 +96,7 @@ test("macOS keeps its Homebrew remedies, unchanged", () => {
 });
 
 test("Linux is offered no Homebrew command and no cask, and keeps its npm and sign-in rows", () => {
-  for (const id of SETUP_DEPENDENCY_IDS) {
+  for (const id of ACTIVE_SETUP_DEPENDENCY_IDS) {
     const linux = setupRemedy(SETUP_DEPENDENCY_INFO[id], "linux");
     if (linux.kind === "command") {
       // A sign-in runs the installed tool itself, so it is the same command on every host.
@@ -106,7 +105,7 @@ test("Linux is offered no Homebrew command and no cask, and keeps its npm and si
     }
     assert.doesNotMatch(JSON.stringify(linux), /brew|--cask/, id);
   }
-  const instructions = Object.fromEntries(SETUP_DEPENDENCY_IDS.flatMap((id) => {
+  const instructions = Object.fromEntries(ACTIVE_SETUP_DEPENDENCY_IDS.flatMap((id) => {
     const remedy = setupRemedy(SETUP_DEPENDENCY_INFO[id], "linux");
     return remedy.kind === "instruction" ? [[id, remedy.package]] : [];
   }));
@@ -122,7 +121,7 @@ test("Linux is offered no Homebrew command and no cask, and keeps its npm and si
 });
 
 test("lsof is a Linux row only, and every other row is offered on both hosts", () => {
-  for (const id of SETUP_DEPENDENCY_IDS) {
+  for (const id of ACTIVE_SETUP_DEPENDENCY_IDS) {
     const info = SETUP_DEPENDENCY_INFO[id];
     assert.equal(setupOfferedOn(info, "linux"), true, id);
     assert.equal(setupOfferedOn(info, "darwin"), id !== "lsof", id);
@@ -137,17 +136,17 @@ test("every host but macOS reads the Linux remedies", () => {
 });
 
 test("a follow-up step renders directly beneath the row it follows, in its family", () => {
-  assert.deepEqual([...SETUP_DEPENDENCY_DISPLAY_ORDER].sort(), [...SETUP_DEPENDENCY_IDS].sort());
+  assert.deepEqual([...SETUP_DEPENDENCY_DISPLAY_ORDER].sort(), [...ACTIVE_SETUP_DEPENDENCY_IDS].sort());
   const at = SETUP_DEPENDENCY_DISPLAY_ORDER.indexOf("coderabbit-cli");
   assert.equal(SETUP_DEPENDENCY_DISPLAY_ORDER[at + 1], "coderabbit-auth");
-  for (const id of SETUP_DEPENDENCY_IDS) {
+  for (const id of ACTIVE_SETUP_DEPENDENCY_IDS) {
     const after = SETUP_DEPENDENCY_INFO[id].after;
     if (after) assert.equal(SETUP_DEPENDENCY_INFO[after].family, SETUP_DEPENDENCY_INFO[id].family, id);
   }
 });
 
 test("each source owns the requirement projected onto a row", () => {
-  for (const id of SETUP_DEPENDENCY_IDS) {
+  for (const id of ACTIVE_SETUP_DEPENDENCY_IDS) {
     assert.ok(["required", "recommended", "optional"].includes(SETUP_DEPENDENCY_INFO[id].requirement));
   }
   assert.equal(ENVIRONMENT_ROW_METADATA["upstartclaw-core-setup"].requirement, "optional");

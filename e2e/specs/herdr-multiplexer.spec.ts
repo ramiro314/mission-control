@@ -157,6 +157,7 @@ test.describe("compatible stable Herdr", () => {
       "WezTerm",
       "Ghostty",
       "iTerm2",
+      "macOS Terminal",
       ...(process.platform === "linux" ? ["Default terminal"] : []),
     ]);
 

@@ -117,14 +117,13 @@ test("removes a husk and a clean unreferenced worktree, and keeps and lists a di
   assert.deepEqual(problem.link, { target: "unowned-tree", path: dirty });
 });
 
-test("the sweep applies the delete rule with the owning pool's seed paths", async () => {
-  const seeded = fixture();
-  const unclaimed = fixture();
-  for (const f of [seeded, unclaimed]) writeFileSync(join(f.repo, ".git", "info", "exclude"), ".yarn/install-state.gz\n.idea/\n.env\n");
-  // Only `seeded`'s pool has a claim; the policy is keyed by the physical common directory.
+test("the sweep applies the delete rule with the built-in regenerable directories only", async () => {
+  const f = fixture();
+  writeFileSync(join(f.repo, ".git", "info", "exclude"), "node_modules/\n.yarn/install-state.gz\n.idea/\n.env\n");
+  // A claim an older build stored with a seed is read without it, so it discounts nothing.
   setWorktreesConfig({
     repositories: {
-      [realpathSync(join(seeded.repo, ".git"))]: {
+      [realpathSync(join(f.repo, ".git"))]: {
         claim: WorktreeClaimSchema.parse({ steps: [{ argv: ["yarn", "install"] }], seed: { paths: ["node_modules", ".yarn/install-state.gz"] } }),
       },
     },
@@ -136,43 +135,19 @@ test("the sweep applies the delete rule with the owning pool's seed paths", asyn
     }
     return path;
   };
-  const install = plant(addWorktree(seeded, join(seeded.worktrees, "install"), "harness/install"), ".yarn/install-state.gz");
-  const idea = plant(addWorktree(seeded, join(seeded.worktrees, "idea"), "harness/idea"), ".yarn/install-state.gz", ".idea/workspace.xml");
-  const env = plant(addWorktree(seeded, join(seeded.checks, "env"), "harness/env"), ".yarn/install-state.gz", ".env");
-  const noClaim = plant(addWorktree(unclaimed, join(unclaimed.worktrees, "install"), "harness/install"), ".yarn/install-state.gz");
-
-  const result = await sweeper(seeded).sweep();
-  assert.deepEqual(result.removed, [install], "only the seed path is regenerable");
-  assert.equal(existsSync(install), false);
-  assert.deepEqual(result.kept.map((tree) => tree.path).sort(), [env, idea].sort());
-  assert.ok(existsSync(join(idea, ".idea", "workspace.xml")));
-  assert.ok(existsSync(join(env, ".env")));
-
-  // A pool with no claim gets the built-in list, so its install state is work.
-  const plain = await sweeper(unclaimed).sweep();
-  assert.deepEqual(plain.removed, []);
-  assert.deepEqual(plain.kept.map((tree) => tree.path), [noClaim]);
-  assert.match(plain.kept[0]!.reason, /ignored work/);
-});
-
-test("the sweep keeps a tree holding what the pool's seed excludes, even inside a seed path", async () => {
-  const f = fixture();
-  writeFileSync(join(f.repo, ".git", "info", "exclude"), ".yarn/\n");
-  setWorktreesConfig({
-    repositories: {
-      [realpathSync(join(f.repo, ".git"))]: {
-        claim: WorktreeClaimSchema.parse({ steps: [{ argv: ["yarn", "install"] }], seed: { paths: [".yarn"], exclude: [".yarn/secrets/*"] } }),
-      },
-    },
-  });
-  const path = addWorktree(f, join(f.worktrees, "secrets"), "harness/secrets");
-  mkdirSync(join(path, ".yarn", "secrets"), { recursive: true });
-  writeFileSync(join(path, ".yarn", "secrets", "token"), "local only");
+  const install = plant(addWorktree(f, join(f.worktrees, "install"), "harness/install"), "node_modules/pkg/index.js");
+  const state = plant(addWorktree(f, join(f.worktrees, "state"), "harness/state"), ".yarn/install-state.gz");
+  const idea = plant(addWorktree(f, join(f.worktrees, "idea"), "harness/idea"), "node_modules/pkg/index.js", ".idea/workspace.xml");
+  const env = plant(addWorktree(f, join(f.checks, "env"), "harness/env"), ".env");
 
   const result = await sweeper(f).sweep();
-  assert.deepEqual(result.removed, [], "no seed will ever put an excluded file back");
-  assert.deepEqual(result.kept.map((tree) => tree.path), [path]);
-  assert.ok(existsSync(join(path, ".yarn", "secrets", "token")));
+  assert.deepEqual(result.removed, [install], "only a regenerable directory is discounted");
+  assert.equal(existsSync(install), false);
+  assert.deepEqual(result.kept.map((tree) => tree.path).sort(), [env, idea, state].sort());
+  for (const tree of result.kept) assert.match(tree.reason, /ignored work/);
+  assert.ok(existsSync(join(state, ".yarn", "install-state.gz")));
+  assert.ok(existsSync(join(idea, ".idea", "workspace.xml")));
+  assert.ok(existsSync(join(env, ".env")));
 });
 
 test("a tree with unpublished commits is kept, with its branch", async () => {

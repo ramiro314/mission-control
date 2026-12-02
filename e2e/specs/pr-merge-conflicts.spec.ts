@@ -303,7 +303,11 @@ test("a conflict nothing is handling gets a Blocked pull requests row until it i
 
   // Foreman is off by default, so it cannot drive this session: nobody handles the conflict.
   const inbox = await openInbox(dashboard);
-  await expect(inbox.getByRole("heading", { name: "Blocked pull requests" })).toBeVisible({ timeout: 30_000 });
+  // The inbox's split list (always on since upstream retired its preview in the 2026-12-02 sync)
+  // lists the PR; selecting it shows its row in the pane.
+  const listed = inbox.getByRole("option").filter({ hasText: "acme/mission-e2e #31 has merge conflicts" });
+  await expect(listed).toBeVisible({ timeout: 30_000 });
+  await listed.click();
   const row = inbox.getByRole("region", { name: "Blocked pull request acme/mission-e2e #31" });
   await expect(row).toContainText("Foreman can't drive this session");
   await expect(row).toContainText("into main");
@@ -363,7 +367,7 @@ test("a conflict nothing is handling gets a Blocked pull requests row until it i
   // GitHub now reports the pull request mergeable: the row clears itself.
   writeGhPullRequests(daemon.home, [{ ...pr, mergeable: "MERGEABLE" }]);
   await expect(sameRow).toHaveCount(0, { timeout: 60_000 });
-  await expect(again.getByRole("heading", { name: "Blocked pull requests" })).toHaveCount(0);
+  await expect(again.getByRole("option").filter({ hasText: "acme/mission-e2e #31 has merge conflicts" })).toHaveCount(0);
   await shoot(dashboard, "09-inbox-cleared", again);
 });
 

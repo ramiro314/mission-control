@@ -1,4 +1,3 @@
-import { backgroundEffortEnabled } from "./background-effort.ts";
 import { isActiveTask } from "@shared/task-status.ts";
 import { isLocalPlanningTask } from "@shared/task.ts";
 import {
@@ -893,7 +892,7 @@ async function runBacklogAutopilot(client: ForemanClient, cfg: ForemanConfig): P
     }
     const identity = backlogPlanner.health(now);
     if (!identity) return false;
-    const effort = await roleEffort(client, cfg, "backlog", identity.runner, identity.model);
+    const effort = roleEffort(cfg, "backlog", identity.runner, identity.model);
     const result = await workerHealth.observe(
       { operation: "backlog", runner: identity.runner, model: identity.model },
       () => planBacklog(
@@ -1587,7 +1586,7 @@ async function runShipShepherd(
               workflowEvidenceEligible: candidate.workflowEvidenceEligible,
               idleMinutes: (Date.now() - (session.lastActivity ?? session.firstSeen)) / 60_000,
               priorRecoverySummary: queue?.promptedRecovery?.payloadSummary ?? null,
-            }, ...await roleModelOptions(client, cfg, "review")), "ship-recovery");
+            }, ...roleModelOptions(cfg, "review")), "ship-recovery");
             if (reviewed.kind === "failed") {
               reviewFailure = reviewed.reason;
             } else if (reviewed.verdict.action === "escalate") {
@@ -2603,7 +2602,7 @@ export async function processPromptedWrapup(
     // handoff only under current workflow ownership; personal sessions carry neither.
     completionContract,
     registeredEvidence,
-  }, ...await roleModelOptions(client, cfg, "verify"))), () => client.planPublicationContext(session.id));
+  }, ...roleModelOptions(cfg, "verify"))), () => client.planPublicationContext(session.id));
   if (!result) {
     log(`${session.name}: prompted wrap-up held - plan publication ownership changed during verification`);
     return false;
@@ -3098,7 +3097,7 @@ async function runVerify(
     standardsTruncated: standards.truncated,
     instructions,
     priorGaps: item.gaps,
-  }, ...await roleModelOptions(client, cfg, "verify")));
+  }, ...roleModelOptions(cfg, "verify")));
 
   if (result.kind === "failed") {
     return void (await failVerify(client, session, item, qcfg, result.reason));
@@ -3615,7 +3614,7 @@ async function fullReview(
   };
 
   const result = await observeModel("review", cfg, session,
-    async () => reviewSession(input, ...await roleModelOptions(client, cfg, "review")));
+    async () => reviewSession(input, ...roleModelOptions(cfg, "review")));
   if (result.kind === "failed") {
     // A transient reviewer failure (spawn/timeout/parse-miss) must NOT stamp the
     // marker, or the idempotency check would abandon this prompt forever after a
@@ -3684,23 +3683,19 @@ let roleRunnerIds: Record<ForemanModelRole, LlmRunnerId> = Object.fromEntries(
   FOREMAN_MODEL_ROLES.map((role) => [role, DEFAULT_LLM_RUNNER_ID]),
 ) as Record<ForemanModelRole, LlmRunnerId>;
 
-async function roleEffort(
-  client: ForemanClient,
+function roleEffort(
   cfg: ForemanConfig,
   role: ForemanModelRole,
   runner: LlmRunnerId,
   model: string,
-): Promise<ThinkingLevel | undefined> {
-  const enabled = await backgroundEffortEnabled(() => client.llmSelection());
-  return enabled
-    ? resolveLlmEffort(runner, model, cfg.efforts?.[role]).level ?? undefined
-    : undefined;
+): ThinkingLevel | undefined {
+  return resolveLlmEffort(runner, model, cfg.efforts?.[role]).level ?? undefined;
 }
 
-async function roleModelOptions(client: ForemanClient, cfg: ForemanConfig, role: ForemanModelRole): Promise<[string, LlmRunnerId, ThinkingLevel?]> {
+function roleModelOptions(cfg: ForemanConfig, role: ForemanModelRole): [string, LlmRunnerId, ThinkingLevel?] {
   const runner = roleRunnerIds[role];
   const model = resolveForemanModel(role, cfg, process.env, runner).id;
-  return [model, runner, await roleEffort(client, cfg, role, runner, model)];
+  return [model, runner, roleEffort(cfg, role, runner, model)];
 }
 
 /**
@@ -3742,7 +3737,7 @@ function triageDeps(client: ForemanClient, cfg: ForemanConfig, session: Session)
     runModel: async (prompt, model, schema) =>
       llmRunner(runner).run(prompt, {
         model,
-        effort: await roleEffort(client, cfg, "triage", runner, model),
+        effort: roleEffort(cfg, "triage", runner, model),
         timeoutMs: TRIAGE_TIMEOUT_MS,
         role: "foreman:triage",
         schema,

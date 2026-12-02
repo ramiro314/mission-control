@@ -96,6 +96,9 @@ export const STATE_DENY_DIRS = [
   "update-helper.lock.d",
   // Retained Command output, which can carry the operator's environment and paths.
   "workflow-command-output",
+  // Event-loop stall reports (`diagnostics/loop-stalls`), which hold captured JS stacks and
+  // CPU profiles of the daemon.
+  "diagnostics",
   // Resident run workspaces and `residents/mcp`, which holds owner-only MCP credentials.
   "residents",
   // Warm logs (`logs/worktree-warm/`): claim step output, which is the operator's, not the

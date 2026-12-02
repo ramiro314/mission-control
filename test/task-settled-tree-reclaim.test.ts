@@ -1,6 +1,6 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { gitIn, mkOriginAndClone } from "./helpers/git-fixture.ts";
 import { mkSession, mkTask } from "./helpers/session-fixture.ts";
@@ -13,8 +13,6 @@ const { Registry } = await import("../src/server/registry.ts");
 const { TaskManager } = await import("./helpers/task-manager-fixture.ts");
 const { StorageHealthService } = await import("../src/server/storage-health.ts");
 const { databaseBackupStatusFrom } = await import("../src/shared/database-backups.ts");
-const { setWorktreesConfig } = await import("../src/server/worktrees/config.ts");
-const { WorktreeClaimSchema } = await import("../src/shared/protocol.ts");
 const { getTaskWorktreeRetention, openDb } = await import("../src/server/db.ts");
 const { taskResourceGeneration } = await import("../src/server/task-resource-generation.ts");
 
@@ -353,40 +351,27 @@ test("the last session leaving a cancelled task's real tree reclaims it and keep
   assert.equal(existsSync(tree.worktree), false, "the clean tree is gone");
 });
 
-/** Give the pool that owns `tree` a claim whose seed lists the yarn install state. */
-function claimSeeds(tree: Tree): void {
-  setWorktreesConfig({
-    repositories: {
-      [realpathSync(join(tree.repoRoot, ".git"))]: {
-        claim: WorktreeClaimSchema.parse({ steps: [{ argv: ["yarn", "install"] }], seed: { paths: ["node_modules", ".yarn/install-state.gz"] } }),
-      },
-    },
-  });
-}
+test("a disposable tree holding only a regenerable directory is reclaimed; one also holding .env is listed", async () => {
+  const installed = settledWorktree("regenerable-only");
+  write(installed.worktree, "node_modules/pkg/index.js");
+  const { registry, manager } = restartWith("settled-regenerable-only", installed);
+  await until(() => registry.getTask("settled-regenerable-only")?.worktreePath === null, "the install-only tree was not reclaimed");
+  assert.equal(existsSync(installed.worktree), false);
+  assert.equal(listed(manager, "settled-regenerable-only"), false);
 
-test("a disposable tree holding its pool's seed path is reclaimed; one also holding .env is listed", async () => {
-  const seeded = settledWorktree("seed-path");
-  claimSeeds(seeded);
-  write(seeded.worktree, ".yarn/install-state.gz");
-  const { registry, manager } = restartWith("settled-seed-path", seeded);
-  await until(() => registry.getTask("settled-seed-path")?.worktreePath === null, "the seed-path tree was not reclaimed");
-  assert.equal(existsSync(seeded.worktree), false);
-  assert.equal(listed(manager, "settled-seed-path"), false);
-
-  const env = settledWorktree("seed-path-env");
-  claimSeeds(env);
-  write(env.worktree, ".yarn/install-state.gz");
+  const env = settledWorktree("regenerable-env");
+  write(env.worktree, "node_modules/pkg/index.js");
   write(env.worktree, ".env", "TOKEN=1\n");
-  const kept = restartWith("settled-seed-path-env", env);
-  await until(() => listed(kept.manager, "settled-seed-path-env"), "the tree holding .env was never listed");
-  assert.equal(kept.registry.getTask("settled-seed-path-env")?.worktreePath, env.worktree);
+  const kept = restartWith("settled-regenerable-env", env);
+  await until(() => listed(kept.manager, "settled-regenerable-env"), "the tree holding .env was never listed");
+  assert.equal(kept.registry.getTask("settled-regenerable-env")?.worktreePath, env.worktree);
   assert.equal(existsSync(join(env.worktree, ".env")), true);
   const [problem] = health(kept.manager, {}, 9_000).problems
-    .filter((each) => each.id.startsWith("dirty-settled-tree:settled-seed-path-env:"));
+    .filter((each) => each.id.startsWith("dirty-settled-tree:settled-regenerable-env:"));
   assert.equal(problem!.kind, "dirty-settled-tree");
 });
 
-test("a tree whose pool has no claim keeps its install state as work", async () => {
+test("a tree holding install state outside the regenerable directories keeps it as work", async () => {
   const tree = settledWorktree("no-claim");
   write(tree.worktree, ".yarn/install-state.gz");
   const { registry, manager } = restartWith("settled-no-claim", tree);
@@ -394,10 +379,9 @@ test("a tree whose pool has no claim keeps its install state as work", async () 
   assert.equal(registry.getTask("settled-no-claim")?.worktreePath, tree.worktree);
 });
 
-test("a disposable or Treehouse tree takes the delete rule's seed paths; a pool slot keeps its folder and never does", async () => {
+test("a disposable or Treehouse tree takes the delete rule; a pool slot keeps its folder and never does", async () => {
   for (const provider of ["git", "treehouse", "mission"] as const) {
     const tree = settledWorktree(`rule-${provider}`);
-    claimSeeds(tree);
     const asked: Array<Parameters<NonNullable<StartupDeps["returnBlocker"]>>[1]> = [];
     const id = `settled-rule-${provider}`;
     const { manager } = restartWith(id, tree, {
@@ -412,6 +396,6 @@ test("a disposable or Treehouse tree takes the delete rule's seed paths; a pool 
     // A pool slot takes the reset rule through its manager, so the delete rule's probe never runs.
     assert.deepEqual(asked, provider === "mission"
       ? []
-      : [{ regenerableIgnored: true, seed: { paths: ["node_modules", ".yarn/install-state.gz"], exclude: [] } }]);
+      : [{ regenerableIgnored: true }]);
   }
 });

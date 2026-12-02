@@ -5,6 +5,8 @@ import { expect, test } from "../fixtures/test.ts";
 import { withDaemonDb } from "../fixtures/daemon-db.ts";
 import { artifactsDir } from "../fixtures/artifacts.ts";
 
+test.use({ daemonEnv: { OPENAI_API_KEY: "fixture", ANTHROPIC_API_KEY: "fixture" } });
+
 async function captureState(page: Page, state: string, target = page.getByRole("region", { name: "Repository queries" })) {
   if (!process.env.MC_E2E_EVIDENCE) return;
   const directory = artifactsDir("persona-repository-access");
@@ -56,7 +58,7 @@ test("repository access is opt-in and survives reload for custom and built-in re
     await expect(grant).toHaveValue("read");
     const disclosure = dashboard.getByText("What the reviewer can read");
     await disclosure.click();
-    await expect(dashboard.getByText(/History includes up to 2,048 commits/)).toBeVisible();
+    await expect(dashboard.getByText(/New snapshots expose only HEAD to history queries/)).toBeVisible();
     if (reviewer.builtin) await expect(dashboard.getByText(/This local override applies/)).toBeVisible();
     await captureState(dashboard, reviewer.builtin ? "builtin" : "custom", grant);
     await grant.selectOption("none");
@@ -129,6 +131,8 @@ const scenarios = [
   { title: "MCP failure retries and blocks without a verdict", provider: "claude", marker: "E2E_REPOSITORY_MCP_FAILURE" },
   { title: "a read-enabled review retains the rejected verdict and corrects it against the same digest", provider: "codex", marker: "E2E_REVIEW_CORRECTION" },
   { title: "retained history exposes the boundary and withholds omitted commit information", provider: "codex", marker: "E2E_HISTORY_LIMIT" },
+  { title: "a read-enabled persona blocks after Claude rejects its login", provider: "claude", marker: "E2E_INSPECTOR_REJECT_LOGIN" },
+  { title: "a read-enabled persona blocks after Codex rejects its login", provider: "codex", marker: "E2E_INSPECTOR_REJECT_LOGIN" },
   { title: "provider token exhaustion blocks the read-enabled review immediately", provider: "claude", marker: "E2E_REPOSITORY_QUOTA" },
   { title: "a historical omitted grant uses ordinary prompt review without a capture or query", provider: "claude", marker: "E2E_PASS_VERDICT" },
 ] as const;
@@ -164,15 +168,8 @@ for (const { title, provider, marker } of scenarios) {
     execFileSync("git", ["-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", "commit", "-m", "fixture"], { cwd });
     let guidance = marker as string;
     if (marker === "E2E_HISTORY_LIMIT") {
-      // Fast-import makes a 2,049-commit linear fixture without a process per commit.
       const git = (...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
-      const previous = git("rev-parse", "HEAD");
-      const branch = "refs/heads/fixture-retained-history";
-      const commits = Array.from({ length: 2048 }, (_, i) =>
-        `commit ${branch}\nmark :${i + 1}\ncommitter Fixture <fixture@example.invalid> ${1700000000 + i} +0000\ndata 1\nx\nfrom ${i ? ":" + i : previous}\n\n`);
-      execFileSync("git", ["fast-import", "--quiet"], { cwd, input: commits.join("") + "done\n" });
-      git("update-ref", "HEAD", git("rev-parse", branch), previous);
-      guidance += " FRONTIER=" + git("rev-parse", "HEAD~2047") + " OMITTED=" + previous;
+      guidance += " FRONTIER=" + git("rev-parse", "HEAD") + " OMITTED=" + git("rev-parse", "HEAD^");
     }
     writeFileSync(file, "staged line\n");
     execFileSync("git", ["add", "submitted.txt"], { cwd });
@@ -204,7 +201,7 @@ for (const { title, provider, marker } of scenarios) {
     const { run } = await post(`/api/workflow-bindings/${binding.id}/submit`, { requestId: "review-checkout" });
     const detail = async () => (await dashboard.request.get(daemon.baseURL + "/api/workflow-runs/" + run.id)).json();
     // HTTP 202 reserves a submission. The captured event marks the sealed checkout.
-    await expect.poll(async () => (await detail()).events.some((e: { kind: string }) => e.kind === "submission_captured"), { timeout: marker === "E2E_HISTORY_LIMIT" ? 85_000 : 20_000 }).toBe(true);
+    await expect.poll(async () => (await detail()).events.some((e: { kind: string }) => e.kind === "submission_captured"), { timeout: 20_000 }).toBe(true);
     writeFileSync(file, "later checkout\n");
     if (marker === "E2E_LOCAL_CLEANUP_RESTART" || marker === "E2E_LOCAL_CLEANUP_RESTART_MISMATCH") {
       await expect.poll(() => existsSync(join(daemon.home, "repository-provider-started")), { timeout: 40_000 }).toBe(true);
@@ -282,6 +279,25 @@ for (const { title, provider, marker } of scenarios) {
       await captureState(dashboard, "citation-query", history.getByRole("mark"));
       return;
     }
+    if (marker === "E2E_INSPECTOR_REJECT_LOGIN") {
+      await expect.poll(async () => (await detail()).run.currentPhase).toBe("infrastructure_error");
+      const blocked = await detail();
+      expect(blocked.run.status).toBe("blocked");
+      const calls = blocked.llmCalls.filter((call: { purpose: string }) => call.purpose === "persona_review");
+      expect(calls).toHaveLength(1);
+      expect(calls[0]).toMatchObject({ runner: provider, state: "failed", errorCode: "provider_authentication_required" });
+      const attempt = blocked.attempts.find((a: { id: string }) => a.id === calls[0].nodeAttemptId);
+      expect(attempt).toMatchObject({ nodeId: "review", state: "error", verdict: null });
+      expect(attempt.error).toContain(provider === "claude" ? "Not logged in" : "401 Unauthorized");
+      expect(attempt.error).toContain(provider === "claude" ? "Sign in to Claude" : "Sign in to Codex");
+      expect(blocked.summary.recovery.operations).toContain("retry");
+      expect(blocked.summary.recovery).toMatchObject({ primary: null, triage: null });
+      const started = withDaemonDb(daemon, db => db.prepare(
+        "SELECT 1 FROM workflow_repository_events WHERE workload_id=? AND kind='persona_started'",
+      ).get(calls[0].id));
+      expect(started).toBeTruthy();
+      return;
+    }
     if (marker === "E2E_REPOSITORY_QUOTA") {
       await expect.poll(async () => (await detail()).run.currentPhase, { timeout: 30_000 }).toBe("provider_token_exhausted");
       const result = await detail();
@@ -327,14 +343,15 @@ for (const { title, provider, marker } of scenarios) {
     }
     expect(Object.keys(finished.repositoryReview.citations)).toHaveLength(3);
     if (marker === "E2E_HISTORY_LIMIT") {
-      expect(finished.repositoryReview.snapshot.retainedCommits).toBe(2048);
+      expect(finished.repositoryReview.snapshot.retainedCommits).toBe(1);
       expect(finished.repositoryReview.snapshot.bounded).toBe(true);
       await dashboard.goto(`${daemon.baseURL}/#/runs/${run.id}`);
       const history = dashboard.getByRole("region", { name: "Repository queries" });
-      await expect(history.getByText(/2048 retained commits · retained history boundary/)).toBeVisible();
+      await expect(history.getByText(/1 retained commit · retained history boundary/)).toBeVisible();
       await expect(history.getByText(/git_show · history_boundary/)).toBeVisible();
       await expect(history.getByText(/git_show · revision_out_of_range/)).toBeVisible();
       await expect(history).not.toContainText(guidance.split("OMITTED=")[1]!);
+      await captureState(dashboard, "history-boundary", history);
       return;
     }
     if (marker === "E2E_REVIEW_CORRECTION") {

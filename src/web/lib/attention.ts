@@ -186,7 +186,7 @@ export type AttentionItem =
     }
   | {
       /**
-       * A session the daemon's stall rules flagged (`inbox` flag). One row per stuck session,
+       * A session the daemon's stall rules flagged. One row per stuck session,
        * naming the rule that fired and carrying its facts, so the card offers the fix in place.
        * It claims its session before the backstop runs, so a stuck session that is also amber is
        * drawn here and not again under Waiting on you.
@@ -206,7 +206,7 @@ export type AttentionItem =
     }
   | {
       /**
-       * One agent's reports waiting to be read (`inbox` flag). Something to READ, never something
+       * One agent's reports waiting to be read. Something to READ, never something
        * owed: these rows count toward `toRead` and never toward `total`, and they claim no session,
        * so a report can neither turn a session amber nor hide one from the backstop.
        *
@@ -307,7 +307,6 @@ export function ensembleRunContext(
 }
 
 export interface AttentionInput {
-  sessionControlRequestsEnabled?: boolean;
   residentRuns?: readonly ResidentRunSummary[];
   sessions: readonly Session[];
   /**
@@ -357,8 +356,7 @@ export interface AttentionInput {
    */
   mutedAuthors?: ReadonlySet<string>;
   /**
-   * The daemon's current stalls (`GET /api/away/stalls`), passed only while the `inbox` flag is
-   * on. Absent, or with stall detection off, the fold draws no Stuck rows and is the fold every
+   * The daemon's current stalls (`GET /api/away/stalls`). Absent, or with stall detection off, the fold draws no Stuck rows and is the fold every
    * caller that predates them already gets.
    */
   stalls?: readonly Stall[];
@@ -432,7 +430,7 @@ export function attentionDismissalKeys(item: AttentionItem): AttentionDismissalK
 
 /**
  * The one key a stall is dismissed under, whether the operator dismissed it as the inbox's Stuck
- * row or as a card in Idle's Stalled section (`idle-stalled`). One key for both, so a stall hidden
+ * row or as a card in Idle's Stalled section. One key for both, so a stall hidden
  * on one surface is not drawn again on the other when the flag is switched.
  *
  * The rule and its clock-free facts, never the sentence: the sentence carries the minutes, so a
@@ -524,7 +522,7 @@ function isDismissed(item: AttentionItem, dismissed: ReadonlyMap<string, string>
  *  6. **Blocked pull requests** - a conflicting PR that nothing is handling.
  *  7. **Proposed Command documents** - an agent's proposal for a repository's Commands.
  *  8. **Blocked sessions** - amber on the fleet with no row above; the invariant's backstop.
- *  9. **Stuck sessions** - the daemon's stall rules fired (`inbox` flag); derived before the
+ *  9. **Stuck sessions** - the daemon's stall rules fired; derived before the
  *     backstop so a stuck session is not drawn twice.
  *  10. **Parked finalizations** - a stuck destructive step.
  *  11. **Reports** - agent reports waiting to be read, grouped by author. Last, so the inbox's own
@@ -589,10 +587,8 @@ export function foldAttention(input: AttentionInput): AttentionFold {
     else bySession.set(review.sessionId, [review]);
   }
   // Sessions that have stopped on their questions lead, then oldest question first. A row of
-  // message-mode questions (`async-input`) whose agent is still working past them waits below
-  // every stopped one: it is owed an answer, but nothing has stopped for it yet. With the flag off
-  // every review is one its agent waits on inside a call, so every row is stopped and the order
-  // is oldest first, exactly as before.
+  // message-mode questions whose agent is still working past them waits below
+  // every stopped one: it is owed an answer, but nothing has stopped for it yet.
   const pausedResidents = pausedResidentSessionIds(input.residentRuns, input.sessions);
   const groups = [...bySession.entries()].map(([sessionId, reviews]) => {
     const session = sessionById.get(sessionId)!;
@@ -619,11 +615,9 @@ export function foldAttention(input: AttentionInput): AttentionFold {
     });
   }
 
-  if (input.sessionControlRequestsEnabled) {
-    for (const item of controlRequestItems(input.sessions)) {
-      represented.add(item.session.id);
-      items.push(item);
-    }
+  for (const item of controlRequestItems(input.sessions)) {
+    represented.add(item.session.id);
+    items.push(item);
   }
 
   // (3) Any session parked on a TUI/driver menu. A deep link, not an answer surface: a pane
@@ -714,7 +708,7 @@ export function foldAttention(input: AttentionInput): AttentionFold {
     items.push({ kind: "command_document_proposal", id: `command-document-proposal:${proposal.id}`, proposal });
   }
 
-  // (7) Sessions the daemon's stall rules flagged, while the `inbox` flag passes them in. Derived
+  // (7) Sessions the daemon's stall rules flagged, when the caller passes them in. Derived
   // BEFORE the backstop for the reason the pipeline sections are: the backstop claims what
   // nothing else did, and a stuck session it had already drawn as "Waiting on you" would be one
   // problem shown twice. A session with questions keeps its question row; only the backstop

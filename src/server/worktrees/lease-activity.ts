@@ -4,7 +4,7 @@ import {
   WorktreeLeaseActivitySchema,
   type WorktreeLeaseActivity,
 } from "@shared/storage-health.ts";
-import { getAppConfig, setAppConfig } from "../db.ts";
+import { getAppConfig, openDb, setAppConfig } from "../db.ts";
 import {
   defaultWorktreeActivityDeps,
   worktreeActivityFingerprint,
@@ -34,7 +34,7 @@ const DAY_MS = 24 * 60 * 60 * 1000;
  */
 export const LEASE_ACTIVITY_OBSERVE_INTERVAL_MS = 60 * 60 * 1000;
 
-/** A `warm` owner is a Warm or seed running inside the daemon, not a live lease. */
+/** A `warm` owner is a Warm running inside the daemon, not a live lease. */
 const LIVE_OWNER_KINDS = new Set(["task", "check", "manual"]);
 
 function liveReference(slot: WorktreeSlotRow): WorktreeOwnerReference | null {
@@ -69,7 +69,7 @@ function storedLeaseActivity(): WorktreeLeaseActivity {
 }
 
 export const defaultLeaseActivityDeps: Omit<LeaseActivityDeps, "slots"> = {
-  ownerLive: (reference) => nativeWorktreeOwnerReferenced(reference),
+  ownerLive: (reference) => nativeWorktreeOwnerReferenced(reference, openDb()),
   probe: (path) => worktreeActivityFingerprint(path, defaultWorktreeActivityDeps),
   staleLeaseDays: () => getWorktreesConfig().staleLeaseDays,
   now: Date.now,

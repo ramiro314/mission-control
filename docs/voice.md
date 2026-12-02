@@ -61,7 +61,7 @@ A settled card stays visible while one of its controls has focus or its action i
 progress, including when the dashboard reconnects to the daemon. Once both end, the card
 gives you another eight seconds to read the result or retry.
 When a queued message changes to Sent, its reading interval starts again before the card fades.
-Click anywhere on a **Sent to** receipt, on the dashboard, the pill or the tray popover, to
+Click anywhere on a **Sent to** or **Queued** receipt, on the dashboard, the pill or the tray popover, to
 dismiss it at once. The receipt is also one **Dismiss** button that Tab reaches, as does
 **⌘⌥V** (**View > Focus Voice Confirmation**) on a floating card; press Return or Space.
 Only that receipt closes: the cards around it close the gap and keep their own countdowns and
@@ -745,18 +745,11 @@ days by default). A bound disclosure stays available in the conversation.
 
 ## Turning voice on
 
-Switch **Voice addressing** on in **Settings > Feature flags**. Voice also needs three other
-previews: **Ask without stopping** (`async-input`), **Reports and inbox upgrades** (`inbox`) and
-**File plan decisions** (`filed-plan-decisions`). A flag cannot require another, so voice can be
-on while any of them is off; it then reads as unavailable, and **Settings > Setup > Voice** has a
-**Voice previews** row that names which are on and which are off. Its button turns on exactly the
-ones that are off, through the same `PUT /api/feature-flags` the Feature flags panel uses. The row
-is optional, so it never raises the Setup banner.
+Switch **Voice addressing** on in **Settings > Feature flags**. The Setup panel re-reads the
+machine when the flag changes in any window, so the **Settings > Setup > Voice** family appears as
+soon as the flag is switched.
 
-The Setup panel re-reads the machine when any flag it depends on changes in any window, so the
-Voice family appears as soon as the flag is switched and the row reports the switch just made.
-
-The family has two more rows, both optional:
+The family has two rows, both optional, so neither raises the Setup banner:
 
 - **Microphone access** reads the microphone permission from the latest listener hello or desktop
   shell report. A denial from either wins while its report is live, as it does for the mode
@@ -921,7 +914,7 @@ search result opens the tab that holds its control before highlighting it.
 | Tab | Groups and rows |
 | --- | --- |
 | **Listening** | **Microphone**: Listening mode, Input device, Mute hotkey (Push-to-talk hotkey in Push-to-talk), Auto-mute on calls. **Ending a message**: End-of-speech delay, Separator word, Cancel window |
-| **Names & routing** | **Who you can address**, the [roster](#who-can-be-addressed). **When a sentence is unclear**: When unsure (Ask or Show), then the [decision model](#faster-routing) and its keys |
+| **Names & routing** | **When a sentence is unclear**: When unsure (Ask or Show), then the [decision model](#faster-routing) and its keys. **Who you can address**, the [roster](#who-can-be-addressed) |
 | **Spoken replies** | **Spoken replies**: Speak replies aloud, the [voice picker](#mission-control-voices), Play sample and the voice download. **Answering by voice**: Plan forms by voice |
 | **On screen** | **Live transcript**, **Confirmation card**, **In the window** (the indicators) |
 | **Recently heard** | The utterances voice heard, how each was matched and what happened, and Clear |
@@ -953,6 +946,12 @@ the utterance and the word is ordinary speech.
 | Cancel window (duration or Off) | Listening | `cancelWindow { enabled, seconds }` | on, 4 seconds |
 | When unsure (Ask or Show) | Names & routing | `whenUnsure` | `show` |
 | Speak replies aloud | Spoken replies | `speech.playback` | on |
+| Direct answers (preview) | Spoken replies | `spokenReplies.directAnswers` | on |
+| When to answer aloud (preview) | Spoken replies | `spokenReplies.scope` | Addressed spoken messages |
+| Addressed messages (preview) | Spoken replies | `spokenReplies.intent` | Questions only |
+| Announce inbox questions (preview) | Spoken replies | `spokenReplies.inboxQuestions` | on |
+| Announce reports (preview) | Spoken replies | `spokenReplies.reports` | on |
+| Private inbox announcements (preview) | Spoken replies | `spokenReplies.privateAnnouncements` | off |
 | Plan forms by voice | Spoken replies | `planFormsByVoice` | on |
 
 ### Faster routing
@@ -1064,6 +1063,138 @@ voice in System Settings > Accessibility > Read & Speak, or choose another voice
 As soon as the daemon reports a live sample, **Stop** can end it, even while
 the picker is waiting for the reply to its play request.
 
+### Direct spoken answers (preview)
+
+With Voice addressing and the **Spoken inbox announcements** preview enabled, open
+**Settings > Voice > Spoken replies**. **Direct answers** lets a session or resident
+answer in its assigned voice. Under **Addressed spoken messages**, “Finch, did CI
+pass?” can receive a brief spoken answer. **Questions only** uses the responder's
+classification of your request. Choose **Any message that invites a reply** to
+include addressed invitations such as “Finch, tell me what you think of the draft.”
+
+Scope and intent changes apply to future sends. Choose **Explicit requests only** to
+hear answers only when you ask. In either mode,
+check **Answer aloud** in the session reply composer or the Send box for one send, type “Did CI pass?
+Answer aloud.”, or say “Finch, answer aloud: did CI pass?” An explicit request also
+works for an instruction such as “Fix CI. Reply aloud.” A quoted command or a
+command inside a code block stays text. Pasting a command into the dashboard composer
+also leaves it silent unless you choose **Answer aloud**. Editing a queued message
+restores its checkbox choice and rechecks the edited words. Speaking into a focused field
+dictates a draft. Answering an inbox question does not ask its author to speak.
+
+The responder calls `spoken_reply` for the delivered request. When native parent
+records identify the request, the daemon asks for an ordinary written final. For
+a single-input Codex turn eligible for playback, it asks the responder to write the exact proposed answer
+and retains a digest. A silent single-input turn uses an ordinary written final. If Codex accepts a steer before the responder sees it, that
+plain final can still play. If the responder sees the steer first, it renews its
+proposal before writing the final. When native binding is unavailable, for
+example when several steers already share a Codex turn, the daemon asks
+the responder to append a daemon-issued receipt. That line is visible in native
+terminals and exported transcripts. The dashboard shows the full written
+answer with the verified receipt hidden. It also hides the request line on the
+operator turn that received it. A line copied from a terminal into another
+message stays visible and searchable. Each recipient of a split address has its own
+request. An operator dispatch reserves its request ID before launch. The agent's first
+prompt includes the request line only when the **Spoken inbox announcements** preview is
+enabled. If Pi's terminal environment has too little room for the extra task context,
+Pi falls back to the original prompt and keeps the preview's request line.
+A queued request follows its conversation through **Continue in terminal**. A session
+restored on the same SDK conversation and work episode can verify a staged receipt.
+A confirmed interruption retires the pending answer. Interim updates, an unconfirmed send, a mismatched receipt, and a reply
+from another resident run remain silent.
+
+An eligible answer plays at most once. It uses the responder's takeaway of up to
+two sentences and 25 words, or “My reply is ready.” if the takeaway is missing,
+unsafe, or over budget. The source mute, Voice mute, call detection, **Speak replies
+aloud**, and availability of that speaker's downloaded voice all apply at handoff.
+While you hold push-to-talk, a verified answer waits for release and is checked again.
+Reading the conversation in another window or reconnecting does not repeat it.
+
+### Spoken inbox announcements (preview)
+
+With the **Spoken inbox announcements** preview (`voice-spoken-replies`, off by default), Voice
+addressing and **Speak replies aloud** all on, a session or resident says one short line when it
+files something new for you:
+
+| Event | Line | Switch |
+| --- | --- | --- |
+| A decision form is filed or revised | "I need your decisions in the inbox: Release date." | **Announce inbox questions**, on at first |
+| A question is filed | "I need your answer in the inbox: Release date." | **Announce inbox questions**, on at first |
+| A new report reaches the inbox | "I published “Build status” in your inbox." | **Announce reports**, on at first |
+
+Only new items speak, once each. Turning the preview, a switch or a mute on, reconnecting a
+listener or finishing the model download never reads out what is already in the inbox.
+Reminders, snoozes, opening an item and Publish as scout are silent. A line waits at most two
+minutes.
+
+A line's cutoff is its **handoff**: the moment its audio is ready and offered to the listener,
+which is shortly before it plays. Until then every change counts. A question answered, withdrawn
+or replaced, or a report read, before the handoff drops the line, and a report replaced before
+the handoff is announced by its newest title. At the handoff the words are fixed. A replacement
+report after that does not change them, and a report already announced stays quiet when it is
+replaced. An item answered, withdrawn or read after the handoff stops its line at the next voice
+state update (a listener heartbeat, a setting, mute or call change) if it has not finished by
+then; the inbox does not interrupt it directly. A question replaced by a retry is the one
+exception, described below under **Order and recovery**.
+
+**Wording and privacy.** A line is a fixed template with at most two sentences and 25 words. A
+question topic or report title is said only when it is short plain text; one with code, a link
+(with or without `https://`, such as `internal.example.com`), a path, an email or street address
+("Home address 123 Main Street"), a credential-like word, a credential label such as "password", "API key" or
+"token", a sensitive identifier label such as "SSN", "account number" or "date of birth", or a run
+of six or more digits uses generic words instead ("I published a report in your inbox."). **Private inbox announcements** (off at first) always uses the generic words,
+since titles and topics can otherwise be heard by people nearby. Form choices, answers, report
+bodies and attachments are never read. Spoken words stay out of storage and logs. The daemon's
+`voice_announcements` table stores claimed logical keys, claim timestamps and, for audio handed
+to a listener, handoff timestamps.
+
+**Speaker voices.** Each session is assigned one of the ten Mission Control voices at random
+the first time it needs one, and keeps it across resume, rename, reconnect and restart; a session
+that moves runtimes keeps its predecessor's voice, assigning the predecessor one at that moment
+if it never needed one. Two sessions may share a voice. A resident speaks in the voice its launch
+pinned (see [resident profiles](residents.md#resident-profiles)); only the session its run's task
+is bound to speaks as the resident, and another session attached to the same task speaks as
+itself.
+These voices never fall back to the global voice or a system voice: until the Mission Control
+voices are downloaded, or while the listener cannot play them, announcements stay silent and the
+inbox items appear as usual. The global voice above still asks routing questions and plays
+samples.
+
+**Silencing.** The session toolbar's speaker menu shows the session's voice and mutes that
+session; a resident's session shows and mutes its resident, which the resident editor also
+offers. A mute applies at once to lines waiting and playing, and lasts across launches. Manual
+mute, a detected call (even with call auto-mute off), turning Speak replies aloud or the preview
+off, or turning a switch off stops a line that is playing and drops what waits. While the
+push-to-talk key is held a new line waits instead of starting, including one whose audio was
+being prepared when the key went down, and plays when the key is released if it is still fresh
+and eligible; releasing the key never stops a line. **Stop
+announcement** in Spoken replies stops the current line.
+
+**Order and recovery.** Announcements share the one speech queue with spoken questions and
+samples. The line already playing finishes; then a routing question or sample goes ahead of
+waiting announcements, which play in arrival order. At most three wait, and the oldest is dropped
+first. A question replaced by a retry before its line could be heard (still waiting, or offered to
+the listener but its audio never fetched) has that line withdrawn, and the retry is announced in
+its place; one whose audio the listener already fetched or started is not announced again. Each announcement uses the same capture pause, holder lease and stop confirmation as a
+spoken question. Its handoff is claimed in the database before the listener can receive audio,
+so a line is heard at most once: preparation may retry once before handoff, and a daemon that
+stops mid-line recovers the listener's hold and does not replay it.
+
+`GET /api/voice/speakers?session=<id>` or `?resident=<profile id>` returns `{ sourceKey, voiceId,
+muted, unavailable }`, and `PUT /api/voice/speakers/mute` takes `{ sourceKey, muted }`. Both
+answer 404 while the preview is off. The speaker summary also includes `directAnswersOff: true`
+when direct answers are disabled. Direct answers use the same queue as inbox announcements.
+A producer opens an announcement job with
+its event key, voice, priority (`interactive` for a direct answer, served with routing questions;
+`background` for notices) and policy checks, and the speech manager alone claims the key and
+records the handoff (`src/server/voice/announcement-claims.ts`). A direct answer and a completion
+acknowledgment share one final slot per recipient and originating request. The first to claim
+that slot can play. A start acknowledgment uses a separate slot for the same recipient and request.
+The manager also applies the
+spoken-line budget to every producer's rendered line before synthesis and again before handoff,
+dropping a line over it rather than cropping it. The review and report owners are each handed
+their announcer when they are constructed.
+
 ### Signed Mac playback checklist
 
 **Signed-helper capability check, November 25, 2026.** The probe ran
@@ -1138,18 +1269,21 @@ annotation, like priority: nothing is provisioned from it, so an update may set 
 the agent runs. `POST /api/tasks` and `POST /api/tasks/:id/update` accept it, and so do the MCP
 `create_task` and `update_task` tools; `get_task` and `list_tasks` report it.
 
-In Push-to-talk, while waiting for the shortcut, while it is held and after release, a session
-with a call sign is titled by it on its Board card and its Console rail row. Its Open button
-uses the same name, since the next hold may address any agent. Muted, auto-muted for a call, not
-listening and Voice off keep the session's ordinary title and draw no call sign, as does a
-session without a call sign. The fleet filter matches a call sign whenever Voice can hear you.
+A session card and its Console rail row are always titled by the session's own name, and its
+Open button uses that name. While Always-on listens, and in Push-to-talk while the shortcut is
+held, a session with a call sign draws it beside its title (see
+[Call signs on cards](#call-signs-on-cards)). Push-to-talk between holds, muted, auto-muted for a
+call, not listening and Voice off draw no call sign, as does a session without a call sign. The
+fleet filter matches a call sign whenever Voice can hear you, including in Push-to-talk between
+holds.
 Resident cards are titled by their [reference names](#reference-names) both while Always-on
 listens and in Push-to-talk (`voiceCardsShowSpokenNames` in `src/shared/voice.ts`).
 
-### Call signs on Always-on cards
+### Call signs on cards
 
-While Always-on is listening, a session card keeps the session's own title, and its Open button
-is named by that title. The call sign is drawn as a separate element in the style chosen under
+While Always-on is listening, or while the Push-to-talk shortcut is held, a session card keeps the
+session's own title, and its Open button is named by that title (`voiceCardsShowCallSigns` in
+`src/shared/voice.ts`). The call sign is drawn as a separate element in the style chosen under
 **Settings > Display > Board card > Call sign**. That choice is one radio group, offered while the
 `voice` flag is on, with a preview card beside it that redraws as you pick:
 
@@ -1165,7 +1299,7 @@ is named by that title. The call sign is drawn as a separate element in the styl
 The Console rail row has room for one compact pill after its title, which it draws for every
 style but Off. Each style reads "Call sign Juniper" to a screen reader. The choice is
 `callSignCardStyle` in the UI config (`CALL_SIGN_CARD_STYLES` in `src/shared/protocol.ts`), stored
-and searchable like the other Display choices, and Push-to-talk ignores it. The decision and its
+and searchable like the other Display choices, and applies to both listening modes. The decision and its
 four variants were picked from mock-ups with the operator; the variants were kept as choices.
 
 ### Automatic call signs
@@ -1198,7 +1332,7 @@ task's life, across relaunches and daemon restarts. Clearing it and launching ag
 choice again. That choice starts at the same point for the same task, so it picks the same name
 when that name is still safe, and the next safe one when it is not. With Voice off the name is
 still assigned and stored, but no card draws it and nothing routes by voice. Once Voice can hear you, cards show and route it like any call sign: beside the title
-while Always-on listens, and as the title in Push-to-talk.
+while Always-on listens or the Push-to-talk shortcut is held.
 
 A resident's task takes no call sign: the resident answers to its profile's names, and the roster
 would leave a call sign out while its card printed it. Creating or updating one with a call sign
@@ -1284,9 +1418,11 @@ absolute bound:
   the daemon first saw it stopped, even when the call sign was added later. That moment is held in memory only, so a restart starts the
   clock again and the name can stay listed for longer than a day.
 
-**Settings > Voice** draws the roster as a table: the agent (a resident's profile name in its board
-colour, a session's task title), its kind, what to say, its state, and its check, "Distinct" or
-each warning. Under it, a line counts the live sessions no spoken name reaches and says they are
+**Settings > Voice** draws the roster as a table, last on the **Names & routing** tab: the agent (a
+resident's profile name in its board colour, a session's task title), its kind, what to say, its
+state, and its check, "Distinct" or each warning. The table lists every resident and only the
+sessions running now; a hibernated or stopped session stays on the roster voice routes by but is
+left out of the table. Past 20 rows the table scrolls under a header that stays in view. Under it, a line counts the live sessions no spoken name reaches and says they are
 answered through their open card with "reply". The table is read-only: names are set on the
 profile and in Dispatch.
 
@@ -1297,7 +1433,7 @@ and on its own `voice_roster` frame when it alone changes. See
 ### Display names
 
 Both names are the first rank of the display name the inbox plan defines (`agentDisplayName` in
-`src/shared/display-name.ts`): with the `inbox` and `voice` flags on, a session with a call sign is
+`src/shared/display-name.ts`): with the `voice` flag on, a session with a call sign is
 called by it on the review modal, question cards outside the inbox, alert titles, the Away digest
 and a report's author, and a resident by its reference name in its board colour. The attention
 inbox is the exception: [One name for an agent](attention-and-alerts.md#one-name-for-an-agent)
@@ -1326,7 +1462,6 @@ The daemon publishes one voice state. Its `mode` is one of:
 `voiceMode(inputs)` in `src/shared/voice.ts` is the one rule, applied in that order. The reasons,
 in the order they are listed:
 
-- `flags`: one of the three previews voice needs is off;
 - `listener`: no listener hello in the last 30 seconds;
 - `model`: the listener's hello says no model is loaded;
 - `microphone`: a hello or a live shell report says access is denied.
@@ -1602,8 +1737,8 @@ What these runs did not establish:
   model step, including a split queued to each agent.
 - `test/voice-config-http.test.ts`: defaults, patches, mute, the token routes, the frames, and
   HTTP 404 responses from gated server endpoints with the flag off.
-- `test/setup-probes.test.ts`: the **Voice previews**, **Microphone access** and **Voice speech
-  model** rows, and the family following the flag.
+- `test/setup-probes.test.ts`: the **Microphone access** and **Voice speech model** rows, and the
+  family following the flag.
 - `test/voice-models.test.ts`: the manifest's shape, that every URL is pinned to a commit, and that
   its sizes and digests are the spike's.
 - `test/voice-model-download.test.ts`, against a local fixture server: a download that verifies, a
@@ -1632,9 +1767,9 @@ What these runs did not establish:
   stored, and with one finished task's name free that exact name is reused.
 - `test/task-assign.test.ts`: an unnamed task handed to a running agent takes a name in the assign
   claim, avoiding one another launch claimed while the prompt was typed; a named task keeps its own.
-- `test/call-sign-card-style.test.ts`: which voice modes draw the call sign beside the title or as
-  it; the stored default and its strict write; each style's markup with the title kept; Push-to-talk
-  drawing no second copy; the rail's compact pill; and the five-way radio group behind the flag with
+- `test/call-sign-card-style.test.ts`: which voice modes draw the call sign beside the title (Always-on
+  and a held Push-to-talk shortcut, never Push-to-talk between holds); the stored default and its
+  strict write; each style's markup with the title kept; a card with no call sign drawing no mark; the rail's compact pill; and the five-way radio group behind the flag with
   its preview following the choice.
 - `e2e/specs/voice-always-on-call-sign-style.spec.ts`: three dispatched sessions keep their titles
   with "Say <call sign>" under them; Settings offers five radios with Subtitle line checked, and each
@@ -1642,8 +1777,9 @@ What these runs did not establish:
   routes; the Console rail shows the pill.
 - `e2e/specs/voice-auto-call-sign.spec.ts`: four concurrent dispatches through the real route,
   one with its own call sign, take distinct dictionary names that are stored and listed on the
-  roster. A message addressed to one is routed to it, and the Board cards show every name in
-  Push-to-talk while waiting, while held, after release and after a reload. Words captured while
+  roster. A message addressed to one is routed to it, and in Push-to-talk the Board cards keep
+  their session titles, drawing every name under them only while the shortcut is held, including
+  after a reload. Words captured while
   the shortcut is held and addressed to another assigned name are sent to that agent on release.
 - `test/display-name.test.ts`: a call sign and a reference name as the first rank, and a
   resident never named by its task's call sign.

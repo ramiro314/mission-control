@@ -47,6 +47,7 @@ export const WORKFLOW_PHASE_RECOVERY = {
   pr_handoff_prepare_error: "resume",
   preflight_refinement_exhausted: "resume",
   reattached_resubmit_required: "resume",
+  resumption_failed: "resume",
   round_limit: "dismiss",
   session_action: "resume",
   session_action_blocked: "resume",
@@ -104,6 +105,7 @@ export interface WorkflowRecoveryContext {
   bindingHasOtherRun: boolean;
   /** The current block owns a prepared, unsent Inspector feedback packet. */
   recoverableInspectorFeedback?: boolean;
+  credentialRepairRequired?: boolean;
   /**
    * The current block is a `session_lost` session action the run can observe again.
    *
@@ -217,6 +219,7 @@ export function projectWorkflowRecovery(c: WorkflowRecoveryContext): WorkflowRun
   }
   if (policy === "retry" && infrastructureRecoveryAvailable(c, c.latest, c.attempts.some((a) => a.state === "error"))) {
     recovery.operations.push("retry");
+    if (c.credentialRepairRequired) return recovery;
     recovery.primary = "retry";
     recovery.triage = "retry";
     // A CI block's retry waits on the same head. When the fix needs a new commit (the flake

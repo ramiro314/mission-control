@@ -44,8 +44,7 @@ and get your decision back.
   A checkout already on the default branch is left on it.
 - **Reviews**: an instrumented agent can push a diff, a markdown plan, or a
   question into the dashboard and block until you approve / request changes /
-  answer - your decision flows straight back to the agent. With the `async-input`
-  preview flag, a question is
+  answer - your decision flows straight back to the agent. A question is normally
   [filed without stopping](sessions.md#asking-without-stopping): the agent keeps
   working and your answer reaches it later as a message.
 - **Answers the menus** a session is parked on - a permission prompt, an
@@ -227,7 +226,7 @@ From a checkout, `make install` retains the updater-owned build cache as before.
 source-build route. Binary installation shares destination, swap and receipt ownership.
 
 The explicit source install needs Node.js 24+ with npm, `git`, an authenticated `gh` (`gh auth login`), the Xcode
-command line tools (`xcode-select --install`, for the native keep-awake and tree-clone modules
+command line tools (`xcode-select --install`, for the native keep-awake module
 node-gyp compiles during packaging), and an Apple Silicon Mac - it refuses an Intel host rather than
 building an app that cannot run there. Each is checked before the build clone, so a missing one
 costs seconds rather than failing at the end of a full build. `make install`:

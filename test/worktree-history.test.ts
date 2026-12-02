@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { cpSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, mock, test } from "node:test";
 import { openDb } from "../src/server/db.ts";
@@ -9,7 +9,6 @@ import { TaskManager } from "../src/server/tasks.ts";
 import { QueueManager } from "../src/server/queue.ts";
 import { buildApp } from "../src/server/routes.ts";
 import { buildClaimEnvironment, type ClaimStepResult } from "../src/server/worktrees/claim.ts";
-import { NativeWorktreeGit } from "../src/server/worktrees/git.ts";
 import { WorktreeManager, type NativeWorktreeLease, type WorktreeManagerDeps } from "../src/server/worktrees/manager.ts";
 import { WorktreeOperationsService, type WorktreeOperationsDeps } from "../src/server/worktrees/operations.ts";
 import { CheckLeaseManager } from "../src/server/workflows/check-lease.ts";
@@ -211,7 +210,7 @@ test("every slot transition writes exactly one row with the states either side o
   assert.deepEqual([backRow.fromState, backRow.toState, backRow.actor], ["provisioning", "available", "automatic"]);
   assert.equal(backRow.detail, "slot process occupancy is unknown (ps timed out)", "the failed read that refused it");
 
-  const { result: pruning, row: removal } = oneRowFrom(() => store.markPruning(handedBack.id, handedBack.version, 600, [])!);
+  const { result: pruning, row: removal } = oneRowFrom(() => store.markPruning(handedBack.id, handedBack.version, 600, [])!.slot);
   assert.deepEqual([removal.fromState, removal.toState, removal.actor], ["available", "pruning", "operator"]);
 
   const { row: gone } = oneRowFrom(() => store.removePruned(pruning.id, pruning.version, 610, "operator"));
@@ -303,7 +302,7 @@ test("a transition whose history row cannot be written does not happen", () => {
   const granted = store.finalizeLease(spare.id, spare.version, "a".repeat(40), 200)!;
   const returning = store.markReturning(granted.id, granted.version, "b".repeat(40), 300)!;
   const free = store.completeRelease(returning.id, returning.version, "b".repeat(40), 400)!;
-  const pruning = store.markPruning(free.id, free.version, 500, [])!;
+  const pruning = store.markPruning(free.id, free.version, 500, [])!.slot;
   const reservation = reserved(slot.poolId, "slot-forget");
   const forgotten = store.quarantine(reservation.id, "transition", "reason", null, 505)!;
   db.exec(`
@@ -398,7 +397,7 @@ test("retention drops rows older than 90 days, and a removed slot's rows go only
   const slot = leased();
   const quarantined = store.quarantine(slot.id, "transition", "r", null, now - 2 * DAY_MS)!;
   withdrawLease(slot.id);
-  const pruning = store.markPruning(quarantined.id, quarantined.version, now - DAY_MS, [])!;
+  const pruning = store.markPruning(quarantined.id, quarantined.version, now - DAY_MS, [])!.slot;
   assert.ok(store.removePruned(pruning.id, pruning.version, now - DAY_MS, "operator"));
   assert.equal(store.slot(slot.id), null);
 
@@ -1896,38 +1895,36 @@ function timing(slotId: string, kind: WorktreeTimingEntry["kind"], at: number, d
   );
 }
 
-test("a pool's timings are the median and seed hits of its last 10 new slots, read from history", () => {
-  assert.deepEqual(store.poolTimings("pool-a"), { newSlots: 0, medianProvisioningMs: null, seededSlots: 0 });
+test("a pool's timings are the median of its last 10 new slots, read from history", () => {
+  assert.deepEqual(store.poolTimings("pool-a"), { newSlots: 0, medianProvisioningMs: null });
 
   timing("first", "provisioning", 1, 1_000, "new");
-  assert.deepEqual(store.poolTimings("pool-a"), { newSlots: 1, medianProvisioningMs: 1_000, seededSlots: 0 });
+  assert.deepEqual(store.poolTimings("pool-a"), { newSlots: 1, medianProvisioningMs: 1_000 });
 
-  timing("hit", "seed", 2, 5, "placed");
-  timing("hit", "provisioning", 3, 3_000, "new");
-  timing("miss", "seed", 4, 5, "none");
-  timing("miss", "provisioning", 5, 8_000, "new");
-  assert.deepEqual(store.poolTimings("pool-a"), { newSlots: 3, medianProvisioningMs: 3_000, seededSlots: 1 }, "odd: the middle one");
+  timing("second", "provisioning", 3, 3_000, "new");
+  // A seed row an older build wrote is read past: it counts toward nothing.
+  timing("third", "seed", 4, 5, "placed");
+  timing("third", "provisioning", 5, 8_000, "new");
+  assert.deepEqual(store.poolTimings("pool-a"), { newSlots: 3, medianProvisioningMs: 3_000 }, "odd: the middle one");
   timing("late", "provisioning", 6, 100_000, "new");
-  assert.deepEqual(store.poolTimings("pool-a"), { newSlots: 4, medianProvisioningMs: 5_500, seededSlots: 1 }, "even: between the two");
+  assert.deepEqual(store.poolTimings("pool-a"), { newSlots: 4, medianProvisioningMs: 5_500 }, "even: between the two");
 
-  // Neither a reused slot's lease, nor a later seed of an existing slot, nor another pool counts.
-  timing("hit", "provisioning", 7, 9_999_999, "reused");
-  timing("first", "seed", 8, 5, "placed");
+  // Neither a reused slot's lease nor another pool counts.
+  timing("second", "provisioning", 7, 9_999_999, "reused");
   timing("first", "provisioning", 9, 9_999_999, "reused");
   timing("other", "provisioning", 10, 9_999_999, "new", "pool-b");
-  assert.deepEqual(store.poolTimings("pool-a"), { newSlots: 4, medianProvisioningMs: 5_500, seededSlots: 1 });
+  assert.deepEqual(store.poolTimings("pool-a"), { newSlots: 4, medianProvisioningMs: 5_500 });
 
-  // The window: ten newer new slots, all seeded, push out all four above.
+  // The window: ten newer new slots push out all four above.
   for (let index = 0; index < 10; index += 1) {
-    timing(`window-${index}`, "seed", 20 + index, 5, "placed");
     timing(`window-${index}`, "provisioning", 40 + index, (index + 1) * 60_000, "new");
   }
-  assert.deepEqual(store.poolTimings("pool-a"), { newSlots: 10, medianProvisioningMs: 330_000, seededSlots: 10 });
+  assert.deepEqual(store.poolTimings("pool-a"), { newSlots: 10, medianProvisioningMs: 330_000 });
 });
 
 test("a slot's timings are the newest of each kind, each with its duration and outcome", () => {
   const slot = { id: "slot-a", poolId: "pool-a", ordinal: 1 };
-  assert.deepEqual(store.slotTimings("slot-a"), { provisioning: null, claim: null, seed: null });
+  assert.deepEqual(store.slotTimings("slot-a"), { provisioning: null, claim: null });
   timing("slot-a", "provisioning", 1, 1_000, "new");
   timing("slot-a", "provisioning", 2, 2_000, "reused");
   store.recordTiming(slot, {
@@ -1939,8 +1936,7 @@ test("a slot's timings are the newest of each kind, each with its duration and o
   assert.deepEqual(store.slotTimings("slot-a"), {
     provisioning: { at: 2, outcome: "reused", durationMs: 2_000, reason: null, sourceOrdinal: null, sourceQuarantined: false },
     claim: { at: 4, outcome: "failed", durationMs: 50, reason: "step 1 of 1 exited", sourceOrdinal: null, sourceQuarantined: false },
-    seed: { at: 3, outcome: "placed", durationMs: 40, reason: null, sourceOrdinal: 7, sourceQuarantined: false },
-  });
+  }, "a seed row an older build wrote stays in history, and the card shows none");
   const claim = historyOf("slot-a")[0]!;
   assert.deepEqual([claim.kind, claim.durationMs, claim.detail, claim.toState], ["claim", 50, "yarn install", null]);
 });
@@ -1957,18 +1953,14 @@ test("a slot's newest history row is the newest of any kind, and only its own", 
 });
 
 /**
- * A repository whose `deps/` a claim installs and a seed copies, and a manager whose clock moves
- * only when a step spends time, so every duration below is exact. `occupied` names a path that
- * reads as occupied once: an idle sibling is otherwise leased in preference to a new slot, so
- * this is how a new slot reaches one, an occupant leaving between its screening and its seed.
+ * A repository whose `deps/` a claim installs, and a manager whose clock moves only when a step
+ * spends time, so every duration below is exact. `occupied` names a path that reads as occupied
+ * once: an idle sibling is otherwise leased in preference to a new slot.
  */
 function timedManager(
   prefix: string,
   options: {
-    seed?: WorktreeClaim["seed"];
     install?: number;
-    clone?: number;
-    cloneResult?: Awaited<ReturnType<WorktreeManagerDeps["cloneTree"]>>;
     /** What the claim's step does in place of succeeding; undefined lets it install and succeed. */
     step?: (m: WorktreeManager) => ClaimStepResult | undefined;
     git?: WorktreeManagerDeps["git"];
@@ -1986,7 +1978,6 @@ function timedManager(
     steps: [{ argv: ["install"], env: [] }],
     timeoutMinutes: 60,
     fingerprintPaths: [".gitignore"],
-    ...(options.seed ? { seed: options.seed } : {}),
   };
   const m: WorktreeManager = realManager({
     now: () => state.now,
@@ -2010,12 +2001,6 @@ function timedManager(
       writeFileSync(join(request.cwd, "deps", "marker"), "installed\n");
       return { outcome: "exited", code: 0, signal: null, tail: "", truncatedBytes: 0 };
     },
-    cloneTree: async (request) => {
-      state.now += options.clone ?? 0;
-      if (options.cloneResult) return options.cloneResult;
-      cpSync(request.source, request.destination, { recursive: true });
-      return { outcome: "cloned" };
-    },
   });
   const acquire = (key: string, baseSha = sha) =>
     m.acquire({ repositoryPath: clone, baseSha, owner: { kind: "task", key }, runClaim: true });
@@ -2036,76 +2021,29 @@ function timedRows(slotId: string) {
     .map((entry) => [entry.kind, entry.outcome, entry.durationMs, entry.actor]);
 }
 
-test("a new slot records its seed, claim and provisioning, and a reused one its own provisioning", async () => {
-  const { m, lease, state } = timedManager("mission-history-timing-new-", { seed: { paths: ["deps"], exclude: [] }, install: 600_000 });
+test("a new slot records its claim and provisioning, and a reused one its own provisioning", async () => {
+  const { m, lease, state } = timedManager("mission-history-timing-new-", { install: 600_000 });
   const first = await lease("task-first");
   assert.deepEqual(timedRows(first.slotId), [
-    ["seed", "none", 0, "owner"],
     ["claim", "succeeded", 600_000, "owner"],
     ["provisioning", "new", 600_000, "owner"],
   ]);
-  assert.equal(historyOf(first.slotId).find((entry) => entry.kind === "seed")!.reason, "no idle sibling holds a current install");
 
   assert.equal((await m.release(first, { ownerAuthorized: true })).outcome, "released");
   const second = await lease("task-second");
   assert.equal(second.slotId, first.slotId, "the same slot, reused");
   assert.equal(state.steps, 1, "its install still matches");
-  assert.deepEqual(timedRows(first.slotId).slice(3), [
+  assert.deepEqual(timedRows(first.slotId).slice(2), [
     ["claim", "skipped", 0, "owner"],
     ["provisioning", "reused", 0, "owner"],
-  ], "and no seed was wanted, so none is recorded over the last real one");
-  assert.deepEqual(m.store.poolTimings(first.poolId), { newSlots: 1, medianProvisioningMs: 600_000, seededSlots: 0 });
-});
-
-test("a seed names its source and its duration, and a new slot it served counts as a hit", async () => {
-  const { m, lease, state } = timedManager("mission-history-timing-hit-", {
-    seed: { paths: ["deps"], exclude: [] }, install: 600_000, clone: 5_000,
-  });
-  const source = await lease("task-source");
-  assert.equal((await m.release(source, { ownerAuthorized: true })).outcome, "released");
-  const sourceSlot = m.store.slot(source.slotId)!;
-
-  state.occupied = sourceSlot.path;
-  const seeded = await lease("task-seeded");
-  assert.notEqual(seeded.slotId, source.slotId, "a new slot");
-  assert.equal(state.steps, 1, "the seed's source matches this commit, so the steps were skipped");
-  assert.deepEqual(timedRows(seeded.slotId), [
-    ["seed", "placed", 5_000, "owner"],
-    ["claim", "succeeded", 5_000, "owner"],
-    ["provisioning", "new", 5_000, "owner"],
   ]);
-  assert.equal(m.store.slotTimings(seeded.slotId).seed!.sourceOrdinal, sourceSlot.ordinal);
-  assert.equal(historyOf(seeded.slotId).find((entry) => entry.kind === "seed")!.meta!.sourceSlotId, sourceSlot.id);
-  assert.deepEqual(m.store.poolTimings(seeded.poolId), { newSlots: 2, medianProvisioningMs: 302_500, seededSlots: 1 });
+  assert.deepEqual(m.store.poolTimings(first.poolId), { newSlots: 1, medianProvisioningMs: 600_000 });
 });
 
-test("a seed abandoned at its source names it and why, and is no hit", async () => {
-  const { m, lease, state } = timedManager("mission-history-timing-abandoned-", {
-    seed: { paths: ["deps"], exclude: [] },
-    clone: 2_000,
-    cloneResult: { outcome: "failed", reason: "this volume cannot clone" },
-  });
-  const source = await lease("task-source");
-  assert.equal((await m.release(source, { ownerAuthorized: true })).outcome, "released");
-
-  state.occupied = m.store.slot(source.slotId)!.path;
-  const target = await lease("task-target");
-  assert.equal(state.steps, 2, "the steps ran instead");
-  assert.deepEqual(timedRows(target.slotId).slice(0, 2), [
-    ["seed", "abandoned", 2_000, "owner"],
-    ["claim", "succeeded", 2_000, "owner"],
-  ]);
-  const seed = m.store.slotTimings(target.slotId).seed!;
-  assert.match(seed.reason!, /this volume cannot clone/);
-  assert.equal(seed.sourceOrdinal, m.store.slot(source.slotId)!.ordinal);
-  assert.equal(m.store.poolTimings(target.poolId).seededSlots, 0);
-});
-
-test("a pool whose claim lists no seed says so, and a lease with no claim records only its provisioning", async () => {
-  const { lease } = timedManager("mission-history-timing-unseeded-", {});
+test("a lease with a claim records its claim, and a lease with no claim records only its provisioning", async () => {
+  const { lease } = timedManager("mission-history-timing-claimed-", {});
   const claimed = await lease("task-claimed");
-  assert.deepEqual(timedRows(claimed.slotId).map(([kind]) => kind), ["seed", "claim", "provisioning"]);
-  assert.equal(store.slotTimings(claimed.slotId).seed!.reason, "the pool's claim configures no seed");
+  assert.deepEqual(timedRows(claimed.slotId).map(([kind]) => kind), ["claim", "provisioning"]);
 
   const { clone, sha } = repository("mission-history-timing-unclaimed-");
   const acquired = await realManager().acquire({ repositoryPath: clone, baseSha: sha, owner: { kind: "task", key: "task-plain" } });
@@ -2160,16 +2098,13 @@ test("the inventory carries each slot's last timings and its pool's summary", as
     diskBytes: async () => 0,
   });
   const [repo] = (await operations.inventory()).repositories;
-  assert.deepEqual(repo!.timings, { newSlots: 1, medianProvisioningMs: 60_000, seededSlots: 0 });
+  assert.deepEqual(repo!.timings, { newSlots: 1, medianProvisioningMs: 60_000 });
   const slot = repo!.slots.find((candidate) => candidate.id === granted.slotId)!;
   assert.equal(slot.timings.provisioning!.outcome, "new");
   assert.equal(slot.timings.claim!.durationMs, 60_000);
-  assert.equal(slot.timings.seed!.outcome, "none");
   assert.equal(slot.lastHistoryId, historyOf(granted.slotId)[0]!.id);
 });
 
-
-const SEED_DEPS = { paths: ["deps"], exclude: [] };
 
 /** The one slot a refused acquire reserved, which no lease handed back. */
 function onlySlot(m: WorktreeManager, except?: string): WorktreeSlotRow {
@@ -2177,10 +2112,6 @@ function onlySlot(m: WorktreeManager, except?: string): WorktreeSlotRow {
   assert.ok(slot);
   assert.deepEqual(rest, []);
   return slot;
-}
-
-function seedRow(slotId: string) {
-  return historyOf(slotId).find((entry) => entry.kind === "seed")!;
 }
 
 test("a claim stopped by a shutdown records its duration, and no grant means no provisioning row", async () => {
@@ -2193,10 +2124,9 @@ test("a claim stopped by a shutdown records its duration, and no grant means no 
   });
   assert.equal((await acquire("task-shutdown")).outcome, "outcomeUnknown");
   assert.deepEqual(timedRows(onlySlot(m).id), [
-    ["seed", "none", 0, "owner"],
     ["claim", "shutdown", 7_000, "owner"],
   ]);
-  assert.deepEqual(m.store.poolTimings(onlySlot(m).poolId), { newSlots: 0, medianProvisioningMs: null, seededSlots: 0 });
+  assert.deepEqual(m.store.poolTimings(onlySlot(m).poolId), { newSlots: 0, medianProvisioningMs: null });
 });
 
 test("a claim whose outcome could not be recorded keeps that reason, and is granted nothing", async () => {
@@ -2216,117 +2146,10 @@ test("a new slot granted after a failed claim is recorded, and counts at the tim
   });
   const granted = await lease("task-failed-claim");
   assert.deepEqual(timedRows(granted.slotId), [
-    ["seed", "none", 0, "owner"],
     ["claim", "failed", 30_000, "owner"],
     ["provisioning", "new", 30_000, "owner"],
   ]);
-  assert.deepEqual(m.store.poolTimings(granted.poolId), { newSlots: 1, medianProvisioningMs: 30_000, seededSlots: 0 });
-});
-
-test("a seed cut off at its source names it and why, and is no hit", async () => {
-  const { m, lease, state } = timedManager("mission-history-timing-cut-off-", {
-    seed: SEED_DEPS,
-    clone: 3_000,
-    cloneResult: { outcome: "timedOut" },
-  });
-  const source = await lease("task-source");
-  assert.equal((await m.release(source, { ownerAuthorized: true })).outcome, "released");
-  const sourceOrdinal = m.store.slot(source.slotId)!.ordinal;
-
-  state.occupied = m.store.slot(source.slotId)!.path;
-  const target = await lease("task-target");
-  assert.deepEqual(timedRows(target.slotId), [
-    ["seed", "interrupted", 3_000, "owner"],
-    ["claim", "failed", 3_000, "owner"],
-    ["provisioning", "new", 3_000, "owner"],
-  ]);
-  const seed = m.store.slotTimings(target.slotId).seed!;
-  assert.equal(seed.reason, "did not run, because the dependency seed reached the claim's time limit");
-  assert.equal(seed.sourceOrdinal, sourceOrdinal);
-  assert.deepEqual(m.store.poolTimings(target.poolId), { newSlots: 2, medianProvisioningMs: 1_500, seededSlots: 0 });
-});
-
-test("a seed whose intent could not be recorded names its source, and is granted nothing", async () => {
-  const { m, acquire, lease, state } = timedManager("mission-history-timing-seed-unrecorded-", { seed: SEED_DEPS });
-  const source = await lease("task-source");
-  assert.equal((await m.release(source, { ownerAuthorized: true })).outcome, "released");
-  const sourceSlot = m.store.slot(source.slotId)!;
-
-  state.occupied = sourceSlot.path;
-  m.store.beginSeed = () => false;
-  assert.equal((await acquire("task-target")).outcome, "outcomeUnknown");
-  const target = onlySlot(m, source.slotId);
-  assert.deepEqual(timedRows(target.id).map(([kind, outcome]) => [kind, outcome]), [["seed", "unrecorded"], ["claim", "unrecorded"]]);
-  assert.equal(seedRow(target.id).meta!.sourceOrdinal, sourceSlot.ordinal);
-  assert.equal(m.store.slotTimings(target.id).claim!.reason, "the dependency seed intent could not be recorded");
-});
-
-test("a sibling that could not be held is why there was no seed", async () => {
-  const { m, lease, state } = timedManager("mission-history-timing-unheld-", { seed: SEED_DEPS });
-  const source = await lease("task-source");
-  assert.equal((await m.release(source, { ownerAuthorized: true })).outcome, "released");
-
-  state.occupied = m.store.slot(source.slotId)!.path;
-  m.store.reserveAvailable = () => null;
-  const target = await lease("task-target");
-  assert.deepEqual([seedRow(target.slotId).outcome, seedRow(target.slotId).reason], ["none", "no idle sibling could be held"]);
-  assert.equal(m.store.slotTimings(target.slotId).seed!.sourceOrdinal, null);
-});
-
-test("siblings that could not be read are why there was no seed", async () => {
-  // The second listing is the seed's own screening: acquisition's read the pool as it should.
-  let listings = 0;
-  let failing = false;
-  class SeedListingFails extends NativeWorktreeGit {
-    override list(...args: Parameters<NativeWorktreeGit["list"]>): ReturnType<NativeWorktreeGit["list"]> {
-      listings += 1;
-      return failing && listings === 2
-        ? Promise.resolve({ ok: false, reason: "git worktree list timed out after 15 s", outcomeUnknown: true })
-        : super.list(...args);
-    }
-  }
-  const { m, lease, state } = timedManager("mission-history-timing-unread-", { seed: SEED_DEPS, git: new SeedListingFails() });
-  const source = await lease("task-source");
-  assert.equal((await m.release(source, { ownerAuthorized: true })).outcome, "released");
-
-  listings = 0;
-  failing = true;
-  state.occupied = m.store.slot(source.slotId)!.path;
-  const target = await lease("task-target");
-  assert.equal(seedRow(target.slotId).outcome, "none");
-  assert.match(seedRow(target.slotId).reason!, /^its siblings could not be read: .*git worktree list timed out after 15 s/);
-});
-
-test("a stale slot with no sibling matching its commit says that is why it had no seed", async () => {
-  const { m, lease, origin, clone } = timedManager("mission-history-timing-stale-", { seed: SEED_DEPS });
-  const first = await lease("task-first");
-  assert.equal((await m.release(first, { ownerAuthorized: true })).outcome, "released");
-
-  writeFileSync(join(origin, ".gitignore"), "deps/\n# a new fingerprint\n");
-  gitIn(origin, "add", "-A");
-  gitIn(origin, "commit", "-qm", "change the fingerprint");
-  gitIn(clone, "fetch", "-q", "origin");
-  const second = await lease("task-second", gitIn(clone, "rev-parse", "origin/main"));
-  assert.equal(second.slotId, first.slotId, "the same slot, now stale");
-  const newest = historyOf(first.slotId).filter((entry) => entry.kind === "seed")[0]!;
-  assert.deepEqual([newest.outcome, newest.reason], ["none", "no idle sibling matches this commit's dependencies"]);
-});
-
-test("cut-off seed paths that cannot be removed are why there was no seed", async () => {
-  // `keep.txt` is tracked, so the wipe refuses it whole.
-  const { m, lease } = timedManager("mission-history-timing-wipe-", { seed: { paths: ["keep.txt"], exclude: [] } });
-  const first = await lease("task-first");
-  assert.equal((await m.release(first, { ownerAuthorized: true })).outcome, "released");
-  db.prepare(`UPDATE worktree_slots SET deps_state = 'interrupted', deps_fingerprint = NULL WHERE id = ?`).run(first.slotId);
-
-  const second = await lease("task-second");
-  assert.equal(second.slotId, first.slotId);
-  assert.deepEqual(timedRows(first.slotId).slice(3).map(([kind, outcome]) => [kind, outcome]), [
-    ["seed", "none"],
-    ["claim", "failed"],
-    ["provisioning", "reused"],
-  ]);
-  assert.equal(m.store.slotTimings(first.slotId).seed!.reason, "the paths of the seed that was cut off could not be removed");
+  assert.deepEqual(m.store.poolTimings(granted.poolId), { newSlots: 1, medianProvisioningMs: 30_000 });
 });
 
 test("a reused slot's provisioning runs from its reservation, past the idle gap and through its claim", async () => {
@@ -2347,39 +2170,3 @@ test("a reused slot's provisioning runs from its reservation, past the idle gap 
   ], "the hour it sat idle is no part of it");
 });
 
-test("a Warm's seed rows name the operator, whether it found no seed or took one", async () => {
-  const warm = async (m: WorktreeManager, slotId: string) => {
-    const warmed = await m.warmSlot({
-      slotId, operationId: `op-${slotId}`, signal: new AbortController().signal, output: () => {}, log: null,
-    });
-    assert.equal(warmed.outcome, "warmed", JSON.stringify(warmed));
-  };
-  const makeCold = (slotId: string) =>
-    db.prepare(`UPDATE worktree_slots SET deps_state = 'failed', deps_fingerprint = NULL WHERE id = ?`).run(slotId);
-
-  const unseeded = timedManager("mission-history-timing-warm-unseeded-", {});
-  const only = await unseeded.lease("task-only");
-  assert.equal((await unseeded.m.release(only, { ownerAuthorized: true })).outcome, "released");
-  makeCold(only.slotId);
-  const before = timedRows(only.slotId).length;
-  await warm(unseeded.m, only.slotId);
-  assert.deepEqual(timedRows(only.slotId).slice(before), [
-    ["seed", "none", 0, "operator"],
-    ["claim", "succeeded", 0, "operator"],
-  ]);
-
-  db.exec(`DELETE FROM worktree_slot_history; DELETE FROM worktree_slots; DELETE FROM worktree_pools;`);
-  const seeded = timedManager("mission-history-timing-warm-seeded-", { seed: SEED_DEPS, clone: 5_000 });
-  const source = await seeded.lease("task-source");
-  const target = await seeded.lease("task-target");
-  assert.equal((await seeded.m.release(source, { ownerAuthorized: true })).outcome, "released");
-  assert.equal((await seeded.m.release(target, { ownerAuthorized: true })).outcome, "released");
-  makeCold(target.slotId);
-  const prior = timedRows(target.slotId).length;
-  await warm(seeded.m, target.slotId);
-  assert.deepEqual(timedRows(target.slotId).slice(prior), [
-    ["seed", "placed", 5_000, "operator"],
-    ["claim", "succeeded", 5_000, "operator"],
-  ]);
-  assert.equal(seeded.m.store.slotTimings(target.slotId).seed!.sourceOrdinal, seeded.m.store.slot(source.slotId)!.ordinal);
-});

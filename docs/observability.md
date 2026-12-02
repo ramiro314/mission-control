@@ -366,6 +366,21 @@ entries to an existing group rather than coining a parallel taxonomy. Instrument
 dimension allowlist; unbounded identities and content-bearing keys are refused by a catalog test
 rather than by review.
 
+### Daemon diagnostics
+
+`mission.daemon.started` records each boot and how long the daemon took to answer.
+`mission.daemon.loop_stall` records each [event-loop
+stall](troubleshooting.md#the-dashboard-freezes-for-seconds-or-minutes-at-a-time) the watchdog saw
+end: `duration_ms`, the loop-delay `p99_delay_ms` and `max_delay_ms` over the watchdog's current
+15-minute summary window, or the larger of the current and previous windows' values when the stall
+started before the last summary reset that window, and `capture`, which says whether a stack
+reached the local report (`captured`, `rate_limited`, `failed` or `unavailable`). The telemetry
+fact never carries the stack, the report path or a function name. They stay on this machine: in the
+local report, and on the `[watchdog] event_loop_blocked` line in `daemon.log`, which carries the
+report path and, for a captured stall, the innermost function name. Both events are owned by
+`src/server/telemetry/diagnostics.ts`. The stall event deduplicates on the boot and the stall's
+start, and a stall during a capture gap is not recovered.
+
 ### Workflow sources
 
 [Workflow telemetry](observability-workflows.md) documents Phase 4 ownership, counting,
@@ -516,7 +531,7 @@ that attribute returns the session spans of a plan and all its phases.
   events. The catalog lint requires it on any span-bearing event with a session or task ref, so
   a new one cannot be added without it.
 - **Which value.** The work unit the session's agent was started with, from the session's launch
-  record - never the preview flag and never the task, so a span never names an id the agent's
+  record - never the task, so a span never names an id the agent's
   own MCP calls do not carry. It is there from the session's first event, before its task is
   bound. A span that reports a launch attempt (`mission.dispatch`, `mission.session.restore`)
   carries that attempt's decision whether or not an agent started. A pull request fact carries
@@ -543,13 +558,12 @@ that attribute returns the session spans of a plan and all its phases.
     later opt-in cannot replay activity from before it. The 30 days match the late pull request
     horizon, and outlive Phase 2's own record of an ended session, which is pruned after 7.
 - **When it is absent.** A session with no launch record: one Mission Control did not launch
-  (discovered in a pane), a resident's session (it has no work unit), and a session whose agent
-  was started with the **MCP call attribution** preview (`work-unit-id`) off. Absence follows the record, not the
+  (discovered in a pane), and a resident's session (it has no work unit). Absence follows the
+  record, not the
   session's reported origin: a runtime transfer target is reported as `discovered` and still
   carries its record's id. Also absent: a span with no session or task, and a task outcome past
   the two limits above. Such payloads are exactly what
-  they were before this attribute existed. A switch of the preview takes effect at each agent's
-  next start, as the agent's environment does.
+  they were before this attribute existed.
 - **Never a metric dimension.** It is on `FORBIDDEN_METRIC_DIMENSIONS`: one series per piece of
   work would grow without bound. Metric cardinality does not change.
 

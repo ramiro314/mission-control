@@ -187,7 +187,9 @@ test("eviction goes through beginEviction alone, and session_exit and session_re
   assert.equal(f.exits[0]!.state, "exited");
   assert.equal("cause" in f.exits[0]!, false, "the session carries no cause");
   const removes = f.events.filter((e) => e.type === "session_remove");
-  assert.deepEqual(removes, [{ type: "session_remove", id: f.id }], "one session_remove, still just its id");
+  // Upstream's eviction reason (2026-12-02 sync) rides `session_remove`; the cause never does.
+  assert.deepEqual(removes, [{ type: "session_remove", id: f.id, reason: "runtime_departed" }],
+    "one session_remove, with its id and eviction reason only");
   for (const e of f.events) {
     if (e.type === "session_upsert") assert.equal("cause" in e.session, false);
   }

@@ -99,12 +99,15 @@ test("a proposed Command document reaches the inbox and Library › Commands, an
   const repoRoot = first.proposal.repoRoot;
   expect(await lintOverrides(daemon), "a proposal writes no live row").toEqual([]);
 
-  // The attention item: listed under its own section, and it leads to the preview.
+  // The attention item: listed in the inbox's split list (always on since upstream retired its
+  // preview in the 2026-12-02 sync), and selecting it leads to the preview.
   const opener = dashboard.locator("button.pulse-seg", { hasText: "to answer" });
   await expect(opener).toBeVisible();
   await opener.click();
   const inbox = dashboard.getByRole("dialog", { name: "Attention inbox" });
-  await expect(inbox.getByRole("heading", { name: "Proposed Command documents" })).toBeVisible();
+  const listed = inbox.getByRole("option").filter({ hasText: `Commands proposed for ${repoRoot}` });
+  await expect(listed).toBeVisible();
+  await listed.click();
   const item = inbox.getByRole("region", { name: `Proposed Command document for ${repoRoot}` });
   await expect(item).toContainText(/work out this monorepo's commands/i);
   await expect(item).toContainText("(2 entries)");
@@ -167,7 +170,7 @@ test("a proposed Command document reaches the inbox and Library › Commands, an
   if ((await opener.count()) > 0) {
     await opener.click();
     await expect(inbox).toBeVisible();
-    await expect(inbox.getByRole("heading", { name: "Proposed Command documents" })).toHaveCount(0);
+    await expect(inbox.getByRole("option").filter({ hasText: `Commands proposed for ${repoRoot}` })).toHaveCount(0);
   }
 });
 

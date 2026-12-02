@@ -181,10 +181,6 @@ export const FIXED_OS_EXECUTABLES = {
   // Keep Awake's Linux inhibitor runs this as its command, so `systemd-inhibit` exits, and
   // releases its lock, when the daemon does. GNU coreutils; `--pid` is a GNU extension.
   tail: "/usr/bin/tail",
-  // Seeding's copy-on-write clone. Pinned rather than searched because its flags are the
-  // platform's own: `-c` is macOS clonefile and `--reflink=always` is GNU coreutils, so a PATH
-  // that put GNU `cp` first on a Mac would turn the clone into a refusal or something else.
-  cp: "/bin/cp",
   // Binary update platform checks use the OS tools, never an operator override.
   swVers: "/usr/bin/sw_vers",
   lipo: "/usr/bin/lipo",
@@ -195,6 +191,9 @@ export const FIXED_OS_EXECUTABLES = {
   // `ARG_MAX`, read once so a launch-argument turn one is budgeted against the platform's
   // combined argument-and-environment limit. POSIX names the utility; both platforms ship it here.
   getconf: "/usr/bin/getconf",
+  // Spotlight, asked once where a moved app is (`main/mctl-shim.ts`). Pinned because it is the OS's own
+  // tool and there is nothing to select between; its absence just means no extra place is tried.
+  mdfind: "/usr/bin/mdfind",
 } as const;
 
 export type FixedOsExecutableId = keyof typeof FIXED_OS_EXECUTABLES;

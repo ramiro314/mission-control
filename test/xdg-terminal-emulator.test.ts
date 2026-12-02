@@ -327,7 +327,7 @@ test("on macOS it has no row anywhere and is never tried", async () => {
   const { deps, started } = targets("darwin", { installed: () => true });
   const views = terminalTargetViews(deps);
   assert.equal(views.some((v) => v.id === "xdg-terminal"), false);
-  assert.deepEqual(views.map((v) => v.id), ["tmux", "wezterm", "ghostty", "iterm"]);
+  assert.deepEqual(views.map((v) => v.id), ["tmux", "wezterm", "ghostty", "iterm", "macos-terminal"]);
 
   // Even preferred, an unsupported terminal is skipped rather than launched.
   const preferred = targets("darwin", { installed: () => true, focusEmulator: () => "xdg-terminal" });

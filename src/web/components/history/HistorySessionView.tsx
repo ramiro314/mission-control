@@ -280,7 +280,7 @@ function HistorySessionTabs({
   };
   return (
     <>
-      <div className="history-tabs" role="tablist" aria-label="Session view" onKeyDown={onKeyDown}>
+      <div className="history-tabs" role="tablist" aria-label="Session view" tabIndex={-1} onKeyDown={onKeyDown}>
         {HISTORY_TABS.map((t) => (
           <Tooltip key={t.id} label={t.hint}>
             <button

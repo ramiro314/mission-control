@@ -3,7 +3,7 @@ import type { ReviewComparison } from "./review-comparison.ts";
 import type { EvidenceRef } from "@shared/workflow.ts";
 import type { PersonaWorkloadRequest, PersonaWorkloadEvent } from "@shared/repository-access.ts";
 import { PersonaVerdictSchema } from "@shared/protocol.ts";
-import { workflowCapturedLocalInspector, workflowRequiresRepositoryCapture } from "@shared/workflow.ts";
+import { WORKFLOW_RUN_STATUSES, workflowRunIsOpen, WORKFLOW_RUN_TERMINAL_STATUSES, workflowCapturedLocalInspector, workflowRequiresRepositoryCapture } from "@shared/workflow.ts";
 import { RepositoryEvidenceHandleSchema, RepositoryQueryAuditMetadataSchema } from "@shared/repository-access.ts";
 import { packetDigest } from "./continuation-evidence.ts";
 import { workflowGraphFingerprint } from "./graph-fingerprint.ts";
@@ -56,6 +56,7 @@ import {
   WorkflowRunIntentSnapshotSchema,
   WorkflowRunStatusSchema,
   WorkflowContextSnapshotSchema,
+  WorkflowInspectorGateStateSchema,
   WorkflowCheckEvidenceSchema,
   WorkflowEvidenceImageSchema,
   WorkflowEvidenceTextArtifactSchema,
@@ -138,11 +139,13 @@ import {
   WORKFLOW_CAPTURE_REPAIR_LIMIT,
   WORKFLOW_MAPPING_RECOVERY_DELAYS,
   WORKFLOW_CAPTURE_REPAIR_IDLE_LIMIT_MS,
+  INSPECTOR_GATE_CANDIDATE_SQL,
   withInspectorGate,
   workflowInspectorGate,
   workflowInspectorGateNeedsFreshReview,
   workflowInspectorOnlyRepair,
   workflowRoundLimitParkedPhase,
+  decodeWorkflowRunLifecycle,
   workflowRunLifecycleViolation,
   type WorkflowRunPhase,
 } from "@shared/workflow-lifecycle.ts";
@@ -3300,6 +3303,37 @@ type SubmissionCapture = {
   readiness?: WorkflowEvidenceReadinessResult | null;
 };
 
+/**
+ * The resumption failures the sweep has seen in a row for one run, as two counts - `count`, the
+ * run of the current reason, and `consecutive`, every failure whatever the reason - on either
+ * of its two branches: `resumption_failed` for a parked `waiting_for_session` run, and
+ * `evidence_readiness_resumption_failed` for an evidence-readiness handoff. `kind` keeps the
+ * two apart, so one branch never continues the other's count, and only the parked-run count
+ * can block a run. See "Workflow resumption failure streak" in docs/database-and-migrations.md.
+ *
+ * `fingerprint` is the failure's identity over its full message, so the count is of one
+ * reason repeating, not of failures in general.
+ */
+export const WorkflowResumptionFailureStreakSchema = z.object({
+  kind: z.enum(["resumption_failed", "evidence_readiness_resumption_failed"]),
+  submissionId: z.string().nullable(),
+  fingerprint: z.string().min(1),
+  /** The run of the CURRENT reason (`fingerprint`): what the identical-failure block counts. */
+  count: z.number().int().positive(),
+  /**
+   * Every failure since this branch last succeeded on this round, whatever the reason. Paces
+   * the log, caps Timeline entries, and on the parked-run branch blocks at 32.
+   */
+  consecutive: z.number().int().positive(),
+  /**
+   * Set before each resumption attempt and replaced only by that attempt's failure, so a
+   * pending streak is one whose latest attempt has no known outcome. Readers do not continue
+   * it. See `WorkflowManager.armResumptionAttempt`.
+   */
+  pending: z.boolean(),
+}).strict();
+export type WorkflowResumptionFailureStreak = z.infer<typeof WorkflowResumptionFailureStreakSchema>;
+
 export class WorkflowStore {
   /** Publish domain writes before commit, including nested writes in an outer transaction. */
   private mutate<T>(
@@ -5411,12 +5445,13 @@ export class WorkflowStore {
     try { return parseWorkflowVersionRow(row); } catch (error) { diagnose(error); return null; }
   }
 
-  listBindings(includeArchived = false): WorkflowBinding[] {
+  listBindings(includeArchived = false, sessionId?: string): WorkflowBinding[] {
     const rows = this.db.prepare(
       `SELECT * FROM workflow_bindings
-        ${includeArchived ? "" : "WHERE state <> 'archived'"}
+        WHERE ${includeArchived ? "1" : "state <> 'archived'"}
+          ${sessionId === undefined ? "" : "AND session_id = ?"}
         ORDER BY updated_at DESC, id ASC`,
-    ).all() as unknown[];
+    ).all(...(sessionId === undefined ? [] : [sessionId])) as unknown[];
     return rows.flatMap((row) => {
       try { return [parseWorkflowBindingRow(row)]; } catch (error) { diagnose(error); return []; }
     });
@@ -5862,6 +5897,27 @@ export class WorkflowStore {
     });
   }
 
+  /** Read gate metadata only. An unpinned gate still needs its binding to match a PR. */
+  inspectorGateCandidates(prKey?: string): Array<{ id: string; bindingId: string; state: WorkflowInspectorGateState }> {
+    const statuses = WORKFLOW_RUN_STATUSES.filter(workflowRunIsOpen);
+    const rows = this.db.prepare(`
+      SELECT id, binding_id, status, current_phase, gate_state_json FROM workflow_runs
+      WHERE status IN (${statuses.map(() => "?").join(", ")})
+        AND ${INSPECTOR_GATE_CANDIDATE_SQL}
+      ORDER BY updated_at DESC`).all({ $prKey: prKey ?? null }, ...statuses);
+    return rows.flatMap(row => {
+      try {
+        const id = String(row.id);
+        const gateState = parseJson("workflow_runs", id, "gate_state_json", String(row.gate_state_json),
+          WorkflowJsonSchema, WORKFLOW_EXECUTION_LIMITS.contextJsonBytes);
+        const state = workflowInspectorGate({ status: WorkflowRunStatusSchema.parse(row.status),
+          phase: String(row.current_phase), gateState });
+        return state && (prKey === undefined || !state.prKey || state.prKey === prKey)
+          ? [{ id, bindingId: String(row.binding_id), state }] : [];
+      } catch (error) { diagnose(error); return []; }
+    });
+  }
+
   listRuns(): WorkflowRun[] {
     const rows = this.db.prepare(`SELECT * FROM workflow_runs ORDER BY updated_at DESC`).all() as unknown[];
     return rows.flatMap((row) => {
@@ -6003,6 +6059,19 @@ export class WorkflowStore {
     return { attemptsBySubmission, corruptSubmissionIds };
   }
 
+  private blockedOnProviderAuthentication(run: WorkflowRun, latestAttempts: Map<string, WorkflowNodeAttempt>): boolean {
+    if (run.status !== "blocked" || (run.currentPhase !== "command_action_required" && run.currentPhase !== "infrastructure_error"))
+      return false;
+    const detail = run.gateState;
+    if (!detail || typeof detail !== "object" || Array.isArray(detail) || typeof detail.nodeId !== "string") return false;
+    const attempt = latestAttempts.get(detail.nodeId);
+    if (attempt?.state !== "error") return false;
+    const call = this.db.prepare(`SELECT error_code FROM workflow_llm_calls
+      WHERE submission_id=? AND node_attempt_id=? ORDER BY started_at DESC, attempt DESC, rowid DESC LIMIT 1`)
+      .get(attempt.submissionId, attempt.id);
+    return call?.error_code === "provider_authentication_required";
+  }
+
   private runSummaryFromRow(
     row: Record<string, unknown>,
     submissionAttempts: WorkflowNodeAttempt[],
@@ -6086,6 +6155,7 @@ export class WorkflowStore {
             triggerSource: WorkflowTriggerSourceSchema.parse(row.latest_trigger_source),
             triggerKey: String(row.latest_trigger_key),
           } : null,
+          credentialRepairRequired: this.blockedOnProviderAuthentication(run, latestAttempts),
           attempts,
           gate: gateState,
           completionPolicy: recoveryPolicy,
@@ -7106,9 +7176,20 @@ export class WorkflowStore {
       return parent ? { source: parent, mode: "refinement" } : null;
     }
     if (submission.refinementReason !== null || submission.segment !== 0) return null;
-    const previous = this.listSubmissions(submission.runId)
-      .filter((row) => row.id !== submission.id && row.round < submission.round)
+    let previous = this.listSubmissions(submission.runId)
+      .filter((row) => row.round < submission.round)
       .at(-1) ?? null;
+    // Publication captures the PR handoff. Its parent holds the evidence the review saw.
+    // Follow that recorded edge, keeping cross-round verification even across several actions.
+    while (previous?.refinementReason === "session_action" && previous.status === "completed"
+      && previous.continuationNodeAttemptId) {
+      const attempt = this.getAttempt(previous.continuationNodeAttemptId);
+      if (attempt?.sessionAction?.completion.kind !== "pull_request") break;
+      const parent = previous.parentSubmissionId ? this.getSubmission(previous.parentSubmissionId) : null;
+      if (!parent || parent.runId !== submission.runId || parent.round !== previous.round
+        || parent.segment >= previous.segment) return null;
+      previous = parent;
+    }
     return previous ? { source: previous, mode: "round" } : null;
   }
 
@@ -7671,10 +7752,69 @@ export class WorkflowStore {
     ).all(evidenceGroupKey) as unknown[]).map(parseWorkflowSubmissionRow);
   }
 
-  listSubmissionsByState(status: WorkflowSubmission["status"]): WorkflowSubmission[] {
+  /**
+   * A running submission records activation even if its parent run has since finished.
+   * Walk from bound sessions through the run and submission indexes so detached history is
+   * skipped before visiting submission rows. Recovery only needs the activation's launch bound.
+   */
+  afterWorkOwedSessions(): Array<{ sessionId: string; submittedAt: number }> {
     return (this.db.prepare(
-      `SELECT * FROM workflow_submissions WHERE status = ? ORDER BY created_at ASC, id ASC`,
-    ).all(status) as unknown[]).map(parseWorkflowSubmissionRow);
+      `SELECT b.session_id AS sessionId, MAX(0, MAX(s.created_at)) AS submittedAt
+         FROM workflow_bindings b
+         CROSS JOIN workflow_runs r ON r.binding_id = b.id
+         CROSS JOIN workflow_submissions s ON s.run_id = r.id
+        WHERE b.session_id <> '' AND s.status = 'running'
+        GROUP BY b.session_id`,
+    ).all() as Array<{ sessionId: string; submittedAt: number }>).map((row) => ({ ...row }));
+  }
+
+  /**
+   * The waiting submissions daemon-restart recovery can still act on, as ids: the newest
+   * evidence snapshot of a run that is not terminal, when that snapshot is in `status`.
+   *
+   * A repair round leaves the round before it in its waiting state, and the round scrubber
+   * reads that status as the round's history, so superseded and terminal-run rows stay
+   * waiting forever. Delivery refuses every one of them, and loading them is what froze
+   * startup: thousands of rows with megabytes of JSON each, parsed on the main thread. This
+   * selects ids through the runs and the `(run_id, round, segment)` index, so neither the
+   * JSON columns nor the `status` column behind them is read for a row recovery skips.
+   */
+  recoverableWaitingSubmissions(
+    status: Extract<WorkflowSubmission["status"], "waiting_for_session" | "waiting_for_evidence_readiness">,
+  ): Array<{ id: string; runId: string }> {
+    return (this.db.prepare(
+      `SELECT s.id AS id, s.run_id AS run_id
+         FROM workflow_runs r
+         JOIN workflow_submissions s ON s.id = (
+           SELECT x.id FROM workflow_submissions x
+            WHERE x.run_id = r.id
+            ORDER BY x.round DESC, x.segment DESC LIMIT 1)
+        WHERE r.status NOT IN (${WORKFLOW_RUN_TERMINAL_STATUSES.map(() => "?").join(", ")})
+          AND s.status = ?
+        ORDER BY s.created_at ASC, s.id ASC`,
+    ).all(...WORKFLOW_RUN_TERMINAL_STATUSES, status) as Array<{ id: string; run_id: string }>).map((row) => ({ id: row.id, runId: row.run_id }));
+  }
+
+  /**
+   * The submissions of one run that daemon-restart recovery must revisit, as ids in evidence
+   * order: those holding an attempt still marked `running`, and, when the run is `running`
+   * or holds such an attempt, those whose own status is `running`. Recovery does nothing for
+   * any other submission, so it reads none of their rows.
+   */
+  restartRecoverySubmissionIds(runId: string, runStatus: WorkflowRun["status"]): string[] {
+    const interrupted = this.db.prepare(
+      `SELECT DISTINCT a.submission_id AS id
+         FROM workflow_node_attempts a
+         JOIN workflow_submissions s ON s.id = a.submission_id
+        WHERE a.state = 'running' AND s.run_id = ?`,
+    ).all(runId) as Array<{ id: string }>;
+    if (runStatus !== "running" && interrupted.length === 0) return [];
+    const ids = new Set(interrupted.map((row) => row.id));
+    return (this.db.prepare(
+      `SELECT id FROM workflow_submissions WHERE run_id = ?
+        AND (status = 'running' OR id IN (${interrupted.map(() => "?").join(", ") || "NULL"}))
+        ORDER BY round ASC, segment ASC`,
+    ).all(runId, ...ids) as Array<{ id: string }>).map((row) => row.id);
   }
 
   /**
@@ -8356,6 +8496,91 @@ export class WorkflowStore {
   }
 
   /**
+   * Block a parked run whose automatic resumption kept failing - eight times in a row for the
+   * same reason (`rule: "identical"`) or 32 times in a row for any reasons (`rule:
+   * "consecutive"`) - and record the block, naming the rule, in ONE transaction: a run is
+   * never blocked without the `resumption_blocked` entry that explains it, and an entry is
+   * never written for a block that did not happen.
+   *
+   * Compare-and-set on `waiting_for_session`. A human resubmission or a Foreman claim can move
+   * the run while the sweep runs, and that newer state wins: `null` means nothing was written.
+   * Any GitHub Inspector gate the parked run held is carried across, as `blockForRoundLimit`
+   * carries it, so a resubmitted round still knows its pull request.
+   */
+  blockForResumptionFailure(
+    runId: string,
+    reason: {
+      submissionId: string | null;
+      round: number | null;
+      attempts: number;
+      code: string;
+      error: string;
+    },
+    /** Which threshold fired, recorded on the `resumption_blocked` entry. */
+    rule: "identical" | "consecutive",
+    /**
+     * The parked phase the failing attempt observed. A run that has since moved to another
+     * phase, even one still under `waiting_for_session` (a reattachment's
+     * `reattached_resubmit_required`), keeps that newer state.
+     */
+    expectedPhase: string | null,
+    now = Date.now(),
+  ): WorkflowRun | null {
+    return this.mutate(() => {
+      const run = this.getRun(runId);
+      if (!run || run.status !== "waiting_for_session") return null;
+      if (expectedPhase !== null && run.currentPhase !== expectedPhase) return null;
+      const blocked = this.setRunState(
+        run.id,
+        "blocked",
+        "resumption_failed",
+        withInspectorGate({ ...reason }, inspectorGateState(run)),
+        now,
+      );
+      this.appendEvent(run.id, "resumption_blocked", { ...reason, rule, parkedPhase: run.currentPhase }, now);
+      // The streak that earned the block ends with it, in the same transaction.
+      this.setResumptionFailureStreak(run.id, null);
+      return blocked;
+    }, () => null);
+  }
+
+  /**
+   * The resumption failure streak recorded for a run, or null when there is none.
+   *
+   * Holds either branch's streak (see `WorkflowResumptionFailureStreakSchema`). Durable so the
+   * parked-run block thresholds count across daemon restarts: an in-memory count started over
+   * at every restart, and a daemon that restarted more often than a threshold would never
+   * block a parked run that kept failing forever. A value this build cannot read is no
+   * streak, so it can only delay a block, never cause one.
+   */
+  resumptionFailureStreak(runId: string): WorkflowResumptionFailureStreak | null {
+    const row = this.db.prepare(
+      `SELECT resumption_failure_json FROM workflow_runs WHERE id = ?`,
+    ).get(runId) as { resumption_failure_json: string | null } | undefined;
+    if (!row?.resumption_failure_json) return null;
+    try {
+      const parsed = WorkflowResumptionFailureStreakSchema.safeParse(JSON.parse(row.resumption_failure_json));
+      return parsed.success ? parsed.data : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Replace a run's resumption failure streak, or clear it with null.
+   *
+   * A bookkeeping column, deliberately outside `setRunState`: it moves neither the run's
+   * state nor `updated_at`, and no reader of the run summary sees it, so it publishes no
+   * mutation of its own.
+   */
+  setResumptionFailureStreak(runId: string, streak: WorkflowResumptionFailureStreak | null): void {
+    const value = streak === null ? null : JSON.stringify(WorkflowResumptionFailureStreakSchema.parse(streak));
+    this.db.prepare(
+      `UPDATE workflow_runs SET resumption_failure_json = ? WHERE id = ?`,
+    ).run(value, runId);
+  }
+
+  /**
    * Replace one run's operator-disabled verdict node set and append its audit events, in
    * one transaction - or report `null` when the run had already finished.
    *
@@ -8424,6 +8649,61 @@ export class WorkflowStore {
           SET check_budget_epoch_round = ?, updated_at = ?
         WHERE id = ? AND status NOT IN ('completed', 'cancelled', 'failed')`,
     ).run(round, now, id);
+  }
+
+  /** The Inspector observer blocks with its bare gate. A parked round can carry the
+   * same gate beside its own budget and belongs to the session resumption path. */
+  inspectorGateForRoundGrant(run: WorkflowRun, latest: WorkflowSubmission, now: number): WorkflowInspectorGateState | null {
+    const lifecycle = decodeWorkflowRunLifecycle(runLifecycleRecord(run));
+    const gate = lifecycle.gate;
+    if (!lifecycle.executable || !gate?.prKey || !gate.failedHeadSha || latest.status !== "completed") return null;
+    if (latest.mode === "full_workflow" && lifecycle.detail.kind !== "none") return null;
+    const policy = this.getWorkflowVersionById(run.workflowVersionId)?.completionPolicy;
+    if (!workflowInspectorOnlyRepair(policy, gate)) return null;
+    if (latest.mode === "full_workflow" && (gate.waitReason !== "findings"
+        || gate.targetHeadSha !== gate.failedHeadSha || !gate.findingFingerprints.length)) return null;
+    // Gate compare-and-set uses the serialized schema order.
+    return WorkflowInspectorGateStateSchema.parse({
+      ...gate, lastObservedAt: null,
+      grantObservation: { minimumObservedAt: gate.lastObservedAt === null ? now : gate.lastObservedAt + 1, requestedAt: now },
+    });
+  }
+
+  /** Return the original grant on retry. Only finish an old missing handoff when its
+   * entry, exhaustion and unresumed grant still describe this completed submission. */
+  replayRepairRoundGrant(runId: string, requestId: string, now: number):
+    { run: WorkflowRun; resumedPrKey?: string } | null {
+    return transaction(this.db, () => {
+      const events = this.listEvents(runId);
+      const grant = events.find(e => e.kind === "repair_rounds_granted" && this.eventPayload(e).requestId === requestId);
+      if (!grant) return null;
+      const run = this.mustRun(runId);
+      const latest = this.latestSubmission(runId);
+      const unchanged = { run };
+      const receipt = this.eventPayload(grant);
+      if (run.status !== "blocked" || run.currentPhase !== "round_limit"
+          || latest?.mode !== "full_workflow" || receipt.resumed !== null
+          || receipt.round !== latest.round || receipt.from !== latest.round - 1
+          || receipt.to !== run.maxRepairRounds || latest.round > run.maxRepairRounds
+          || run.checkBudgetEpochRound !== latest.round + 1) return unchanged;
+      const entry = events.findLast(e => e.kind === "inspector_gate_entered");
+      const limit = events.findLast(e => e.kind === "inspector_round_limit");
+      const lastGrant = events.findLast(e => e.kind === "repair_rounds_granted" || e.kind === "inspector_grant_resumed");
+      if (lastGrant !== grant || !entry || !limit || entry.id >= limit.id || limit.id >= grant.id
+          || this.eventPayload(entry).submissionId !== latest.id
+          || this.eventPayload(limit).maxRepairRounds !== receipt.from) return unchanged;
+
+      const gate = inspectorGateState(run);
+      const state = this.inspectorGateForRoundGrant(run, latest, now);
+      if (!gate || !state?.prKey || gate.enteredAt !== entry.timestamp) return unchanged;
+      const restored = this.updateInspectorGate({
+        runId: run.id, expectedState: gate, state,
+        status: "waiting_for_new_head", phase: "inspector_findings", now,
+      });
+      if (!restored) return unchanged;
+      this.appendEvent(run.id, "inspector_grant_resumed", { requestId, submissionId: latest.id, round: latest.round }, now);
+      return { run: restored, resumedPrKey: state.prKey };
+    });
   }
 
   grantRunRepairRounds(
@@ -11586,6 +11866,14 @@ export class WorkflowStore {
     }, provenance.classifiedAt, `run-intent-classified:${runId}`);
   }
 
+  /** The newest event of one kind on a run, read with a bounded query rather than the Timeline. */
+  latestEvent(runId: string, kind: string): WorkflowEvent | null {
+    const row = this.db.prepare(
+      `SELECT * FROM workflow_events WHERE run_id = ? AND event_kind = ? ORDER BY id DESC LIMIT 1`,
+    ).get(runId, kind);
+    return row ? parseWorkflowEventRow(row) : null;
+  }
+
   listEvents(runId: string): WorkflowEvent[] {
     return (this.db.prepare(
       `SELECT * FROM workflow_events WHERE run_id = ? ORDER BY id ASC`,
@@ -12121,6 +12409,15 @@ export class WorkflowStore {
       }
       if (didDelete) deleted.push(runId);
     }
+    // Once per pass, after the last deletion. No other work interleaves: the loop above and
+    // this sweep run in one synchronous stretch, so nothing observes the orphans in between.
+    if (deleted.length > 0) {
+      try {
+        transaction(this.db, () => this.deleteOrphanedReservedStagingInTransaction());
+      } catch (error) {
+        diagnose(error);
+      }
+    }
     return {
       compactedRunIds: compacted,
       deletedRunIds: deleted,
@@ -12180,6 +12477,17 @@ export class WorkflowStore {
       `DELETE FROM workflow_evidence_reservations
         WHERE submission_id IN (SELECT id FROM workflow_submissions WHERE run_id = ?)`,
     ).run(runId);
+  }
+
+  /**
+   * Drop reserved staging rows that no surviving submission references any more.
+   *
+   * Table-wide rather than per run, so callers that delete many runs run it once after the
+   * last one instead of once per run. Run per run, a retention pass of 100 runs repeated two
+   * full sweeps of both staging tables 100 times inside synchronous transactions on the
+   * daemon's event loop.
+   */
+  private deleteOrphanedReservedStagingInTransaction(): void {
     this.db.prepare(
       `DELETE FROM workflow_evidence_staging
         WHERE state = 'reserved'
@@ -12898,6 +13206,7 @@ export class WorkflowStore {
         this.db.prepare(`DELETE FROM workflow_submissions WHERE run_id = ?`).run(runId);
         this.db.prepare(`DELETE FROM workflow_runs WHERE id = ?`).run(runId);
       }
+      if (runIds.length > 0) this.deleteOrphanedReservedStagingInTransaction();
       // Claims go before their bindings, in the same dependency order as everything above.
       // Left behind, a claim would point at a binding that no longer exists and the next
       // retry of the same external result would resolve to nothing it could open.
