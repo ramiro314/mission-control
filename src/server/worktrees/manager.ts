@@ -121,6 +121,7 @@ import {
   isDepsWriteAhead,
   type WorktreeClaimSlotState,
   type WorktreeOperationEntry,
+  quarantineAutoRecoverable,
   quarantineRecoverable,
   type WorktreePoolRow,
   type WorktreeQuarantineCategory,
@@ -652,11 +653,28 @@ function validOwner(owner: WorktreeOwner): boolean {
 }
 
 /** Whether the automatic pass may judge this quarantined slot at all. */
-function automaticRecoveryCandidate(slot: WorktreeSlotRow): boolean {
+function automaticRecoveryCandidate(slot: Pick<WorktreeSlotRow, "quarantineReason" | "lastError">): boolean {
   if (registrationOrIdentityQuarantine(slot.quarantineReason)) return false;
   return lockCausedQuarantine(slot.lastError) || clearableQuarantineReason(slot.quarantineReason);
 }
 
+/** Whether maintenance's automatic Repair or Recover selects this quarantined slot. */
+function automaticRepairOrRecoverCandidate(slot: Pick<WorktreeSlotRow, "quarantineReason" | "lastError">): boolean {
+  return registrationRepairQuarantine(slot.quarantineReason) || automaticRecoveryCandidate(slot);
+}
+
+/**
+ * Whether the daemon may bring this quarantined slot back by itself: reconciliation's recovery of
+ * a recoverable category (`quarantineAutoRecoverable`), or maintenance's automatic Repair or
+ * Recover (`automaticRepairOrRecoverCandidate`, the rule `recoverQuarantines` selects by). Fork
+ * (slot resilience): upstream's terminal-task cleanup (`TaskManager.destroyTerminalQuarantines`)
+ * skips exactly these, so an always-on retention nudge never deletes a slot, its local work and
+ * its warm install, that the next pass would have restored.
+ */
+export function automaticallyRestorableQuarantine(slot: Pick<WorktreeSlotRow,
+  "quarantineReason" | "lastError" | "quarantineCategory" | "activeLeaseId" | "activeOwnerKind" | "activeOwnerKey">): boolean {
+  return quarantineAutoRecoverable(slot) || automaticRepairOrRecoverCandidate(slot);
+}
 
 /** Why a reset-rule answer refuses a reset that may not discard work, or null when it does not. */
 function resetWorkRefusal(
@@ -3643,8 +3661,7 @@ export class WorktreeManager {
    */
   async recoverQuarantines(): Promise<void> {
     const candidates = this.store.slots().filter((slot) =>
-      slot.state === "quarantined" && !this.claims.has(slot.id) &&
-      (registrationRepairQuarantine(slot.quarantineReason) || automaticRecoveryCandidate(slot)));
+      slot.state === "quarantined" && !this.claims.has(slot.id) && automaticRepairOrRecoverCandidate(slot));
     // A slot that is no longer a candidate keeps no refusal: it left that quarantine, or is gone.
     const ids = new Set(candidates.map((slot) => slot.id));
     for (const id of this.recoveryRefusals.keys()) if (!ids.has(id)) this.recoveryRefusals.delete(id);

@@ -1908,7 +1908,12 @@ warnings before any availability probe. Complete normalized findings have their 
 
 The daemon automatically removes a quarantined native pool slot, including its
 checkout and local work, once it verifies that the completed or explicitly killed
-task held the exact lease and has left the checkout. Kill requires both a successful stop acknowledgement
+task held the exact lease and has left the checkout. It skips a quarantine the daemon can
+bring back by itself: one Reconcile recovers by its category, or one maintenance's automatic
+Repair or Recover selects (an observation failure, a held `index.lock`, a dirty or occupied
+available slot, a registration Git can repair). Those keep their local work and warm install
+for that pass, which returns them only when it finds no work by the reset rule, and otherwise
+leaves them for the operator, exactly as for any other quarantined slot. Kill requires both a successful stop acknowledgement
 and verified departure of the same session and task attempt. An acknowledgement survives
 a daemon restart. Kill records the leases present when the stop begins. A release
 during the stop remains eligible when its lease, owner, and dispatch still match.

@@ -144,7 +144,7 @@ import {
 } from "./worktrees/orphaned-task-checkout.ts";
 import type { CheckoutPreservation } from "./archives/manager.ts";
 import { exactTaskSlots, killedTaskAttempt, taskOwner, taskOwnerKey } from "./worktrees/owners.ts";
-import { WorktreeManager } from "./worktrees/manager.ts";
+import { automaticallyRestorableQuarantine, WorktreeManager } from "./worktrees/manager.ts";
 import { LegacyTreehouseService } from "./worktrees/legacy-treehouse.ts";
 import {
   branchReleasedByReset,
@@ -7570,6 +7570,9 @@ export class TaskManager {
     if (worktreeCleanupReportOnly()) return;
     for (const slot of this.worktrees.store.slots()) {
       if (slot.state !== "quarantined") continue;
+      // Fork (slot resilience): a quarantine maintenance can restore by itself is left for it, so
+      // this cleanup never deletes local work and a warm install the next pass would bring back.
+      if (automaticallyRestorableQuarantine(slot)) continue;
       const active = slot.activeLeaseId !== null;
       const leaseId = active ? slot.activeLeaseId : slot.lastReleasedLeaseId;
       const kind = active ? slot.activeOwnerKind : slot.lastReleasedOwnerKind;

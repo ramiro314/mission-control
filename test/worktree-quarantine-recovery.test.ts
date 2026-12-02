@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, test, type TestContext } from "node:test";
 import { claimTaskWorktreeCleanup, getTaskWorktreeRetention, openDb, recordTaskWorktreeObservation, taskOwesWorktreeReturn } from "../src/server/db.ts";
 import {
+  automaticallyRestorableQuarantine,
   WorktreeManager,
   type NativeWorktreeLease,
   type WorktreeManagerDeps,
@@ -1264,7 +1265,8 @@ for (const blocker of [
 }
 
 async function quarantinedTaskLease(id: string, status: "failed" | "done" | "running",
-  completedAt: number | null, deps: Partial<WorktreeManagerDeps> = {}, dispatchedAt: number | null = 2) {
+  completedAt: number | null, deps: Partial<WorktreeManagerDeps> = {}, dispatchedAt: number | null = 2,
+  reason = "dirty", category: "state" | "observation" = "state") {
   const { Registry } = await import("../src/server/registry.ts");
   const { TaskManager } = await import("./helpers/task-manager-fixture.ts");
   const { mkTask } = await import("./helpers/session-fixture.ts");
@@ -1281,7 +1283,7 @@ async function quarantinedTaskLease(id: string, status: "failed" | "done" | "run
     repoRoot: repository.clone, provider: "mission", worktreePath: lease.path, worktreeLeaseId: lease.leaseId });
   registry.upsertTask(task);
   writeFileSync(join(lease.path, "local.txt"), "uncommitted");
-  assert.ok(manager.store.quarantine(lease.slotId, "state", "dirty", null, Date.now(), lease.slotVersion));
+  assert.ok(manager.store.quarantine(lease.slotId, category, reason, null, Date.now(), lease.slotVersion));
   return { registry, manager, tasks, lease, task, request };
 }
 
@@ -1389,6 +1391,24 @@ test("terminal task quarantine removes a clean checkout with an initialized subm
   await f.tasks.destroyTerminalQuarantines();
   assert.equal(f.manager.store.slot(f.lease.slotId), null);
   assert.equal(existsSync(f.lease.path), false);
+});
+
+// Fork (slot resilience, decided in the 2026-12-02 sync): upstream's terminal cleanup discards
+// local work, so it leaves a quarantine that maintenance can restore by itself to maintenance.
+test("terminal task quarantine leaves a quarantine maintenance can restore, and still frees any other", async () => {
+  const restorable = await quarantinedTaskLease("observation-failure", "done", Date.now(), {}, 2,
+    "slot occupancy is unknown", "observation");
+  assert.equal(automaticallyRestorableQuarantine(restorable.manager.store.slot(restorable.lease.slotId)!), true);
+  await restorable.tasks.destroyTerminalQuarantines();
+  assert.equal(restorable.manager.store.slot(restorable.lease.slotId)?.state, "quarantined",
+    "an observation failure is left for maintenance to disprove");
+  assert.equal(readFileSync(join(restorable.lease.path, "local.txt"), "utf8"), "uncommitted");
+
+  const other = await quarantinedTaskLease("state-quarantine", "done", Date.now());
+  assert.equal(automaticallyRestorableQuarantine(other.manager.store.slot(other.lease.slotId)!), false);
+  await other.tasks.destroyTerminalQuarantines();
+  assert.equal(other.manager.store.slot(other.lease.slotId), null, "any other reason is still freed");
+  assert.equal(existsSync(other.lease.path), false);
 });
 
 test("terminal task quarantine frees an eligible slot after its remote is removed", async () => {
@@ -2006,7 +2026,11 @@ test("terminal task quarantine removes the exact released dispatch after an orph
   } finally {
     renameSync(saved, gitDir);
   }
+  // Fork (slot resilience, decided in the 2026-12-02 sync): a registration quarantine is one the
+  // automatic pass repairs by itself, so terminal cleanup leaves it, local work and all, where
+  // upstream removes it once its registration is back.
+  assert.equal(automaticallyRestorableQuarantine(manager.store.slot(lease.slotId)!), true);
   await tasks.destroyTerminalQuarantines();
-  assert.equal(manager.store.slot(lease.slotId), null);
-  assert.equal(existsSync(lease.path), false);
+  assert.equal(manager.store.slot(lease.slotId)?.state, "quarantined");
+  assert.equal(readFileSync(localFile, "utf8"), "uncommitted");
 });
