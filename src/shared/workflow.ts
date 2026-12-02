@@ -38,7 +38,7 @@ export type WorkflowNodeAttemptId = string;
 export type WorkflowDeliveryId = string;
 export type WorkflowLlmCallId = string;
 
-export const WORKFLOW_LIMITS = {
+const WORKFLOW_LIMITS_BASE = {
   personaName: 100,
   personaDescription: 500,
   personaGuidanceBytes: 100_000,
@@ -117,7 +117,7 @@ export const WORKFLOW_LIMITS = {
   eventPayloadBytes: 64_000,
   canvasCoordinateAbs: 100_000,
   repairRoundsMin: 1,
-  repairRoundsMax: 20,
+  repairRoundsMax: 40,
   feedbackFieldBytes: 4_000,
   feedbackPayloadBytes: 8_000,
   readinessOverrideReason: 2_000,
@@ -150,6 +150,13 @@ export const WORKFLOW_LIMITS = {
   /** The `checkTestConcurrency` range: at least one test file at a time, at most 32. */
   checkTestConcurrencyMin: 1,
   checkTestConcurrencyMax: 32,
+  checkCommandArgs: 32,
+  checkCommandArg: 1_000,
+  checkCommandLength: 4_000,
+} as const;
+
+export const WORKFLOW_LIMITS = {
+  ...WORKFLOW_LIMITS_BASE,
   /**
    * The ceiling on the same budget: `repairRoundsMax` PLUS ONE, and the plus one is the point.
    *
@@ -160,13 +167,10 @@ export const WORKFLOW_LIMITS = {
    * alone would leave the option labelled "every round" one execution short, and the last
    * repair round an operator paid for would skip the gate they asked to run every time.
    *
-   * Derived from the round ceiling rather than written as a number, so the two cannot drift
-   * apart if that ceiling ever moves.
+   * Computed from `repairRoundsMax`, not restated, so the two cannot drift apart when that
+   * ceiling moves.
    */
-  commandMaxRunsMax: 21,
-  checkCommandArgs: 32,
-  checkCommandArg: 1_000,
-  checkCommandLength: 4_000,
+  commandMaxRunsMax: WORKFLOW_LIMITS_BASE.repairRoundsMax + 1,
 } as const;
 
 /**
@@ -3360,7 +3364,7 @@ export const WORKFLOW_COMMAND_DEFAULT_TIMEOUT_MS: Record<WorkflowCheckSlot, numb
   // A test-running slot, so it keeps the test suite's hour (`slotRunsTests`).
   "affected-tests": 60 * 60_000,
   coderabbit: 45 * 60_000,
-  inspector: 10 * 60_000,
+  inspector: 20 * 60_000,
 };
 
 export function effectiveWorkflowCommandTimeoutMs(

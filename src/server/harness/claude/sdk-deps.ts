@@ -4,6 +4,7 @@ import { agentSubprocessEnv, dropTerminalIdentityEnv } from "../../agent-subproc
 import { locateExecutable } from "../../executables/locator.ts";
 import { sessionScope, watchScopeExit, type SessionScope } from "../../platform/session-scope.ts";
 import type { SdkExitCause } from "../types.ts";
+import { readClaudeAuthProblem } from "./auth-diagnosis.ts";
 import type {
   ClaudeSdkDeps,
   ClaudeSdkOneShotDeps,
@@ -57,6 +58,7 @@ export function sdkSubprocessEnv(
 ): Record<string, string | undefined> {
   const inherited = { ...base };
   for (const name of namedEnvironment?.missing ?? []) delete inherited[name];
+  for (const name of namedEnvironment?.unread ?? []) delete inherited[name];
   const env = agentSubprocessEnv(inherited, { loopbackAccess: true, cwd, stateHome, extraEnv: namedEnvironment?.extraEnv });
   dropTerminalIdentityEnv(env);
   return env;
@@ -179,6 +181,7 @@ export const defaultClaudeSdkDeps: ClaudeSdkDeps = {
   query: createClaudeSdkQuery(sessionScope),
   executable: claudeExecutable,
   env: (cwd, stateHome, named) => sdkSubprocessEnv(process.env, cwd, stateHome, named),
+  authProblem: readClaudeAuthProblem,
 };
 
 /** The same lazy vendor import and binary/env answers, narrowed for one fresh query. */

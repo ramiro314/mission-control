@@ -164,7 +164,7 @@ function entryKind(code: string): WorktreeWorkKind {
  * owning pool claim's seed regenerates, which is the delete rule an action that removes the
  * folder applies (`treeSeed` resolves it); it has no effect without `regenerableIgnored`.
  */
-interface ReturnRuleOptions {
+export interface ReturnBlockerOptions {
   fetch?: boolean;
   regenerableIgnored?: boolean;
   seed?: RegenerableSeed;
@@ -175,7 +175,27 @@ interface ReturnRuleOptions {
   expectedBranch?: string | null;
   /** Sampled after publication, so a cleanup sees the commit the final status confirms. */
   readActivity?: ReadReturnActivity;
+  /**
+   * `allow` only for a native pool slot. Its return resets and cleans without `-x`, so ignored
+   * dependency and build caches survive it and are the warm state the pool exists to keep. A
+   * disposable checkout has no such policy and keeps `block`, the default.
+   */
+  ignoredFiles?: "block" | "allow";
+  /**
+   * A commit some other evidence proves published, such as the recorded head of a merged pull
+   * request whose branch was deleted. It stands in for reachability from `origin` only when it
+   * is exactly this checkout's HEAD.
+   */
+  publishedHead?: string | null;
+  /**
+   * `preserved` means the caller already holds a verified archive of every uncommitted and
+   * untracked file, so those no longer block. Unpublished commits then need a named branch, the
+   * one ref that outlives the slot's reset; a detached HEAD would leave them unreachable.
+   */
+  localWork?: "block" | "preserved";
 }
+
+type ReturnRuleOptions = ReturnBlockerOptions;
 
 /**
  * Kill is permission to stop, not to discard work. Every uncertain read retains the checkout.
@@ -184,7 +204,10 @@ interface ReturnRuleOptions {
  * (evidence, `.env`) still blocks. This is always the return rule; the reset rule is asked of
  * `worktreeWork` by name.
  */
-export async function worktreeReturnBlocker(path: string, options: ReturnRuleOptions = {}): Promise<string | null> {
+export async function worktreeReturnBlocker(
+  path: string,
+  options: ReturnBlockerOptions = {},
+): Promise<string | null> {
   const git = returnGit(path, options.execute ?? run);
   try {
     const top = await git(["rev-parse", "--show-toplevel"]);
@@ -206,7 +229,13 @@ export async function worktreeReturnBlocker(path: string, options: ReturnRuleOpt
     if (commits.code !== 0 || commits.outcomeUnknown || commits.overflowed || !/^\d+$/.test(commits.stdout.trim())) {
       return "commits could not be compared against origin";
     }
-    if (commits.stdout.trim() !== "0") return UNPUBLISHED_COMMITS;
+    if (commits.stdout.trim() !== "0" && options.publishedHead !== oid) {
+      if (options.localWork !== "preserved") return UNPUBLISHED_COMMITS;
+      const branch = await git(["symbolic-ref", "--quiet", "HEAD"]);
+      if (branch.code !== 0 || branch.outcomeUnknown || branch.overflowed) {
+        return "checkout has unpublished commits on a detached HEAD";
+      }
+    }
 
     // Publication can wait on Git. Sample activity after it and require the final status
     // to confirm the same commit. Check index flags after status, which can hide them.
@@ -217,12 +246,13 @@ export async function worktreeReturnBlocker(path: string, options: ReturnRuleOpt
     // Read cleanliness and HEAD together after the reachability walk. A clean status
     // alone cannot prove that the commit about to be reset is the one we verified.
     const status = await git(["status", "--porcelain=v2", "--branch", "--no-ahead-behind", "-z",
-      "--untracked-files=all", "--ignored=matching", "--ignore-submodules=none"]);
+      "--untracked-files=all", ...(options.ignoredFiles === "allow" ? [] : ["--ignored=matching"]),
+      "--ignore-submodules=none"]);
     if (status.code !== 0 || status.outcomeUnknown || status.overflowed) return "working tree could not be read";
     const records = status.stdout.split("\0").filter(Boolean);
-    if (records.some((record) => !record.startsWith("# ") &&
+    if (options.localWork !== "preserved" && records.some((record) => !record.startsWith("# ") &&
         !(options.regenerableIgnored && record.startsWith("! ") && regenerableIgnoredPath(record.slice(2), options.seed)))) {
-      return UNCOMMITTED_WORK;
+      return options.ignoredFiles === "allow" ? "checkout has uncommitted or untracked work" : UNCOMMITTED_WORK;
     }
     if (!records.includes(`# branch.oid ${oid}`)) return "checkout HEAD changed during publication verification";
     // Git fallback has no lease. The durable task branch must match the branch in

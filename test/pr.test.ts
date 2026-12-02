@@ -107,7 +107,6 @@ test("branch snapshots use four workers and reconcile each shared PR URL once", 
   let release!: () => void;
   const stalled = new Promise<void>(resolve => { release = resolve; });
   const poll = pollBranchUpdates(reg, () => true, {
-    enabled: () => true,
     read: async url => {
       reads.push(url); peak = Math.max(peak, ++running);
       await stalled;
@@ -147,7 +146,6 @@ test("a work-episode reset during either snapshot prevents a stale branch update
     const writes: string[] = [];
     let reads = 0;
     await pollBranchUpdates(reg, () => true, {
-      enabled: () => true,
       read: async () => {
         if (++reads === resetDuringRead) reg.resetWorkEpisode(id);
         return ready;

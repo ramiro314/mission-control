@@ -72,6 +72,8 @@ test("legacy versions keep their post-End handoff policies while versions 9 thro
     "wait",
     // Version 24 (upstream's 23) adds the Local Inspector stage and keeps version 23's Inspector gate.
     "wait",
+    // Version 24 drops only the reviewer routing pin.
+    "wait",
   ]);
 });
 

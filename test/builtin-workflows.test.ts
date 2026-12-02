@@ -1542,7 +1542,7 @@ test("No-Mistakes Review (Affected tests) froze its Wait for CI node, and droppi
 test("Local Plan Validation is append-only review work with no PR action or completion gate", () => {
   const local = BUILTIN_WORKFLOWS.find((workflow) => workflow.definition.id === "builtin-workflow:local-plan-validation")!;
   assert.ok(local);
-  assert.equal(local.versions.length, 1);
+  assert.equal(local.versions.length, 2);
   const current = local.versions[0]!;
   assert.equal(current.version, 1);
   assert.equal(current.completionPolicy.kind, "none");
@@ -1566,8 +1566,9 @@ for (const [slug, previousCount, historicalDigest] of [
   test(`documentation guidelines append a version without rewriting ${slug} bindings`, () => {
     const builtin = BUILTIN_WORKFLOWS.find((item) => item.definition.id === builtinWorkflowId(slug))!;
     // No-Mistakes appended CodeRabbit (22), the fork's issue closing line (23) and upstream's
-    // Local Inspector (24) after this one; every other slug gets only the closing line.
-    const followers = (slug === "no-mistakes-review" ? 2 : 0) + 1;
+    // Local Inspector (24) after this one; every other slug gets only the closing line. Both
+    // workflows then appended upstream's inherited routing.
+    const followers = (slug === "no-mistakes-review" ? 2 : 0) + 2;
     assert.equal(builtin.versions.length, previousCount + 1 + followers);
     assert.equal(createHash("sha256").update(JSON.stringify(builtin.versions.slice(0, previousCount)))
       .digest("hex"), historicalDigest, "a previously published snapshot changed");
@@ -1617,7 +1618,6 @@ test("version 24 runs the Local Inspector last before the Pull Request action an
   const current = builtin.versions[23]!;
   assert.equal(previous.id, builtinWorkflowVersionId(NO_MISTAKES_REVIEW_WORKFLOW_SLUG, 23));
   assert.equal(current.id, builtinWorkflowVersionId(NO_MISTAKES_REVIEW_WORKFLOW_SLUG, 24));
-  assert.equal(builtin.definition.currentVersionId, current.id);
   assert.equal(current.sourceDraftRevision, previous.sourceDraftRevision + 1);
   // The completion policy is version 23's: the gate after the pull request stays, and is what
   // confirms the pushed content is the content the local review passed.

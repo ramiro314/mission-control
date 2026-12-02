@@ -1,10 +1,11 @@
+import { writtenReplyReceipt } from "@shared/voice-direct-answers.ts";
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { open, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { HISTORY_TOOL_INPUT_CAP } from "@shared/history.ts";
 import type { Session, ToolCall, TranscriptAdvisor, TranscriptMessage } from "@shared/types.ts";
-import type { TranscriptSpec } from "../types.ts";
-import { jsonlMessages } from "../../transcript.ts";
+import type { EmitReplyRecord, TranscriptSpec } from "../types.ts";
+import { jsonlMessages, jsonlReplyEvidence } from "../../transcript.ts";
 import { readRange } from "../../util/file-tail.ts";
 import { conversationText } from "./scaffolding.ts";
 import { claudePassiveRead } from "./meta.ts";
@@ -168,32 +169,18 @@ function advisorResult(
   return { model, outcome, ...(text ? { text } : {}) };
 }
 
-/**
- * Turn one parsed JSONL record into a renderable message, or null to drop it.
- * Keeps main-thread user prompts and assistant turns (text, tool calls and/or an advisor
- * result); drops sidechain (subagent) noise and the tool-result user records.
- */
-export function toMessage(o: unknown): TranscriptMessage | null {
-  return readRecord(o, LIVE_READ);
+/** Main-thread native fields shared by the transcript and reply readers. */
+interface ClaudeRecord {
+  id: string; ts: number; role: "user" | "assistant"; text: string; tools: ToolCall[];
+  parentId?: string | null; final?: boolean; toolResult?: boolean; advisor?: TranscriptAdvisor; takenMidTurn?: boolean;
+  /** Claude's own summary of what came before, recorded as a user turn the operator never typed. */
+  compactSummary?: boolean;
 }
 
-/**
- * A Session History reading of one record: `toMessage`, plus each tool call's id, tool input
- * up to `HISTORY_TOOL_INPUT_CAP`, and compaction boundaries. `sidechains` is true for a
- * subagent's own transcript, every record of which is a sidechain.
- */
-export function toHistoryMessage(o: unknown, sidechains = false): TranscriptMessage | null {
-  return readRecord(o, { inputCap: HISTORY_TOOL_INPUT_CAP, sidechains, compaction: true });
-}
-
-function readRecord(o: unknown, read: ClaudeRecordRead): TranscriptMessage | null {
+function decodeClaudeRecord(o: unknown, read: ClaudeRecordRead = LIVE_READ): ClaudeRecord | null {
   if (!o || typeof o !== "object") return null;
   const rec = o as Record<string, unknown>;
   if (rec.isSidechain && !read.sidechains) return null;
-  if (read.compaction) {
-    const boundary = compactionBoundary(rec);
-    if (boundary) return boundary;
-  }
   // Records the CLI injects on its own behalf, marked as such by the CLI. Read here for
   // the same reason `computeSessionActivity` reads it (see `meta.ts`): they are not
   // conversation. They carry no `origin` - the daemon never delivered them, so
@@ -202,7 +189,9 @@ function readRecord(o: unknown, read: ClaudeRecordRead): TranscriptMessage | nul
   // 103 skill payload attachments and 62 copies of "Continue from where you left off.",
   // every one of them rendered as something the operator had said.
   if (rec.isMeta === true) return null;
-  if (rec.type === "attachment") return queuedPrompt(rec);
+  if (rec.type === "attachment") {
+    return queuedPrompt(rec);
+  }
   if (rec.type !== "user" && rec.type !== "assistant") return null;
   const m = rec.message as Record<string, unknown> | undefined;
   if (!m || typeof m !== "object") return null;
@@ -229,23 +218,13 @@ function readRecord(o: unknown, read: ClaudeRecordRead): TranscriptMessage | nul
     }
   }
   text = text.trim();
-  // `role === "user"` does not mean a person wrote it: Claude Code delivers its own
-  // local-command plumbing through the same channel, and rendered verbatim it shows up
-  // in the log as the human reciting caveat XML at their agent. A turn that was nothing
-  // BUT scaffolding strips to empty and falls out on the check below.
-  if (role === "user") text = conversationText(text);
-  // A user turn that's purely a tool result is machine noise, not conversation.
-  if (role === "user" && !text && hasToolResult) return null;
-  // An advisor result is a record of its own (see `advisorResult`), so it has no text and no
-  // tool call beside it and must not fall out here.
-  if (!text && tools.length === 0 && !advisor) return null;
-  // Claude's own summary of what came before, recorded as a user turn the operator never typed.
-  if (read.compaction && role === "user" && rec.isCompactSummary === true) {
-    return { ...withIdentity(rec, role, text, tools), presentation: { kind: "compaction_summary" } };
-  }
-
-  const message = withIdentity(rec, role, text, tools);
-  return advisor ? { ...message, advisor } : message;
+  const parentId = typeof rec.uuid === "string" && rec.uuid && !rec.parent_tool_use_id
+    && (typeof rec.parentUuid === "string" || rec.parentUuid === null) ? rec.parentUuid : undefined;
+  const final = rec.type === "assistant" && role === "assistant" && typeof rec.uuid === "string" && !!rec.uuid
+    && !rec.parent_tool_use_id && m.stop_reason === "end_turn" && !!text && !tools.length && !advisor;
+  return { ...claudeIdentity(rec, role, text), role, text, tools, parentId, final, advisor,
+    toolResult: role === "user" && hasToolResult && !conversationText(text),
+    ...(role === "user" && rec.isCompactSummary === true ? { compactSummary: true } : {}) };
 }
 
 /** A `compact_boundary` system record as an empty turn marking where context was compacted. */
@@ -256,7 +235,10 @@ function compactionBoundary(rec: Record<string, unknown>): TranscriptMessage | n
     : {};
   const preTokens = typeof meta.preTokens === "number" && Number.isFinite(meta.preTokens) ? meta.preTokens : null;
   return {
-    ...withIdentity(rec, "assistant", "", []),
+    ...claudeIdentity(rec, "assistant", ""),
+    role: "assistant",
+    text: "",
+    tools: [],
     presentation: {
       kind: "compaction",
       trigger: typeof meta.trigger === "string" && meta.trigger ? meta.trigger : null,
@@ -265,15 +247,63 @@ function compactionBoundary(rec: Record<string, unknown>): TranscriptMessage | n
   };
 }
 
-function withIdentity(
-  rec: Record<string, unknown>,
-  role: "user" | "assistant",
-  text: string,
-  tools: ToolCall[],
-): TranscriptMessage {
+function claudeIdentity(rec: Record<string, unknown>, role: string, text: string) {
   const ts = typeof rec.timestamp === "string" ? Date.parse(rec.timestamp) : 0;
   const id = typeof rec.uuid === "string" ? rec.uuid : `${role}-${ts}-${text.length}`;
-  return { id, role, text, tools, ts: Number.isNaN(ts) ? 0 : ts };
+  return { id, ts: Number.isNaN(ts) ? 0 : ts };
+}
+
+function claudeReplyEvidence(o: unknown, emit: EmitReplyRecord) {
+  const record = decodeClaudeRecord(o);
+  if (!record) return;
+  const { id, role, text, parentId, final, takenMidTurn } = record;
+  if (record.toolResult) {
+    if (parentId !== undefined) emit({ kind: "link", id, parentId });
+  } else if (role === "user" && /^\[Request interrupted by user(?: for tool use)?\]$/u.test(text)) {
+    emit({ kind: "abort" });
+  } else {
+    emit({ kind: "message", id, role, text, parentId, final, takenMidTurn });
+  }
+}
+
+/**
+ * Turn one parsed JSONL record into a renderable message, or null to drop it.
+ * Keeps main-thread user prompts and assistant turns (text, tool calls and/or an advisor
+ * result); drops sidechain (subagent) noise and the tool-result user records.
+ */
+export function toMessage(o: unknown): TranscriptMessage | null {
+  return readMessage(o, LIVE_READ);
+}
+
+/**
+ * A Session History reading of one record: `toMessage`, plus each tool call's id, tool input
+ * up to `HISTORY_TOOL_INPUT_CAP`, and compaction boundaries. `sidechains` is true for a
+ * subagent's own transcript, every record of which is a sidechain.
+ */
+export function toHistoryMessage(o: unknown, sidechains = false): TranscriptMessage | null {
+  return readMessage(o, { inputCap: HISTORY_TOOL_INPUT_CAP, sidechains, compaction: true });
+}
+
+function readMessage(o: unknown, read: ClaudeRecordRead): TranscriptMessage | null {
+  if (read.compaction && o && typeof o === "object") {
+    const rec = o as Record<string, unknown>;
+    if (!rec.isSidechain || read.sidechains) {
+      const boundary = compactionBoundary(rec);
+      if (boundary) return boundary;
+    }
+  }
+  const record = decodeClaudeRecord(o, read);
+  if (!record || record.toolResult) return null;
+  const { role, tools, ts, id, advisor, takenMidTurn } = record;
+  // Claude emits local-command scaffolding as user prose. Hide it in the conversation.
+  const text = role === "user" ? conversationText(record.text) : record.text;
+  if (!text && !tools.length && !advisor) return null;
+  if (read.compaction && record.compactSummary) {
+    return { id, role, text, tools, ts, presentation: { kind: "compaction_summary" } };
+  }
+  const receipt = record.final && writtenReplyReceipt(text);
+  return { id, role, text, tools, ts, ...(advisor && { advisor }), ...(takenMidTurn && { takenMidTurn }),
+    ...(receipt && { writtenReplyReceipt: receipt }) };
 }
 
 /**
@@ -289,7 +319,7 @@ function withIdentity(
  * carries background-task completions (`task-notification`) and messages from a peer agent
  * (an `origin` naming it); neither is the operator speaking.
  */
-function queuedPrompt(rec: Record<string, unknown>): TranscriptMessage | null {
+function queuedPrompt(rec: Record<string, unknown>): ClaudeRecord | null {
   const a = rec.attachment as Record<string, unknown> | undefined;
   if (!a || typeof a !== "object" || a.type !== "queued_command") return null;
   if (a.commandMode !== "prompt" || a.origin != null) return null;
@@ -302,8 +332,8 @@ function queuedPrompt(rec: Record<string, unknown>): TranscriptMessage | null {
       }
     }
   }
-  text = conversationText(text.trim());
-  return text ? { ...withIdentity(rec, "user", text, []), takenMidTurn: true } : null;
+  text = text.trim();
+  return { ...claudeIdentity(rec, "user", text), role: "user", text, tools: [], takenMidTurn: true };
 }
 
 // ---- the current TodoWrite narration -------------------------------------
@@ -637,7 +667,7 @@ export const claudeTranscript: TranscriptSpec = {
   locate: (session) => resolveTranscriptPath(session),
   locateByConversation: (session) => resolveTranscriptPath({ ...session, transcriptPath: null }),
   passiveRead: claudePassiveRead,
-  messages: claudeMessages,
+  messages: { ...claudeMessages, replyEvidenceAfter: jsonlReplyEvidence(claudeReplyEvidence) },
   userMessageText: conversationText,
   // Locating is two `existsSync` calls off fields the session already carries, so there
   // is nothing worth caching and nothing to prune.

@@ -60,6 +60,9 @@ const CHILD_PROCESS_BOUNDARIES: Readonly<Record<string, readonly ChildProcessBou
   "src/main/daemon-start.ts": [
     { operation: "execFile", command: "executable", contract: "resolved-path-parameter", reason: "bounded systemctl --user is-active probe of the daemon unit through the locator-resolved systemctl" },
   ],
+  "src/main/mctl-shim.ts": [
+    { operation: "execFile", command: "executable", contract: "fixed-os-utility", reason: "Spotlight, at its fixed OS path, says where a moved app is; the answer is only a place to look and a missing tool means no extra place is tried" },
+  ],
   "src/main/binary-enrollment.ts": [
     { operation: "spawn", command: "executable", contract: "fixed-os-utility", reason: "OS-provided Bash launches the verified app's binary-install bootstrap before daemon startup without a host Node runtime or locator snapshot" },
   ],
@@ -193,9 +196,6 @@ const CHILD_PROCESS_BOUNDARIES: Readonly<Record<string, readonly ChildProcessBou
   ],
   "src/server/worktrees/claim.ts": [
     { operation: "spawn", command: "executable.path", contract: "locator-result", reason: "operator-authored dependency claim step, resolved through the locator and streamed into a bounded tail in its own process group" },
-  ],
-  "src/server/worktrees/seed.ts": [
-    { operation: "spawn", command: "executable", contract: "fixed-os-utility", reason: "seeding's copy-on-write clone through the pinned /bin/cp, whose -c (macOS) or --reflink=always (Linux) must be the platform's own; never a PATH search" },
   ],
   // Not daemon code: the CI flake report action, bundled into `.github/actions/`, runs on a
   // GitHub runner and never through the executable locator.

@@ -232,7 +232,7 @@ export function terminalTargetViews(
   }
   for (const id of EMULATOR_IDS) {
     const emulator = deps.emulators[id];
-    if (emulator && emulatorListed(emulator, deps) && emulator.bin.enabled?.() !== false) views.push({ id, ...emulatorView(emulator, deps) });
+    if (emulator && emulatorListed(emulator, deps)) views.push({ id, ...emulatorView(emulator, deps) });
   }
   return views;
 }

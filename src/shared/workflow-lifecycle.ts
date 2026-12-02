@@ -181,6 +181,7 @@ export const WORKFLOW_RUN_PHASES = [
   "pr_handoff_prepare_error",
   "preflight_refinement_exhausted",
   "reattached_resubmit_required",
+  "resumption_failed",
   "round_limit",
   "session_action",
   "session_action_blocked",
@@ -289,6 +290,7 @@ export const WORKFLOW_RUN_PHASE_STATUSES: Record<
   pr_handoff_prepare_error: ["blocked"],
   preflight_refinement_exhausted: ["blocked"],
   reattached_resubmit_required: ["waiting_for_session"],
+  resumption_failed: ["blocked"],
   round_limit: ["blocked"],
   session_action: ["waiting_for_action"],
   session_action_blocked: ["blocked"],
@@ -388,6 +390,10 @@ const BLOCKED_PHASE_CLAUSES: Record<string, string> = {
   delivery_recovery_error: "packet resend failed",
   stale_capture: "evidence went stale",
   capture_error: "capture failed",
+  // The resumption sweep kept failing to pick up a parked round - eight times in a row for the
+  // same reason, or 32 times in a row for any reasons - so it stopped retrying. Named for what
+  // stopped, because the reason itself is in run detail.
+  resumption_failed: "automatic resumption failed",
   // NOT "evidence image changed", which names one of the dozen codes
   // `WorkflowImageEvidenceError` carries - changed, missing, a symlink, an unsupported MIME
   // type, over the aggregate byte limit. What is true of every one of them is that capture
@@ -593,6 +599,9 @@ export const WORKFLOW_RUN_PHASE_DETAIL_KEYS: Record<WorkflowRunPhase, readonly s
   // packet confirmed while the round is parked here lands on this phase.
   preflight_refinement_exhausted: ["submissionId", "round", "refinements", ...DELIVERY_CARRIED_KEYS],
   reattached_resubmit_required: ["priorNoteKey", "noteKey"],
+  // The sweep could not resume a parked round: eight failures in a row for one reason, or 32
+  // in a row for any reasons. `attempts` is the count of the rule that fired.
+  resumption_failed: ["submissionId", "round", "attempts", "code", "error"],
   round_limit: ["maxRepairRounds", "parkedPhase"],
   session_action: ["nodeId", "attemptId", "action", ...DELIVERY_CARRIED_KEYS],
   session_action_blocked: ["nodeId", "attemptId", "code", "detail"],
@@ -630,6 +639,18 @@ export const WORKFLOW_RUN_PHASE_DETAIL_KEYS: Record<WorkflowRunPhase, readonly s
 
 /** The reserved key a phase detail carries the sticky gate under. See `withInspectorGate`. */
 export const WORKFLOW_GATE_DETAIL_KEY = "gate";
+
+/**
+ * SQLite prefilter for the two gate locations decoded by decodeWorkflowRunLifecycle.
+ * A null $prKey selects every gate. A JSON null prKey is an unpinned candidate
+ * for any observation; a missing prKey does not identify a gate.
+ */
+export const INSPECTOR_GATE_CANDIDATE_SQL = `CASE WHEN json_valid(gate_state_json) THEN
+  ${["$.prKey", `$.${WORKFLOW_GATE_DETAIL_KEY}.prKey`].map(path => `(
+    json_type(gate_state_json, '${path}') = 'null' OR
+    (json_type(gate_state_json, '${path}') = 'text' AND
+      ($prKey IS NULL OR json_extract(gate_state_json, '${path}') = $prKey)))`).join(" OR ")}
+END`;
 
 /** Longest phase a caller may persist. Generous against every literal; a bound on the blobs. */
 export const WORKFLOW_RUN_PHASE_MAX = 200;

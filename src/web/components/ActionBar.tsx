@@ -1,3 +1,4 @@
+import { AnswerAloud, useAnswerAvailability } from "./AnswerAloud.tsx";
 import { VoiceIndicator, useVoiceComposerHint } from "./VoiceIndicators.tsx";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import type { Session } from "@shared/types.ts";
@@ -13,7 +14,8 @@ import {
 } from "@shared/task.ts";
 import { api, type ActionResult } from "../lib/api.ts";
 import { retroOffer, retroOutcome } from "../lib/retro-offer.ts";
-import { clearDraft, readDraft, writeDraft } from "../lib/drafts.ts";
+import { composerAnswerCommand, inputCommandDraft, pastedCommandDraft, recalledCommandDraft } from "../lib/answer-command-draft.ts";
+import { clearDraft, draftAnswerChecked, readDraft, readDraftPaste, writeDraft } from "../lib/drafts.ts";
 import { useComposerActivity } from "../lib/composer-activity.ts";
 import { formatChord, useKeybindings } from "../lib/keybindings.ts";
 import { clearInterrupting, interruptReport, markInterrupting } from "../lib/interrupting.ts";
@@ -183,6 +185,10 @@ export function ActionBar({
   // Delivery, not pane mechanics: the Send box asks whether a turn can REACH this
   // session, which a driver-run one answers yes to without holding a pane.
   const canSend = canMessage(session);
+  const { visible: showAnswerControl, unavailable } = useAnswerAvailability(session.id, composing && canSend);
+  const [checked, setChecked] = useState(false);
+  useEffect(() => { setChecked(draftAnswerChecked(session.id, "send")); }, [session.id, composing]);
+  const answerAloud = showAnswerControl && !unavailable && checked;
   // No pane to raise, so Focus is replaced rather than disabled: the affordance an embedded
   // session wants in that slot is the handoff that GIVES it one.
   const isEmbedded = session.runtime === "sdk";
@@ -231,9 +237,11 @@ export function ActionBar({
   }
 
   async function submitMessage() {
-    const text = inputRef.current?.value.trim();
+    const raw = inputRef.current?.value ?? "";
+    const text = raw.trim();
     if (!text) return;
-    const r = await run("send", () => api.sendText(session.id, text));
+    const command = composerAnswerCommand(raw, readDraftPaste(session.id, "send"));
+    const r = await run("send", () => api.sendText(session.id, text, true, answerAloud || undefined, command));
     if (r.ok) {
       const confirmation = sdkDeliveryConfirmation(r.delivery);
       if (confirmation) {
@@ -242,6 +250,7 @@ export function ActionBar({
       // Sent, so the draft is spent. On failure it stays: `run` has already put the
       // reason on screen next to the text it's about.
       clearDraft(session.id, "send");
+      setChecked(false);
       if (r.delivery !== "pending") closeComposer();
       if (inputRef.current) inputRef.current.value = "";
     }
@@ -261,7 +270,8 @@ export function ActionBar({
         turn: latestEditable,
         restore: (text) => {
           input.value = text;
-          writeDraft(session.id, "send", text);
+          writeDraft(session.id, "send", text, recalledCommandDraft(text, latestEditable.answerCommand ?? (latestEditable.answerChoice === false ? false : undefined)), latestEditable.answerChoice === true);
+          setChecked(latestEditable.answerChoice === true);
           input.focus();
           input.setSelectionRange(text.length, text.length);
         },
@@ -522,15 +532,20 @@ export function ActionBar({
             aria-describedby={voiceHint ? voiceHintId : undefined}
             placeholder="Message to send…"
             rows={1}
+            // oxlint-disable-next-line jsx-a11y/no-autofocus -- the box mounts only when the operator presses Send, so typing should start there.
             autoFocus
             // Cancel and Escape only close this box - they unmount the input, so
             // without these the text died with it and reopening Send showed a blank.
             // Neither gesture is a human deleting anything.
             defaultValue={readDraft(session.id, "send")}
+            onPaste={event => {
+              const paste = pastedCommandDraft(readDraftPaste(session.id, "send"), event.currentTarget, event.clipboardData.getData("text/plain"));
+              if (paste) writeDraft(session.id, "send", paste.text, paste);
+            }}
             onFocus={composerActivity.onFocus}
             onBlur={composerActivity.onBlur}
             onChange={(e) => {
-              writeDraft(session.id, "send", e.currentTarget.value);
+              writeDraft(session.id, "send", e.currentTarget.value, inputCommandDraft(readDraftPaste(session.id, "send"), e.currentTarget, e.nativeEvent) ?? null);
               composerActivity.onInput();
             }}
             onKeyDown={(e) => {
@@ -556,6 +571,11 @@ export function ActionBar({
               if (e.key === "Escape") closeComposer();
             }}
           />
+          {showAnswerControl && <AnswerAloud checked={answerAloud} unavailable={unavailable} busy={busy === "send"}
+            onChange={value => {
+              setChecked(value);
+              writeDraft(session.id, "send", inputRef.current?.value ?? "", readDraftPaste(session.id, "send"), value);
+            }} />}
           <Tooltip label={busy === "send" ? "Sending…" : "Send this message to the agent's prompt"}>
             <button className="btn btn-send" disabled={busy === "send"} onClick={() => void submitMessage()}>
               Send

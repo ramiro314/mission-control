@@ -56,6 +56,7 @@ import {
   renderClaimArgv,
   type RunningClaim,
 } from "./claim.ts";
+import { taskOwnerKey } from "./owners.ts";
 import { getWorktreesConfig, setWorktreesConfig } from "./config.ts";
 import {
   LegacyTreehouseService,
@@ -368,7 +369,7 @@ function provenOrphan(pool: NativePoolStatus, slot: NativeSlotStatus): boolean {
  * A quarantined orphan whose owner still holds it. A failed Git read can quarantine a slot
  * while its lease is live, and Return is how that owner lets go while the files are kept. A
  * lease no domain owner references is stale, and only Destroy clears it; a `warm` lease ends
- * with its seed.
+ * with its maintenance operation.
  */
 function orphanReturnable(pool: NativePoolStatus, slot: NativeSlotStatus): boolean {
   return provenOrphan(pool, slot) && slot.slot.state === "quarantined" &&
@@ -408,7 +409,7 @@ function ownerView(
     label: kind === "check"
       ? `Check ${key}`
       : kind === "warm"
-        ? isWarmOperation(key) ? "Warming this slot ahead of time" : "Seeding another slot's dependencies"
+        ? isWarmOperation(key) ? "Warming this slot ahead of time" : "Held for worktree maintenance"
         : manualLabel(key, historyResumeLabel),
   };
 }
@@ -603,7 +604,7 @@ export function slotDependencies(input: {
     };
   }
   // A write-ahead with no claim running, `interrupted`, or a state a later build wrote: the
-  // slot's last claim or seed was cut off, and nothing about it can be trusted as current.
+  // slot's last claim was cut off, and nothing about it can be trusted as current.
   // Startup records a write-ahead as interrupted; the next claim starts cold either way.
   if (depsCutOff(slot.depsState)) return { ...base, state: "interrupted" };
   switch (slot.depsState) {
@@ -775,8 +776,8 @@ export class WorktreeOperationsService {
           // the one way out, and the preview names exactly what it cannot verify.
           const orphaned = provenOrphan(pool, entry);
           const actions: WorktreeSlotAction[] = [];
-          // A `warm` lease belongs to the seed copying from it, which returns it the moment the
-          // copy ends. Nothing an operator could do to it here would be safer than that.
+          // A `warm` lease belongs to a maintenance operation, which returns it the moment it
+          // ends. Nothing an operator could do to it here would be safer than that.
           if (entry.slot.state === "leased") {
             if (entry.slot.activeOwnerKind !== "warm") actions.push("return", "destroy");
           }
@@ -1038,7 +1039,7 @@ export class WorktreeOperationsService {
   }
 
   private taskOwner(task: WorktreeTaskView, position: number): WorktreeOwnerView {
-    return { kind: "task", key: `${task.id}:${position}`, label: task.title };
+    return { kind: "task", key: taskOwnerKey(task.id, position), label: task.title };
   }
 
   private nativeTargets(observed: Observation): NativeTarget[] {
@@ -2730,7 +2731,7 @@ export class WorktreeOperationsService {
       } else if (owner.kind === "check") {
         await this.recoverCheck(owner.key, progress);
       } else if (owner.kind === "warm") {
-        throw new WorktreeOperationError(409, "a dependency seed holds this slot and returns it when its copy ends", "changed");
+        throw new WorktreeOperationError(409, "worktree maintenance holds this slot and returns it when it ends", "changed");
       } else {
         const found = this.manager.lookupLease({ path: target.path, owner: { kind: "manual", key: owner.key } });
         if (found.state !== "active") throw new WorktreeOperationError(409, "manual lease changed after preview", "changed");

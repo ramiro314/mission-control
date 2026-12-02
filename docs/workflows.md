@@ -135,11 +135,13 @@ on the attempt so history never has to re-resolve them from current settings.
 Published workflow versions freeze those routing fields with the Persona guidance. No-Mistakes
 Review v16 pins its eight snapshots to `codex`, with Code Design Reviewer on `gpt-5.6-sol` and
 the other seven on `gpt-5.6-terra`. Version 20 moves all eight to `gpt-6-sol`, and versions 21
-through 23 keep that routing: version 21 adds the
+through 24 keep that routing: version 21 adds the
 [expanded documentation guidance](#documentation-review), version 22 the optional
-[CodeRabbit stage](#local-coderabbit-command), version 23 the fork's issue closing line, and current
-version 24 the Local Inspector, keeping all of it.
-App-wide and environment defaults cannot change these published snapshots.
+[CodeRabbit stage](#local-coderabbit-command), version 23 the fork's issue closing line, and
+version 24 the Local Inspector. Current version 25 keeps all of it and drops the routing pin.
+App-wide and environment defaults cannot change these published snapshots. The current
+version of every built-in workflow pins no provider or model, so each judge resolves through
+the ladder above when it runs. See [inherited routing](#inherited-routing).
 
 A Persona can also recommend a reasoning **effort** (`low`, `medium`, `high`, `xhigh` or
 `max`) beside its model, from the **effort** chip in the Persona editor. Unset means no effort
@@ -306,8 +308,9 @@ complex work. The three implementation workflows begin with configured typecheck
 Commands in parallel.
 Unconfigured slots skip and pass. All presets use Foreman complete, live repair delivery, automatic
 resumption, and up to five repair rounds, subject to the existing trust and execution settings.
-The current versions pin their judges to Codex `gpt-6-sol`. Earlier published versions retain
-their GPT-5.6 routing for existing bindings.
+The current versions pin no provider or model: each judge uses its Persona's routing, then
+the app-wide provider and model defaults. Earlier published versions retain their pinned Codex
+routing for existing bindings.
 
 Plan Validation v2 follows its judges with the verified Pull Request action. It has no code-test
 Commands, Slop Filter, or Inspector gate. Existing v1 bindings retain their review-only graph;
@@ -351,6 +354,23 @@ The choice is frozen on each published node; old graphs without it retain the ma
 Documentation Review v2 and No-Mistakes Review v21 use the expanded documentation guidelines.
 Earlier published versions retain their original Persona instructions; existing bindings need
 the newer version to adopt the updated policy.
+
+#### Inherited routing
+
+The current version of every built-in workflow keeps its previous version's graph, guidance,
+policies and binding defaults, and drops only the pinned provider and model. That version is
+No-Mistakes Review v24, General Review v4, Bug Fix Review v4, Plan Validation v4, Local Plan
+Validation v2 and Documentation Review v3. Each judge resolves through the Persona ladder when
+it runs, so the app-wide provider choice applies, and a model a provider later retires is
+replaced by changing a setting rather than by publishing a version. Built-in Personas carry
+no provider or model of their own and refuse edits, so in a built-in workflow the judges
+follow the app-wide provider, `MISSION_WORKFLOW_PERSONA_MODEL`, or that provider's balanced
+default. To route one judge differently, duplicate the workflow and set a node override, or
+point the node at your own Persona. Bindings pinned to an
+earlier version keep its Codex routing. Codex retired `gpt-6-sol` for ChatGPT-account sign-in,
+so a run on an earlier version fails with `ProviderFailure: The 'gpt-6-sol' model is not
+supported when using Codex with a ChatGPT account.` until its task is rebound to the current
+version or redispatched.
 
 #### Implementation workflow versions
 
@@ -490,7 +510,7 @@ creates for dispatched tasks. A binding or run that already exists keeps the bud
 when it was created; use the binding dialog or **Grant rounds** on a blocked run to change
 those. **Reset to** returns to the value this build ships, and a later build's new default is
 then followed again. The value is stored in the daemon's database through
-`PUT /api/workflows/:id/round-limit`, which accepts only `{ "maxRepairRounds": 1-20 | null }`
+`PUT /api/workflows/:id/round-limit`, which accepts only `{ "maxRepairRounds": 1-40 | null }`
 and refuses a workflow you own (edit and publish its draft instead). Settings backups do not
 carry it yet.
 
@@ -534,8 +554,9 @@ and versions 1 through 7, none of which carries an action node or has its post-E
 changed. Version 8 retains its GitHub Inspector gate unchanged. Version 9 retains its singleton
 Code Quality Judge stage unchanged, version 10 its two-member stage 3, version 11 its
 two-member stage 4, and version 12 its Slop Filter stage without enforced preflight. New bindings
-take version 24 because it is current, with the [expanded documentation guidance](#documentation-review)
-and the optional [CodeRabbit stage](#local-coderabbit-command).
+take version 25 because it is current, with the [expanded documentation guidance](#documentation-review),
+the optional [CodeRabbit stage](#local-coderabbit-command) and
+[inherited routing](#inherited-routing).
 Adopting the newer version on an
 existing binding means creating a new binding, which is the same gesture adopting any newly
 published version already requires.
@@ -1121,8 +1142,9 @@ Saving a slot replaces its default, complete override list, run budget, timeout,
 skip-or-block policies in one compare-and-swap, so the parts are never stored apart and a
 second window's save is refused rather than silently overwriting unsaved typing.
 
-Each slot also carries a timeout from one minute through two hours. A null setting keeps the
-existing slot default: sixty minutes for `test`, and ten minutes for every other shipped slot.
+Each slot also carries a timeout from one minute through two hours. A null setting uses the
+slot default of 60 minutes for `test`, 45 minutes for CodeRabbit, 20 minutes for Local Inspector,
+and 10 minutes for the remaining slots.
 The effective value is frozen when an attempt starts. A later catalog edit cannot change a
 running process or rewrite a completed result.
 
@@ -1915,7 +1937,10 @@ immutable. Registering genuinely different content under a reserved id is still 
 
 A repair round's first submission and an `evidence_preflight` refinement child both start from
 what they staged themselves and then carry forward what the previous submission of the run
-froze and this one did not supply. A carried item never displaces fresh evidence and competes last for the same aggregate limits.
+froze and this one did not supply. When the previous round ended with a completed Pull Request
+action, the repair uses the review submission behind that action as its evidence source.
+Cross-round source checks still apply, and the changed work goes through review again.
+A carried item never displaces fresh evidence and competes last for the same aggregate limits.
 When the limit binds, a carry gives up the oldest ancestry first and never an item the previous
 submission captured itself, so what is refused is always the material that has been re-carried
 longest and describes the oldest tree. The first refusal ends the carry for that kind, whether a
@@ -2341,7 +2366,11 @@ because they degrade differently and must not wait behind a Persona call.
 
 Run state survives daemon restarts. Interrupted provider calls become auditable errors and
 are retried without duplicating receipts; missing immutable data fails visibly instead of
-falling back to a mutable draft. A disappearing session orphans its binding. A conversation
+falling back to a mutable draft. Restart re-offers a waiting packet only for the newest
+submission of a run that has not finished. An earlier round keeps its waiting status as
+history and is never re-delivered. Startup recovery selects the submissions it can act on by id
+and does not load or parse the stored context and evidence of superseded rounds or finished
+runs. A disappearing session orphans its binding. A conversation
 clear pauses it. Reattachment is explicit and validates the harness and repository identity,
 then requires a fresh resubmit. Reset removes bindings, runs, submissions, attempts, receipts,
 captured context, retained image bodies, and model-call metadata through the same session reset
@@ -2986,6 +3015,43 @@ the same verdicts, so no round has been spent." A run that will not resume itsel
 clause that matters most - *this review does not resume on its own, so the next round is yours
 to start.*
 
+**A resumption that fails says why, once.** When the sweep's attempt to resume a parked run
+throws, or its attempt to resume an evidence-readiness handoff does, the run's Timeline records
+a `resumption_failed` (or `evidence_readiness_resumption_failed`) entry with the error's
+classified code and its message, bounded to one line. An identical failure on the same round
+(the same code and the same original message, compared before the message is shortened or folded
+onto one line for storage) records nothing new. A different reason is recorded when it becomes
+the current one, for the first eight failures in a row. After that, a changed reason is recorded
+once it repeats, through the 32nd failure in a row, and otherwise only at the 16th, 32nd, 64th
+failure and so on. So a failure whose message changes on every attempt (a timestamp, a PID, a temp
+path), or whose reasons change in pairs, adds a bounded number of entries rather than one per
+sweep, even on the evidence-readiness branch, which never blocks.
+
+What happens next depends on which attempt failed. For a **parked run** (`waiting_for_session`),
+the sweep keeps retrying, so a transient failure clears by itself, but not indefinitely. It
+blocks the run after eight consecutive *identical* failures (about two minutes at the 15-second
+sweep), or after 32 consecutive failures of *any* reason (about eight minutes), so a persistent
+failure whose message varies (a timestamp, a PID, a temp path) is caught too. Both counts are
+kept on the run row, so a recorded count survives a daemon restart; an attempt the restart
+interrupted, whose outcome is unknown, starts the count over instead. Both reset when an attempt
+stops failing; the identical count also restarts when the reason changes. A failure from an
+attempt whose round was superseded while it ran is not counted, and the block is written only
+while the run is still in the parked phase that attempt saw, so a reattachment that lands
+meanwhile stays in place. The block puts the run in `resumption_failed`, carrying the latest
+reason, and records a `resumption_blocked` entry naming the rule that fired (`identical` or
+`consecutive`). The runs rail reads **automatic resumption failed**, and the next round is the
+operator's to start from the run page, exactly as it would have been from the parked state. Any
+GitHub Inspector gate the parked run held is kept. An **evidence-readiness** failure is never
+blocked by either count: the run is already in a state its readiness handoff owns, so it stays
+eligible for automatic retry without a count-based block, with the reason on the Timeline and
+the repeats summarized in the log. A pass on which the daemon cannot mark the previous count
+pending logs `resumption_attempt_unarmed` and skips that run until the next pass.
+
+The daemon log line carries the classified code in `error` and the message in a
+quoted `message` field, bounded to 200 characters. It logs the first failure with `attempt=1` and
+then only at each power of two of consecutive failures (`attempt=2`, `4`, `8` and so on), whatever
+the reason, so hundreds of failures read as a handful of lines.
+
 **A parked round that nothing has moved sends exactly one reminder.** Under `Live` delivery,
 45 minutes after the repair packet was delivered with the repository still untouched, the
 daemon re-delivers the packet as a `parked_repair_reminder`, once per parked round. It is not
@@ -3351,6 +3417,18 @@ closed, mismatched, non-live, or unavailable evidence keeps the ordinary grant l
 
 #### Legacy Inspector grant recovery
 
+A grant to an exhausted Inspector findings gate rechecks the pinned PR even when the last
+completed submission ran the full workflow. The first Inspector-only repair follows the
+published findings policy and the same exact-head review as later repairs.
+
+If an older daemon recorded `repair_rounds_granted` with `resumed: null` before that
+first repair, retry `POST /api/workflow-runs/:id/grant-rounds` with the original
+`requestId` and `rounds`. The daemon checks the gate entry, Inspector round-limit event,
+submission, granted budget and Command budget epoch. A matching replay records one
+`inspector_grant_resumed` event and requests a fresh PR observation. The original grant
+receipt and round history stay intact. **Resubmit** on the still-blocked run is also available
+for an ordinary full-workflow repair within the granted budget.
+
 After verifying from the timeline that a legacy grant selected the cached head, an authorized
 operator can send `recheck-inspector` with a new `requestId` and the recovery parameter shown below.
 
@@ -3707,7 +3785,8 @@ drawers.
 
 ## Local Inspector Command (preview)
 
-Enable **Local Inspector** in Settings > Feature flags, then turn on **Review in the workflow
+Enable **Local Inspector** in Settings > Feature flags; it is opt-in, so **Enable all feature
+flags** and Alpha updates leave it off. Then turn on **Review in the workflow
 before the pull request opens** in Settings > GitHub Inspector. Add **Command · Local Inspector**
 to a custom or duplicated workflow before its **Pull Request** action, then publish and bind the
 new version. The Inspector must be on, and Workflow Commands must be enabled for the repository
@@ -3726,7 +3805,7 @@ finding outside the new diff requires an audited read of its file or confirmatio
 exact path is absent from the submitted worktree.
 
 The defaults in **Library > Commands > Local Inspector** are **Major and above**, **10 executions
-per run**, a **10-minute timeout** and **Block for operator action** on exhaustion. Lower-severity
+per run**, a **20-minute timeout** and **Block for operator action** on exhaustion. Lower-severity
 findings are advisory. Blocking findings return a repair packet to the session. The session can
 repair and resubmit before the workflow opens a pull request or runs CI. The workflow's repair
 limit applies to those rounds. A repository review spends an execution once its provider

@@ -80,6 +80,11 @@ export interface StartDaemonOptions {
   logPath: string;
   /** Linux: the systemd unit is running but did not answer health within the wait. */
   onUnitUnresponsive?: () => void;
+  /**
+   * The packaged app this daemon belongs to. The daemon cannot work this out for itself (a utility
+   * process runs a helper binary), and the `mctl` command shim needs the app's own binary.
+   */
+  app?: { executable: string; appRoot: string };
 }
 
 const INCOMPATIBLE_DAEMON =
@@ -106,11 +111,18 @@ export async function startDaemon(opts: StartDaemonOptions): Promise<DaemonContr
   if (start === "unit-unresponsive") opts.onUnitUnresponsive?.();
   if (start !== "supervise") return { adopted: true, stop: async () => {} };
 
+  // Electron requires string values and these launch-specific settings must not be inherited.
+  const env = executableChildEnv(process.env, ["MISSION_VOICE_DESKTOP_VERIFIER", "MISSION_APP_EXECUTABLE", "MISSION_APP_ROOT"]);
+  Object.assign(env, daemonEnvOverlay({ voiceVerifier: Boolean(opts.voiceVerifier), webDir: opts.webDir }));
+  if (opts.app) {
+    env.MISSION_APP_EXECUTABLE = opts.app.executable;
+    env.MISSION_APP_ROOT = opts.app.appRoot;
+  }
   const controller = superviseUtilityProcess({
     entry: opts.serverEntry,
     serviceName: "mission-control-daemon",
     logPath: opts.logPath,
-    env: executableChildEnv({ ...process.env, ...daemonEnvOverlay({ voiceVerifier: Boolean(opts.voiceVerifier), webDir: opts.webDir }) }),
+    env,
     // A Report click is armed in the shell over IPC and consumed here over the private
     // utility-process port. A loopback caller has access to neither side of that handoff.
     onSpawn: (child) => {

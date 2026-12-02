@@ -1,9 +1,8 @@
 import { PinnedPlanChange, type PinnedPlanSelection } from "./PinnedPlanChange.tsx";
 import { useFeatureFlag } from "../useFeatureFlag.ts";
-import { PINNED_PLAN_CHANGE_FLAG_ID } from "@shared/feature-flag-registry.ts";
 import { managedPlanPreview, type TaskPlanDependencyRequirements } from "@shared/managed-plans.ts";
 import { STACKING_SHIPPED_DEFAULT, type StackingMode } from "@shared/stacking.ts";
-import { useCallback, useContext, useEffect, useMemo, useRef, useState, type MutableRefObject } from "react";
+import { useCallback, useContext, useEffect, useEffectEvent, useId, useMemo, useRef, useState, type MutableRefObject } from "react";
 import {
   AGENT_TYPES,
   TASK_KINDS,
@@ -23,7 +22,7 @@ import {
   taskKindModel,
 } from "@shared/kind-defaults.ts";
 import { capabilitiesFor } from "@shared/harness-capabilities.ts";
-import { modelLabel } from "@shared/model.ts";
+import { modelLabel, providerModelDefault } from "@shared/model.ts";
 import { ADVISOR_CHOICE_LABELS, resolveLaunchAdvisor, type AdvisorResolution } from "@shared/advisor.ts";
 import {
   SEE_WORK_TOUR_DEMO_INTENT,
@@ -206,6 +205,8 @@ export function pipelineAgentForKindTransition(
   return agent;
 }
 
+const dependencyKey = dependencyInputKey;
+
 /**
  * What a fresh dispatch form holds: nothing, except the repo the last one went to.
  *
@@ -249,7 +250,7 @@ function freshTourDispatchDraft(preview: SeeWorkTourDispatchPreview): DispatchDr
     title: "Tour demo",
     kind: "ship",
     agent: "codex",
-    model: "gpt-6-sol",
+    model: providerModelDefault("codex", "balanced"),
     workflowId: null,
   };
 }
@@ -1528,7 +1529,10 @@ function DispatchModal({
    * hold the no-pass value even while the separate new-dispatch draft has saved progress.
    */
   const pass = guidedApplies ? (guidedPass ?? startGuidedPass()) : NO_GUIDED_PASS;
-  const setPass = (next: GuidedPass | null): void => onGuidedPassChange?.(next);
+  const setPass = useCallback(
+    (next: GuidedPass | null): void => onGuidedPassChange?.(next),
+    [onGuidedPassChange],
+  );
   const guidedRunning = isGuidedPassRunning(pass);
   const drop = useImageDrop({
     attachments: draft.attachments,
@@ -1570,7 +1574,6 @@ function DispatchModal({
         ? undefined
         : (runId, submittedEnsemble) => onEnsembleLaunched(runId, draft, submittedEnsemble),
   });
-  const pinChangesEnabled = useFeatureFlag(PINNED_PLAN_CHANGE_FLAG_ID);
   // Voice addressing: the Advanced fold's call sign, checked against who else answers to a name.
   const voiceNames = useFeatureFlag(VOICE_FLAG);
   const voiceRoster = useContext(VoiceRosterContext);
@@ -1927,6 +1930,16 @@ function DispatchModal({
     return agent === draft.agent ? {} : { model: "", effort: "", advisorModel: "" };
   }
 
+  // The two agent-following effects below answer a change of kind, runtime or defaults, not
+  // every render: these read the latest draft writer and agent list without becoming triggers.
+  const switchDraftAgent = useEffectEvent((agent: AgentType) => {
+    update({ agent, ...overridesForAgent(agent) });
+  });
+  const agentSelectable = useEffectEvent((agent: AgentType) => selectableAgents.includes(agent));
+  // The Agent label wraps its select through a Tooltip, which hides the nesting from a
+  // static check; the explicit id says the same association outright.
+  const agentSelectId = useId();
+
   // Pipeline host constraints can change while this modal stays open. Kind selection applies
   // the same rule immediately, while this effect preserves it when a live config refresh moves
   // an existing Pipeline draft between the managed SDK and Claude-only Terminal hosts.
@@ -1937,10 +1950,7 @@ function DispatchModal({
       draft.agent,
     );
     if (normalizedAgent === draft.agent) return;
-    update({
-      agent: normalizedAgent,
-      ...overridesForAgent(normalizedAgent),
-    });
+    switchDraftAgent(normalizedAgent);
   }, [draft.agent, draft.kind, pipelineLaunchRuntime]);
 
   /**
@@ -1970,8 +1980,8 @@ function DispatchModal({
     if (editing || tourDemo || draft.agentPinned || !defaults) return;
     if (!usesHarness) return;
     const wanted = taskKindAgent(defaults, draft.kind);
-    if (wanted === draft.agent || !selectableAgents.includes(wanted)) return;
-    update({ agent: wanted, ...overridesForAgent(wanted) });
+    if (wanted === draft.agent || !agentSelectable(wanted)) return;
+    switchDraftAgent(wanted);
   }, [defaults, draft.agent, draft.agentPinned, draft.kind, editing, tourDemo, usesHarness]);
 
   // ---- the guided pass ----------------------------------------------------------------
@@ -2206,7 +2216,7 @@ function DispatchModal({
   const guidedLeave = useCallback((): void => {
     setPass(endGuidedPass(pass));
     setHighlight(null);
-  }, [onGuidedPassChange, pass]);
+  }, [setPass, pass]);
 
   /**
    * The pass's keys, offered the event before the dialog's own ⌘↵ and reporting whether it
@@ -3233,7 +3243,7 @@ function DispatchModal({
                 under it. Always rendered, so the grid's items do not change shape when a
                 pass starts. */}
             <div className={`dispatch-crew-cell${guidedAnchor("harness")}`}>
-              <label className={`field${guidedDimUnless("harness")}`}>
+              <label className={`field${guidedDimUnless("harness")}`} htmlFor={agentSelectId}>
                 <span className="field-label">Agent</span>
                 <Tooltip label={AGENT_FIELD_TIP}>
                   <span
@@ -3241,6 +3251,7 @@ function DispatchModal({
                     style={{ ["--agent-accent" as string]: AGENT_IDENTITY[draft.agent].accent }}
                   >
                     <select
+                      id={agentSelectId}
                       className="field-input"
                       value={draft.agent}
                       disabled={!usesHarness && !managedPipeline}
@@ -3724,8 +3735,8 @@ function DispatchModal({
                           {planRequirementsResult?.requirements.find(requirement => requirement.input.planId === input.planId && requirement.input.revision === input.revision)?.title ?? input.planId} revision {input.revision}
                         </a>
                       </Tooltip>{" · "}{input.files.join(", ")}
-                      {(pinChangesEnabled || editingPin === inputIndex) && editing && <PinnedPlanChange key={pinReset} task={editing} input={input}
-                        disabled={!pinChangesEnabled || busy || (editingPin !== null && editingPin !== inputIndex) || JSON.stringify(draft.dependencies) !== JSON.stringify(editing.dependencies.map(dependencyInputOf))}
+                      {editing && <PinnedPlanChange key={pinReset} task={editing} input={input}
+                        disabled={busy || (editingPin !== null && editingPin !== inputIndex) || JSON.stringify(draft.dependencies) !== JSON.stringify(editing.dependencies.map(dependencyInputOf))}
                         onPending={setPinPreviewPending}
                         onEditing={open => setEditingPin(open ? inputIndex : null)}
                         onChange={selection => { setPinSelection(selection); if (selection) update({}); }} />}

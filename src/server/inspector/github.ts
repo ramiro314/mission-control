@@ -18,7 +18,7 @@ import type { InspectorComment } from "@shared/types.ts";
 import { parseFlakeSummary, type FlakeReport } from "@shared/flake-report.ts";
 import { ciCheckRunsFromRollup, type CiCheckRun } from "@shared/wait-for-ci.ts";
 import { classifyGitHubSsoRefusal, ssoRefusalMessage } from "@shared/github-sso.mjs";
-import { scrubSecrets } from "./scrub.ts";
+import { scrubSecrets } from "../util/scrub-secrets.ts";
 import { CHECK_CONTEXTS, rollUpChecks } from "../github/check-rollup.ts";
 
 // Everything that talks to GitHub, through the `gh` CLI.

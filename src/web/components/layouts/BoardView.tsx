@@ -327,7 +327,6 @@ export function BoardView(props: SessionViewProps): React.JSX.Element {
     return <SessionTile
       key={s.id}
       session={s}
-      callSign={props.cardCallSignBySession?.get(s.id)}
       callSignElement={props.cardCallSignElementBySession?.get(s.id)}
       selected={s.id === props.selectedId}
       onOpen={() => props.onSelect(s.id)}
@@ -428,7 +427,6 @@ export function BoardView(props: SessionViewProps): React.JSX.Element {
     return <RailRow
       key={s.id}
       session={s}
-      callSign={props.cardCallSignBySession?.get(s.id)}
       callSignElement={props.cardCallSignElementBySession?.get(s.id)}
       selected={s.id === props.selectedId}
       sectionNavigation={Boolean(props.idleRailSections)}
