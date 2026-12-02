@@ -145,6 +145,9 @@ test("the claim editor saves through the settings route and every slot shows its
     await editor.getByLabel("Step 1 variable names").fill("MC_E2E_CLAIM_DAEMON_TOKEN bad-name");
     await editor.getByLabel("Claim timeout in minutes, for every step together").fill("0");
     await editor.getByLabel("Fingerprint paths, one repository-relative glob per line").fill("../README.md");
+    // Dependency seeding was removed (upstream #1898): the editor offers no seed fields.
+    await expect(editor.getByLabel(/^Seed (paths|exclusions)/)).toHaveCount(0);
+    await expect(editor.getByText(/Seed (paths|exclusions)/)).toHaveCount(0);
     const refused = dashboard.waitForResponse((response) =>
       response.url().endsWith("/api/worktrees/config") && response.request().method() === "PUT");
     await editor.getByRole("button", { name: "Save claim" }).click();
