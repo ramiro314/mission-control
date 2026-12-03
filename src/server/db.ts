@@ -16539,33 +16539,29 @@ export function sessionCostFor(noteKey: string): SessionCost | null {
 }
 
 /**
- * `sessionCostFor` for several note keys in one query, on the same rule; a key the ledger has
- * never heard of is absent. Session History reads a page of rows' costs through it, so a list
- * and a card can never price one session two ways.
+ * `sessionCostFor` for several note keys, on the same rule; a key the ledger has never heard of
+ * is absent. Session History reads a page of rows' costs through it, so a list and a card can
+ * never price one session two ways. It runs upstream's single-key read once per key through one
+ * prepared statement: each is a primary-key search of `session_usage_totals` plus one covering
+ * index probe for the latest timestamp, and the statement stays the one upstream pins.
  */
 export function sessionCostsFor(noteKeys: readonly string[], d: DatabaseSync = openDb()): Map<string, SessionCost> {
   const out = new Map<string, SessionCost>();
   if (noteKeys.length === 0) return out;
-  const all = d
-    .prepare(
-      `SELECT t.note_key, t.cost_basis, t.unknown = 0 AS cost_known, t.cost_usd, t.input, t.output,
-              t.reasoning_output, t.cache_read, t.cache_write, t.model_id, t.pricing_version,
-              (SELECT ts FROM usage_ledger INDEXED BY idx_session_usage_latest
-                WHERE note_key = t.note_key AND spend_kind = 'session' ORDER BY ts DESC LIMIT 1) AS ts
-         FROM session_usage_totals t WHERE t.note_key IN (${noteKeys.map(() => "?").join(", ")})`,
-    )
-    .all(...noteKeys) as unknown as Array<{
-      note_key: string; cost_basis: string; cost_known: number; cost_usd: number; input: number; output: number;
+  const read = d.prepare(
+    `SELECT cost_basis, unknown = 0 AS cost_known, cost_usd, input, output, reasoning_output,
+            cache_read, cache_write, model_id, pricing_version,
+            (SELECT ts FROM usage_ledger INDEXED BY idx_session_usage_latest
+              WHERE note_key = $key AND spend_kind = 'session' ORDER BY ts DESC LIMIT 1) AS ts
+       FROM session_usage_totals WHERE note_key = $key`,
+  );
+  for (const noteKey of new Set(noteKeys)) {
+    const rows = read.all({ $key: noteKey }) as unknown as Array<{
+      cost_basis: string; cost_known: number; cost_usd: number; input: number; output: number;
       reasoning_output: number; cache_read: number; cache_write: number; model_id: string;
       pricing_version: string; ts: number;
     }>;
-  const byKey = new Map<string, typeof all>();
-  for (const row of all) {
-    const group = byKey.get(row.note_key);
-    if (group) group.push(row);
-    else byKey.set(row.note_key, [row]);
-  }
-  for (const [noteKey, rows] of byKey) {
+    if (!rows.length) continue;
     const bases = new Set(rows.map((r) => r.cost_basis));
     const mixed = bases.size !== 1;
     const rawBasis = mixed ? "unpriced" : rows[0]!.cost_basis;
