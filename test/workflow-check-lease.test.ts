@@ -1,6 +1,6 @@
 import { after, afterEach, test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { seedGitRepo } from "./helpers/git-fixture.ts";
 import { tempDir } from "./temp-root.mjs";
@@ -1016,16 +1016,104 @@ test("startup reconciliation pins every live tree before the first await while a
   });
   store.setState("att-startup", "returning", 1);
 
-  const startup = manager.reconcileOnStartup(async () => "empty");
+  let reconciled = false;
+  const startup = manager.reconcileOnStartup(async () => "empty").then(() => { reconciled = true; });
 
   assert.deepEqual(manager.pinnedPaths(), [lease.path], "pinned synchronously, before anything is awaited");
   await started;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(reconciled, false, "reconciliation finished before its slow release did");
   assert.equal(store.get("att-startup")?.cleanupState, "returning", "the release is still running");
   assert.deepEqual(manager.pinnedPaths(), [lease.path]);
 
   finishRelease();
   await startup;
+  assert.equal(reconciled, true);
 
   assert.equal(store.get("att-startup")?.cleanupState, "returned");
   assert.deepEqual(manager.pinnedPaths(), []);
+});
+
+test("the daemon starts check lease reconciliation without awaiting it, so a slow release never holds back listen", () => {
+  // A pending reconciliation (above) must not delay startup: the daemon calls it as a statement
+  // with only a rejection handler, never behind `await`, so it starts listening at once.
+  const index = readFileSync(join(import.meta.dirname, "../src/server/index.ts"), "utf8");
+  const calls = [...index.matchAll(/^(.*)checkLeases\.reconcileOnStartup\(/gm)];
+  assert.equal(calls.length, 1, "expected exactly one startup reconciliation call");
+  assert.equal(calls[0]![1], "", "the call is a bare statement, not awaited or assigned");
+  assert.match(index, /checkLeases\.reconcileOnStartup\(checkRuntime\.groupRecovery\)\.catch\(/);
+});
+
+// ---- a refused Git hand-back: the fork's recording beside upstream's attention -------------
+//
+// What is at stake: the 2026-12-03 sync combined the fork's refused-return recording
+// (`first_refused_at`, `last_refusal`, the `stuck-return` storage problem) with upstream's
+// `attention`, and removed the fork's fallback that deleted a Git tree after upstream's hand-back
+// refused. A refusal that needs a person - here a directory put in place of the check's tree -
+// must keep the directory, record both sides, and keep doing so on every later pass.
+
+const { stuckReturnSource } = await import("../src/server/storage-health.ts");
+const { STUCK_RETURN_AFTER_MS } = await import("../src/shared/storage-health.ts");
+
+test("a refused Git hand-back keeps the replaced directory, records the refusal and stuck-return, and asks the run", async () => {
+  const repo = join(home, "refused-hand-back-repo");
+  const head = seedGitRepo(repo, { branch: "main", files: { "f.txt": "base\n" } });
+  // Native pooling declines, so the manager degrades to its own throwaway Git tree, a `git` row:
+  // the provider the removed fork fallback ran for.
+  const declining = {
+    acquire: async () => ({ outcome: "notAcquired" as const, reason: "no native pool in this test" }),
+    // The repository has no dependency claim, so the cold tree is used as it is.
+    claimDisposableTree: async () => ({ kind: "none" as const }),
+  } as unknown as import("../src/server/worktrees/manager.ts").WorktreeManager;
+  const manager = new CheckLeaseManager(db, { verifyBase: verifyPinnedBase, manager: declining });
+  const attemptId = "att-refused-hand-back";
+  const path = await manager.acquireForAttempt({
+    attemptId, submissionId: "sub-refused", nodeId: "unit", repoRoot: repo, headSha: head,
+  });
+  assert.equal(store.get(attemptId)?.provider, "git");
+  assert.match(store.get(attemptId)?.treeIdentity ?? "", /^\d+:\d+:\d+$/, "the tree's identity was recorded");
+
+  // Someone moves the check's tree away and puts their own directory at its path.
+  rmSync(`${path}-original`, { recursive: true, force: true });
+  const { renameSync, writeFileSync, readdirSync } = await import("node:fs");
+  renameSync(path, `${path}-original`);
+  mkdirSync(path);
+  writeFileSync(join(path, "someone-elses.txt"), "keep me\n");
+
+  const expected = `${path} is occupied by a directory this check did not create, so it was left intact.`
+    + ` Move it out of ${path}; the next reclamation pass then settles the lease.`;
+  const intact = (pass: string) => {
+    // (a) Nothing is deleted: no fallback runs after upstream's refusal.
+    assert.deepEqual(readdirSync(path), ["someone-elses.txt"], `${pass} touched the replacement`);
+    assert.ok(readdirSync(`${path}-original`).includes("f.txt"), `${pass} touched the moved tree`);
+    assert.equal(store.get(attemptId)?.cleanupState, "returning", `${pass} settled the lease`);
+  };
+  const released = await manager.releaseForAttempt(attemptId);
+  assert.deepEqual(released, { outcome: "retry", reason: expected });
+  intact("the check-end release");
+  // The pass the removed fork fallback deleted on: a recovery proving the process group empty,
+  // with the replacement unknown to Git, inside check-worktrees and named for its attempt.
+  await manager.reconcileOnStartup(async () => "empty");
+  intact("a recovery pass with an empty process group");
+
+  // (b) The fork's recording: first refusal time and latest reason, and the stuck-return problem.
+  const [refused, ...others] = manager.refusedReturns().filter((row) => row.attemptId === attemptId);
+  assert.equal(others.length, 0);
+  assert.ok(refused && refused.firstRefusedAt > 0, "first_refused_at was recorded");
+  assert.deepEqual(refused!.refusal, { reason: expected, processes: [] });
+  const problems = stuckReturnSource({
+    checkRefusals: () => manager.refusedReturns(),
+    slotForLease: () => null,
+  })(refused!.firstRefusedAt + STUCK_RETURN_AFTER_MS).problems ?? [];
+  assert.ok(
+    problems.some((problem) => problem.id === `stuck-return:check:${attemptId}:${refused!.firstRefusedAt}`),
+    JSON.stringify(problems),
+  );
+
+  // (c) Upstream's attention reaches the run that owns the node, with the same request.
+  const attention = manager.cleanupAttentionForNode("sub-refused", "unit");
+  assert.equal(attention, expected, "the run was not asked to move the replacement");
+  assert.equal(store.get(attemptId)?.attention, expected);
+
+  store.setState(attemptId, "returned", Date.now());
 });
