@@ -1,7 +1,5 @@
 // Menu-bar presence. The tray shows a live one-line session summary and a menu of
-// app-level actions. Counts come from polling the daemon's /api/report (the same
-// projection the Roundup panel uses) - simple and robust; sub-second latency
-// isn't needed for a status glance.
+// app-level actions. Counts arrive on the daemon's counts-only event stream.
 
 import { Tray, Menu, nativeImage, app } from "electron";
 import type { MenuItemConstructorOptions } from "electron";
@@ -13,13 +11,7 @@ import { startAtLogin } from "./login-item.ts";
 import { join } from "node:path";
 import { hotkeySpeechJob } from "./voice-hotkey-tap.ts";
 import { voiceTray, type TrayVoiceState } from "./voice-tray.ts";
-
-interface ReportCounts {
-  needsYou: number;
-  working: number;
-  idle: number;
-  backlog: number;
-}
+import { startTrayCounts, type TrayCounts } from "./tray-counts.ts";
 
 export interface TrayHandlers {
   setMuted: (muted: boolean) => Promise<boolean>;
@@ -66,8 +58,15 @@ export function setTrayVoice(state: TrayVoiceState): void {
 }
 
 let tray: Tray | null = null;
-let poll: ReturnType<typeof setInterval> | null = null;
-let last: ReportCounts = { needsYou: 0, working: 0, idle: 0, backlog: 0 };
+/** How often Linux re-reads Start at login's files: the cadence the report poll redrew at. */
+const LOGIN_CHECK_MS = 3_000;
+let stopCounts: (() => void) | undefined;
+// Linux only: Start at login reads the desktop entry and its autostart copy from disk, and
+// counts now arrive only when they change, so a separate check redraws the menu when either
+// file appears or goes.
+let loginCheck: ReturnType<typeof setInterval> | undefined;
+let shownLogin = "";
+let last: TrayCounts | null = { needsYou: 0, working: 0, idle: 0, backlog: 0 };
 let buildDir = "";
 let voiceDir = "";
 let voiceImage: string | undefined;
@@ -76,7 +75,7 @@ let shownIcon = "";
 /** A voice mode's image while it shows one, otherwise this platform's (possibly badged) icon. */
 function currentIcon(): { path: string; template: boolean } {
   if (voiceImage) return { path: join(voiceDir, voiceImage), template: true };
-  return trayIcon(process.platform, buildDir, last.needsYou);
+  return trayIcon(process.platform, buildDir, last?.needsYou ?? 0);
 }
 
 function showIcon(): void {
@@ -100,8 +99,8 @@ function trayImage(iconPath: string, template: boolean): Electron.NativeImage {
   return nativeImage.createEmpty();
 }
 
-function summary(c: ReportCounts): string {
-  return `${c.needsYou} need you · ${c.working} working · ${c.idle} idle`;
+function summary(c: TrayCounts | null): string {
+  return c ? `${c.needsYou} need you · ${c.working} working · ${c.idle} idle` : "Session counts unavailable · Update daemon";
 }
 
 async function requestMute(handlers: TrayHandlers, muted: boolean): Promise<void> {
@@ -122,19 +121,28 @@ async function requestMute(handlers: TrayHandlers, muted: boolean): Promise<void
   }
 }
 
+function loginItem() {
+  return startAtLogin(process.platform, {
+    get: () => app.getLoginItemSettings().openAtLogin,
+    set: (openAtLogin) => app.setLoginItemSettings({ openAtLogin }),
+  });
+}
+
+function loginKey(login: ReturnType<typeof startAtLogin>): string {
+  return `${login.enabled}:${login.checked}:${login.hint ?? ""}`;
+}
+
 function render(handlers: TrayHandlers): void {
   if (!tray) return;
   const c = last;
   tray.setToolTip(`Mission Control - ${summary(c)}`);
   // A short title next to the icon draws the eye when something needs you. It is
   // macOS-only, so elsewhere the icon itself swaps to a badged image.
-  tray.setTitle(c.needsYou > 0 ? ` ${c.needsYou}` : "");
+  tray.setTitle(c && c.needsYou > 0 ? ` ${c.needsYou}` : "");
   showIcon();
 
-  const login = startAtLogin(process.platform, {
-    get: () => app.getLoginItemSettings().openAtLogin,
-    set: (openAtLogin) => app.setLoginItemSettings({ openAtLogin }),
-  });
+  const login = loginItem();
+  shownLogin = loginKey(login);
   const template: MenuItemConstructorOptions[] = [
     { label: `Mission Control`, enabled: false },
     { label: summary(c), enabled: false },
@@ -177,27 +185,6 @@ function render(handlers: TrayHandlers): void {
   tray.setContextMenu(presentation ? null : menu);
 }
 
-async function refresh(handlers: TrayHandlers): Promise<void> {
-  try {
-    const ctrl = new AbortController();
-    const t = setTimeout(() => ctrl.abort(), 1500);
-    const res = await fetch(`${BASE_URL}/api/report`, { signal: ctrl.signal });
-    clearTimeout(t);
-    if (!res.ok) return;
-    const report = (await res.json()) as { counts?: Partial<ReportCounts> };
-    const c = report.counts ?? {};
-    last = {
-      needsYou: c.needsYou ?? 0,
-      working: c.working ?? 0,
-      idle: c.idle ?? 0,
-      backlog: c.backlog ?? 0,
-    };
-    render(handlers);
-  } catch {
-    /* daemon momentarily unreachable - keep the last summary */
-  }
-}
-
 /**
  * `dir` holds the images `scripts/gen-icons.mjs` generates; `voiceImageDir` holds the voice
  * mode images, which replace the platform icon while a voice mode shows one.
@@ -221,14 +208,25 @@ export function createTray(dir: string, voiceImageDir: string, handlers: TrayHan
     if (presentation && menu) tray?.popUpContextMenu(menu);
   });
   render(handlers);
-  void refresh(handlers);
-  poll = setInterval(() => void refresh(handlers), 3000);
+  stopCounts = startTrayCounts(BASE_URL, counts => {
+    const changed = last?.needsYou !== counts?.needsYou || last?.working !== counts?.working || last?.idle !== counts?.idle;
+    last = counts;
+    if (changed) render(handlers);
+  });
+  if (process.platform === "linux") {
+    loginCheck = setInterval(() => {
+      if (loginKey(loginItem()) !== shownLogin) render(handlers);
+    }, LOGIN_CHECK_MS);
+  }
   return tray;
 }
 
 export function destroyTray(): void {
-  if (poll) clearInterval(poll);
-  poll = null;
+  stopCounts?.();
+  stopCounts = undefined;
+  clearInterval(loginCheck);
+  loginCheck = undefined;
+  shownLogin = "";
   menu = null;
   clearTimeout(muteConfirmation);
   muteConfirmation = undefined;

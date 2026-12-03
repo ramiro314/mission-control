@@ -266,7 +266,7 @@ export function typedSettings(
       field("inspector", "maxCommentsPerRound", "inspector-tuning", { label: "Inspector maximum comments per round" }),
     ]),
     ...bindTypedSettings({ schema: ShippingConfigPatchSchema, read: getShippingConfig, apply: owners.shipping, changed }, [
-      field("shipping", "closeSessionAfterMerge", "shipping-lifecycle", { label: "Close the session after merge" }),
+      field("shipping", "closeSessionAfterMerge", "shipping-lifecycle"),
       field("shipping", "soakMinutes", "soak"),
       field("shipping", "method", "merge-method", { choices: choices(ShippingConfigSchema.shape.method.unwrap().options) }),
       field("shipping", "stacking", "stacked-pull-requests"),
@@ -288,7 +288,17 @@ export function typedSettings(
       keywords: ["reports", "post_report"], access: "protected" as const,
       destination: "Settings > Reports",
     },
-    ...bindTypedSettings({ schema: WorkflowPolicyPatchSchema, read: getWorkflowPolicy, apply: owners.workflows, changed }, [
+    ...bindTypedSettings({
+      schema: WorkflowPolicyPatchSchema, read: getWorkflowPolicy, changed,
+      apply: patch => {
+        // Session callers may extend the saved floor, including while legacy cleanup is inactive.
+        const floor = patch.retention?.maxCompletedRuns;
+        if (floor !== undefined && floor < getWorkflowPolicy().retention.maxCompletedRuns) {
+          throw new InvalidSettingValue("Only the operator can reduce the saved newest-runs limit.");
+        }
+        return owners.workflows(patch);
+      },
+    }, [
       field("workflows", "skipPassedJudges", "workflow-judge-passes"),
       ...(["rawEvidenceDays", "completedRunDays", "maxCompletedRuns"] as const).map(id =>
         field("workflows", `retention.${id}`, "workflow-retention", { label: `Workflow retention ${id}` })),

@@ -9,6 +9,7 @@ The flag core stores one set of operator choices for this machine. The registry 
 [Voice first-preview hold](voice.md#first-preview-hold-preview) (`voice-first-preview-hold`),
 [Voice prefix recovery](voice.md#prefix-recovery-preview) (`voice-prefix-recovery`) and
 [Spoken inbox announcements](voice.md#spoken-inbox-announcements-preview) (`voice-spoken-replies`) as previews.
+[Workflow history retention](workflows.md#retention-history-exports-and-workflow-health) is on by default.
 Settings > Feature flags controls these choices. The ai-conductor integration switch is unchanged.
 Flags that have finished their lifecycle are listed in `RETIRED_FEATURE_FLAG_IDS`; their features
 are always on.
@@ -171,6 +172,16 @@ Do not skip the default-on release: it gives operators a way to disable a proble
 feature becomes permanent. Removing a flag makes the feature unconditional by deleting its
 gates, not by resolving an unknown id as on.
 
+### Workflow history retention starts at default-on
+
+The operator approved an exception to the preview stage for `workflow-history-retention`.
+Existing installations enable age-based cleanup on upgrade. A valid saved history duration
+still applies, and installations with no saved duration use 30 days. The first sweep can
+delete eligible history that the legacy newest-runs floor protected and cancel stale blocked
+runs that are eligible for cleanup. Operators can select the legacy policy by turning off
+**Workflow history retention** under **Settings > Feature flags > Advanced**.
+See [workflow retention safeguards](workflows.md#retention-history-exports-and-workflow-health).
+
 ### Recorded exception: 23 previews retired without a default-on release
 
 In December 2026 the operator retired 23 previews straight from `preview`, without a
@@ -231,6 +242,7 @@ authority require an operator. Each new feature flag declares its session policy
 | `shaper-sign-in` | preview | Whether a remote shaper whose server carries the `auth` marker may be called, the sign-in routes (`/api/shaping/sign-in`, its callback and `/api/shaping/sign-out`), `signIns` in `GET /api/shaping`, and the `shaping_sign_ins` event and snapshot field. While it is off such a shaper is `unavailable` and is not called; while it is on it is still `unavailable` until calls use the sign-in in a later release. The schema accepts the marker either way, so a marked shaper is always a known shaper | [A shaper that signs in](task-shaping.md#a-shaper-that-signs-in) |
 | `resident-card-names` | preview | The Resident name with call sign checkboxes in Settings > Display and the profile name they add to a resident's Board card beside its call sign. Off, the card shows the call sign alone and the stored styles are kept | [Residents](residents.md#finding-a-resident) |
 | `voice` | preview | Every voice route (`/api/voice/*` and `/voice/*`, listed in [Voice addressing](voice.md#routes)), the `voice_state`, `voice_roster`, and `voice_card` events, the `voice` and `voiceCards` reconnect snapshot fields, the speech model manager, the Settings > Voice category with its roster, the **Call sign** field under Dispatch > Advanced, the **Reference name** field on a resident profile, and the Setup panel's Voice family. A call sign or reference name already saved is kept while the flag is off, and the task and profile routes accept one either way, but it names an agent (in the inbox, cards, alerts, the Away digest and report authors) only while the flag is on | [Voice addressing](voice.md) |
+| `voice-local-holds` | default-on | The macOS desktop sends dedicated Push-to-talk edges to its native listener over stdin. The daemon checks the completed hold against its current capture grant. | [Voice addressing](voice.md#direct-push-to-talk) |
 | `voice-first-preview-hold` | preview | The `firstPreviewVoicedMs` field of the Always-on listener directive, which makes the macOS listener hold a phrase's first live words, in the transcript overlay and a focused editor's dictation preview, until it holds 300 ms of voiced audio. Final decoding, routing, delivery, Push-to-talk and the overlay's expiry are unchanged. Turning it off or on is a live directive edit that keeps the open microphone | [Voice addressing](voice.md#first-preview-hold-preview) |
 
 `test/feature-flags.test.ts` checks every shipped definition against the id rules.

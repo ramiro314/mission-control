@@ -315,6 +315,11 @@ export class CheckRuntime {
     return this.leases.unresolvedLeaseForNode(submissionId, nodeId);
   }
 
+  /** Contract R's companion: what a person must do before that lease can settle, if anything. */
+  cleanupAttentionForNode(submissionId: string, nodeId: string): string | null {
+    return this.leases.cleanupAttentionForNode(submissionId, nodeId);
+  }
+
   private async execute(
     attempt: CheckAttemptRef,
     request: CheckExecutionRequest,
@@ -734,7 +739,7 @@ export class CheckRuntime {
     }
     let released: CheckLeaseRelease;
     try {
-      released = await this.leases.releaseForAttempt(attemptId, this.groupRecovery);
+      released = await this.leases.releaseForAttempt(attemptId);
     } catch (err) {
       // Ownership is dropped in `releaseForAttempt`'s own `finally`, but a throw before that is
       // reached would leave this attempt looking like a check still running - which is the one
@@ -754,9 +759,10 @@ export class CheckRuntime {
           + "handed back, so what the command was standing in cannot be established",
       };
     }
+    // The reason last and unwrapped: a request for a person can end in a command to copy.
     return {
       ok: false,
-      reason: `the worktree could not be handed back (${released.reason}), and the lease is kept`,
+      reason: `the worktree could not be handed back, and the lease is kept: ${released.reason}`,
     };
   }
 }

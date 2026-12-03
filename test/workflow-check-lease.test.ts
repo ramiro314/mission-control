@@ -1,7 +1,6 @@
 import { after, afterEach, test } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { seedGitRepo } from "./helpers/git-fixture.ts";
 import { tempDir } from "./temp-root.mjs";
@@ -639,25 +638,16 @@ test("a refused native release stores the processes occupying the slot in the ch
     release: async () => next,
     settleDomainLease: () => {},
   } as unknown as import("../src/server/worktrees/manager.ts").WorktreeManager;
-  // A native slot is a pool slot: a failed release never reaches the Git tree deletion (S11).
-  const s11: string[] = [];
   const manager = new CheckLeaseManager(db, {
     verifyBase: async (_r, sha) => sha,
     manager: allocator,
-    occupancy: idle,
-    removeTree: async (path) => {
-      s11.push(`delete ${path}`);
-    },
-    pruneRegistrations: async () => {
-      s11.push("prune");
-    },
   });
   store.insertHeld({
     attemptId: "att-native", submissionId: "sub-native", nodeId: "unit", repoRoot: "/repo",
     leasePath: "/pool/slot-1", holderToken: "lease-native", provider: "mission", leaseId: "lease-native", now: 1,
   });
 
-  assert.deepEqual(await manager.releaseForAttempt("att-native", empty), {
+  assert.deepEqual(await manager.releaseForAttempt("att-native"), {
     outcome: "retry",
     reason: "refused: one or more processes still occupy the worktree",
   });
@@ -678,7 +668,6 @@ test("a refused native release stores the processes occupying the slot in the ch
   next = { outcome: "released" };
   assert.deepEqual(await manager.releaseForAttempt("att-native"), { outcome: "returned" });
   assert.deepEqual(manager.refusedReturns(), []);
-  assert.deepEqual(s11, [], "a native slot is never deleted or pruned by the check lease");
 });
 
 test("a release that cannot read the pool does not become an authorised return", async () => {
@@ -995,390 +984,136 @@ test("pinnedPaths contributes no path for a returned or a lost row", async () =>
   await m.manager.releaseForAttempt("att-pin-held");
 });
 
-// ---- a Git check tree that Git no longer recognizes (S11) --------------------
+// ---- startup reconciliation off the startup path ----------------------------
 //
-// What is at stake: a disposable Git check tree whose `.git` is gone fails
-// `git worktree remove --force` with "validation failed" on every pass, and the sweep leaves it
-// because the lease still names it, so it held its disk forever. Deleting it is right only for
-// a real folder inside `check-worktrees/` with no process in it; deleting anything else, or a
-// tree Git still knows, would lose work or reach outside the directory.
+// What is at stake: the daemon does not await `reconcileOnStartup`, so a slow hand-back must
+// not let a new check lease a tree a durable row still names. Every live row is pinned before
+// the pass's first await, and stays pinned until its hand-back finishes.
 
-const { CHECK_WORKTREES_DIR } = await import("../src/server/config.ts");
-const { OrphanTreeSweep, ORPHAN_TREE_GRACE_MS, referencedTreePaths } =
-  await import("../src/server/worktrees/orphan-sweep.ts");
-const { InFlightTrees } = await import("../src/server/worktrees/in-flight.ts");
-type Occupancy = import("../src/server/worktrees/occupancy.ts").WorktreeOccupancy;
-type LeaseDeps = ConstructorParameters<typeof CheckLeaseManager>[1];
-
-function git(cwd: string, ...args: string[]): string {
-  return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
-}
-
-const idle = async (paths: readonly string[]) =>
-  new Map<string, Occupancy>(paths.map((path) => [path, { status: "known", occupants: [] }]));
-const empty: CheckGroupRecovery = async () => "empty";
-
-let gitTrees = 0;
-/**
- * A repository and one `returning` Git check lease on a tree it registered. `at` places the
- * tree somewhere other than `check-worktrees/<attempt>`; `leasePath` records another path.
- */
-function gitCheckTree(opts: { at?: (attemptId: string) => string; relativePaths?: boolean } = {}) {
-  const repo = realpathSync(mkdtempSync(join(home, "git-repo-")));
-  git(repo, "init", "-q", "-b", "main");
-  git(repo, "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "init");
-  mkdirSync(CHECK_WORKTREES_DIR, { recursive: true });
-  const attemptId = `git-check-${++gitTrees}`;
-  const path = opts.at?.(attemptId) ?? join(realpathSync(CHECK_WORKTREES_DIR), attemptId);
-  mkdirSync(join(path, ".."), { recursive: true });
-  git(repo, ...(opts.relativePaths ? ["-c", "worktree.useRelativePaths=true"] : []), "worktree", "add", "-q", "--detach", path);
-  store.insertHeld({
-    attemptId, submissionId: `sub-${attemptId}`, nodeId: "gate", repoRoot: repo, leasePath: path,
-    holderToken: `mission-control-check-${attemptId}`, provider: "git", now: Date.now(),
-  });
-  store.setState(attemptId, "returning", Date.now());
-  return { repo, attemptId, path };
-}
-
-function registered(repo: string, path: string): boolean {
-  return git(repo, "worktree", "list", "--porcelain").split("\n").includes(`worktree ${path}`);
-}
-
-/** A manager whose prune is the real orphan sweep's, scoped to this test's state home. */
-function gitManager(repo: string, deps: LeaseDeps = {}) {
-  const sweep = new OrphanTreeSweep({
-    directories: [CHECK_WORKTREES_DIR],
-    stateHome: home,
-    referencedPaths: () => referencedTreePaths(db),
-    slotPaths: () => [],
-    sourceRepositories: () => [repo],
-    inFlight: new InFlightTrees(),
-    occupancy: idle,
-    now: () => Date.now() + 2 * ORPHAN_TREE_GRACE_MS,
-  });
-  const manager = new CheckLeaseManager(db, {
-    verifyBase: async (_repoRoot, sha) => sha,
-    occupancy: idle,
-    pruneRegistrations: () => sweep.pruneRegistrations(),
-    ...deps,
-  });
-  return { manager, sweep };
-}
-
-/** End a case that deliberately leaves its lease `returning`. */
-function abandon(attemptId: string): void {
-  store.setState(attemptId, "returned", Date.now());
-}
-
-test("a returning Git check tree that lost .git is deleted, then settled, then pruned in one pass", async () => {
-  const tree = gitCheckTree();
-  rmSync(join(tree.path, ".git"));
-  writeFileSync(join(tree.path, "build.log"), "22 GB of output\n");
-  store.recordRefusal(tree.attemptId, { reason: "validation failed", processes: [] }, 1);
-  const order: string[] = [];
-  const { manager, sweep } = gitManager(tree.repo, {
-    removeTree: async (path) => {
-      order.push(`delete while ${store.get(tree.attemptId)?.cleanupState}`);
-      rmSync(path, { recursive: true });
-    },
-    pruneRegistrations: async () => {
-      order.push(`prune while ${store.get(tree.attemptId)?.cleanupState}`);
-      assert.deepEqual(manager.refusedReturns(), [], "stuck-return cleared before the prune");
-      assert.deepEqual(await sweep.pruneRegistrations(), [tree.path]);
-    },
-  });
-  assert.deepEqual(manager.refusedReturns().map((each) => each.attemptId), [tree.attemptId]);
-
-  await manager.reclaimLeaked(empty);
-
-  assert.deepEqual(order, ["delete while returning", "prune while returned"]);
-  assert.equal(store.get(tree.attemptId)?.cleanupState, "returned");
-  assert.equal(existsSync(tree.path), false);
-  assert.equal(registered(tree.repo, tree.path), false, "the registration went in the same pass");
-  assert.deepEqual(manager.pinnedPaths(), []);
-});
-
-test("startup reconciliation pins every live tree before the first await while a slow delete runs", async () => {
-  const tree = gitCheckTree();
-  rmSync(join(tree.path, ".git"));
-  let finishDelete!: () => void;
-  const deleting = new Promise<void>((resolve) => (finishDelete = resolve));
-  let deleteStarted!: () => void;
-  const started = new Promise<void>((resolve) => (deleteStarted = resolve));
-  const { manager } = gitManager(tree.repo, {
-    removeTree: async (path) => {
-      deleteStarted();
-      await deleting;
-      rmSync(path, { recursive: true });
-    },
-  });
-
-  const startup = manager.reconcileOnStartup(empty);
-
-  assert.deepEqual(manager.pinnedPaths(), [tree.path], "pinned synchronously, before anything is awaited");
-  await started;
-  assert.equal(store.get(tree.attemptId)?.cleanupState, "returning", "the delete is still running");
-  assert.deepEqual(manager.pinnedPaths(), [tree.path]);
-
-  finishDelete();
-  await startup;
-
-  assert.equal(store.get(tree.attemptId)?.cleanupState, "returned");
-  assert.equal(existsSync(tree.path), false);
-  assert.deepEqual(manager.pinnedPaths(), []);
-});
-
-test("a tree whose .git names a Git directory belonging to another tree is deleted", async () => {
-  const tree = gitCheckTree();
-  const other = gitCheckTree();
-  writeFileSync(join(tree.path, ".git"), readFileSync(join(other.path, ".git")));
-  const { manager } = gitManager(tree.repo);
-  // Git refuses this removal on its own; the point is what happens after it does.
-  git(tree.repo, "worktree", "lock", tree.path);
-
-  assert.deepEqual(await manager.releaseForAttempt(tree.attemptId, empty), { outcome: "returned" });
-  assert.equal(existsSync(tree.path), false);
-  assert.ok(existsSync(other.path), "the tree the stray .git named is untouched");
-  abandon(other.attemptId);
-});
-
-test("a tree whose .git names a Git directory that is gone is deleted", async () => {
-  // The registration stays, so Git still lists the path and refuses its removal; the `.git`
-  // file is present but names nothing, once as a missing path and once as a plain file.
-  const notADirectory = join(home, "not-a-git-directory");
-  writeFileSync(notADirectory, "a file\n");
-  for (const gitdir of [join(home, "no-such-git-directory"), notADirectory]) {
-    const tree = gitCheckTree();
-    writeFileSync(join(tree.path, ".git"), `gitdir: ${gitdir}\n`);
-    const { manager } = gitManager(tree.repo);
-
-    assert.deepEqual(await manager.releaseForAttempt(tree.attemptId, empty), { outcome: "returned" });
-    assert.equal(existsSync(tree.path), false);
-    assert.equal(registered(tree.repo, tree.path), false, "the scoped prune removed the registration");
-  }
-});
-
-test("a prune that fails is left to the next sweep, which no row stops any more", async () => {
-  const tree = gitCheckTree();
-  rmSync(join(tree.path, ".git"));
-  const { manager, sweep } = gitManager(tree.repo, {
-    pruneRegistrations: async () => {
-      throw new Error("git worktree list timed out");
-    },
-  });
-
-  assert.deepEqual(await manager.releaseForAttempt(tree.attemptId, empty), { outcome: "returned" });
-  assert.equal(existsSync(tree.path), false);
-  assert.ok(registered(tree.repo, tree.path), "the failed prune left the registration");
-
-  const swept = await sweep.sweep();
-  assert.deepEqual(swept.pruned, [tree.path]);
-  assert.equal(registered(tree.repo, tree.path), false);
-});
-
-test("a deletion that fails keeps the lease returning, with why", async () => {
-  const tree = gitCheckTree();
-  rmSync(join(tree.path, ".git"));
-  let pruned = false;
-  const { manager } = gitManager(tree.repo, {
-    removeTree: async () => {
-      throw new Error("EACCES: permission denied");
-    },
-    pruneRegistrations: async () => {
-      pruned = true;
-    },
-  });
-
-  const result = await manager.releaseForAttempt(tree.attemptId, empty);
-  assert.equal(result.outcome, "retry");
-  assert.match(result.outcome === "retry" ? result.reason : "", /validation failed.*deleting the tree failed: EACCES/s);
-  assert.equal(store.get(tree.attemptId)?.cleanupState, "returning");
-  assert.ok(existsSync(tree.path));
-  assert.equal(pruned, false);
-  assert.deepEqual(manager.pinnedPaths(), [tree.path]);
-  abandon(tree.attemptId);
-});
-
-test("a run cut off after the deletion settles on the next pass through the ordinary return", async () => {
-  const tree = gitCheckTree();
-  // The folder is gone and the lease is still returning: exactly what a crash after step 1 leaves.
-  rmSync(tree.path, { recursive: true });
-  let deleted = false;
-  const { manager } = gitManager(tree.repo, {
-    removeTree: async () => {
-      deleted = true;
-    },
-  });
-
-  assert.deepEqual(await manager.releaseForAttempt(tree.attemptId), { outcome: "returned" });
-  assert.equal(deleted, false, "git worktree remove accepted the absent tree on its own");
-  assert.equal(registered(tree.repo, tree.path), false);
-});
-
-test("an absent tree whose ordinary return fails settles through its parent's containment", async () => {
-  const tree = gitCheckTree();
-  git(tree.repo, "worktree", "lock", tree.path);
-  rmSync(tree.path, { recursive: true });
-  const { manager } = gitManager(tree.repo);
-
-  assert.deepEqual(await manager.releaseForAttempt(tree.attemptId), { outcome: "returned" });
-  assert.deepEqual(manager.refusedReturns(), []);
-});
-
-test("an absent tree whose parent resolves outside check-worktrees is refused", async () => {
-  const outside = realpathSync(mkdtempSync(join(home, "outside-")));
-  const link = join(realpathSync(CHECK_WORKTREES_DIR), `link-${gitTrees}`);
-  symlinkSync(outside, link);
-  for (const at of [(id: string) => join(outside, id), (id: string) => join(link, id)]) {
-    const tree = gitCheckTree({ at });
-    // Git records the resolved path; registered through the link, as the lease names it, the
-    // ordinary ownership check still finds it and the return reaches the containment check.
-    writeFileSync(join(tree.repo, ".git", "worktrees", tree.attemptId, "gitdir"), `${join(tree.path, ".git")}\n`);
-    assert.ok(registered(tree.repo, tree.path));
-    git(tree.repo, "worktree", "lock", tree.path);
-    rmSync(tree.path, { recursive: true });
-    const { manager } = gitManager(tree.repo);
-
-    const result = await manager.releaseForAttempt(tree.attemptId, empty);
-    assert.equal(result.outcome, "retry");
-    assert.match(result.outcome === "retry" ? result.reason : "", /locked.*the parent of .* does not resolve to/s);
-    assert.equal(store.get(tree.attemptId)?.cleanupState, "returning");
-    abandon(tree.attemptId);
-  }
-});
-
-test("a recorded path that is now a symlink is refused, whether or not it dangles", async () => {
-  const target = realpathSync(mkdtempSync(join(home, "target-")));
-  writeFileSync(join(target, "keep.txt"), "not ours\n");
-  for (const pointsAt of [target, join(home, "nowhere")]) {
-    const tree = gitCheckTree();
-    git(tree.repo, "worktree", "lock", tree.path);
-    rmSync(tree.path, { recursive: true });
-    symlinkSync(pointsAt, tree.path);
-    const { manager } = gitManager(tree.repo);
-
-    const result = await manager.releaseForAttempt(tree.attemptId, empty);
-    assert.match(result.outcome === "retry" ? result.reason : "", /is a symlink/);
-    assert.equal(store.get(tree.attemptId)?.cleanupState, "returning");
-    assert.ok(existsSync(join(target, "keep.txt")));
-    abandon(tree.attemptId);
-  }
-});
-
-test("deletion is refused while the process group or an occupant may be alive", async () => {
-  const occupant = {
-    pid: 4242, ppid: 1, startRaw: "", startMs: 0, command: "node build.js", cwd: "", knownOwner: null,
+test("startup reconciliation pins every live tree before the first await while a slow release runs", async () => {
+  const lease = {
+    slotId: "slot-startup", poolId: "pool-1", path: "/pool/slot-startup", provider: "mission" as const,
+    leaseId: "lease-startup", owner: { kind: "check" as const, key: "att-startup" },
+    baseSha: SHA, slotVersion: 1,
   };
-  const cases: Array<{ deps: LeaseDeps; recovery?: CheckGroupRecovery; reason: RegExp }> = [
-    { deps: {}, recovery: async () => "not-empty", reason: /process group is still running/ },
-    { deps: {}, recovery: async () => "unknown", reason: /process-group state is unknown/ },
-    // The default seam refuses, so a caller that cannot prove the group empty keeps the tree.
-    { deps: {}, reason: /process-group state is unknown/ },
-    {
-      deps: { occupancy: async (paths) => new Map(paths.map((path) => [path, { status: "known", occupants: [{ ...occupant, cwd: path }] }])) },
-      recovery: empty,
-      reason: /1 process\(es\) still use it/,
+  let finishRelease!: () => void;
+  const releasing = new Promise<void>((resolve) => (finishRelease = resolve));
+  let releaseStarted!: () => void;
+  const started = new Promise<void>((resolve) => (releaseStarted = resolve));
+  const allocator = {
+    lookupLease: () => ({ state: "active" as const, lease }),
+    release: async () => {
+      releaseStarted();
+      await releasing;
+      return { outcome: "released" as const };
     },
-    {
-      deps: { occupancy: async (paths) => new Map(paths.map((path) => [path, { status: "unknown", reason: "ps timed out" }])) },
-      recovery: empty,
-      reason: /could not be inspected: ps timed out/,
-    },
-  ];
-  for (const each of cases) {
-    const tree = gitCheckTree();
-    rmSync(join(tree.path, ".git"));
-    const { manager } = gitManager(tree.repo, each.deps);
-
-    const result = each.recovery
-      ? await manager.releaseForAttempt(tree.attemptId, each.recovery)
-      : await manager.releaseForAttempt(tree.attemptId);
-    assert.match(result.outcome === "retry" ? result.reason : "", each.reason);
-    assert.ok(existsSync(tree.path));
-    assert.equal(store.get(tree.attemptId)?.cleanupState, "returning");
-    abandon(tree.attemptId);
-  }
-});
-
-test("deletion is refused for a tree outside check-worktrees and for one reached through a symlink", async () => {
-  const outside = realpathSync(mkdtempSync(join(home, "elsewhere-")));
-  const direct = gitCheckTree({ at: (id) => join(outside, id) });
-  rmSync(join(direct.path, ".git"));
-  const directResult = await gitManager(direct.repo).manager.releaseForAttempt(direct.attemptId, empty);
-  assert.match(directResult.outcome === "retry" ? directResult.reason : "", /does not resolve to a child of/);
-  assert.ok(existsSync(direct.path));
-  abandon(direct.attemptId);
-
-  // The lease names `check-worktrees/<attempt>`, but that is a link to a tree elsewhere.
-  const real = gitCheckTree({ at: (id) => join(outside, `${id}-real`) });
-  rmSync(join(real.path, ".git"));
-  const leasePath = join(realpathSync(CHECK_WORKTREES_DIR), `${real.attemptId}-linked`);
-  symlinkSync(real.path, leasePath);
+    settleDomainLease: () => {},
+  } as unknown as import("../src/server/worktrees/manager.ts").WorktreeManager;
+  const manager = new CheckLeaseManager(db, { verifyBase: async (_r, sha) => sha, manager: allocator });
   store.insertHeld({
-    attemptId: `${real.attemptId}-linked`, submissionId: "sub", nodeId: "gate", repoRoot: real.repo,
-    leasePath, holderToken: "h", provider: "git", now: Date.now(),
+    attemptId: "att-startup", submissionId: "sub-startup", nodeId: "unit", repoRoot: "/repo",
+    leasePath: lease.path, holderToken: "lease-startup", provider: "mission", leaseId: "lease-startup", now: 1,
   });
-  store.setState(`${real.attemptId}-linked`, "returning", Date.now());
-  const linked = await gitManager(real.repo).manager.releaseForAttempt(`${real.attemptId}-linked`, empty);
-  assert.match(linked.outcome === "retry" ? linked.reason : "", /is a symlink/);
-  assert.ok(existsSync(real.path));
-  abandon(real.attemptId);
-  abandon(`${real.attemptId}-linked`);
+  store.setState("att-startup", "returning", 1);
+
+  let reconciled = false;
+  const startup = manager.reconcileOnStartup(async () => "empty").then(() => { reconciled = true; });
+
+  assert.deepEqual(manager.pinnedPaths(), [lease.path], "pinned synchronously, before anything is awaited");
+  await started;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(reconciled, false, "reconciliation finished before its slow release did");
+  assert.equal(store.get("att-startup")?.cleanupState, "returning", "the release is still running");
+  assert.deepEqual(manager.pinnedPaths(), [lease.path]);
+
+  finishRelease();
+  await startup;
+  assert.equal(reconciled, true);
+
+  assert.equal(store.get("att-startup")?.cleanupState, "returned");
+  assert.deepEqual(manager.pinnedPaths(), []);
 });
 
-test("a tree registered with relative paths is still recognized, and keeps today's failed return", async () => {
-  // `worktree.useRelativePaths` writes both pointers relative to their own directory, so the
-  // back-pointer must be resolved against the Git directory, never the daemon's cwd.
-  const tree = gitCheckTree({ relativePaths: true });
-  const gitdir = join(tree.repo, ".git", "worktrees", tree.attemptId);
-  assert.ok(!readFileSync(join(gitdir, "gitdir"), "utf8").startsWith("/"), "the fixture wrote a relative back-pointer");
-  git(tree.repo, "worktree", "lock", tree.path);
-  let deleted = false;
-  const { manager } = gitManager(tree.repo, {
-    removeTree: async () => {
-      deleted = true;
-    },
-  });
-
-  const result = await manager.releaseForAttempt(tree.attemptId, empty);
-  const reason = result.outcome === "retry" ? result.reason : "";
-  assert.match(reason, /cannot remove a locked working tree/);
-  assert.doesNotMatch(reason, /not deleted|deleting/);
-  assert.equal(deleted, false);
-  assert.ok(existsSync(join(tree.path, ".git")));
-  abandon(tree.attemptId);
+test("the daemon starts check lease reconciliation without awaiting it, so a slow release never holds back listen", () => {
+  // A pending reconciliation (above) must not delay startup: the daemon calls it as a statement
+  // with only a rejection handler, never behind `await`, so it starts listening at once.
+  const index = readFileSync(join(import.meta.dirname, "../src/server/index.ts"), "utf8");
+  const calls = [...index.matchAll(/^(.*)checkLeases\.reconcileOnStartup\(/gm)];
+  assert.equal(calls.length, 1, "expected exactly one startup reconciliation call");
+  assert.equal(calls[0]![1], "", "the call is a bare statement, not awaited or assigned");
+  assert.match(index, /checkLeases\.reconcileOnStartup\(checkRuntime\.groupRecovery\)\.catch\(/);
 });
 
-test("retryReturning deletes such a tree only with the group recovery it is handed", async () => {
-  const tree = gitCheckTree();
-  rmSync(join(tree.path, ".git"));
-  const { manager } = gitManager(tree.repo);
+// ---- a refused Git hand-back: the fork's recording beside upstream's attention -------------
+//
+// What is at stake: the 2026-12-03 sync combined the fork's refused-return recording
+// (`first_refused_at`, `last_refusal`, the `stuck-return` storage problem) with upstream's
+// `attention`, and removed the fork's fallback that deleted a Git tree after upstream's hand-back
+// refused. A refusal that needs a person - here a directory put in place of the check's tree -
+// must keep the directory, record both sides, and keep doing so on every later pass.
 
-  const refused = await manager.retryReturning(tree.attemptId);
-  assert.match(refused?.outcome === "retry" ? refused.reason : "", /process-group state is unknown/);
-  assert.ok(existsSync(tree.path));
+const { stuckReturnSource } = await import("../src/server/storage-health.ts");
+const { STUCK_RETURN_AFTER_MS } = await import("../src/shared/storage-health.ts");
 
-  assert.deepEqual(await manager.retryReturning(tree.attemptId, empty), { outcome: "returned" });
-  assert.equal(existsSync(tree.path), false);
-});
-
-test("a tree Git still recognizes keeps today's failed return, untouched", async () => {
-  const tree = gitCheckTree();
-  git(tree.repo, "worktree", "lock", tree.path);
-  let deleted = false;
-  const { manager } = gitManager(tree.repo, {
-    removeTree: async () => {
-      deleted = true;
-    },
+test("a refused Git hand-back keeps the replaced directory, records the refusal and stuck-return, and asks the run", async () => {
+  const repo = join(home, "refused-hand-back-repo");
+  const head = seedGitRepo(repo, { branch: "main", files: { "f.txt": "base\n" } });
+  // Native pooling declines, so the manager degrades to its own throwaway Git tree, a `git` row:
+  // the provider the removed fork fallback ran for.
+  const declining = {
+    acquire: async () => ({ outcome: "notAcquired" as const, reason: "no native pool in this test" }),
+    // The repository has no dependency claim, so the cold tree is used as it is.
+    claimDisposableTree: async () => ({ kind: "none" as const }),
+  } as unknown as import("../src/server/worktrees/manager.ts").WorktreeManager;
+  const manager = new CheckLeaseManager(db, { verifyBase: verifyPinnedBase, manager: declining });
+  const attemptId = "att-refused-hand-back";
+  const path = await manager.acquireForAttempt({
+    attemptId, submissionId: "sub-refused", nodeId: "unit", repoRoot: repo, headSha: head,
   });
+  assert.equal(store.get(attemptId)?.provider, "git");
+  assert.match(store.get(attemptId)?.treeIdentity ?? "", /^\d+:\d+:\d+$/, "the tree's identity was recorded");
 
-  const result = await manager.releaseForAttempt(tree.attemptId, empty);
-  assert.equal(result.outcome, "retry");
-  const reason = result.outcome === "retry" ? result.reason : "";
-  assert.match(reason, /cannot remove a locked working tree/);
-  assert.doesNotMatch(reason, /not deleted|deleting/);
-  assert.equal(deleted, false);
-  assert.ok(existsSync(join(tree.path, ".git")));
-  assert.equal(store.get(tree.attemptId)?.cleanupState, "returning");
-  abandon(tree.attemptId);
+  // Someone moves the check's tree away and puts their own directory at its path.
+  rmSync(`${path}-original`, { recursive: true, force: true });
+  const { renameSync, writeFileSync, readdirSync } = await import("node:fs");
+  renameSync(path, `${path}-original`);
+  mkdirSync(path);
+  writeFileSync(join(path, "someone-elses.txt"), "keep me\n");
+
+  const expected = `${path} is occupied by a directory this check did not create, so it was left intact.`
+    + ` Move it out of ${path}; the next reclamation pass then settles the lease.`;
+  const intact = (pass: string) => {
+    // (a) Nothing is deleted: no fallback runs after upstream's refusal.
+    assert.deepEqual(readdirSync(path), ["someone-elses.txt"], `${pass} touched the replacement`);
+    assert.ok(readdirSync(`${path}-original`).includes("f.txt"), `${pass} touched the moved tree`);
+    assert.equal(store.get(attemptId)?.cleanupState, "returning", `${pass} settled the lease`);
+  };
+  const released = await manager.releaseForAttempt(attemptId);
+  assert.deepEqual(released, { outcome: "retry", reason: expected });
+  intact("the check-end release");
+  // The pass the removed fork fallback deleted on: a recovery proving the process group empty,
+  // with the replacement unknown to Git, inside check-worktrees and named for its attempt.
+  await manager.reconcileOnStartup(async () => "empty");
+  intact("a recovery pass with an empty process group");
+
+  // (b) The fork's recording: first refusal time and latest reason, and the stuck-return problem.
+  const [refused, ...others] = manager.refusedReturns().filter((row) => row.attemptId === attemptId);
+  assert.equal(others.length, 0);
+  assert.ok(refused && refused.firstRefusedAt > 0, "first_refused_at was recorded");
+  assert.deepEqual(refused!.refusal, { reason: expected, processes: [] });
+  const problems = stuckReturnSource({
+    checkRefusals: () => manager.refusedReturns(),
+    slotForLease: () => null,
+  })(refused!.firstRefusedAt + STUCK_RETURN_AFTER_MS).problems ?? [];
+  assert.ok(
+    problems.some((problem) => problem.id === `stuck-return:check:${attemptId}:${refused!.firstRefusedAt}`),
+    JSON.stringify(problems),
+  );
+
+  // (c) Upstream's attention reaches the run that owns the node, with the same request.
+  const attention = manager.cleanupAttentionForNode("sub-refused", "unit");
+  assert.equal(attention, expected, "the run was not asked to move the replacement");
+  assert.equal(store.get(attemptId)?.attention, expected);
+
+  store.setState(attemptId, "returned", Date.now());
 });

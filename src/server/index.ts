@@ -385,7 +385,7 @@ const inboxAnnouncer = new InboxAnnouncer({
 });
 const directAnswerScan = setInterval(() => {
   try {
-    scanWrittenReplies(registry, (sessionId, requestId) => admitWrittenAnswer(registry, sessionId, requestId));
+    scanWrittenReplies(registry, (sessionId, requestId, evidence) => admitWrittenAnswer(registry, sessionId, requestId, evidence));
   } catch (error) {
     console.warn("[spoken-replies] Could not check pending written finals", error instanceof Error ? error.name : "error");
   }
@@ -554,13 +554,11 @@ const checkScheduler = createCheckScheduler();
 // back for minutes. Best-effort, because one unreconcilable lease must not stop the daemon.
 // Unreferenced folders under the overflow and check-fallback directories. Husks and clean trees
 // are removed on each maintenance pass; a dirty one is kept and listed as `dirty-orphan-folder`,
-// and Worktrees > Unowned trees discards it through the preview below. Created before the check
-// leases, whose startup reconciliation may already prune a deleted check tree's registration.
+// and Worktrees > Unowned trees discards it through the preview below.
 const orphanTrees = new OrphanTreeSweep();
 const checkLeases = new CheckLeaseManager(undefined, {
   manager: worktrees,
   legacy: legacyWorktrees,
-  pruneRegistrations: () => orphanTrees.pruneRegistrations(),
 });
 const commandArtifacts = new WorkflowCommandArtifactService();
 // The operator's test lease and concurrency settings reach the executor here and nowhere
@@ -646,6 +644,8 @@ const workflows = new WorkflowManager(registry, personas.store, {
   // attempt's lease is still unresolved.
   unresolvedCheckLease: (submissionId, nodeId) =>
     checkRuntime.unresolvedLeaseForNode(submissionId, nodeId),
+  checkCleanupAttention: (submissionId, nodeId) =>
+    checkRuntime.cleanupAttentionForNode(submissionId, nodeId),
   inject: runtimePromptInjector(sdkSessions),
   // A recheck of a closed-PR block asks GitHub again, because the Inspector sweep never reads
   // a row it retired as closed.
@@ -728,7 +728,7 @@ const orphanProcesses = new OrphanProcessMonitor({
   }),
   retryReturn: (owner) => {
     if (owner.kind === "task") return;
-    if (owner.kind === "check") return checkLeases.retryReturning(owner.attemptId, checkRuntime.groupRecovery);
+    if (owner.kind === "check") return checkLeases.retryReturning(owner.attemptId);
     // A fresh pass: one already running may have read occupancy before the kill.
     if (owner.kind === "unowned") return orphanTrees.sweepFresh().then((): void => recomputeStorageHealth());
   },
