@@ -58,7 +58,7 @@ test("Linux Start at login is disabled with a hint until the desktop entry exist
       trayModule, join(process.cwd(), "build"), join(daemon.home, "electron-profile"),
       "--no-sandbox",
     ],
-    // The tray polls this daemon's report, and every poll redraws the menu from disk.
+    // On Linux the tray re-reads Start at login's files every 3 s and redraws the menu when they change.
     env: { ...process.env, ...xdg, MISSION_PORT: new URL(daemon.baseURL).port },
   });
   try {

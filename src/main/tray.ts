@@ -58,7 +58,14 @@ export function setTrayVoice(state: TrayVoiceState): void {
 }
 
 let tray: Tray | null = null;
+/** How often Linux re-reads Start at login's files: the cadence the report poll redrew at. */
+const LOGIN_CHECK_MS = 3_000;
 let stopCounts: (() => void) | undefined;
+// Linux only: Start at login reads the desktop entry and its autostart copy from disk, and
+// counts now arrive only when they change, so a separate check redraws the menu when either
+// file appears or goes.
+let loginCheck: ReturnType<typeof setInterval> | undefined;
+let shownLogin = "";
 let last: TrayCounts | null = { needsYou: 0, working: 0, idle: 0, backlog: 0 };
 let buildDir = "";
 let voiceDir = "";
@@ -114,6 +121,17 @@ async function requestMute(handlers: TrayHandlers, muted: boolean): Promise<void
   }
 }
 
+function loginItem() {
+  return startAtLogin(process.platform, {
+    get: () => app.getLoginItemSettings().openAtLogin,
+    set: (openAtLogin) => app.setLoginItemSettings({ openAtLogin }),
+  });
+}
+
+function loginKey(login: ReturnType<typeof startAtLogin>): string {
+  return `${login.enabled}:${login.checked}:${login.hint ?? ""}`;
+}
+
 function render(handlers: TrayHandlers): void {
   if (!tray) return;
   const c = last;
@@ -123,10 +141,8 @@ function render(handlers: TrayHandlers): void {
   tray.setTitle(c && c.needsYou > 0 ? ` ${c.needsYou}` : "");
   showIcon();
 
-  const login = startAtLogin(process.platform, {
-    get: () => app.getLoginItemSettings().openAtLogin,
-    set: (openAtLogin) => app.setLoginItemSettings({ openAtLogin }),
-  });
+  const login = loginItem();
+  shownLogin = loginKey(login);
   const template: MenuItemConstructorOptions[] = [
     { label: `Mission Control`, enabled: false },
     { label: summary(c), enabled: false },
@@ -197,12 +213,20 @@ export function createTray(dir: string, voiceImageDir: string, handlers: TrayHan
     last = counts;
     if (changed) render(handlers);
   });
+  if (process.platform === "linux") {
+    loginCheck = setInterval(() => {
+      if (loginKey(loginItem()) !== shownLogin) render(handlers);
+    }, LOGIN_CHECK_MS);
+  }
   return tray;
 }
 
 export function destroyTray(): void {
   stopCounts?.();
   stopCounts = undefined;
+  clearInterval(loginCheck);
+  loginCheck = undefined;
+  shownLogin = "";
   menu = null;
   clearTimeout(muteConfirmation);
   muteConfirmation = undefined;

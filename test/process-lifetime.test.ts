@@ -237,11 +237,13 @@ test("no process-group spawn or signal is written outside the seam", () => {
   // supervised tree; its injected spawn's `detached` option is pinned by its own tests.
   const daemonised = "src/server/terminal/herdr-client.ts";
   // Here `detached` is a git checkout's detached-HEAD state (or a review's detached flag in a
-  // JSON reply), so these files are held only to the spawn-reachable rule.
+  // JSON reply, or a repository snapshot removal's `detached` column), so these files are held
+  // only to the spawn-reachable rule.
   const detachedHead = new Set([
     "src/server/actions.ts",
     "src/server/reset.ts",
     "src/server/routes.ts",
+    "src/server/workflows/repository-artifact/ownership.ts",
     "src/server/worktrees/git.ts",
   ]);
   const offenders: string[] = [];
