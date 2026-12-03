@@ -1562,9 +1562,7 @@ repositories and the repositories of tasks and checks), it reads `git worktree l
 and removes only the `prunable` registrations whose path is under the state home and no longer
 exists. It never runs an unscoped `git worktree prune`, so the operator's own worktrees
 elsewhere are untouched. A missing path that a task, check lease or native slot row still names
-keeps its registration, because that owner's own cleanup or reconciliation decides it. A check
-lease that deleted a [tree Git no longer recognizes](#check-leases) runs the same scoped prune
-once the lease has settled.
+keeps its registration, because that owner's own cleanup or reconciliation decides it.
 
 #### Unowned trees
 
@@ -1621,32 +1619,15 @@ reclamation runs on the native maintenance cadence after slot startup reconcilia
 
 Check lease startup reconciliation does not hold the daemon back from listening. It pins every
 live lease's tree synchronously, so a new check cannot take a tree a durable row still names, and
-then resolves each row in the background. Releasing a tree Git no longer recognizes deletes the
-whole checkout, which can take minutes for a large monorepo, and a failure is logged and retried
-by the next maintenance pass.
+then resolves each row in the background. Releasing a Git check tree can delete the whole
+checkout, which can take minutes for a large monorepo, and a failure is logged and retried by the
+next maintenance pass.
 
-A Git fallback tree that Git no longer recognizes is deleted rather than retried forever. Once a
-tree's `.git` file is gone, `git worktree remove --force` refuses it with "validation failed",
-and the orphan tree sweep leaves it because the lease still names it. So when that return fails,
-the check lease deletes the folder itself, provided all of these hold:
-
-- the folder is a real directory, not a symlink, named for its attempt, whose real path is a
-  child of `check-worktrees/`;
-- its `.git` file is missing, or names a Git directory that is gone or that belongs to another
-  tree;
-- the attempt's process group is proven empty;
-- a fresh occupancy read of the folder is known and empty.
-
-The folder is deleted without following symlinks, then the lease settles `returned`, which
-clears its `stuck-return` problem, then the [scoped prune](#orphan-tree-sweep) removes the
-registration in the same pass. A prune that fails is left to the next sweep, since no row names
-the path any more. A deletion that fails, or any condition that does not hold, keeps the lease
-`returning` with the reason recorded. A folder that is already gone, after a run cut off between
-the deletion and the settle or a tree removed by hand, still completes its lease: usually through
-the ordinary return, because Git removes an absent tree's registration without complaint, and
-otherwise when the recorded path's parent resolves to `check-worktrees/` and nothing, not even a
-symlink, exists at the path. A tree Git still recognizes keeps the ordinary failed return, and so
-does a native check slot, which is a pool slot that Recover handles.
+A Git fallback tree whose removal was interrupted, for example one whose `.git` file is already
+gone, is finished by the check lease itself rather than retried forever. The lease records the
+tree's identity and registration when it creates the tree, and asks a person on the run when
+something at the path cannot be proven to be the check's tree. See
+[blocked runs](workflows.md#blocked-runs-are-recoverable-not-terminal) for the full rules.
 
 #### The dependency claim in a check lease
 

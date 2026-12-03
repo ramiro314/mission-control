@@ -554,13 +554,11 @@ const checkScheduler = createCheckScheduler();
 // back for minutes. Best-effort, because one unreconcilable lease must not stop the daemon.
 // Unreferenced folders under the overflow and check-fallback directories. Husks and clean trees
 // are removed on each maintenance pass; a dirty one is kept and listed as `dirty-orphan-folder`,
-// and Worktrees > Unowned trees discards it through the preview below. Created before the check
-// leases, whose startup reconciliation may already prune a deleted check tree's registration.
+// and Worktrees > Unowned trees discards it through the preview below.
 const orphanTrees = new OrphanTreeSweep();
 const checkLeases = new CheckLeaseManager(undefined, {
   manager: worktrees,
   legacy: legacyWorktrees,
-  pruneRegistrations: () => orphanTrees.pruneRegistrations(),
 });
 const commandArtifacts = new WorkflowCommandArtifactService();
 // The operator's test lease and concurrency settings reach the executor here and nowhere
@@ -730,7 +728,7 @@ const orphanProcesses = new OrphanProcessMonitor({
   }),
   retryReturn: (owner) => {
     if (owner.kind === "task") return;
-    if (owner.kind === "check") return checkLeases.retryReturning(owner.attemptId, checkRuntime.groupRecovery);
+    if (owner.kind === "check") return checkLeases.retryReturning(owner.attemptId);
     // A fresh pass: one already running may have read occupancy before the kill.
     if (owner.kind === "unowned") return orphanTrees.sweepFresh().then((): void => recomputeStorageHealth());
   },

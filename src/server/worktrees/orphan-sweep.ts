@@ -340,14 +340,6 @@ export class OrphanTreeSweep implements UnownedTreeDiscards {
     return this.exclusive(() => this.discardNow(path));
   }
 
-  /**
-   * The scoped prune alone, outside a pass. A check lease that deleted a tree Git no longer
-   * recognized calls this once the lease has settled, so its registration goes in the same pass.
-   */
-  pruneRegistrations(): Promise<string[]> {
-    return this.exclusive(() => this.prune(this.referencedSet()));
-  }
-
   /** Every path a row names, in both its resolved and canonical spellings. */
   private referencedSet(): Set<string> {
     const referenced = new Set<string>();
