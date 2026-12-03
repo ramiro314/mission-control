@@ -104,7 +104,7 @@ S27) followed the upstream sync re-check above.
 | S8 | A process in an available slot | **Reported, with Kill**, through the same guarded route; **known processes are named**; an occupied available slot is **skipped, not quarantined** |
 | S9 | Open terminal on an available slot | **Takes a manual lease**, returned from the card |
 | S10 | Visibility and history | The slot card shows the reason, the detail, the last automatic-recovery refusal with its blocking path, and the occupants. Timeouts are named as timeouts. Log lines for quarantine and recovery. A durable dev-mode daemon log. An append-only slot history. Provisioning, claim and seed timings. Persisted operation results. **Telemetry is not included** |
-| S11 | A check return whose tree Git no longer recognizes | **Delete the folder, prune its registration, and complete the lease** |
+| S11 | A check return whose tree Git no longer recognizes | ~~**Delete the folder, prune its registration, and complete the lease**~~ **Superseded by upstream #1954** in the 2026-12-03 upstream sync, by the operator's decision: upstream's Git hand-back finishes such a tree itself, guarded by its recorded identity and registration, and asks a person through the run when it cannot prove the tree is the check's. The fork's deletion was removed. |
 | S12 | Making a fresh slot cheaper | **In scope:** an unoccupied, ownerless quarantined slot whose install is `current` may serve as a read-only seed source |
 | S13 | Whether quarantined slots count toward `maxSlots` | **They keep counting.** Fewer quarantines, cleared faster, are the fix |
 | S14 | A slot quarantined only by a failed read whose owner is still referenced | **It goes back to `leased`** once a fresh read succeeds. The tree is not touched |
@@ -352,7 +352,9 @@ stateDiagram-v2
    its quarantine fields, and touches nothing on disk. Dirty and occupied are allowed, because a
    live lease may be both. An owner that cannot be read stays quarantined, and one that is
    positively gone falls to automatic recovery.
-4. **Check trees that Git no longer recognizes (S11).** In `CheckLeaseManager`'s return, when
+4. **Check trees that Git no longer recognizes (S11).** *Superseded by upstream #1954 and removed
+   in the 2026-12-03 upstream sync; kept below as the record of what shipped in #671.* In
+   `CheckLeaseManager`'s return, when
    `handBack` fails, the manager deletes the folder if all of these hold:
    - the folder resolves through `realpath` to a child of `check-worktrees/`;
    - its `.git` file is missing, or names a Git directory that is gone or points elsewhere;
@@ -611,7 +613,8 @@ label or placeholder. A new modal calls `expectContentClearsBorder`.
   - Open terminal's lease (S9, S16);
   - Repair and Forget (S6, S17);
   - the two work rules in Task worktree retention, Orphan tree sweep and Unowned trees (S1, S2);
-  - check trees that lost `.git` (S11);
+  - check trees that lost `.git` (S11; that paragraph was replaced in the 2026-12-03 upstream sync
+    by a pointer to upstream #1954's rules in `docs/workflows.md`);
   - seeding from quarantined slots (S12);
   - history and timings (S18 to S20).
 - `docs/agent-guides/architecture.md`, Tasks and worktrees: a pool reset keeps ignored files, a
