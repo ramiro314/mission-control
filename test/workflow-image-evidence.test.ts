@@ -1477,6 +1477,7 @@ test("reservation freezes immutable bytes, supports all-scope fan-out, and prune
     store.setSubmissionState(lead.submission.id, "completed", 7);
     store.setRunState(lead.run.id, "completed", "complete", {}, 7);
     const retention = store.runRetention({
+      mode: "legacy",
       rawEvidenceBefore: 8,
       completedRunsBefore: 0,
       maxCompletedRuns: 100,
@@ -1520,6 +1521,7 @@ test("reservation freezes immutable bytes, supports all-scope fan-out, and prune
     store.setSubmissionState(sibling.submission.id, "completed", 10);
     store.setRunState(sibling.run.id, "completed", "complete", {}, 10);
     store.runRetention({
+      mode: "legacy",
       rawEvidenceBefore: 11,
       completedRunsBefore: 0,
       maxCompletedRuns: 100,

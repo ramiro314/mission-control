@@ -477,7 +477,7 @@ test("registered SDK and terminal callers use one real stdio tool and lose live 
   });
 
   await t.test("spoken inbox switches are offered with their preview, and only the operator can make titles audible again", async () => {
-    const keys = ["voice.spokenReplies.directAnswers", "voice.spokenReplies.scope", "voice.spokenReplies.intent", "voice.spokenReplies.inboxQuestions", "voice.spokenReplies.reports", "voice.spokenReplies.privateAnnouncements"];
+    const keys = ["voice.spokenReplies.workStarted", "voice.spokenReplies.completionAcknowledgment", "voice.spokenReplies.directAnswers", "voice.spokenReplies.scope", "voice.spokenReplies.intent", "voice.spokenReplies.inboxQuestions", "voice.spokenReplies.reports", "voice.spokenReplies.privateAnnouncements"];
     applyFeatureFlagIntent({ kind: "flag", id: "voice-spoken-replies", enabled: false });
     for (const key of keys) await call(claude, { ...get, key }, "unknown_key");
     applyFeatureFlagIntent({ kind: "flag", id: "voice-spoken-replies", enabled: true });
@@ -709,6 +709,7 @@ test("registered SDK and terminal callers use one real stdio tool and lose live 
   });
 
   await t.test("workflow history can be kept longer while destructive edits and report muting retain operator authority", async t => {
+    const { workflowHistoryMode } = await import("../src/server/workflows/config.ts");
     const before = getWorkflowPolicy().retention;
     for (const field of ["maxCompletedRuns", "rawEvidenceDays", "completedRunDays"] as const) {
       const key = `workflows.retention.${field}`;
@@ -736,7 +737,7 @@ test("registered SDK and terminal callers use one real stdio tool and lose live 
       assert.equal(getWorkflowPolicy().skipPassedJudges, true);
     }
     assert.equal((await write(patch, "PUT")).status, 409);
-    assert.equal((await write({ ...patch, retentionConfirmation: { current: latest, proposed: before } })).status, 200);
+    assert.equal((await write({ ...patch, retentionConfirmation: { mode: workflowHistoryMode(), current: latest, proposed: before } })).status, 200);
     assert.deepEqual(getWorkflowPolicy().retention, before);
     for (const [key, destination] of [
       ["workflows.liveEnabled", "Workflows"], ["workflows.checksEnabled", "Workflows"],

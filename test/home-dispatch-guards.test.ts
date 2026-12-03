@@ -105,12 +105,16 @@ test("guard 2: the regenerated oracle adds /dispatch entries and changes no othe
   // /api/agent-environment, POST /api/sessions/:id/hibernate and the Stuck row's
   // POST /api/sessions/:id/inbox-message no longer answer 403 or 404 with a preview off.
   // The signed spoken_reply tool adds the preview-gated POST /mcp/spoken-reply route.
+  // The tray adds GET /api/report/counts and advertises its counts capability in GET /api/health.
+  // Workflow config GET and PUT include the effective retention mode and its 30-day default.
+  // POST /api/usage/automation accepts workflow:persona in its spend role enum.
+  // POST /voice/listener/onset-check returns 404 with Voice off.
   const others = Object.entries(oracle).filter(([key]) => !isDispatch(key)).sort(([a], [b]) => (a < b ? -1 : 1));
   // Fork: the fork's oracle also holds its own 30 routes (History, Commands, PR conflicts,
   // disk reclaim and the rest), so the count and digest are the fork's, re-pinned each sync.
-  assert.equal(others.length, 542);
+  assert.equal(others.length, 544);
   assert.equal(createHash("sha256").update(JSON.stringify(others)).digest("hex"),
-    "8d3ca87d20b2a507f161e4324de51f751994e78be8bd1b8d758f006f71041921");
+    "9dbef63f6378a068e88dd456bb1f63d88128cad9b534c3a7aba5113d4c1d15a3");
 });
 
 function sourceFiles(dir: string): string[] {

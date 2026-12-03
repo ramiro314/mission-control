@@ -53,6 +53,30 @@ test("a fresh database gains its whole schema without committing once per table"
   );
 });
 
+test("schema 87 migrates expired review ownership independently of PR adoption", () => {
+  const { d } = freshDatabase();
+  try {
+    upgradeDatabaseToCurrentSchema(d);
+    d.exec(`
+      DROP TABLE workflow_expired_review_owners;
+      ALTER TABLE inspector_prs ADD COLUMN expired_review_run_id TEXT;
+      ALTER TABLE inspector_prs ADD COLUMN expired_review_started_at INTEGER;
+      PRAGMA user_version = 87;
+      INSERT INTO inspector_prs (key, url, owner, repo, number, source, state, local_review_head_sha, adopted_at, updated_at)
+        VALUES ('o/r#1', 'https://github.com/o/r/pull/1', 'o', 'r', 1, 'hook', 'open', 'reviewed-head', 1, 1);
+      UPDATE inspector_prs SET expired_review_run_id='old-review', expired_review_started_at=123;
+    `);
+    upgradeDatabaseToCurrentSchema(d);
+    const pr = d.prepare("SELECT * FROM inspector_prs WHERE key = 'o/r#1'").get();
+    assert.equal(pr?.local_review_head_sha, "reviewed-head");
+    const marker = d.prepare("SELECT run_id, started_at FROM workflow_expired_review_owners WHERE pr_key='o/r#1'").get();
+    assert.equal(marker?.run_id, "old-review");
+    assert.equal(marker?.started_at, 123);
+  } finally {
+    d.close();
+  }
+});
+
 test("a CREATE that fails leaves no part of the schema behind and reports SQLite's error", () => {
   const { d } = freshDatabase();
   // Near the end of the schema, after a hundred other tables: `CREATE TABLE IF NOT EXISTS`
@@ -210,5 +234,23 @@ test("v82 deliveries retain their receipts without acquiring a proposed final di
     upgradeDatabaseToCurrentSchema(d);
     const row = d.prepare("SELECT proposed_final_hash, receipt FROM operator_request_deliveries WHERE request_id = 'old-proposal'").get();
     assert.deepEqual({ ...row }, { proposed_final_hash: null, receipt: "issued-receipt" });
+  } finally { d.close(); }
+});
+
+test("v87 pending ordinary Codex replies retain tagged and untagged legacy evidence on upgrade", () => {
+  const { d } = freshDatabase();
+  try {
+    upgradeDatabaseToCurrentSchema(d);
+    d.exec(`ALTER TABLE operator_request_deliveries DROP COLUMN legacy_untagged_hash;
+      PRAGMA user_version = 87`);
+    const insert = d.prepare(`INSERT INTO operator_request_deliveries
+      (request_id, session_id, channel, delivered_at, staged_at, native_reply_cursor, legacy_final_hash)
+      VALUES (?, 'sdk:codex', 'typed', 1, 2, 'turn:owner', ?)`);
+    insert.run("untagged", "provisional-digest");
+    insert.run("owned", "owned-digest/message");
+    upgradeDatabaseToCurrentSchema(d);
+    const read = d.prepare("SELECT legacy_final_hash, legacy_untagged_hash FROM operator_request_deliveries WHERE request_id = ?");
+    assert.deepEqual({ ...read.get("untagged") }, { legacy_final_hash: null, legacy_untagged_hash: "provisional-digest" });
+    assert.deepEqual({ ...read.get("owned") }, { legacy_final_hash: "owned-digest/message", legacy_untagged_hash: null });
   } finally { d.close(); }
 });

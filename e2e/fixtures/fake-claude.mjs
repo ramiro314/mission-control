@@ -1074,6 +1074,7 @@ const resumedRecordCount = resumedTranscript
 let turn = resumedRecordCount;
 function appendTurn(role, content, record = {}, messageFields = {}) {
   turn += 1;
+  const uuid = record.uuid ?? `${role}-${turn}`;
   const runtime = role === "assistant"
     ? {
         model: turnModel,
@@ -1095,7 +1096,7 @@ function appendTurn(role, content, record = {}, messageFields = {}) {
     transcriptPath,
     `${JSON.stringify({
       type: role,
-      uuid: `${role}-${turn}`,
+      uuid,
       timestamp: new Date().toISOString(),
       // Top level, beside the record's own type - not inside `message`, where the model and
       // usage live. That is where the real CLI puts it, and where the daemon reads it.
@@ -1104,6 +1105,7 @@ function appendTurn(role, content, record = {}, messageFields = {}) {
       message: { role, content, ...runtime, ...messageFields },
     })}\n`,
   );
+  return uuid;
 }
 
 /**
@@ -2148,7 +2150,7 @@ async function runResidentRetro(prompt) {
 }
 
 /** Hold an SDK turn open across real I/O, then answer it with the text the work produced. */
-function beginHeldTurn(work, messageFields = {}) {
+function beginHeldTurn(work, messageFields = {}, record = {}) {
   const held = { prompts: [] };
   openTurn = held;
   // Tracked so a stdin close cannot exit the process out from under a submission that is
@@ -2156,7 +2158,7 @@ function beginHeldTurn(work, messageFields = {}) {
   // working straight to exited, which reads as a crash rather than as a race.
   scoutTurn = work.catch((error) => `The turn failed: ${String(error)}`).then((text) => {
     openTurn = null;
-    appendTurn("assistant", [{ type: "text", text }], {}, messageFields);
+    appendTurn("assistant", [{ type: "text", text }], record, messageFields);
     emit({
       type: "assistant",
       session_id: SESSION_ID,
@@ -2326,8 +2328,11 @@ rl.on("line", (line) => {
       // hide the operator's text and leave the actual delivery's marker on screen.
       appendTurn("user", "I copied this request line from the terminal.\n\n" + prompt.split("\n").at(-1));
     }
-    if (openTurn?.probeSteer) appendQueuedCommand(prompt);
-    else appendTurn("user", prompt, frame.uuid ? { uuid: frame.uuid } : {});
+    // The work-start probe needs the native parent chain through its written final.
+    const workProbe = prompt.startsWith("Fix CI for the spoken adapter probe");
+    const userRecord = frame.uuid ? { uuid: frame.uuid } : {};
+    if (workProbe) userRecord.parentUuid = null;
+    const userId = openTurn?.probeSteer ? appendQueuedCommand(prompt) : appendTurn("user", prompt, userRecord);
     if (prompt.includes(OOM_KILLED)) process.kill(process.pid, "SIGKILL");
     if (prompt.startsWith("Wait for the probe steer")) {
       openTurn = { prompts: [], probeSteer: true };
@@ -2335,7 +2340,7 @@ rl.on("line", (line) => {
     }
     if (prompt.includes("spoken adapter probe")) {
       beginHeldTurn(import("./spoken-reply-probe.mjs").then(({ probeFinal, stdioBridge }) =>
-        probeFinal(prompt, stdioBridge(missionMcpDescriptor()))), { stop_reason: "end_turn" });
+        probeFinal(prompt, stdioBridge(missionMcpDescriptor()))), { stop_reason: "end_turn" }, workProbe ? { parentUuid: userId } : {});
       return;
     }
     if (prompt.startsWith("Show the fixture receipt example")) {
