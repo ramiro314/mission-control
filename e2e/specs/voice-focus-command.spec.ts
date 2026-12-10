@@ -396,7 +396,7 @@ test("both focus settings appear in Settings > Voice and are found by settings s
   await expect.poll(async () => (await (await page.request.get(daemon.baseURL + "/api/voice/config")).json()).config.focusSpoken).toBe(false);
   await captureCard(page.locator('[data-anchor="voice/focus-spoken"]'), "focus-spoken-setting");
   await expect(page.locator('[data-anchor="voice/focus-spoken"]')).toContainText("After “focus”, “switch to” or “swap to” and a name opens a conversation");
-  await page.keyboard.press("Meta+k");
+  await page.keyboard.press("ControlOrMeta+k");
   // The new verbs find both settings.
   await page.getByRole("combobox", { name: "Search everything" }).fill("swap to");
   await expect(page.getByRole("option", { name: /^Bring Mission Control forward, setting/ })).toBeVisible();

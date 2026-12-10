@@ -260,6 +260,13 @@ export function useAwayMode(awayDigestWaiting = false, canShowDigest = true): {
   useEffect(() => {
     if (shouldReadWaitingDigest({ waiting: awayDigestWaiting, away, showing: digest !== null, busy: claims.current!.busy() })) claim();
   }, [awayDigestWaiting, away, digest, claim]);
+  // Fork: the poll below keeps an unchanged `away` (`keepIfUnchanged`), so a tick no longer
+  // re-runs the effect above. The poll asks the same question itself, or a read whose response
+  // was lost would wait for the next unrelated change instead of the next tick.
+  const readWaitingOnTick = useRef((_cfg: AwayConfig) => {});
+  readWaitingOnTick.current = (cfg) => {
+    if (shouldReadWaitingDigest({ waiting: awayDigestWaiting, away: cfg, showing: digest !== null, busy: claims.current!.busy() })) claim();
+  };
 
   const receipted = useRef(new WeakSet<AwayDigest>());
   const digestShown = useCallback((shown: AwayDigest) => {
@@ -275,6 +282,7 @@ export function useAwayMode(awayDigestWaiting = false, canShowDigest = true): {
       if (!alive || !cfg) return;
       setAwayState((prev) => keepIfUnchanged(prev, cfg));
       claimIfReturned(cfg);
+      readWaitingOnTick.current(cfg);
       // Only asked for while the window is open, which is the only time it says
       // anything: the buffer is null at the desk, so a read then costs a request to be
       // told what `cfg.away` already said. Cleared on return rather than left stale, or

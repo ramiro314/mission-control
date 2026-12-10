@@ -2097,8 +2097,22 @@ process.exit(result.status ?? 1);
 });
 
 
+
+/**
+ * Fork: the ignored-file sweep is an opt-in preview in the fork (upstream ships it on), so a
+ * test that relies on it turns it on first.
+ */
+async function enableSweep(dashboard: import("@playwright/test").Page, baseURL: string) {
+  const response = await dashboard.request.put(`${baseURL}/api/feature-flags`, {
+    data: { kind: "flag", id: "pooled-ignored-sweep", enabled: true },
+  });
+  expect(response.ok()).toBe(true);
+}
+
 test("Settings shows when each slot was quarantined and which ones Reconcile can bring back", async ({ dashboard, daemon }) => {
   test.setTimeout(120_000);
+  // Fork: the legacy Go recovery below needs an enforcing sweep.
+  await enableSweep(dashboard, daemon.baseURL);
   const acquire = async (label: string) => {
     const response = await dashboard.request.post(`${daemon.baseURL}/api/worktrees/manual/acquire`, {
       data: { repositoryPath: daemon.repo, label },
@@ -2223,6 +2237,8 @@ test("Settings shows when each slot was quarantined and which ones Reconcile can
 // keeping its files. A slot whose proof fails only on work is offered the fork's reset instead,
 // which Execute runs only once its discard is acknowledged.
 test("Recover previews state quarantine checks, preserves warm files and resets dirty slots only once acknowledged", async ({ dashboard, daemon }) => {
+  // Fork: the lease return below archives ignored files to the pool's evidence only when the sweep is on.
+  await enableSweep(dashboard, daemon.baseURL);
   const leases: Array<{ path: string; leaseId: string }> = [];
   for (const label of ["safe operator recovery", "dirty operator recovery"]) {
     const response = await dashboard.request.post(`${daemon.baseURL}/api/worktrees/manual/acquire`, {

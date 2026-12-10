@@ -133,8 +133,13 @@ test("an inbox answer is one gold card at the turn the agent received it, in cha
   await expectContentClearsBorder(inbox);
   await inbox.getByRole("radio", { name: /eslint/ }).check();
   await inbox.getByRole("button", { name: /^Submit/ }).click();
-  await expect(inbox.getByText("Nothing to answer")).toBeVisible();
-  await page.keyboard.press("Escape");
+  // Fork: a submit that leaves nothing at all closes the inbox (#2064's InboxSplitView). The
+  // fork applies the answered question and its session's update in one render, so it usually
+  // closes; upstream's run can still list the session for one render as Waiting on you and stay
+  // open on "Nothing to answer". Either way nothing is left to answer, and the inbox is closed.
+  await expect(page.locator("button.pulse-seg", { hasText: "to answer" })).toHaveCount(0);
+  if (await inbox.isVisible()) await page.keyboard.press("Escape");
+  await expect(inbox).toBeHidden();
 
   const detail = await openSession(page, session);
   await expect(replyTo(detail, filed.id).first()).toBeVisible({ timeout: 30_000 });

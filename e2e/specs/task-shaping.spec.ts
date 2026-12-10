@@ -494,7 +494,7 @@ test.describe("handed over to a running agent", () => {
       // Find on a word inside the section draws the turn whole and literal, so the match it
       // counts is visible; closing find puts the card back.
       await detail.locator(".detail-body").focus();
-      await dashboard.keyboard.press("Meta+f");
+      await dashboard.keyboard.press("ControlOrMeta+f");
       const findBox = detail.getByRole("searchbox", { name: "Find in conversation" });
       await findBox.fill(`Brief for ${title}`);
       await expect(turn.locator("mark.find-hit").first()).toBeVisible();

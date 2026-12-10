@@ -36,7 +36,7 @@ async function practiceTasks(daemon: DaemonHandle): Promise<Task[]> {
 }
 
 async function openFromPalette(page: Page): Promise<void> {
-  await page.keyboard.press("Meta+k");
+  await page.keyboard.press("ControlOrMeta+k");
   const palette = page.getByRole("dialog", { name: "Search everything" });
   await palette.getByRole("combobox").fill("Practice voice");
   await palette.getByRole("option", { name: /Start Practice voice, command/ }).click();
