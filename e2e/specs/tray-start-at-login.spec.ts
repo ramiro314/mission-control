@@ -62,7 +62,12 @@ test("Linux Start at login is disabled with a hint until the desktop entry exist
     env: { ...process.env, ...xdg, MISSION_PORT: new URL(daemon.baseURL).port },
   });
   try {
-    await expect.poll(async () => (await startAtLogin(application)).item, { message: "the tray installed no menu" }).toBeTruthy();
+    // While the main process is still starting, Electron's inspector can drop an evaluation
+    // ("Resulting promise was garbage collected"), and `expect.poll` fails on a throw rather than
+    // retrying it. `toPass` retries the throw as well as an absent menu (#509).
+    await expect(async () => {
+      expect((await startAtLogin(application)).item).toBeTruthy();
+    }, "the tray installed no menu").toPass({ timeout: 20_000 });
     const missing = await startAtLogin(application);
     await evidence("1-entry-missing", missing.items);
     expect(missing.item).toMatchObject({ type: "checkbox", enabled: false, checked: false });
