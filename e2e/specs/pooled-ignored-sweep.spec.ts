@@ -4,6 +4,17 @@ import { artifactsDir } from "../fixtures/artifacts.ts";
 import { withDaemonDb } from "../fixtures/daemon-db.ts";
 import { expect, test } from "../fixtures/test.ts";
 
+/**
+ * Fork: the sweep is an opt-in preview in the fork (upstream ships it on), so a spec that
+ * describes a sweeping pool turns it on first.
+ */
+async function enableSweep(dashboard: import("@playwright/test").Page, baseURL: string) {
+  const response = await dashboard.request.put(`${baseURL}/api/feature-flags`, {
+    data: { kind: "flag", id: "pooled-ignored-sweep", enabled: true },
+  });
+  expect(response.ok()).toBe(true);
+}
+
 async function openPool(dashboard: import("@playwright/test").Page, baseURL: string) {
   await dashboard.goto(`${baseURL}/#/settings/worktrees`);
   const pool = dashboard.locator(".wt-pool", { hasText: "demo-repo" });
@@ -13,6 +24,7 @@ async function openPool(dashboard: import("@playwright/test").Page, baseURL: str
 }
 
 test("an upgraded pool with no setup record returns its slot with no review", async ({ dashboard, daemon }) => {
+  await enableSweep(dashboard, daemon.baseURL);
   appendFileSync(join(daemon.repo, ".git/info/exclude"), "\n.terraform/\n");
   const acquire = await dashboard.request.post(`${daemon.baseURL}/api/worktrees/manual/acquire`, {
     data: { repositoryPath: daemon.repo, label: "existing pool" },
@@ -43,6 +55,7 @@ test("an upgraded pool with no setup record returns its slot with no review", as
 });
 
 test("setup runs again after the sweep archived its tools, and saved paths keep them", async ({ dashboard, daemon }) => {
+  await enableSweep(dashboard, daemon.baseURL);
   appendFileSync(join(daemon.repo, ".git/info/exclude"), "\n.tools/\n.local/\n");
   const configure = async (policy: { setupArgv?: string[] | null; preservePaths?: string[] }) => {
     const response = await dashboard.request.put(`${daemon.baseURL}/api/worktrees/config`, {
@@ -107,7 +120,11 @@ test("setup runs again after the sweep archived its tools, and saved paths keep 
   await expect(paths).toHaveValue("");
 });
 
-test("the sweep is on by default and disabling it reaches a second window", async ({ dashboard, context, daemon }) => {
+// Fork: the fork ships the sweep as an opt-in preview, so this starts off, stays off under Enable
+// all, and is turned on here before upstream's disabling path runs.
+test("the sweep is opt-in, stays off under Enable all, and toggling it reaches a second window", async ({ dashboard, context, daemon }) => {
+  const master = await dashboard.request.put(`${daemon.baseURL}/api/feature-flags`, { data: { kind: "master", enabled: true } });
+  expect(master.ok()).toBe(true);
   const acquire = await dashboard.request.post(`${daemon.baseURL}/api/worktrees/manual/acquire`, {
     data: { repositoryPath: daemon.repo, label: "sweep settings" },
   });
@@ -121,18 +138,22 @@ test("the sweep is on by default and disabling it reaches a second window", asyn
   if (await disclosure.getAttribute("aria-expanded") !== "true") await disclosure.click();
   const paths = pool.getByRole("textbox", { name: /Preserved dependency paths/ });
   const toggle = dashboard.getByRole("button", { name: /^Sweep ignored worktree files:/ });
+  // A preview, not a default-on flag, so it is listed without opening Advanced.
   const advanced = dashboard.getByRole("button", { name: /Advanced/ });
   await expect(advanced).toHaveAttribute("aria-expanded", "false");
-  await expect(toggle).toBeHidden();
-  await advanced.click();
-  await expect(toggle).toHaveAttribute("aria-pressed", "true");
-  await expect(paths).toBeVisible();
+  await expect(toggle).toHaveAttribute("aria-pressed", "false");
+  const row = dashboard.locator(".feature-flag-row").filter({ has: toggle });
+  await expect(row.getByText("Opt-in: Enable all leaves this off. Turn it on here.")).toBeVisible();
+  await expect(paths).toHaveCount(0);
   if (process.env.MC_E2E_EVIDENCE) {
     const dir = artifactsDir("ignored-sweep");
     mkdirSync(dir, { recursive: true });
     await toggle.scrollIntoViewIfNeeded();
-    await dashboard.screenshot({ path: join(dir, "default-on.png") });
+    await dashboard.screenshot({ path: join(dir, "opt-in-off.png") });
   }
+  await toggle.click();
+  await expect(toggle).toHaveAttribute("aria-pressed", "true");
+  await expect(paths).toBeVisible();
   const save = pool.getByRole("button", { name: "Save paths" });
   await paths.fill("cache/../outside");
   await expect(save).toBeDisabled();

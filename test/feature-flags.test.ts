@@ -79,6 +79,14 @@ test("the shipped Factory Droid preview requires explicit opt-in even under Enab
   assert.equal(resolveFeatureFlag(id, { enableAll: true, overrides: {} }), false);
   assert.equal(resolveFeatureFlag(id, { enableAll: true, overrides: { [id]: true } }), true);
 });
+// Fork: the operator kept the pooled sweep off in the fork (2026-12-10 upstream sync) until the
+// fork's Recover, Repair and Warm take the sweep policy, so Enable all must not turn it on.
+test("the pooled ignored-file sweep requires explicit opt-in even under Enable all", () => {
+  const id = registry.POOLED_SWEEP_FLAG_ID;
+  assert.equal(resolveFeatureFlag(id, FEATURE_FLAGS_DEFAULTS), false);
+  assert.equal(resolveFeatureFlag(id, { enableAll: true, overrides: {} }), false);
+  assert.equal(resolveFeatureFlag(id, { enableAll: true, overrides: { [id]: true } }), true);
+});
 test("the title-bar Inbox is an ordinary preview: Enable all, and so Alpha updates, turns it on", () => {
   const id = registry.INBOX_TITLE_BAR_FLAG_ID;
   const flag = registry.FEATURE_FLAGS.find((entry) => entry.id === id) as FeatureFlagDefinition | undefined;

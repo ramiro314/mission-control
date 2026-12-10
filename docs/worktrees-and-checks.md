@@ -2384,7 +2384,7 @@ cleanup broke" from "the build passed and then cleanup broke".
 
 ## Ignored file sweep
 
-**Sweep ignored worktree files** is a preview in this fork, off until you turn it on under **Settings > Feature flags**; upstream ships it on by default. The fork's Recover, Repair and Warm do not yet take the sweep policy, so a pool that runs them should leave it off. With the sweep off, the legacy Go scan and its package pins apply. On native lease return and before a reused check slot resets, the sweep uses Git to list ignored entries with `ls-files --others --ignored --exclude-standard --directory -z`.
+**Sweep ignored worktree files** is an opt-in preview in this fork, off until you turn it on under **Settings > Feature flags**, even with **Enable all feature flags** or **Alpha updates** on; upstream ships it on by default. The fork's Recover, Repair and Warm do not yet take the sweep policy, so a pool that runs them should leave it off. With the sweep off, the legacy Go scan and its package pins apply. On native lease return and before a reused check slot resets, the sweep uses Git to list ignored entries with `ls-files --others --ignored --exclude-standard --directory -z`.
 
 At the retention deadline for a disposable Git checkout, the sweep moves all entries Git lists
 as ignored into `~/.mission-control/worktree-ignored-evidence/<checkout-name>/<timestamp>-<uuid>/`

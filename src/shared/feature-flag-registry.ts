@@ -170,10 +170,11 @@ export const FEATURE_FLAGS = [
     id: POOLED_SWEEP_FLAG_ID,
     label: "Sweep ignored worktree files",
     description: "Preserve dependency roots and move other ignored files into pool evidence on return and before checks.",
-    // Fork: upstream ships this default-on (#1984). The fork keeps it a preview until its own
-    // Recover, Repair and Warm (fork:slot-resilience, fork:worktree-dependency-claims) take the
-    // sweep policy; the 2026-12-10 upstream sync records why.
-    stage: "preview",
+    // Fork: upstream ships this default-on (#1984). The fork keeps it an opt-in preview, which
+    // Enable all and Alpha updates leave off, until its own Recover, Repair and Warm
+    // (fork:slot-resilience, fork:worktree-dependency-claims) take the sweep policy; the
+    // 2026-12-10 upstream sync records why.
+    stage: "preview", optIn: true,
     sessionSetting: "Moves files from pool slots unattended.",
     keywords: ["worktrees", "pool", "sweep", "dependencies", "cleanup"],
   },
