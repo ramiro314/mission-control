@@ -7,16 +7,14 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { mkdirSync, readdirSync, symlinkSync, writeFileSync, readFileSync, rmSync, existsSync } from "node:fs";
+import { mkdirSync, readdirSync, statSync, symlinkSync, writeFileSync, readFileSync, rmSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { parse } from "jsonc-parser";
+import { claudeHooks, missionHookScriptPath, missionHookShimCommand, missionHookShimText } from "../src/server/harness/claude/hooks.ts";
 import { tempDir } from "./temp-root.mjs";
 
 const INSTALLER = join(import.meta.dirname, "..", "hooks", "install.mjs");
 const { transientCheckoutRoot } = await import("../hooks/install-checks.mjs");
-const { claudeHooks, missionHookScriptPath, missionHookShimCommand } = await import(
-  "../src/server/harness/claude/hooks.ts"
-);
 /** What every hook command of ours names now: the shim, never a script. */
 const MARKER = ".mission-control/bin/harness-hook";
 const STATUSLINE_MARKER = "harness-statusline.mjs";
@@ -644,5 +642,52 @@ test("--uninstall removes the shim along with the hooks", () => {
     assert.ok(existsSync(shim), "install writes the shim");
     runInstaller(path, ["--uninstall"]);
     assert.ok(!existsSync(shim), "uninstall removes it");
+  });
+});
+
+test("install and uninstall keep a user's hook that writes beside the shim", () => {
+  const userHook = "my-hook >> ~/.mission-control/bin/harness-hook.log";
+  const settings = JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: userHook }] }] } });
+  withTempSettings(settings, (path) => {
+    const commands = (): string[] =>
+      (parse(readFileSync(path, "utf8")) as any).hooks.Stop.flatMap((g: any) => g.hooks.map((h: any) => h.command));
+    runInstaller(path);
+    assert.ok(commands().includes(userHook), "install keeps it");
+    runInstaller(path, ["--uninstall"]);
+    assert.deepEqual(commands(), [userHook], "uninstall keeps it");
+  });
+});
+
+test("a shim runs a checkout whose path holds shell syntax, without expanding it", () => {
+  const dir = tempDir("mission-shim-quote-");
+  try {
+    const checkout = join(dir, "ck $HOME `touch pwned`");
+    mkdirSync(checkout);
+    const script = join(checkout, "harness-hook.mjs");
+    writeFileSync(script, "process.stdout.write(process.argv.slice(1).join('|'));\n");
+    const shim = join(dir, "harness-hook");
+    writeFileSync(shim, missionHookShimText(process.execPath, script), { mode: 0o755 });
+    const run = spawnSync(shim, ["Stop"], { cwd: dir, encoding: "utf8" });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stdout, `${script}|Stop`);
+    assert.equal(existsSync(join(dir, "pwned")), false, "a backtick in the path runs nothing");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// A hook starting mid-install reads the shim it opened, so a rewrite must swap files, never truncate one.
+test("a reinstall from another checkout replaces the shim by rename", () => {
+  withTempSettings("{}\n", (path) => {
+    const home = homeDirFor(path);
+    const shim = join(home, MARKER);
+    runFromFakePool(path, fakePoolInstaller(join(path, "..")), ["--force"], home);
+    const before = statSync(shim);
+    runInstallerHome(path, home);
+    const after = statSync(shim);
+    assert.notEqual(after.ino, before.ino, "the new shim is a new file, renamed into place");
+    assert.equal(after.mode & 0o777, 0o755);
+    assert.equal(missionHookScriptPath(readFileSync(shim, "utf8")), join(import.meta.dirname, "..", "hooks", "harness-hook.mjs"));
+    assert.deepEqual(readdirSync(join(shim, "..")), ["harness-hook"], "no staged file is left behind");
   });
 });

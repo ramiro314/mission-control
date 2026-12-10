@@ -74,7 +74,12 @@ function InboxAnnouncements({ config, update, voice }: {
     : !modelReady ? "Announcements use the Mission Control voices and stay silent until they are downloaded. No other voice is used."
     : "Each session and resident speaks in its own Mission Control voice. Mute one from its session toolbar or resident profile.";
   const set = (patch: NonNullable<VoiceConfigPatch["spokenReplies"]>) => void update({ spokenReplies: patch });
-  return <><div role="group" aria-label="Direct spoken answers">
+  return <><div role="group" aria-label="Who is speaking">
+    <SwitchRow label="Always say the agent's call sign" checked={replies.sayCallSign} disabled={!config}
+      description="Start every spoken answer, acknowledgment and inbox announcement with the speaker's call sign, as in “Finch: CI passed.” A session without a call sign speaks without one. Off at first."
+      tooltip={replies.sayCallSign ? "Stop saying the call sign before each spoken line" : "Say the call sign before each spoken line"}
+      onChange={checked => set({ sayCallSign: checked })} />
+  </div><div role="group" aria-label="Direct spoken answers">
     <SwitchRow label="Direct answers" checked={replies.directAnswers} disabled={!config}
       description="Hear a brief answer from the session or resident you asked."
       tooltip="Allow sessions and residents to speak a final answer" onChange={checked => set({ directAnswers: checked })} />
@@ -207,6 +212,23 @@ export function SpokenReplies({ state, voice }: { state: Pick<VoiceConfigState, 
             <label className="skill-switch">
               <input type="checkbox" checked={playback} disabled={!config}
                 onChange={e => void update({ speech: { playback: e.target.checked } })} aria-label="Speak replies aloud" />
+            </label>
+          </Tooltip>
+        </div>
+      </div>
+      <div className="kb-row" data-anchor="voice/focus-spoken">
+        <div className="kb-row-text">
+          <span className="kb-row-label">Say who you focused</span>
+          <span className="kb-row-desc">
+            After “focus”, “switch to” or “swap to” and a name opens a conversation, say one short
+            line such as “You're talking to Steve.” in Mission Control's voice.
+          </span>
+        </div>
+        <div className="kb-row-controls">
+          <Tooltip label="Say one short line after “focus”, “switch to” or “swap to” and a name opens a conversation">
+            <label className="skill-switch">
+              <input type="checkbox" checked={config?.focusSpoken ?? true} disabled={!config}
+                onChange={e => void update({ focusSpoken: e.target.checked })} aria-label="Say who you focused" />
             </label>
           </Tooltip>
         </div>

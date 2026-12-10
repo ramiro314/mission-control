@@ -7,6 +7,7 @@ import { expect, test } from "../fixtures/test.ts";
  * its `.tt-anchor` wrapper; the refusal re-enables it and swaps it back. The bubble opened
  * under the resting pointer used to survive that second swap at the coordinates it measured,
  * while the error paragraph pushed the button further down - so the bubble sat on the error.
+ * `Tooltip` now moves a bubble onto a control that is enabled under the pointer, re-measured.
  */
 test("a refused dispatch leaves no stale tooltip over the error", async ({ dashboard, daemon }) => {
   // With the grill skill off, the daemon refuses a shape dispatch before anything exists.
@@ -35,7 +36,15 @@ test("a refused dispatch leaves no stale tooltip over the error", async ({ dashb
 
   await expect(dialog.locator(".dispatch-error")).toContainText("Enable Skills and the grill skill");
   await expect(go).toBeEnabled();
-  await expect(tooltip).toHaveCount(0);
+  // A control enabled under the pointer takes its bubble along, re-measured, so whatever is
+  // shown now sits on the button rather than over the error.
+  await expect
+    .poll(async () => {
+      if ((await tooltip.count()) === 0) return true;
+      const [tip, button] = await Promise.all([tooltip.boundingBox(), go.boundingBox()]);
+      return !!tip && !!button && Math.abs(tip.y + tip.height - button.y) < 16;
+    })
+    .toBe(true);
 
   // Hover still works afterwards, and the bubble it opens is anchored to where the button is now.
   await dashboard.mouse.move(0, 0);

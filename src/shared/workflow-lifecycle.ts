@@ -50,6 +50,7 @@ export const WORKFLOW_CHECK_CLEANUP_UNRESOLVED_PHASE = "check_cleanup_unresolved
  * that automatic handoff takes ownership.
  */
 export const WORKFLOW_PREFLIGHT_REFINEMENT_EXHAUSTED_PHASE = "preflight_refinement_exhausted";
+export const WORKFLOW_OPERATOR_DECISION_REFRESH_PHASE = "operator_decision_refresh_required";
 
 /**
  * Every phase the GitHub Inspector gate machinery may park a run in, as a closed registry.
@@ -202,6 +203,7 @@ export const WORKFLOW_RUN_PHASES = [
   "ci_pull_request_unknown",
   "ci_expected_missing",
   "ci_checks_truncated",
+  WORKFLOW_OPERATOR_DECISION_REFRESH_PHASE,
 ] as const;
 
 /**
@@ -285,6 +287,7 @@ export const WORKFLOW_RUN_PHASE_STATUSES: Record<
   invalid_version: ["failed"],
   missing_workflow_version: ["failed"],
   persona_feedback: ["waiting_for_session"],
+  [WORKFLOW_OPERATOR_DECISION_REFRESH_PHASE]: ["waiting_for_session"],
   persona_review: ["running"],
   pr_handoff: ["waiting_for_session"],
   pr_handoff_prepare_error: ["blocked"],
@@ -452,6 +455,7 @@ const BLOCKED_PHASE_CLAUSES: Record<string, string> = {
   ci_pull_request_unknown: "no PR to watch",
   ci_expected_missing: "expected check missing",
   ci_checks_truncated: "over 100 checks",
+  [WORKFLOW_OPERATOR_DECISION_REFRESH_PHASE]: "decisions need fresh review",
 };
 
 /** The short cause for `phase`, or the phase code made readable when it is unmapped. */
@@ -591,6 +595,7 @@ export const WORKFLOW_RUN_PHASE_DETAIL_KEYS: Record<WorkflowRunPhase, readonly s
   // Three writers: the Persona's verdict packet, the delivery confirmation, and the
   // operator's manual resolution of an uncertain send.
   persona_feedback: [...PERSONA_VERDICT_KEYS, ...DELIVERY_CARRIED_KEYS],
+  [WORKFLOW_OPERATOR_DECISION_REFRESH_PHASE]: ["submissionId", "error"],
   persona_review: [],
   pr_handoff: [...DELIVERY_CARRIED_KEYS],
   pr_handoff_prepare_error: ["submissionId", "error"],
@@ -602,7 +607,7 @@ export const WORKFLOW_RUN_PHASE_DETAIL_KEYS: Record<WorkflowRunPhase, readonly s
   // The sweep could not resume a parked round: eight failures in a row for one reason, or 32
   // in a row for any reasons. `attempts` is the count of the rule that fired.
   resumption_failed: ["submissionId", "round", "attempts", "code", "error"],
-  round_limit: ["maxRepairRounds", "parkedPhase"],
+  round_limit: ["maxRepairRounds", "parkedPhase", "captureFailure"],
   session_action: ["nodeId", "attemptId", "action", ...DELIVERY_CARRIED_KEYS],
   session_action_blocked: ["nodeId", "attemptId", "code", "detail"],
   session_action_capture: ["nodeId", "attemptId", "submissionId"],
@@ -661,6 +666,8 @@ export interface WorkflowRoundLimitBudget {
   maxRepairRounds: number | null;
   /** The phase the run was parked in before the block, or null when it was never recorded. */
   parkedPhase: string | null;
+  /** Low-space refusal retained when a fresh request parks an otherwise retryable capture. */
+  captureFailure?: WorkflowCaptureFailure;
 }
 
 /** The withheld check retry a resolved worktree lease lets `resumeClearedCheckCleanup` schedule. */
@@ -881,7 +888,9 @@ function roundLimitBudget(detail: { [key: string]: WorkflowJson }): WorkflowRoun
     ? parked
     : null;
   if (maxRepairRounds === null && parkedPhase === null) return null;
-  return { maxRepairRounds, parkedPhase };
+  const storedFailure = parkedPhase === "capture_error" ? asRecord(detail.captureFailure) : null;
+  const failure = storedFailure && captureFailure(storedFailure);
+  return { maxRepairRounds, parkedPhase, ...(failure && isRepositoryCaptureSpaceCode(failure.code) ? { captureFailure: failure } : {}) };
 }
 
 function checkCleanupBlock(
@@ -1059,9 +1068,16 @@ export function workflowCaptureFailure(
   record: WorkflowRunLifecycleRecord,
 ): WorkflowCaptureFailure | null {
   const lifecycle = decodeWorkflowRunLifecycle(record);
+  if (lifecycle.executable && record.status === "blocked" && record.phase === "round_limit" && lifecycle.detail.kind === "round_limit") {
+    return lifecycle.detail.budget.captureFailure ?? null;
+  }
   return lifecycle.executable && lifecycle.detail.kind === "capture_failure"
     ? lifecycle.detail.failure
     : null;
+}
+
+export function isRepositoryCaptureSpaceCode(code: unknown): code is "artifact_storage_space" | "ENOSPC" {
+  return code === "artifact_storage_space" || code === "ENOSPC";
 }
 
 /** What a spent run recorded on the way into its block, for the grant that undoes it. */

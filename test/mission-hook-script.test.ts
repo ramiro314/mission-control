@@ -7,6 +7,7 @@ import {
   MISSION_HOOK_SHIM,
   claudeHooks,
   isMissionHookCommand,
+  isMissionHookShimCommand,
   missionHookScriptPath,
   missionHookShimCommand,
   missionHookShimText,
@@ -351,11 +352,41 @@ test("a shim command is ours to remove, and names no path of its own", () => {
   assert.equal(missionHookScriptPath(command), null);
 });
 
+test("only a command that runs the shim itself counts as a shim command", () => {
+  assert.equal(isMissionHookShimCommand(missionHookShimCommand("Stop")), true);
+  assert.equal(isMissionHookShimCommand("/home/me/.mission-control/bin/harness-hook Stop"), true);
+  const beside = '"/usr/bin/node" "/home/me/.mission-control/bin/harness-hook.mjs" Stop';
+  assert.equal(isMissionHookShimCommand(beside), false);
+  assert.equal(missionHookScriptPath(beside), "/home/me/.mission-control/bin/harness-hook.mjs");
+  assert.equal(isMissionHookShimCommand("my-hook >> /home/me/.mission-control/bin/harness-hook.log"), false);
+  assert.equal(isMissionHookShimCommand('sh -c "\\"$HOME/.mission-control/bin/harness-hook\\" Stop"'), true);
+  assert.equal(isMissionHookShimCommand("C:\\Users\\me\\.mission-control\\bin\\harness-hook Stop"), true);
+});
+
+test("a user's hook that only mentions a file beside the shim is not ours to strip", () => {
+  assert.equal(isMissionHookCommand("my-hook >> /home/me/.mission-control/bin/harness-hook.log"), false);
+  assert.equal(isMissionHookCommand(missionHookShimCommand("Stop")), true);
+  assert.equal(isMissionHookCommand("C:\\Users\\me\\.mission-control\\bin\\harness-hook Stop"), true);
+  assert.equal(isMissionHookCommand('"/home/me/other.mission-control/bin/harness-hook" Stop'), false);
+  assert.equal(isMissionHookCommand(".mission-control/bin/harness-hook Stop"), true);
+  assert.equal(isMissionHookCommand("cd ~ && '.mission-control/bin/harness-hook' Stop"), true);
+});
+
+test("the shim's text escapes paths a shell would expand, and still yields the script", () => {
+  const script = '/home/me/ck $HOME `id` "q"\\x/hooks/harness-hook.mjs';
+  const text = missionHookShimText("/opt/node $PATH/bin/node", script);
+  assert.match(text, /exec "\/opt\/node \\\$PATH\/bin\/node" "\/home\/me\/ck \\\$HOME \\`id\\` \\"q\\"\\\\x\/hooks\/harness-hook\.mjs" "\$@"/);
+  assert.equal(missionHookScriptPath(text), script);
+});
+
 test("a shim pointing at a moved checkout is reported through the shim", async () => {
   const view = await hookCheck({ [SETTINGS]: text(shimSettings()), [SHIM]: text(shimFor(STALE)) });
   assert.ok(view.warning);
   assert.ok(view.warning.includes(STALE), view.warning);
   assert.match(view.warning, /10 hook events/);
+  // The desktop installer refuses shim commands as custom, so the repo installer is the only repair.
+  assert.match(view.warning, /run `npm run install-hooks` from a Mission Control checkout\.$/);
+  assert.doesNotMatch(view.warning, /desktop app/);
 });
 
 test("a shim pointing at a live checkout hears nothing", async () => {
@@ -471,7 +502,7 @@ test("silent when the hooks were never installed, or the read was cut short", as
   assert.equal((await eventsCheck({ [SETTINGS]: text(cut, true), [LIVE]: text("") })).warning, null);
 });
 
-// The fork's shim names its script only inside the shim, so the events check reads it there.
+// The shim names its script only inside the shim, so the events check reads it there.
 test("a shim install missing SubagentStart is told to re-run the installer, never the desktop button", async () => {
   const view = await eventsCheck({
     [SETTINGS]: text(shimSettings(WITHOUT_SUBAGENT_START)),

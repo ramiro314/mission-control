@@ -2,8 +2,9 @@ import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { headlessTranscriptDir, pruneHeadlessTranscripts } from "../src/server/goal/prune.ts";
+import { headlessTranscriptDir, pruneHeadlessTranscripts, startHeadlessPruner } from "../src/server/goal/prune.ts";
 import { HEADLESS_CWD, ensureHeadlessCwd, headlessCwdFor } from "../src/server/headless-cwd.ts";
+import { claudeProjectDir } from "../src/server/harness/claude/project-dir.ts";
 import { stateDir } from "../src/shared/harness-runtime.mjs";
 import { tempDir } from "./temp-root.mjs";
 
@@ -38,7 +39,8 @@ test("the headless dir is derived from the REAL path of the cwd our runs spawn i
   // not exist, so the sweep silently removes nothing forever. Verified against a real
   // `claude -p`: it wrote to the `-private-` form.
   const dir = headlessTranscriptDir("/projects");
-  assert.equal(dir, join("/projects", realpathSync(HEADLESS_CWD).replace(/[^a-zA-Z0-9]/g, "-")));
+  // Through the shared encoder so a cwd past Claude's 200-character cut is expected cut too.
+  assert.equal(dir, claudeProjectDir(realpathSync(HEADLESS_CWD), "/projects"));
   assert.doesNotMatch(dir, /[/.]$/);
 
   // Pin the symlink resolution itself where the platform actually has one, rather than only
@@ -46,7 +48,7 @@ test("the headless dir is derived from the REAL path of the cwd our runs spawn i
   if (realpathSync(HEADLESS_CWD) !== HEADLESS_CWD) {
     assert.notEqual(
       dir,
-      join("/projects", HEADLESS_CWD.replace(/[^a-zA-Z0-9]/g, "-")),
+      claudeProjectDir(HEADLESS_CWD, "/projects"),
       "derived from the unresolved path - this sweep would be a silent no-op",
     );
   }
@@ -132,4 +134,36 @@ test("on Linux an old transcript in -tmp survives the sweep", () => {
   assert.equal(pruneHeadlessTranscripts(dir, DAY, now), 1);
   assert.equal(existsSync(ours), false, "the sweep missed our own old transcript");
   assert.equal(existsSync(humans), true, "the sweep deleted a -tmp transcript");
+});
+
+test("a runner's litter may name several suffixes, and only those are swept", () => {
+  // Gemini's headless chats land as `.json` or `.jsonl` depending on the CLI version, so its
+  // litter spec names both; anything else in the directory is still not ours to remove.
+  const dir = join(root, "gemini-chats");
+  transcript(dir, "session-a.json", 3 * DAY);
+  transcript(dir, "session-b.jsonl", 3 * DAY);
+  const recent = transcript(dir, "session-c.json", 0);
+  const other = transcript(dir, "logs.txt", 3 * DAY);
+  assert.equal(pruneHeadlessTranscripts(dir, DAY, now, [".json", ".jsonl"]), 2);
+  assert.equal(existsSync(recent), true, "deleted a recent chat");
+  assert.equal(existsSync(other), true, "deleted a file with neither suffix");
+});
+
+test("an empty suffix matches nothing rather than everything", () => {
+  const dir = join(root, "empty-suffix");
+  const kept = transcript(dir, "anything.bin", 3 * DAY);
+  assert.equal(pruneHeadlessTranscripts(dir, DAY, now, ""), 0);
+  assert.equal(pruneHeadlessTranscripts(dir, DAY, now, [""]), 0);
+  assert.equal(existsSync(kept), true);
+});
+
+test("a runner whose litter spans several directories has each of them swept", () => {
+  const hashed = join(root, "litter-hashed");
+  const named = join(root, "litter-named");
+  const a = transcript(hashed, "session-a.json", 3 * DAY);
+  const b = transcript(named, "session-b.jsonl", 3 * DAY);
+  const stop = startHeadlessPruner(() => [{ dir: () => [hashed, named], ext: [".json", ".jsonl"] }]);
+  stop();
+  assert.equal(existsSync(a), false, "the first directory was swept");
+  assert.equal(existsSync(b), false, "and so was the second");
 });

@@ -49,7 +49,7 @@ export interface WorktreeOccupant {
 }
 
 /** Bounded, single-line process detail shared by return logs and the Settings inventory. */
-export function describeWorktreeOccupants(occupants: readonly WorktreeOccupant[]): string | null {
+export function describeWorktreeOccupants(occupants: readonly Pick<WorktreeOccupant, "pid" | "command">[]): string | null {
   if (occupants.length === 0) return null;
   const shown = occupants.slice(0, 4).map((entry) =>
     // oxlint-disable-next-line eslint/no-control-regex -- Process diagnostics must stay on one line.

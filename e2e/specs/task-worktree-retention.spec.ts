@@ -203,8 +203,13 @@ test("an edited checkout postpones automatic cleanup and is reclaimed once publi
   expect(seeded.cleanupDueAt).toBe(seeded.unownedSince! + 30 * DAY_MS);
   await expect(retention).toContainText("unpushed commits");
   await expect(retention).toContainText("Lengthening recomputes unclaimed deadlines but keeps a later grace deadline unchanged.");
-  await days.fill("6");
+  await expect(retention).toContainText("allowed: 1–90 days");
+  await days.fill("0");
   await expect(retention.getByRole("button", { name: "Save retention" })).toBeDisabled();
+  await days.fill("1.5");
+  await expect(retention.getByRole("button", { name: "Save retention" })).toBeDisabled();
+  await days.fill("3");
+  await expect(retention.getByRole("button", { name: "Save retention" })).toBeEnabled();
   await days.fill("91");
   await expect(retention.getByRole("button", { name: "Save retention" })).toBeDisabled();
   await days.fill("14");
@@ -329,9 +334,11 @@ test.describe("retention deadline in Worktrees", () => {
     });
     const task = (await taskFor(daemon, intent))!;
     const worktree = task.worktreePath!;
-    // Fork (disk reclaim, D20): a settled task whose every tree is clean is reclaimed at once,
-    // so this checkout holds an uncommitted note to stay under the retention clock.
-    writeFileSync(join(worktree, "returning-session-notes.md"), "kept for the returning session\n");
+    // A clean, published slot is returned to the pool early once departure is verified, which
+    // would take the restored deadline with it; untracked work keeps the slot on its window.
+    // Fork (disk reclaim, D20) relies on the same note: a settled task whose every tree is clean
+    // is reclaimed at once.
+    writeFileSync(join(worktree, "returning-session-notes.md"), "Local work keeps the slot leased.\n");
     const stopped = await dashboard.request.post(`${daemon.baseURL}/api/sessions/${encodeURIComponent(task.sessionId!)}/kill`);
     expect(stopped.ok()).toBe(true);
     await expect.poll(() => taskFor(daemon, intent), { timeout: 60_000 }).toMatchObject({
@@ -385,4 +392,32 @@ test.describe("retention deadline in Worktrees", () => {
       await slot.screenshot({ path: join(EVIDENCE, "deadline-restored.png"), animations: "disabled" });
     }
   });
+});
+
+test("a retention window under seven days can be saved and is read back", async ({ dashboard, daemon }) => {
+  await dashboard.goto(`${daemon.baseURL}/#/settings/worktrees`);
+  const retention = dashboard.getByRole("region", { name: "Task worktree retention" });
+  const days = retention.getByRole("spinbutton", { name: "Retention window (days)" });
+  const save = retention.getByRole("button", { name: "Save retention" });
+  await expect(days).toHaveValue("7");
+  await days.fill("0");
+  await expect(save).toBeDisabled();
+  await days.fill("2.5");
+  await expect(save).toBeDisabled();
+  await days.fill("3");
+  await expect(save).toBeEnabled();
+  const saved = dashboard.waitForResponse((r) => r.request().method() === "PUT" && r.url().includes("/worktrees/config"));
+  await save.click();
+  expect((await saved).ok()).toBe(true);
+  const config = await (await fetch(`${daemon.baseURL}/api/worktrees/config`)).json();
+  expect(JSON.stringify(config)).toContain('"taskRetentionDays":3');
+  await dashboard.reload();
+  await expect(days).toHaveValue("3");
+  await expect(save).toBeDisabled();
+  await expect(retention).toContainText("allowed: 1–90 days");
+  if (process.env.MC_E2E_EVIDENCE === "1") {
+    mkdirSync(EVIDENCE, { recursive: true });
+    await retention.scrollIntoViewIfNeeded();
+    await retention.screenshot({ path: join(EVIDENCE, "retention-3-days.png"), animations: "disabled" });
+  }
 });

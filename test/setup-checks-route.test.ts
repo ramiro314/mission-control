@@ -2,14 +2,14 @@ import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { rmSync } from "node:fs";
 import { availableSetupDependencyIds } from "../src/shared/conductor-integration.ts";
-import { SETUP_DEPENDENCY_INFO, setupFamilyFlagOn } from "../src/shared/setup-catalog.ts";
+import { setupDependencyFlagOn } from "../src/shared/setup-catalog.ts";
 import { tempDir } from "./temp-root.mjs";
 
 // Setup reports every dependency the build offers; ai-conductor is withheld while its
-// integration is hidden (`shared/conductor-integration.ts`), and a family behind a preview flag
-// (Voice) while that flag is off, which it is in this fixture's fresh database.
+// integration is hidden (`shared/conductor-integration.ts`), and any family or dependency behind
+// a preview flag (Voice, Gemini CLI) while that flag is off, which it is in this fixture's fresh database.
 const SETUP_DEPENDENCY_IDS = availableSetupDependencyIds()
-  .filter((id) => setupFamilyFlagOn(SETUP_DEPENDENCY_INFO[id].family, () => false));
+  .filter((id) => setupDependencyFlagOn(id, () => false));
 
 const home = tempDir("mission-setup-route-");
 process.env.MISSION_HOME = home;
@@ -258,6 +258,18 @@ test("a stale snapshot cannot acknowledge a row after repair and regression", as
   assert.deepEqual(store.value, { firstLaunchAcknowledged: true, acknowledged: [] });
 });
 
+test("runtime descriptor and Setup snapshot describe the serving process", async () => {
+  const setup = deps(null,null);
+  setup.runtime = () => ({origin:"standalone",node:process.versions.node,executable:process.execPath});
+  const app = appFor(setup);
+  const descriptor = await app.request("/api/integrations/runtime",{headers:LOOPBACK});
+  assert.equal(descriptor.status,200);
+  assert.deepEqual(await descriptor.json(), {executable:process.execPath,kind:"node"});
+  const snapshot = await (await app.request("/api/setup/checks",{headers:LOOPBACK})).json();
+  assert.deepEqual(snapshot.runtime,setup.runtime());
+  assert.equal(typeof snapshot.snapshotToken,"string");
+});
+
 test("overlapping reads share one probe round, and each still gets its own token", async () => {
   const store = bannerStore();
   const setupDeps = deps("Finish setup.", null, store);
@@ -325,16 +337,4 @@ test("a shared round that fails fails every joined read, and the next read probe
   assert.equal(retry.status, 200);
   assert.equal(typeof (await retry.json() as { snapshotToken: unknown }).snapshotToken, "string");
   assert.equal(rounds, 2);
-});
-
-test("runtime descriptor and Setup snapshot describe the serving process", async () => {
-  const setup = deps(null,null);
-  setup.runtime = () => ({origin:"standalone",node:process.versions.node,executable:process.execPath});
-  const app = appFor(setup);
-  const descriptor = await app.request("/api/integrations/runtime",{headers:LOOPBACK});
-  assert.equal(descriptor.status,200);
-  assert.deepEqual(await descriptor.json(), {executable:process.execPath,kind:"node"});
-  const snapshot = await (await app.request("/api/setup/checks",{headers:LOOPBACK})).json();
-  assert.deepEqual(snapshot.runtime,setup.runtime());
-  assert.equal(typeof snapshot.snapshotToken,"string");
 });

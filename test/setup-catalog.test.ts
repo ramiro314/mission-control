@@ -19,7 +19,7 @@ const PLATFORMS: readonly SetupPlatform[] = ["darwin", "linux"];
 
 test("the setup catalog is exhaustive, append-only, and carries usable remedies", () => {
   assert.deepEqual(Object.keys(SETUP_DEPENDENCY_INFO), [...ACTIVE_SETUP_DEPENDENCY_IDS]);
-  assert.deepEqual(SETUP_DEPENDENCY_IDS.slice(-12), ["node-runtime", "lsof", "coderabbit-cli", "claude-mcp-trust", "codex-mcp-trust", "acli-cli", "acli-auth", "coderabbit-auth", "voice-previews", "voice-model", "voice-microphone", "macos-terminal"], "new persisted ids append after existing entries");
+  assert.deepEqual(SETUP_DEPENDENCY_IDS.slice(-18), ["node-runtime", "lsof", "coderabbit-cli", "claude-mcp-trust", "codex-mcp-trust", "acli-cli", "acli-auth", "coderabbit-auth", "voice-previews", "voice-model", "voice-microphone", "macos-terminal", "factory-droid-cli", "factory-droid-key", "gemini-cli", "gemini-mcp-trust", "agy-cli", "agy-auth"], "new persisted ids append after existing entries");
   // The speech model and the microphone are optional Voice rows, with remedies the dashboard
   // runs itself rather than a command.
   for (const id of ["voice-model", "voice-microphone"] as const) {
@@ -92,6 +92,8 @@ test("macOS keeps its Homebrew remedies, unchanged", () => {
     "acli-cli": "brew install atlassian/acli/acli",
     "acli-auth": "acli jira auth login --web",
     "coderabbit-auth": "coderabbit auth login",
+    "gemini-cli": "npm install -g @google/gemini-cli",
+    "agy-auth": "agy acp --login",
   });
 });
 

@@ -1,9 +1,11 @@
 import { execFileSync } from "node:child_process";
 import { chmodSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+
+import { tempDir } from "../../test/temp-root.mjs";
+
 import { artifactsDir } from "../fixtures/artifacts.ts";
 import { expect, test } from "../fixtures/test.ts";
-import { tempDir } from "../../test/temp-root.mjs";
 
 /**
  * A dispatch whose `git rev-parse` is stopped tells the operator Mission Control could not

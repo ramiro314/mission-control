@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import type { ReportItem } from "@shared/reports.ts";
 import { relativeTime } from "../lib/format.ts";
+import { dialogSubmitButton } from "../lib/dialog-default.ts";
 import {
   INBOX_SPLIT_KIND_LABELS,
   INBOX_SPLIT_TAB_LABELS,
@@ -33,6 +34,10 @@ import { Tooltip } from "./Tooltip.tsx";
  * or a notification's report that has just loaded), that report's row is selected; and when the
  * selected report is replaced, the replacement is the one opened.
  * Below about 800 px the list and the pane stack, and the pane gains a back button.
+ *
+ * Submitting the selected entry (its dialog default, by Cmd+Enter or by the button itself, such as
+ * Send answer or Send reply) never closes the inbox while anything is left in it: the selection
+ * moves on (`nextSplitSelection`). Only a submit that leaves nothing at all closes it (`onEmptied`).
  */
 export function InboxSplitView({
   entries,
@@ -44,9 +49,22 @@ export function InboxSplitView({
   headingFor,
   reportsHeadAction,
   emptyText,
+  focusOnOpen = false,
+  held = false,
+  onEmptied,
 }: {
   entries: readonly InboxSplitEntry[];
+  /** The entry the open asked for, from `initialSplitKey` over the entries as they are now. */
   initialKey: string | null;
+  /** The fold cannot be read yet (`AttentionInbox`'s `held`); an open made while held is decided
+   * again from `initialKey` once it can be, unless the operator picked a row or tab by then. */
+  held?: boolean;
+  /**
+   * Take focus on open (the `inbox-title-bar` preview): the selected row when the list is laid
+   * out, the pane when the stacking rule has hidden the list behind it, and the list itself when
+   * nothing is selected.
+   */
+  focusOnOpen?: boolean;
   /** The report open on screen (App's `openReportId`). */
   openReportId: string | null;
   /** Open the report if it is closed, close it if it is open (the report card's `toggle`). */
@@ -58,6 +76,8 @@ export function InboxSplitView({
   /** Drawn beside the Reports heading: Mark all read and its refusal. */
   reportsHeadAction: ReactNode;
   emptyText: string;
+  /** A submit from the pane settled the last entry: nothing at all is left, so the inbox closes. */
+  onEmptied?: () => void;
 }): React.JSX.Element {
   const [tab, setTab] = useState<InboxSplitTab>("all");
   const [selection, setSelection] = useState<SplitSelection>({ selected: initialKey, seenOpenReportId: openReportId });
@@ -67,11 +87,18 @@ export function InboxSplitView({
   const [movedOn, setMovedOn] = useState(false);
   // Below the stacking width: whether the pane, not the list, fills the inbox.
   const [detail, setDetail] = useState(initialKey !== null);
+  // Whether this open was made over a held fold, and whether the operator has picked a row or tab since.
+  const [openHeld, setOpenHeld] = useState(held);
+  const operatorChose = useRef(false);
   const counts = inboxSplitTabCounts(entries);
   const visible = entriesForTab(entries, tab);
   const keys = visible.map((entry) => entry.key);
   // The list as it was last drawn, so a settled entry's successor is the one that followed it.
   const drawn = useRef<readonly string[]>(keys);
+  // The entry whose dialog default the operator last pressed in the pane, by click or Cmd+Enter
+  // (the overlay activates the default with a click), and whether that submit emptied the inbox.
+  const submitted = useRef<string | null>(null);
+  const [emptied, setEmptied] = useState(false);
 
   // Adjusted while rendering rather than in an effect, so the pane never draws a frame holding
   // nothing between an entry leaving and its successor opening, or the wrong report after the
@@ -82,8 +109,20 @@ export function InboxSplitView({
   const listedOpen = openReportId === null ? undefined : entries.map(entryReport).find((report) => report?.id === openReportId);
   if (listedOpen) lastOpen.current = listedOpen;
   const openRootId = lastOpen.current?.id === openReportId ? lastOpen.current.rootId : null;
-  const change = nextSplitSelection(selection, visible, entries, drawn.current, openReportId, openRootId);
+  // Opened while held: the open's own target, once listed, wins over the top row the held list
+  // fell back to. Focus follows the selection while it is in the list.
+  const reopened = openHeld && !held;
+  if (reopened) {
+    setOpenHeld(false);
+    if (!operatorChose.current && initialKey !== selected) {
+      setSelection((now) => ({ ...now, selected: initialKey }));
+      setMovedOn(false);
+      setDetail(initialKey !== null);
+    }
+  }
+  const change = reopened ? null : nextSplitSelection(selection, visible, entries, drawn.current, openReportId, openRootId);
   if (change) {
+    if (change.emptied && !held && submitted.current !== null && submitted.current === selected) setEmptied(true);
     setSelection(change.selection);
     if (change.selection.selected !== selected) {
       setMovedOn(change.movedOn);
@@ -110,13 +149,33 @@ export function InboxSplitView({
     if (toggle) onToggleReport(toggle);
   }, [selected, currentReport, openReportId, entries, onToggleReport]);
 
+  const emptiedRef = useRef(onEmptied);
+  emptiedRef.current = onEmptied;
+  useEffect(() => {
+    if (emptied) emptiedRef.current?.();
+  }, [emptied]);
+
   // A settled entry's button is gone, so focus would fall to the page: hand it to the pane.
   const pane = useRef<HTMLElement>(null);
+  const selectedRef = useRef(selected);
+  selectedRef.current = selected;
+  useEffect(() => {
+    const element = pane.current;
+    if (!element) return;
+    const onClick = (event: MouseEvent) => {
+      const target = event.target instanceof Element ? event.target : null;
+      if (dialogSubmitButton(target)) submitted.current = selectedRef.current;
+    };
+    element.addEventListener("click", onClick, true);
+    return () => element.removeEventListener("click", onClick, true);
+  }, []);
   useEffect(() => {
     if (movedOn) pane.current?.focus({ preventScroll: true });
   }, [movedOn, selected]);
 
   const select = (key: string) => {
+    operatorChose.current = true;
+    submitted.current = null;
     setSelected(key);
     setMovedOn(false);
     setDetail(true);
@@ -127,6 +186,7 @@ export function InboxSplitView({
   };
   const chooseTab = (next: InboxSplitTab) => {
     const listed = entriesForTab(entries, next);
+    operatorChose.current = true;
     setTab(next);
     setSelected(listed.some((entry) => entry.key === selected) ? selected : listed[0]?.key ?? null);
     setMovedOn(false);
@@ -152,6 +212,23 @@ export function InboxSplitView({
   };
   // Keyboard focus follows the selection inside the list.
   const list = useRef<HTMLDivElement>(null);
+  // Where focus lands on open, once. A layout effect, so it lands before `Overlay` looks for a
+  // first tab stop, which it gives focus only when nothing inside already holds it. Which target
+  // applies is read off the layout the CSS produced, never a second width check: the selected row
+  // has a layout box unless the stacking rule hid the list behind the pane.
+  useLayoutEffect(() => {
+    if (!focusOnOpen) return;
+    const row = list.current?.querySelector<HTMLElement>("[role='option'][aria-selected='true']");
+    if (row && row.getClientRects().length > 0) {
+      row.focus({ preventScroll: true });
+      row.scrollIntoView({ block: "nearest" });
+    } else if (row) {
+      pane.current?.focus({ preventScroll: true });
+    } else {
+      list.current?.focus({ preventScroll: true });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- once, on open: later focus follows the selection
+  }, []);
   useEffect(() => {
     const row = list.current?.querySelector<HTMLElement>("[role='option'][aria-selected='true']");
     if (row && list.current?.contains(document.activeElement)) row.focus({ preventScroll: true });
@@ -267,7 +344,7 @@ const TAB_TIPS: Record<InboxSplitTab, string> = {
   all: "List everything in the inbox",
   answer: "List what is waiting on an answer, including rows settled on another page",
   read: "List the reports to read",
-  snoozed: "List the questions you chose Remind me later on",
+  snoozed: "List what you chose Remind me later on",
 };
 
 /** J steps down the list and K up, unless the key is typed into a field or carries a modifier. */
@@ -307,6 +384,9 @@ function SplitRow({
       data-entry-key={entry.key}
       onClick={onSelect}
       onKeyDown={(event) => {
+        // Cmd+Enter (or Ctrl+Enter) is the selected entry's dialog default, which the overlay
+        // performs: a row that claimed it as a plain Enter would swallow the shortcut.
+        if (event.metaKey || event.ctrlKey || event.altKey) return;
         if (event.key === "Enter" || event.key === " ") {
           event.preventDefault();
           onSelect();

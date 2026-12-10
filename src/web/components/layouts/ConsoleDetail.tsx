@@ -8,7 +8,7 @@ import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, u
 import type { ForemanEpisode, Session, SessionGoal } from "@shared/types.ts";
 import { foremanAllowlisted } from "@shared/foreman.ts";
 import { activePaneDialog, sessionWorkspaceRoot } from "@shared/session.ts";
-import { canMessage } from "@shared/pane.ts";
+import { canMessage, composerUnavailableSentence } from "@shared/pane.ts";
 import { pipelineRunKey, pipelineRunKeyOf } from "@shared/pipeline.ts";
 import { taskHasRepository, taskPillParts } from "@shared/task.ts";
 import { shortenCwd } from "../../lib/format.ts";
@@ -72,7 +72,7 @@ import {
 } from "../session-bits.tsx";
 import { canRenameSession } from "../../lib/format.ts";
 import { api } from "../../lib/api.ts";
-import { useComposerFocusRequest } from "../../lib/composer-focus.ts";
+import { useComposerFocusRequest, type ComposerFocusReport } from "../../lib/composer-focus.ts";
 import { useTimelineReviews } from "../../lib/timelineReviews.ts";
 import { useSessionReports } from "../../lib/sessionReports.ts";
 import { foremanNoteCompanionsOpenAsk, visibleForemanEpisodes } from "../../lib/foreman-review.ts";
@@ -315,7 +315,8 @@ export function ConsoleDetail({
   });
   // Set when the send shortcut arrives on another tab: the reply box exists, it's just
   // not mounted yet, so the focus has to wait for the conversation to come back.
-  const focusPending = useRef(false);
+  // A focus waiting for the Conversation tab to mount, with the voice focus's report if it has one.
+  const focusPending = useRef<false | { report?: ComposerFocusReport }>(false);
 
   // App owns shortcut routing across layouts. A request aimed at this mounted detail
   // reveals the same Files tab its tab button does; the nonce makes repeated presses
@@ -384,9 +385,9 @@ export function ConsoleDetail({
    * now" means going there - not opening a second, lesser send box in the footer, which
    * would take the place of the whole action row on its way past.
    */
-  function focusReply(): boolean {
-    if (transcriptRef.current?.focusReply()) return true;
-    focusPending.current = true;
+  function focusReply(report?: ComposerFocusReport): boolean {
+    if (transcriptRef.current?.focusReply(report)) return true;
+    focusPending.current = { report };
     setTab("conversation");
     return true;
   }
@@ -450,8 +451,10 @@ export function ConsoleDetail({
 
   useEffect(() => {
     if (tab !== "conversation" || !focusPending.current) return;
+    const { report } = focusPending.current;
     focusPending.current = false;
-    transcriptRef.current?.focusReply();
+    // The Conversation tab draws a sentence, not a box, for a session a pipeline drives.
+    if (!transcriptRef.current?.focusReply(report)) report?.({ result: "box-unavailable", reason: composerUnavailableSentence("pipeline") });
   }, [tab]);
 
   useComposerFocusRequest(session.id, focusReply);
@@ -989,7 +992,7 @@ export function ConsoleDetail({
               <StalledBand
                 session={session}
                 stall={stall}
-                onMessage={focusReply}
+                onMessage={() => focusReply()}
                 onOpenQueue={() => setTab("queue")}
                 onComplete={() => view.onComplete(session.id)}
                 onOpenRun={view.onOpenWorkflowRun}
@@ -1019,7 +1022,7 @@ export function ConsoleDetail({
               reviewHistory={{ loaded: timelineReviews.loaded, failed: timelineReviews.failed, lineage: timelineReviews.lineage }}
               reports={sessionReports}
               reportControls={reportsOn ? view.reportControls : undefined}
-              onAnswerQuestion={() => view.onOpenReviews(session.id)}
+              onAnswerQuestion={(reviewId) => view.onOpenReviews(session.id, reviewId)}
               onReplyBox={setHasReply}
               onOpenFile={(href, probe) => view.onOpenFile(session.id, href, probe)}
               onCommentInFiles={view.onCommentInFiles
@@ -1152,7 +1155,7 @@ export function ConsoleDetail({
             session={session}
             hasReply={hasReply || inboxReplyBox}
             onToggleQueue={() => setTab((t) => (t === "queue" ? "conversation" : "queue"))}
-            onFocusReply={focusReply}
+            onFocusReply={() => focusReply()}
             registerActions={view.registerActions}
             onReset={() => view.onReset(session.id)}
             onComplete={() => view.onComplete(session.id)}

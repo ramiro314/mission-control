@@ -17,6 +17,10 @@ const LAUNCHING_SESSION = {
   ANTHROPIC_BASE_URL: "https://launcher.invalid",
   CODEX_HOME: "/launcher/.codex",
   PI_CODING_AGENT_DIR: "/launcher/.pi",
+  GEMINI_API_KEY: "launcher-gemini-key",
+  GOOGLE_API_KEY: "launcher-google-key",
+  GOOGLE_APPLICATION_CREDENTIALS: "/launcher/gcloud.json",
+  GOOGLE_GENAI_USE_VERTEXAI: "true",
   MISSION_HOME: "/launcher/.mission-control",
   MISSION_PORT: "7317",
   MISSION_API_TOKEN_FILE: "/launcher/.mission-control/token",
@@ -52,7 +56,7 @@ test("the classification covers whole families, not only the names one incident 
   for (const name of ["CLAUDE_CODE_SOME_FUTURE_FLAG", "CODEX_SANDBOX", "MISSION_POLL_MS", "HARNESS_WORKSPACE_DIRS"]) {
     assert.equal(isLauncherSessionVariable(name), true, name);
   }
-  for (const name of ["MC_E2E_RECORD_DIR", "MISSIONARY", "PIPELINE", "XDG_CONFIG_HOME"]) {
+  for (const name of ["MC_E2E_RECORD_DIR", "MISSIONARY", "PIPELINE", "XDG_CONFIG_HOME", "GOOGLE_CHROME_BIN"]) {
     assert.equal(isLauncherSessionVariable(name), false, name);
   }
 });

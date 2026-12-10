@@ -108,11 +108,9 @@ you` and means something narrower: `need you` counts SESSIONS in an attention st
 answer` counts the things you can actually settle - and it is the figure that has to match what
 the click opens.
 
-The leading connection segment is itself a button: it opens the
-[Keep awake](#keep-awake-prevent-idle-system-sleep) dropdown, and while that mode is on the
-segment reads **`live · awake`** (or **`live · awake failed`** when the assertion is not
-held) - the connection word stays, because it still qualifies every streamed figure beside
-it.
+Select the leading connection segment to open the
+[Keep awake](#keep-awake-prevent-idle-system-sleep) dropdown. The segment reports both the live
+connection and the Keep awake state.
 
 When the desktop window narrows, the bar progressively collapses secondary labels instead
 of adding ragged rows. The filter becomes its **⌕** glyph; click it or press <kbd>/</kbd> to
@@ -148,12 +146,16 @@ own account's sleep request against your own lock, so lid close and choosing Sle
 daemon's `PATH` (or `SYSTEMD_INHIBIT_BIN`), or without an executable `/usr/bin/tail`, the
 switch is unavailable and names what is missing.
 
-While it is on, the indicator reads **`live · awake`** with a purple dot - the word
-carries the mode, so color is never the only signal. A native load failure makes the control
-unavailable for that daemon run. If assertion creation or release fails, the indicator reads
-**`live · awake failed`** and the dropdown carries the bounded error. Mission Control does not
-retry automatically or fall back to a command provider; another explicit switch action retries,
-reconciling an exact retained handle before reacquiring when a release failed.
+While Keep awake is off, the indicator reads **`live · awake off`** with the green connection
+dot. While it is on, it reads **`live · awake`** with a purple dot. The off words are the first
+thing a narrowing title bar drops, so they never cost another control its label. When the title
+bar collapses the label, hover over the indicator to read the state. The segment reads **`live`** while the
+daemon reports a transition, the status is unknown, or the host has no Keep awake provider.
+
+A native load failure makes the control unavailable for that daemon run. If assertion creation
+or release fails, the indicator reads **`live · awake failed`** and the dropdown carries the
+bounded error. Another explicit switch action retries, reconciling an exact retained handle
+before reacquiring when a release failed.
 
 The switch **stays where you leave it**. Mission Control saves your choice (the operational
 `keepAwake` value in `app_config`) and applies it every time the daemon starts, so a restart
@@ -392,9 +394,30 @@ Mission Control *talks* to it at all. That is a session's **runtime**, and there
   has already put on screen.
 - **Agent SDK** - the daemon runs the agent itself: Claude Code through
   `@anthropic-ai/claude-agent-sdk`, Codex through `codex app-server` (JSON-RPC over stdio),
-  and Pi through `@earendil-works/pi-coding-agent`'s own session runtime. There is no pane.
-  On Claude and Codex a permission prompt or an approval arrives as data, including what is
-  being asked and the exact rows to offer, which the session detail renders directly.
+  Pi through `@earendil-works/pi-coding-agent`'s own session runtime, and, behind the
+  `gemini-integration` preview flag, Gemini CLI through `gemini --acp` (the Agent Client
+  Protocol over stdio). There is no pane. On Claude, Codex and Gemini a permission prompt
+  or an approval arrives as data, including what is being asked and the exact rows to offer,
+  which the session detail renders directly.
+
+  The Claude Agent SDK runs the operator's own Claude Code (`MISSION_CLAUDE_BIN`, or `claude`
+  on `PATH`), not the copy bundled inside the SDK package. Its MCP servers therefore reach that
+  CLI on `--mcp-config` (`mcpServersDelivery: "argv"`), which every Claude Code build reads.
+  Since SDK 0.3.333 the SDK's default sends them over stdin in the initialize request instead,
+  and the SDK ends any session whose Claude Code is older than 2.1.326. Mission Control keeps
+  the command-line form because that command line holds no secret: the daemon token reaches the
+  Mission server as the path of an owner-only file, and each resident MCP credential as a
+  single-use ticket in such a file.
+
+  An embedded Claude session also starts with `CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR=1`
+  unless the operator set that variable. When auto mode cannot run its safety check on an
+  action, for example during a classifier outage, Claude Code refuses that action and never runs
+  it unchecked; it lists the refusal in the turn's `permission_denials` with
+  `auto_mode_unchecked`, and the agent sees the denial. Since Claude Code 2.1.337 such a turn
+  also ends with `is_error: true` and the SDK's query throws, which ends the embedded session.
+  The variable removes only that error, so the session keeps going as it did on earlier builds,
+  and the action stays refused. It is set in every permission mode because a running session can
+  switch into `auto`, and the environment is fixed at launch; outside `auto` it has no effect.
 
 Human messages from either conversation composer first enter Mission Control's **editable
 outbox**, on both runtimes. The full message appears as a `You · queued` turn instead of a
@@ -506,9 +529,21 @@ Dispatch re-checks both prerequisites and refuses an SDK launch if either one la
 Turn it on per harness when you want it. [What a managed Pi session does
 differently](#what-a-managed-pi-session-does-differently) is below.
 
+Gemini CLI is a preview harness: nothing about it is offered until the `gemini-integration`
+flag is on. Once it is, a dispatched Gemini session starts on **Agent SDK** unless you choose
+Terminal for it in **Settings → Harnesses**. Mission tools reach Gemini on both runtimes, and
+each launch registers Mission's server for itself. On Agent SDK the server is passed to its ACP
+session. In a terminal, Gemini CLI has no flag for a server, so the launch runs under a private
+`GEMINI_CLI_HOME` whose `settings.json` is a copy of yours with Mission's server added; a
+`mission-control` entry of your own is replaced for that launch only, and your file is not
+changed. The launch adds `--skip-trust` and a Mission `--policy` so that server starts and its
+question tools run. Nothing has to be registered on the machine first.
+[What a managed Gemini session does
+differently](#what-a-managed-gemini-session-does-differently) is below.
+
 The runtime is chosen **per harness, in Settings → Harnesses**, and it is read at dispatch
 time, so flipping it mid-batch reaches the next session you launch. New installations use
-`sdk` for Claude and Codex and `terminal` for Pi. There is no per-task override. It is also
+`sdk` for Claude, Codex and Gemini and `terminal` for Pi. There is no per-task override. It is also
 scoped to dispatch, exactly like the model and effort defaults next to it: a Claude session
 you started yourself is pane-backed whatever this says, because Mission Control does not own
 your terminal.
@@ -694,12 +729,104 @@ looking up, and everything below follows from that or from what Pi itself has.
 The managed adapter pins `@earendil-works/pi-coding-agent` **0.85.1**. The
 [Pi Bedrock plan](plans/pi-bedrock-models/plan.md) records the implementation scope.
 
+#### What a managed Gemini session does differently
+
+Gemini CLI's embedded runtime is the `gemini` you already installed, started as
+`gemini --acp` and driven over the Agent Client Protocol (JSON-RPC over stdio). It is
+measured against Gemini CLI 0.72.1 and stays behind the `gemini-integration` preview flag.
+
+- **Gemini CLI owns every credential.** Export `GEMINI_API_KEY` (or your Vertex AI
+  environment) before starting Mission Control. A failed sign-in names that remedy; a key never
+  appears in the message.
+- **Personal Google accounts are refused.** From 2026-06-18 Google no longer serves personal
+  accounts (free, AI Pro, Ultra) in the Gemini CLI, and signing in again cannot change that.
+  When Google refuses the account, the launch says so and points to Antigravity
+  (`agy acp --login`), where Mission Control's Gemini sessions are moving. It never asks you to
+  sign in to the Gemini CLI again. With the flag on, Setup shows whether the Antigravity CLI is
+  installed, its version and whether it is signed in.
+- **A saved Google login choice fails fast.** If Gemini CLI's settings save the "Log in with
+  Google" (`oauth-personal`) method with no stored login, it prints a sign-in prompt instead
+  of starting. The launch stops at that prompt and says why, instead of waiting a minute for a
+  reply that never comes.
+- **Reopening needs a saved sign-in.** Gemini CLI reopens a saved conversation
+  (`session/load`) only with a sign-in method saved in its settings: an exported API key starts
+  a session but cannot reopen one. A daemon restart, or a resume, of a session that signed in
+  only through the environment says so and asks you to run `gemini` once and choose the Gemini
+  API key or Vertex AI as its sign-in method.
+- **Permission prompts arrive in the Attention Inbox** as **Yes**, **Yes, and don't ask
+  again** and **No**. "Don't ask again" is Gemini's own "Allow for this session": Mission
+  Control never chooses an option that saves a rule for every future session.
+- **A message sent mid-turn waits its turn.** Gemini CLI cancels a running turn when a new
+  prompt arrives, so Mission Control holds the message and sends it when the running turn
+  ends. The message still reports as delivered (`queued`), and each one ends in a turn of its
+  own.
+- **Folder trust can lower the approval mode, never raise it.** Gemini CLI refuses Auto Edit
+  and YOLO in a folder it has not been told to trust, and a dispatched worktree is a new
+  folder. The session then keeps Gemini's stricter Default mode, the card says so, and every
+  tool Gemini would have approved by itself is asked in the inbox instead. A session asked to
+  start in Plan mode that Gemini cannot put in Plan mode fails to launch rather than running
+  in a mode that can write. A live mode change from the card is never lowered: the refusal is
+  shown.
+- **Mission tools ride the launch.** Mission Control passes its MCP server in every
+  `session/new` and `session/load`, so scouts, managed plans, operator questions, Ensemble
+  workers and workflow and session control all work here, and nothing is written to
+  `~/.gemini/settings.json`. Gemini CLI starts no MCP server in a folder it has not been told
+  to trust, so a launch carrying Mission's server trusts its workspace for that one process
+  (`GEMINI_CLI_TRUST_WORKSPACE=true`; `trustedFolders.json` is not touched). Trust also lets
+  Auto Edit apply in the dispatched worktree, and it loads that checkout's own
+  `.gemini/settings.json`, as it would for any trusted folder. See
+  [Gemini workspace trust](security.md#gemini-workspace-trust).
+- **Questions reach the Attention Inbox.** A launch policy (`--policy`, a file in the
+  session's private state directory) lets `request_input` and `request_plan_decisions` run
+  without an approval card in front of the question and denies Gemini's own `ask_user`. Every
+  other Mission tool still asks. The operator's own `policyPaths` are passed along, because
+  `--policy` replaces that setting.
+- **Several repositories, one process.** A task with attached repositories starts
+  `gemini --acp` with `--include-directories <worktree>` for each secondary worktree, so the
+  session can read and write every checkout.
+- **Standing instructions stay out of the conversation.** ACP has no field for system text, so
+  the launch runs under a private `GEMINI_CLI_HOME` in the session's state directory. Every entry
+  of your `~/.gemini` is linked back (credentials, chats, skills, extensions, settings), and its
+  global `GEMINI.md` is your own followed by the repository's standing instructions. Gemini CLI
+  reads that file into the system instruction of every request, beside the checkout's own
+  `GEMINI.md`, which is read from the workspace and never touched. Turn one is the intent alone,
+  and a reopened conversation gets the block the same way. A terminal Gemini session uses the
+  same private home, so its turn one is the intent alone too, and its chat is still written under
+  your own `~/.gemini/tmp`, where a later resume finds it. On Agent SDK, if the private home cannot
+  be written, the block is sent as a first-turn preamble instead and the session's record says
+  so; a terminal launch that cannot write it is refused with the reason. Your settings file is
+  linked into the private home rather than copied, except on a terminal launch, which writes
+  Mission's server into a copy, and for a Resident, whose copy drops your MCP servers. Gemini
+  CLI saves a settings change by writing a new file over the link, so a setting it changes
+  during the session stays in the private home and is discarded with it, as is an edit to the
+  global memory file the standing instructions were written into.
+- **Spend comes from Gemini's own chat file.** The usage poller reads each model response's
+  tokens from the chat file under `~/.gemini/tmp/` and records one `usage_ledger` row per
+  request, priced at Google's Standard API rates (cached prompt tokens at the cached rate, tool
+  prompt tokens as input, the long-context rate above 200k prompt tokens). An unpriced model is
+  recorded with its tokens and no price. The driver's own per-turn usage feeds the card's chip
+  only and never writes a second row.
+- **A Resident harness, behind the same flag.** A Gemini resident's pinned MCP set rides
+  `session/new` in a private home without your servers or extensions, under
+  `--allowed-mcp-server-names`, and a workspace or system layer declaring one of its names refuses
+  the launch. ACP has no compaction request, so compaction asks for a summary and continues in a
+  new `gemini --acp` process seeded with it. See [Residents](residents.md#compaction-and-guardrails).
+- **Stopping stops everything it started.** Each `gemini --acp` runs in its own process group.
+  Gemini CLI relaunches itself as a child process that keeps running at end of input while MCP
+  servers are connected, so a stop that only closed the connection left the agent and its servers
+  running. A stop closes the connection, waits three seconds, then signals the group.
+- **The transcript, the resume and the handoff are the same file.** Gemini CLI writes the
+  same chat file under `~/.gemini/tmp/` in this mode that its terminal UI writes, so the
+  conversation view reads it, a restart reopens it, and `gemini --resume <session id>`
+  continues it in a terminal.
+
 #### Continue in terminal
 
 `⇧T`, or the button where **Focus** sits on a pane-backed session detail. It stops the driver and
 reopens **the same conversation** in a terminal home in the same checkout -
-`claude --resume <session id>`, `codex resume <thread id>`, or `pi --session <session id>`,
-whichever harness the session detail is. All three vendors keep one session store across
+`claude --resume <session id>`, `codex resume <thread id>`, `pi --session <session id>`, or
+`gemini --resume <session id>`, whichever harness the session detail is. All four vendors keep
+one session store across
 their programmatic and interactive surfaces, which is what makes this a handoff rather than
 a lost conversation. Mission Control reserves the running task and every active pinned
 workflow before stopping the SDK. Discovery must prove the same native conversation,
@@ -711,15 +838,17 @@ The permission mode crosses with it, where the harness has one - Pi does not, so
 rides along on its resume. An embedded session's mode lives in the driver's own options -
 nothing on disk records it - so a bare resume would reopen a session you were running in
 auto back in the CLI's default mode. The handoff therefore re-asserts the stored
-mode on the command line: `--permission-mode` for Claude, and `--sandbox` /
-`--ask-for-approval` (plus the approvals-reviewer override that separates **Ask for
-approval** from **Approve for me**) for Codex. The same carry applies when an exited
+mode on the command line: `--permission-mode` for Claude, `--approval-mode` for Gemini, and
+`--sandbox` / `--ask-for-approval` (plus the approvals-reviewer override that separates **Ask
+for approval** from **Approve for me**) for Codex. The same carry applies when an exited
 session's session detail resumes its conversation. Model and reasoning effort are deliberately not
 re-stated; the resumed conversation carries those itself.
 
 Before stopping the SDK, Mission Control verifies its required tools and prepares a private
 environment. Claude and Codex receive launch-scoped Mission MCP configuration; Pi uses its
-verified installed extension. A missing bundle, tool, extension, executable, or unusable
+verified installed extension. A Gemini conversation resumes in a terminal with Mission tools in
+its own private `GEMINI_CLI_HOME`, started with `--skip-trust` and the Mission `--policy`, the
+same way a terminal dispatch carries them. A missing bundle, tool, extension, executable, or unusable
 configuration refuses the handoff while the SDK remains available. Attached worktrees keep
 their existing write scope.
 
@@ -1197,7 +1326,8 @@ npm run install-hooks -- --uninstall
 ```
 
 This also clears any `mission-*` and `fleet-*` skill links out of **every declaring harness's
-skills directory** - `~/.claude/skills`, `~/.agents/skills`, and `~/.pi/agent/skills` - as a
+skills directory** - `~/.claude/skills`, `~/.agents/skills`, `~/.pi/agent/skills`, and
+`~/.gemini/skills` - as a
 dev-teardown convenience, so a checkout you're walking away from leaves nothing loaded. It
 does not turn the feature off: the config still says the skills are on, so a daemon
 started from this checkout re-creates them. To switch skills off for good, use the
@@ -1207,8 +1337,8 @@ master switch in Settings → Skills.
 <summary>What it writes to <code>settings.json</code></summary>
 
 Tool events (`PreToolUse`, `PostToolUse`) get a `"*"` matcher; the rest match
-every invocation. Paths are absolute (a durable alias for your `node`, and this
-repo):
+every invocation. Each command names only the shim, through `$HOME`, so the file is the
+same on every machine:
 
 ```jsonc
 {
@@ -1216,19 +1346,26 @@ repo):
     "PreToolUse": [
       { "matcher": "*", "hooks": [
         { "type": "command",
-          "command": "\"/usr/local/bin/node\" \"/Users/you/workspace/ai-harness/hooks/harness-hook.mjs\" PreToolUse" }
+          "command": "[ ! -x \"$HOME/.mission-control/bin/harness-hook\" ] || \"$HOME/.mission-control/bin/harness-hook\" PreToolUse" }
       ]}
     ],
     "Stop": [
       { "hooks": [
         { "type": "command",
-          "command": "\"/usr/local/bin/node\" \"/Users/you/workspace/ai-harness/hooks/harness-hook.mjs\" Stop" }
+          "command": "[ ! -x \"$HOME/.mission-control/bin/harness-hook\" ] || \"$HOME/.mission-control/bin/harness-hook\" Stop" }
       ]}
     ]
     // ...one group per event: SessionStart, UserPromptSubmit, PostToolUse,
     //    Notification, SubagentStop, PreCompact, SessionEnd, SubagentStart
   }
 }
+```
+
+The shim holds this machine's paths (a durable alias for your `node`, and this repo):
+
+```sh
+#!/bin/sh
+exec "/usr/local/bin/node" "/Users/you/workspace/ai-harness/hooks/harness-hook.mjs" "$@"
 ```
 
 Each fired hook POSTs `{ agent, event, sessionId, cwd, env }` to
@@ -2246,9 +2383,10 @@ across later changes to the objective. A chat task with no explicit Workflow is 
 retired under a hold. A Scout or a review artifact is still retired only while its
 safeguard under **Settings → Foreman → Safety** is on; see
 [the completion safeguards](foreman.md#registered-proof-after-a-continuation). With the
-safeguards on, a recurring mission whose run writes a report under a no-PR instruction
-concludes. With a safeguard off, that class of work is ordinary work and the hold keeps it
-pending. A turn that requests both release and a deliverable change keeps the hold. Once the
+safeguards on, a Scout mission whose run writes a report under a no-PR instruction concludes.
+A ship or bugfix mission's wording is never read as a review artifact, so the same report
+under a ship kind is held pending; give report missions the Scout kind. With a safeguard off,
+that class of work is ordinary work and the hold keeps it pending. A turn that requests both release and a deliverable change keeps the hold. Once the
 Goal reflects the intended work, send **Resume automatic handoff** as its own message to lift
 the restriction and let Foreman evaluate the next completed work cycle.
 
@@ -2714,6 +2852,12 @@ These tools cannot change the controller grant or global settings, delete sessio
 worktrees. A session closes only through `complete`, with its task recorded first. The target's normal runtime and resource guards continue to apply. See
 [Security](security.md#delegated-session-control) for the caller identity and local trust boundary.
 
+#### Confirming a relayed Goal amendment
+
+Enable **Relayed Goal amendments** in Settings → Feature flags. A controller with **Control other sessions** can use `read_sessions` on a running Ship or Bugfix session to read its resolved Goal. With `control_session`, choose `propose_goal_amendment`, supply the instruction in `text`, and specify the exact passage in `edit.replaces` and its new wording in `edit.replacement`. The passage must occur once, and the target's bound workflow must still be waiting for its first run. The delivery receipt includes `amendmentReviewId` when the daemon files the confirmation. If delivery succeeded but the request could not be filed, the receipt explains why in `amendmentError`.
+
+In the desktop attention inbox, compare **Current Goal** and **Proposed Goal**. The sender and delivered instruction have separate fields. Expand **Delivery details** to inspect the target session and task. A pending amendment holds completion while the session remains available for addressed follow-ups. Select **Confirm amendment** and submit. That click advances the Goal revision for Foreman and the next workflow run. The opening ask and the controller's attribution stay in the record. If a workflow starts on the target conversation during delivery, the delivery receipt reports that no confirmation was filed, even if the binding has since been removed. If the proposal is already in the inbox when the workflow starts, the first submission freezes the current Goal. The proposal releases its Foreman hold and stays in the inbox for reference. Pausing, archiving, or removing that binding cannot revive the proposal. A proposal from an earlier preview that lacks a binding record also needs to be filed again before the operator can confirm it. A proposal also releases its hold if its Goal revision or target conversation changes, its task ceases to be the session’s running implementation task, or the preview is turned off. Re-enabling the preview restores the hold for proposals still eligible for confirmation. Other open questions keep their own completion holds. **Keep current Goal** closes a proposal with the current contract in force. If the target conversation, task or Goal has changed, request a fresh proposal to make a further amendment. Ordinary controller messages continue to deliver directly.
+
 ### Blocked sessions
 
 A session that cannot go on because it is waiting on **someone or something other than you**
@@ -2766,6 +2910,27 @@ kind, reason, time since the blocker started (`sinceMs`) and whether it followed
 (`checked`). `session_blocker_reply_flagged` records `sinceMs`. `session_blocker_cleared` records
 how long the blocker stood (`durationMs`) and any one-line `resolution`.
 
+### Waiting for long-running local commands
+
+Mission Control's dispatch instructions for Claude Code, Codex, and Pi favor a completion
+notification or a wait that returns when the command exits. If a running command needs polling,
+the agent should do independent work first, check near the expected finish, and space out
+subsequent checks within the harness's limits. A command waiting for input or reporting an
+error can need attention sooner.
+
+Codex exposes separate controls for the code cell, the subprocess, and the turn.
+
+- Code-mode `functions.wait` observes an existing cell. It accepts a `yield_time_ms` of
+  `600000` (ten minutes). Codex 0.173.0 applies a host-supplied maximum when configured.
+  Mission Control sets no limit on that wait.
+  [Codex cell runtime](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/code-mode-runtime/src/service.rs)
+- An empty `write_stdin` polls the command itself and can return when the command exits. In
+  Codex 0.173.0, `background_terminal_max_timeout` caps each poll at five minutes by default.
+  [Codex configuration schema](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/core/config.schema.json)
+- When available, `clock.sleep` accepts up to 12 hours and can end early on new input.
+  Use the command's wait or completion notification when you need to react as soon as it exits.
+  [Codex sleep handler](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/core/src/tools/handlers/sleep.rs)
+
 ### Sessions awaiting a background process
 
 A session that has handed work to a background process and will resume on its own when it
@@ -2775,8 +2940,8 @@ it set for itself. The declaration carries `what` it waits for (one line), its `
 (`command`, `monitor`, `wakeup` or `other`), a required `expectedBy` (when the process should be
 done, as an ISO 8601 date-time with a time zone, which must be in the future and no more than 240
 minutes after the daemon receives it), an optional http(s) `referenceUrl` and optional Markdown
-`details`. It is not a blocker kind: nobody is asked to do
-anything.
+`details`. The declaration relies on the harness or another wake source to resume the session
+when the work finishes.
 
 `report_awaiting` is refused while the session has a `request_input` question pending, while it
 stands on a blocker, and once its task has finished. A question for you never hides behind a
@@ -3110,6 +3275,10 @@ The MCP tools are:
   client id, caption, checkout-relative path, and `repositoryScope` set to an issued repository
   slot or `all`. At least one item is required. The daemon resolves and re-hashes the source;
   the caller never supplies an absolute path, digest, submission id, or storage location
+- `report_retro_outcome(result, reviewId?, commits?)` - the retro skill's last step: tell the
+  [outcome ledger](outcome-ledger.md#retro-reports) what the retro produced. Granted beside the
+  operator input tools in every MCP-client launch. It names no task: the daemon attributes the
+  session, checks the review and reads the memory commits itself
 
 Mission Control-authored task and workflow execution prompts carry an execution authorization
 for already-scoped work, and pull-request authority in it is a grant, not a standing permission.
@@ -3330,7 +3499,10 @@ Submitting resolves the review as answered, so the agent unblocks with one tool 
 real answers, `→ Chat about it` under each moved question, and an instruction not to decide the
 moved questions or ask them again, to act on the other answers only where they stand alone, and
 to explain each moved question in its next message before ending its turn. The dialog closes
-and the cursor lands in the session's message box. The conversation's record of the answer
+and the cursor lands in the session's message box. In the attention inbox a submit that moves
+questions to chat is settled like any other: the inbox moves on to the next item and closes only
+when nothing is left (see [Moving on](attention-and-alerts.md#unified-split-inbox)), so open the
+conversation yourself to read the agent's explanation. The conversation's record of the answer
 marks each moved question **Moved to chat** rather than **No option chosen**. The structured
 answer carries `chat: true` on each moved decision. A product-issue confirmation moved to chat
 publishes nothing and returns `outcome=cancelled reason=chat published=false`.
@@ -3451,7 +3623,7 @@ receipt instead of waiting inside the call:
   inbox and the review modal, carries a line under the title: **Still working** with the agent's `meanwhile` line, or
   **Stopped, waiting on this answer**, and how long ago it was asked. While the agent works, the
   state badge reads **N questions open** in the working colour and opens them, as **e** does once
-  every stopped session has been reached (or at once, when it is the selected session); a board tile carries the same count as a flag. The
+  every stopped session has been reached (or at once, when it is the selected session); a board tile carries the same count as a flag, which opens them as the badge does. The
   conversation shows an **Asked** entry where the question was filed. While it is open, the entry
   says **Still working** or **Stopped, waiting on this answer** and offers **Answer**; once it has
   ended, the entry says how instead: answered (your answer is the gold entry, where its agent
@@ -3602,6 +3774,10 @@ Every newly dispatched session, including residents, receives guidance to use
 guidance points agents to `request_plan_decisions` for selectable plan decisions and plan
 approval. Both tools send requests to the attention inbox. The guidance asks agents to
 include context, tradeoffs and a recommendation when offering options.
+
+Every MCP-client launch is also granted `report_retro_outcome`, the retro's reporting step,
+because any session can be given a retro. It is not an input tool, so the Codex filter check
+below does not require it.
 
 Claude pre-approves both tools and disallows its built-in `AskUserQuestion`. On the
 terminal runtime, `--mcp-config` registers the server, `--allowed-tools` pre-approves the

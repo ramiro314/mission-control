@@ -345,7 +345,7 @@ test("a Codex session's app-server and its children run in its own scope at oom_
     `cat /proc/$$/cgroup /proc/$$/oom_score_adj > "${server}"`,
     `sh -c 'cat /proc/$$/cgroup /proc/$$/oom_score_adj' > "${child}"`,
   ].join("\n"));
-  const transport = spawnAppServer(codex, [], home, process.env, { label: "sdk:codex-placement", scope });
+  const transport = spawnAppServer(codex, [], home, process.env, undefined, { label: "sdk:codex-placement", scope });
   await waitFor("the fake app-server's report", () => existsSync(child) && readFileSync(child, "utf8").includes("\n"), 10_000);
   await transport.close();
   assert.equal(units.length, 1);
@@ -370,7 +370,7 @@ test("an OOM kill under a Codex app-server stops its scope, and the server's exi
   const warn = t.mock.method(console, "warn", () => {});
   const { scope, units } = recordingScope(scopeFor());
   await scope.ready();
-  const transport = spawnAppServer(fakeCodex("fake-codex-oom", HOG), [], home, process.env, { label: "sdk:codex-oom", scope });
+  const transport = spawnAppServer(fakeCodex("fake-codex-oom", HOG), [], home, process.env, undefined, { label: "sdk:codex-oom", scope });
   t.after(() => transport.close());
   assert.equal(units.length, 1);
   const logged = () => warn.mock.calls.map((call) => String(call.arguments[0])).filter((line) => line.startsWith("[session-scope]"));

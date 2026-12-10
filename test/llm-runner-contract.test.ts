@@ -1130,6 +1130,8 @@ test("the Inspector's deny rules render exactly, per platform", () => {
       "update.log*", "update-outcome.json*", "statusline-inner*", "window-background.json*", "repo-index-cache.json*", "foreman-spend-outbox.*", "foreman-spend-quarantine.*",
       // Upstream's desktop voice endpoint, voice state and sealed review snapshots (2026-11-28 sync).
       "desktop-voice-*.json*",
+      // Upstream's enterprise package config and Factory key (2026-12-10 sync).
+      "enterprise-packages.json*", "FACTORY_API_KEY*",
       "backups", "archives", "uploads", "workflow-evidence", "scouts",
       "scout-submission-credentials", "ask-channel", "installers", "bin",
       "check-worktrees", "pi-extension.lock.d", "integrations", "app-src",
@@ -1137,6 +1139,8 @@ test("the Inspector's deny rules render exactly, per platform", () => {
       // Upstream's loop-stall reports (2026-12-02 sync).
       "workflow-command-output", "diagnostics", "residents", "logs",
       "voice", "workflow-repositories",
+      // Upstream's recovery diffs (2026-12-10 sync).
+      "recovery-diffs",
     ].flatMap((entry) => [`${state}/${entry}`, `${state}/${entry}/**`]),
   ]);
   for (const rendered of [darwin, linux]) {
@@ -1205,7 +1209,9 @@ test("the runner declares the litter its runs leave behind", () => {
   // to say where, or the sweeper learns about it when someone's disk fills.
   assert.ok(claudeRunner.litter, "the claude runner leaves transcripts and must declare them");
   assert.equal(claudeRunner.litter.ext, ".jsonl");
-  assert.ok(claudeRunner.litter.dir().startsWith("/"), "the litter directory must be absolute");
+  for (const dir of [claudeRunner.litter.dir()].flat()) {
+    assert.ok(dir.startsWith("/"), "the litter directory must be absolute");
+  }
   assert.equal(typeof claudeRunner.killLiveRuns, "function");
   // Null rather than a throwing stub, so a caller can branch on the absence. If it is ever
   // implemented the key must be one supervised session, never a shared thread.

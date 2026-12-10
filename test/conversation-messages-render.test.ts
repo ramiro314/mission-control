@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ConversationMessages } from "../src/web/components/TranscriptPanel.tsx";
-import { transcriptRows } from "../src/web/lib/tools.ts";
+import { transcriptRows } from "../src/shared/transcript-tools.ts";
 import type { TranscriptMessage } from "../src/shared/types.ts";
 
 /**

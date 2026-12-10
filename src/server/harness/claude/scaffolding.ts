@@ -162,6 +162,11 @@ const META_COMMAND_RE = /^\/(?:clear|compact)(?:\s|$)/i;
  */
 const PEER_MESSAGE_RE = /^\s*(?:Another Claude session sent a message:\s*)?<agent-message(?:\s[^>]*)?>/i;
 
+/** Whether a user turn is a background sub-agent's hand-back rather than anybody's ask. */
+export function isPeerMessage(raw: string): boolean {
+  return PEER_MESSAGE_RE.test(raw);
+}
+
 /**
  * The human's own words in a user turn, with Claude Code's scaffolding removed, or null
  * when the turn contains none of them.
@@ -190,4 +195,19 @@ export function substantivePrompt(raw: string | null | undefined): string | null
     .trim();
   if (!text || ECHO_RE.test(text) || META_COMMAND_RE.test(text)) return null;
   return text;
+}
+
+/**
+ * Whether a non-empty user turn is nothing but Claude Code's own blocks, so no person typed
+ * any of it.
+ *
+ * Narrower than `substantivePrompt` returning null on purpose: that also rejects echoes and
+ * session commands, which a person can type as the start of a real ask ("Set model to opus
+ * and fix the failing tests"). Only the dropped blocks are proof that nobody typed the turn.
+ *
+ * Pure, for testing.
+ */
+export function scaffoldingOnly(raw: string): boolean {
+  const stripped = raw.replace(DROP_RE, " ");
+  return !stripped.trim() || LEADING_MACHINE_TAG_RE.test(stripped);
 }

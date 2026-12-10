@@ -69,6 +69,7 @@ export function setupServiceStarters(
   return {
     "claude-mcp-trust": async () => enableMcpTrust("claude"),
     "codex-mcp-trust": async () => enableMcpTrust("codex"),
+    "gemini-mcp-trust": async () => enableMcpTrust("gemini"),
     "herdr-server": () => herdrServerStart(),
     "cmux-app": cmuxStarter(() => cmuxAppStart(), platform),
     "cmux-socket-control": cmuxStarter(async () => {

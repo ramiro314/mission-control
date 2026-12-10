@@ -13,7 +13,7 @@ import { AwayConfigPatchSchema, PipelineRuntimePatchSchema, type AwayConfigPatch
 import { RepoIndexConfigPatchSchema, type RepoIndexConfig, type RepoIndexConfigPatch } from "@shared/repo-index.ts";
 import { ShapingSettingsIntentSchema, type ShapingConfig } from "@shared/shaping.ts";
 import {
-  VOICE_BACKEND_CHOICES, VOICE_CONFIRMATION_PLACEMENTS, VOICE_FLAG, VOICE_INDICATOR_IDS,
+  VOICE_BACKEND_CHOICES, VOICE_CAPTURE_SECONDS, VOICE_CONFIRMATION_PLACEMENTS, VOICE_FLAG, VOICE_INDICATOR_IDS,
   DIRECT_ANSWER_INTENTS, DIRECT_ANSWER_SCOPES, VOICE_INPUT_DEVICE_BUILT_IN, VOICE_INPUT_DEVICE_SYSTEM_DEFAULT, VOICE_WHEN_UNSURE,
   VoiceConfigPatchSchema, VoiceConfigSchema, VoiceIndicatorSelectionSchema, VoiceUiConfigPatchSchema,
 } from "@shared/voice.ts";
@@ -160,6 +160,10 @@ function voiceSettings(changed: (key: string) => void): SettingDescriptor[] {
         if (patch.spokenReplies?.privateAnnouncements === false) {
           throw new ProtectedSettingValue(controlMetadata("voice-spoken-replies").destination);
         }
+        // The heard log keeps ambient speech as text: only the operator may turn it on.
+        if (patch.heardLog === true) {
+          throw new ProtectedSettingValue(controlMetadata("voice-heard-log").destination);
+        }
         return setVoiceConfig(patch);
       },
     }, [
@@ -171,6 +175,9 @@ function voiceSettings(changed: (key: string) => void): SettingDescriptor[] {
         label: "Live voice transcript corner", choices: choices(VoiceConfigSchema.shape.transcriptCorner.unwrap().options),
       }),
       field("voice", "transcriptWords", "voice-mode", { label: "Live voice transcript word limit" }),
+      field("voice", "captureSeconds", "voice-capture-duration", {
+        choices: VOICE_CAPTURE_SECONDS.map(value => ({ value, label: `${value / 60} min` })),
+      }),
       field("voice", "endOfSpeechMs", "voice-end-of-speech"),
       field("voice", "separatorWord", "voice-separator"),
       field("voice", "cancelWindow.enabled", "voice-cancel-window", { label: "Enable voice cancel window" }),
@@ -184,6 +191,7 @@ function voiceSettings(changed: (key: string) => void): SettingDescriptor[] {
         ["inboxQuestions", "Announce inbox questions aloud"],
         ["reports", "Announce reports aloud"],
         ["privateAnnouncements", "Private inbox announcements"],
+        ["sayCallSign", "Always say the agent's call sign"],
       ] as const).map(([id, label]) => field("voice", `spokenReplies.${id}`, "voice-spoken-replies", {
         label, available: () => featureEnabled(VOICE_SPOKEN_REPLIES_FLAG),
       })),
@@ -192,6 +200,9 @@ function voiceSettings(changed: (key: string) => void): SettingDescriptor[] {
       field("voice", "spokenReplies.intent", "voice-spoken-replies", { label: "Direct answer intent",
         choices: choices(DIRECT_ANSWER_INTENTS), available: () => featureEnabled(VOICE_SPOKEN_REPLIES_FLAG) }),
       field("voice", "planFormsByVoice", "voice-plan-forms"),
+      field("voice", "focusBringsForward", "voice-focus-bring-forward", { label: "Bring Mission Control forward" }),
+      field("voice", "focusSpoken", "voice-focus-spoken", { label: "Say who you focused" }),
+      field("voice", "heardLog", "voice-heard-log", { label: "Keep a log of what voice heard" }),
       field("voice", "backend", "setup-checks", {
         label: "Voice recognition backend", choices: choices(VOICE_BACKEND_CHOICES),
         available: () => featureEnabled(VOICE_FLAG) && !VOICE_BACKEND_CHOICES.some(value => value === process.env.MISSION_VOICE_BACKEND),

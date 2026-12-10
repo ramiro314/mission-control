@@ -67,8 +67,10 @@ off across later restarts and upgrades; the rollout is not repeated for each rel
 Skills are ordinary native harness skills, living in `skills/<id>/SKILL.md` in this repo
 so they're versioned and reviewed with the app. Enabling one symlinks it into
 `mission-<id>` under **each declaring harness's own directory** - `~/.claude/skills` for
-Claude, `~/.agents/skills` for Codex, and `~/.pi/agent/skills` for Pi - which is that
-agent's own loading path; the harness never reimplements it.
+Claude, `~/.agents/skills` for Codex, `~/.pi/agent/skills` for Pi, and `~/.gemini/skills` for
+Gemini CLI while the `gemini-integration` preview flag is on - which is that agent's own loading
+path; the harness never reimplements it. Turning the Gemini preview off takes Mission Control's
+links back out of `~/.gemini/skills`.
 
 The **Pull Request** row applies whenever a session prepares, opens, or reports a
 PR. GitHub Inspector-gated workflows also require it for **Prepare PR in session** and invoke it
@@ -299,7 +301,11 @@ typed at it at all, and is deliberately excluded from the pane broadcast rather 
 slash command that would land in its composer as text. Pi's reload is launch-scoped: a Pi
 session dispatched by Mission Control has an injected identity, so its exact transcript can
 prove idle and the daemon can safely type `/reload`; an operator-started Pi session has no
-such binding and picks changes up only on its next launch or restart.
+such binding and picks changes up only on its next launch or restart. A Gemini CLI terminal
+session is sent `/skills reload` once its transcript proves it idle. An embedded Gemini session
+(`gemini --acp`) has no such command, so it is owed nothing and reads the directory at its next
+launch. Gemini has no typed skill invocation either: a workflow that requires a skill asks it to
+activate the skill by name.
 
 Three things worth knowing before you switch one on:
 
@@ -401,7 +407,7 @@ these stays in this browser, and which of them acts publicly under your account.
 | Group | Reach | Categories |
 |-------|-------|-----------|
 | **This screen** | This browser | **Display** (layout, the Line's density, conversation rendering, message formatting, board card, top bar; its **Skin** picker reaches this machine, see below), **Keyboard**, **Dispatch** |
-| **Sessions** | This machine | **Setup** (`This installation`, including the **Repositories** family), **Feature flags**, **Harnesses**, **Tasks**, **Task shaping** (preview, while its flag is on), **Worktrees**, **Skills** (`Writes ~/`), **Standing instructions**, **Reports**, **Cost** (`Writes ~/`), **Telemetry**, **Storage**, **Restore** (reads and writes the owner-only state library) |
+| **Sessions** | This machine | **Setup** (`This installation`, including the **Repositories** family), **Feature flags**, **Harnesses**, **Tasks**, **Task shaping** (preview, while its flag is on), **Worktrees**, **Skills** (`Writes ~/`), **Standing instructions**, **Reports**, **Inbox** (preview, while its flag is on), **Cost** (`Writes ~/`), **Telemetry**, **Storage**, **Restore** (reads and writes the owner-only state library) |
 | **Background work** | This machine | **Foreman**, **Workflows**, **Task sources**, **Conductor** (temporarily unavailable), **Models** |
 | **Leaves the machine** | Acts on GitHub | **GitHub Inspector**, **Shipping**, **Trust** |
 
@@ -455,6 +461,13 @@ agent whose reports are muted, with **Unmute**. A saved guidance reaches session
 afterwards. The guidance is the `reports` backup domain; muted agents are not backed up, since a
 snapshot restored onto another installation would name agents that never ran there. See
 [When reports get chatty](attention-and-alerts.md#when-reports-get-chatty).
+
+**Inbox** (`#/settings/inbox`) sits after Reports and exists only while the `inbox-title-bar`
+preview is on. Under **Inbox categories** it has one checkbox per kind of inbox row, every one on
+by default, and each is searchable from the palette. A category that is off leaves the inbox list,
+its tabs and its counts without resolving anything. Its Reports checkbox starts from the alert
+popover's old **Agent reports are listed in the inbox** switch. The categories are part of the
+`ui` backup domain. See [Inbox categories (preview)](attention-and-alerts.md#inbox-categories-preview).
 
 Display's **Appearance** panel holds the **Skin** picker, a row of preview tiles for Default
 (today's dark look), the light **Daylight** and **Paper** skins, and the dark **Blueprint**

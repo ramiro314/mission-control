@@ -1,10 +1,12 @@
 import type { NamedAgentEnvironment } from "../../executables/named-variable.ts";
-import { spawn } from "node:child_process";
+import type { spawn } from "node:child_process";
+import { spawnSdkChild } from "../../sdk/spawn-child.ts";
 import { agentSubprocessEnv, dropTerminalIdentityEnv } from "../../agent-subprocess-env.ts";
 import { locateExecutable } from "../../executables/locator.ts";
 import { sessionScope, watchScopeExit, type SessionScope } from "../../platform/session-scope.ts";
 import type { SdkExitCause } from "../types.ts";
 import { readClaudeAuthProblem } from "./auth-diagnosis.ts";
+import type { ScriptedAgentLaunch } from "../types.ts";
 import type {
   ClaudeSdkDeps,
   ClaudeSdkOneShotDeps,
@@ -72,6 +74,8 @@ export function sdkSubprocessEnv(
  * it on every file that reaches the harness registry. esbuild still inlines it into
  * `dist/server/index.mjs`, so this resolves nothing at runtime in a packaged build.
  */
+const FAILED_START_GRACE_MS = 3000;
+
 type StartQueryParams =
   | Parameters<ClaudeSdkDeps["query"]>[0]
   | Parameters<ClaudeSdkOneShotDeps["query"]>[0];
@@ -90,6 +94,48 @@ export function createClaudeSdkQuery(scope: SessionScope): (params: StartQueryPa
 
 async function startQuery(params: StartQueryParams, scope: SessionScope): Promise<ClaudeSdkQuery> {
   const { query } = await import("@anthropic-ai/claude-agent-sdk");
+  return startClaudeQuery(params, query, scope);
+}
+
+/** What the SDK's local spawn hook was asked to run, or runs instead. */
+export interface SdkSpawnCommand {
+  command: string;
+  args: string[];
+  env: Record<string, string | undefined>;
+}
+
+/**
+ * The command the SDK's local spawn hook runs: exactly what the SDK asked for, except for a
+ * scripted player (the voice practice agent). That runs on the daemon's own binary with the
+ * script first, because a `node` the SDK picked from PATH may not exist inside the packaged app.
+ *
+ * The SDK hands a `.mjs` CLI path to a runtime it chose, as `node [runtime flags] script ...`,
+ * and any other path as the command itself. Both shapes keep only what follows the script, so
+ * the script appears once and no SDK-chosen runtime flag reaches the daemon's binary.
+ * `test/claude-sdk-process.test.ts` pins the shape the installed SDK actually produces.
+ */
+export function sdkSpawnCommand(
+  requested: { command: string; args: readonly string[]; env: Record<string, string | undefined> },
+  scripted: { script: string; runtime: ScriptedAgentLaunch["runtime"] } | undefined,
+): SdkSpawnCommand {
+  if (!scripted) return { command: requested.command, args: [...requested.args], env: requested.env };
+  const at = requested.command === scripted.script ? -1 : requested.args.indexOf(scripted.script);
+  return {
+    command: scripted.runtime.command,
+    args: [scripted.script, ...requested.args.slice(at + 1)],
+    env: { ...requested.env, ...scripted.runtime.env },
+  };
+}
+
+/**
+ * The vendor constructor receives the same tracked child-spawn boundary for every session.
+ * With a `scope`, an interactive session's CLI is spawned inside it (`createClaudeSdkQuery`).
+ */
+export async function startClaudeQuery(
+  params: StartQueryParams,
+  query: typeof import("@anthropic-ai/claude-agent-sdk").query,
+  scope: SessionScope | null = null,
+): Promise<ClaudeSdkQuery> {
   type VendorParams = Parameters<typeof query>[0];
   type VendorOptions = NonNullable<VendorParams["options"]>;
 
@@ -115,7 +161,9 @@ async function startQuery(params: StartQueryParams, scope: SessionScope): Promis
       ...rest,
       canUseTool: canUseTool as unknown as VendorOptions["canUseTool"],
       hooks: hooks as VendorOptions["hooks"],
-      ...(mcpServers ? { mcpServers: mcpServers as VendorOptions["mcpServers"] } : {}),
+      // `argv` keeps any operator-installed Claude Code working; SDK 0.3.333's `initialize` default needs 2.1.326.
+      // Mission credentials reach MCP servers as owner-only file paths, never as argv values.
+      ...(mcpServers ? { mcpServers: mcpServers as VendorOptions["mcpServers"], mcpServersDelivery: "argv" as const } : {}),
     };
   } else {
     // The one-shot surface has none of the four opaque fields above, so every option is
@@ -124,22 +172,29 @@ async function startQuery(params: StartQueryParams, scope: SessionScope): Promis
   }
   let recoveryProcessId: number | null = null;
   let exitCause: () => Promise<SdkExitCause | null> = () => Promise.resolve(null);
+  const children: { child: ReturnType<typeof spawn>; closed: Promise<void> }[] = [];
   if ("canUseTool" in params.options) {
     const label = "sessionLabel" in params ? params.sessionLabel : "session";
     // The hook below must return its child synchronously, so the probe that decides what
     // `wrap` may use is awaited here, before the vendor can call it.
-    await scope.ready();
+    if (scope) await scope.ready();
     // The vendor query deliberately exposes no PID. Its supported local-spawn seam
     // lets the owning driver supply exact lifetime evidence without guessing by cwd
     // or replacing the SDK's stdin, abort, or process-cleanup protocol. The session scope
     // execs in place, so the child's pid, stdio, signals and exit are still the CLI's.
-    options.spawnClaudeCodeProcess = ({ command, args: commandArgs, cwd, env, signal }) => {
-      const { bin: executable, args, unit } = scope.wrap(command, commandArgs, env, label);
-      const child = spawn(executable, args, { cwd, env, signal, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+    const scripted = "scriptedRuntime" in params ? params.scriptedRuntime : undefined;
+    const script = params.options.pathToClaudeCodeExecutable;
+    options.spawnClaudeCodeProcess = ({ command: executable, args, cwd, env, signal }) => {
+      const launch = sdkSpawnCommand({ command: executable, args, env }, scripted && { script, runtime: scripted });
+      const wrapped = scope
+        ? scope.wrap(launch.command, launch.args, launch.env, label)
+        : { bin: launch.command, args: launch.args, unit: null };
+      const child = spawnSdkChild(wrapped.bin, wrapped.args, { cwd, env: launch.env, signal, windowsHide: true }, "childOwner" in params ? params.childOwner : undefined);
       recoveryProcessId = child.pid ?? null;
+      children.push({ child, closed: new Promise<void>(resolve => child.once("close", () => resolve())) });
       // Whatever the reason the CLI exited, its scope's verdict is read, so an OOM stop is
       // logged and a failed scope is reset, and the driver can say why the session ended.
-      exitCause = watchScopeExit(child, scope, unit, label);
+      if (scope) exitCause = watchScopeExit(child, scope, wrapped.unit, label);
       child.stderr.setEncoding("utf8");
       child.stderr.on("data", (data: string) => {
         options.stderr?.(data);
@@ -148,13 +203,53 @@ async function startQuery(params: StartQueryParams, scope: SessionScope): Promis
       return child;
     };
   }
-  const started = query({
-    prompt: params.prompt as VendorParams["prompt"],
-    options,
-  });
-  Object.defineProperty(started, "recoveryProcessId", { get: () => recoveryProcessId });
-  Object.defineProperty(started, "exitCause", { value: () => exitCause() });
-  return started as unknown as ClaudeSdkQuery;
+  const allChildrenClosed = () => Promise.all(children.map(({ closed }) => closed)).then(() => {});
+  try {
+    const started = query({
+      prompt: params.prompt as VendorParams["prompt"],
+      options,
+    });
+    Object.defineProperty(started, "recoveryProcessId", { get: () => recoveryProcessId });
+    Object.defineProperty(started, "exitCause", { value: () => exitCause() });
+    Object.defineProperty(started, "runtimeClosed", {
+      get: () => children.length ? allChildrenClosed() : undefined,
+    });
+    return started as unknown as ClaudeSdkQuery;
+  } catch (error) {
+    const closed = allChildrenClosed();
+    if ("onFailedStartClosure" in params) params.onFailedStartClosure?.(closed);
+    for (const { child } of children) {
+      // A helper can keep inherited output descriptors open after the owned child
+      // exits. At that point the failed query has no consumer for these streams.
+      const releasePipes = () => {
+        child.stdin?.destroy();
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+      };
+      if (child.exitCode !== null || child.signalCode !== null) releasePipes();
+      else child.once("exit", releasePipes);
+    }
+    const signal = (name: NodeJS.Signals) => {
+      for (const { child } of children) {
+        if (child.exitCode !== null || child.signalCode !== null) continue;
+        try { child.kill(name); } catch { /* A stop request supplies no closure proof. */ }
+      }
+    };
+    signal("SIGTERM");
+    const force = setTimeout(() => signal("SIGKILL"), FAILED_START_GRACE_MS);
+    let deadline: NodeJS.Timeout | undefined;
+    try {
+      // The caller can report the construction failure even if the OS never
+      // confirms termination. Only the original close promise supplies evidence.
+      await Promise.race([closed, new Promise<void>(resolve => {
+        deadline = setTimeout(resolve, FAILED_START_GRACE_MS * 2);
+      })]);
+    } finally {
+      clearTimeout(force);
+      clearTimeout(deadline);
+    }
+    throw error;
+  }
 }
 
 /** A no-turn catalog probe uses the same pinned CLI and SDK transport as a session. */

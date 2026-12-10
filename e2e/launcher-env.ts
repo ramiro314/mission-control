@@ -31,6 +31,11 @@ export const LAUNCHER_SESSION_ENV: readonly RegExp[] = [
   /^CODEX_/,
   // Pi's configuration directory. The fixture sets `PI_CODING_AGENT_DIR` to a disposable one.
   /^PI_CODING_AGENT_/,
+  // Gemini credentials and Vertex AI configuration, which the daemon's Gemini model catalog
+  // and SDK transport read: `GEMINI_API_KEY`, `GOOGLE_API_KEY`,
+  // `GOOGLE_APPLICATION_CREDENTIALS` and `GOOGLE_GENAI_*`.
+  /^GEMINI_/,
+  /^GOOGLE_(?:API_KEY$|APPLICATION_CREDENTIALS$|GENAI_)/,
   // Mission Control's own settings under all three names `envVar` reads, including the
   // `*_BIN` overrides the unit preload clears for the same reason.
   /^(?:MISSION|FLEET|HARNESS)_/,

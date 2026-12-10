@@ -1,6 +1,7 @@
 import { constants as bufferConstants } from "node:buffer";
 import type { NamedAgentEnvironment } from "../../executables/named-variable.ts";
-import { spawn } from "node:child_process";
+import { spawnSdkChild } from "../../sdk/spawn-child.ts";
+import type { SdkChildOwner } from "../types.ts";
 import { StringDecoder } from "node:string_decoder";
 import { locateExecutable } from "../../executables/locator.ts";
 import { sessionScope, watchScopeExit, type SessionScope } from "../../platform/session-scope.ts";
@@ -53,25 +54,22 @@ const CLOSE_GRACE_MS = 3000;
  * `wrap` only applies what the probe has already decided.
  */
 export function spawnAppServer(
-  codex: string,
-  codexArgs: readonly string[],
+  executable: string,
+  args: readonly string[],
   cwd: string,
   env: Record<string, string | undefined>,
+  owner?: SdkChildOwner,
   session: { label: string; scope: SessionScope } | null = null,
 ): AppServerTransport {
-  const command = ["app-server", ...codexArgs];
-  const { bin: executable, args, unit } = session
-    ? session.scope.wrap(codex, command, env, session.label)
-    : { bin: codex, args: command, unit: null };
-  const child = spawn(executable, args, {
-    cwd,
-    env,
-    stdio: ["pipe", "pipe", "pipe"],
-  });
+  const command = ["app-server", ...args];
+  const wrapped = session
+    ? session.scope.wrap(executable, command, env, session.label)
+    : { bin: executable, args: command, unit: null };
+  const child = spawnSdkChild(wrapped.bin, wrapped.args, {cwd, env}, owner);
   // Whatever the reason the server exited, its scope's verdict is read, so an OOM stop is
   // logged and a failed scope is reset rather than left loaded until the next daemon start, and
   // the driver can say why the session ended.
-  const exitCause = session ? watchScopeExit(child, session.scope, unit, session.label) : null;
+  const exitCause = session ? watchScopeExit(child, session.scope, wrapped.unit, session.label) : null;
   const failure: { error: Error | null } = { error: null };
   const fail = (err: Error): void => {
     failure.error ??= err;
@@ -79,21 +77,54 @@ export function spawnAppServer(
   };
   child.on("error", fail);
   child.stdin?.on("error", fail);
-  const frames = readFrames(child, failure);
+  const closed = new Promise<void>(resolve => child.once("close", () => resolve()));
+  let launching = !!owner;
+  let diagnostic = "";
+  async function* frames() {
+    let pipeError: unknown;
+    try {
+      for await (const frame of readFrames(child, failure)) {
+        launching = false;
+        diagnostic = "";
+        yield frame;
+      }
+    } catch (error) {
+      // The initialize write can lose its pipe before the launcher's exit status arrives.
+      if (!launching || (error as NodeJS.ErrnoException).code !== "EPIPE") throw error;
+      pipeError = error;
+    }
+    if (!launching) return;
+    // A gated spawn can start the shell successfully and fail at exec. EOF can
+    // precede its exit status. Bound this startup check if a live server lost stdout.
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([closed, new Promise<void>(resolve => { timer = setTimeout(resolve, 500); })]);
+    } finally { clearTimeout(timer); }
+    if (child.exitCode !== null && child.exitCode !== 0) {
+      // Only surface the classification and configured path. Vendor stderr can
+      // contain private session details and shell error formats vary by platform.
+      const missing = child.exitCode === 127 || /no such file|not found|bad interpreter/i.test(diagnostic);
+      throw new Error(`Could not start Codex executable ${executable}: ${missing ? "executable or interpreter not found" : "execution refused"} (exit ${child.exitCode})`);
+    }
+    if (pipeError) throw pipeError;
+  }
   // Read and discard: the server logs to stderr, and a pipe nobody drains fills its buffer
   // and blocks the process that is writing to it. Kept out of the daemon's own log because
   // it is per-turn tracing, not a fault report - a fault arrives as an `error` notification.
-  child.stderr?.resume();
+  child.stderr?.on("data", (chunk: Buffer) => {
+    if (launching && diagnostic.length < 2048) diagnostic += chunk.subarray(0, 2048 - diagnostic.length).toString();
+  });
   return {
     pid: child.pid ?? null,
     ...(exitCause ? { exitCause } : {}),
+    runtimeClosed: closed,
     send(frame) {
       if (!child.stdin || child.stdin.destroyed) {
         throw new Error("this session's app-server has closed its input");
       }
       child.stdin.write(`${JSON.stringify(frame)}\n`);
     },
-    frames,
+    frames: frames(),
     async close() {
       if (child.exitCode !== null || child.signalCode !== null) return;
       // Closing stdin is the graceful stop: the server finishes what it is writing and
@@ -120,6 +151,15 @@ export function spawnAppServer(
  */
 const MAX_FRAME_CHARS = bufferConstants.MAX_STRING_LENGTH;
 
+function codexOversizeFrame(mib: number): string {
+  return (
+    `the Codex app-server sent one message longer than ${mib} MiB, ` +
+    "which is more than this daemon can hold as a single string. Resuming a thread answers with " +
+    "the thread's whole history in one message, so a session whose history has grown this large " +
+    "cannot be restored through that call."
+  );
+}
+
 /**
  * The server's stdout as parsed frames: JSONL, one object per line.
  *
@@ -143,6 +183,13 @@ export async function* readFrames(
   child: { stdout: NodeJS.ReadableStream | null },
   failure: { error: Error | null },
   maxFrameChars: number = MAX_FRAME_CHARS,
+  /** The refusal for a frame past the ceiling, for a server other than Codex's. */
+  oversize: (mib: number) => string = codexOversizeFrame,
+  /**
+   * Shown each non-blank line that is not JSON, before it is skipped. A server whose stray
+   * line means something (Gemini CLI's login prompt) throws from here to end the stream.
+   */
+  onUnframed?: (line: string) => void,
 ): AsyncGenerator<unknown> {
   if (failure.error) throw failure.error;
   const stdout = child.stdout;
@@ -153,12 +200,7 @@ export async function* readFrames(
   const hold = (piece: string): void => {
     held += piece.length;
     if (held > maxFrameChars) {
-      throw new Error(
-        `the Codex app-server sent one message longer than ${Math.round(maxFrameChars / (1024 * 1024))} MiB, ` +
-          "which is more than this daemon can hold as a single string. Resuming a thread answers with " +
-          "the thread's whole history in one message, so a session whose history has grown this large " +
-          "cannot be restored through that call.",
-      );
+      throw new Error(oversize(Math.round(maxFrameChars / (1024 * 1024))));
     }
     pieces.push(piece);
   };
@@ -172,11 +214,15 @@ export async function* readFrames(
       pieces.length = 0;
       held = 0;
       if (!line) continue;
+      let frame: unknown;
       try {
-        yield JSON.parse(line) as unknown;
+        frame = JSON.parse(line) as unknown;
       } catch {
         // Not a frame. See above.
+        onUnframed?.(line);
+        continue;
       }
+      yield frame;
     }
     if (text) hold(text);
   }
@@ -200,6 +246,7 @@ export interface CodexSdkDeps {
     cwd: string,
     stateHome?: string,
     options?: {
+      childOwner?: SdkChildOwner;
       residentStateDir?: string;
       codexHome?: string;
       namedEnvironment?: NamedAgentEnvironment;
@@ -249,6 +296,7 @@ export function createCodexSdkDeps(scope: SessionScope): CodexSdkDeps {
         args,
         cwd,
         env,
+        options?.childOwner,
         options?.sessionLabel ? { label: options.sessionLabel, scope } : null,
       );
     },

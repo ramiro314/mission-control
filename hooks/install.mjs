@@ -34,7 +34,7 @@
 // nothing needs to change, the file isn't rewritten at all. This is opt-in: the
 // user runs `npm run install-hooks`. It never runs itself.
 
-import { readFileSync, writeFileSync, mkdirSync, existsSync, rmSync, chmodSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, existsSync, rmSync, chmodSync, renameSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -44,7 +44,7 @@ import { stateDir } from "../src/shared/harness-runtime.mjs";
 // TypeScript, and reachable because this script's entry point is `tsx hooks/install.mjs`
 // (see package.json) - unlike harness-hook.mjs, which bare `node` runs at hook time and
 // which is why the runtime module above is .mjs at all.
-import { skillsDirs, uninstallSkillLinks, extensionsDirs, uninstallExtensionLink } from "../src/server/skills/reconcile.ts";
+import { allSkillsDirs, uninstallSkillLinks, extensionsDirs, uninstallExtensionLink } from "../src/server/skills/reconcile.ts";
 // One definition of the OTel env block, shared with the packaged app's installer and the
 // dashboard's Cost panel - three writers of the same six keys is exactly how half a block
 // gets left behind that nothing owns. See src/shared/claude-settings.ts.
@@ -299,7 +299,7 @@ function reportSkills() {
     // Every harness's directory, not Claude's. `uninstallSkillLinks` has walked them all
     // since Codex and pi declared a `skills` spec, and naming one of the three understated
     // what the command had just done to the machine.
-    console.log(`  removed ${skills.unlinked.length} skill link(s) from ${skillsDirs().join(", ")}: ${names}`);
+    console.log(`  removed ${skills.unlinked.length} skill link(s) from ${allSkillsDirs().join(", ")}: ${names}`);
   }
   // Say so rather than exiting 0 over it - a link we couldn't remove is still loaded
   // by every Claude on the machine, and the operator is the only one who can finish it.
@@ -326,7 +326,16 @@ if (uninstall) {
   }
   if (current !== shim) {
     mkdirSync(dirname(shimPath), { recursive: true });
-    writeFileSync(shimPath, shim);
+    // Hooks already running the shim must never exec a truncated one, so publish by rename.
+    const staged = `${shimPath}.${process.pid}.tmp`;
+    try {
+      writeFileSync(staged, shim, { mode: 0o755 });
+      chmodSync(staged, 0o755);
+      renameSync(staged, shimPath);
+    } catch (error) {
+      rmSync(staged, { force: true });
+      throw error;
+    }
     shimChanged = true;
   }
   // Every run, not only on a write: a shim that lost its mode is skipped by the guard.

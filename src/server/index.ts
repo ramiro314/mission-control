@@ -20,7 +20,7 @@ import { scanWrittenReplies } from "./voice/direct-answer-records.ts";
 import { admitWrittenAnswer } from "./voice/direct-answer-playback.ts";
 import { unseenReportsNote } from "@shared/reports.ts";
 import { featureEnabled, onFeatureFlagsChanged } from "./feature-flags/index.ts";
-import { BUG_FIX_INSPECTOR_FLAG_ID } from "@shared/feature-flag-registry.ts";
+import { BUG_FIX_INSPECTOR_FLAG_ID, GEMINI_INTEGRATION_FLAG_ID, INBOX_TITLE_BAR_FLAG_ID, OUTCOME_LEDGER_FLAG_ID } from "@shared/feature-flag-registry.ts";
 import { announceShaperFolder } from "./shaping/discovery.ts";
 import { wireShapingConfigEvents } from "./shaping/events.ts";
 import { startShaperSignIns } from "./shaping/sign-in/index.ts";
@@ -33,7 +33,7 @@ import { announcementClaims } from "./voice/announcement-claims.ts";
 import { VoiceNameRegistry, wireVoiceNameEvents } from "./voice/names.ts";
 import { allocateCallSign } from "./voice/call-sign-allocation.ts";
 import { VOICE_FLAG } from "@shared/voice.ts";
-import { onUiSkinChanged, onVoiceIndicatorsChanged, storedSkin, syncWindowBackground } from "./ui-config.ts";
+import { onUiSkinChanged, onVoiceIndicatorsChanged, seedInboxCategories, storedSkin, syncWindowBackground } from "./ui-config.ts";
 import { renderDashboardDocument } from "./dashboard-document.ts";
 import { ResidentLoop } from "./residents/loop.ts";
 import { SessionTransferCoordinator } from "./session-transfers/coordinator.ts";
@@ -46,15 +46,18 @@ import type { Context } from "hono";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath, URL } from "node:url";
-import { HOST, LOOP_STALL_REPORTS_DIR, PORT, historyWatch, residentLaunchWaitMs, STATE_DIR } from "./config.ts";
+import { CHECK_WORKTREES_DIR, HOST, LOOP_STALL_REPORTS_DIR, PORT, historyWatch, residentLaunchWaitMs, STATE_DIR, WORKTREES_DIR } from "./config.ts";
+import { measureLeftoverBytes, WorktreeLeftovers } from "./worktrees/leftovers.ts";
 import { startLoopWatchdog, type LoopWatchdog } from "./loop-watchdog.ts";
 import { resolveLoopWatchdogConfig, resolveLoopWatchdogTuning } from "./loop-watchdog-policy.ts";
 import {
   closeDb,
+  databaseCreatedOnOpen,
   databaseMigratedOnOpen,
   getAppConfig,
   getTask as getDurableTask,
   loadFinishedTasksWithCallSign,
+  managedCheckoutPathsAmong,
   taskNameRetirement,
   openDb,
   setAppConfig,
@@ -63,6 +66,9 @@ import { PauseManager } from "./pause/manager.ts";
 import { processFreezer } from "./pause/freezer.ts";
 import { StoredPauseStateSchema } from "@shared/protocol.ts";
 import { APP_CONFIG_ENTRIES } from "@shared/app-config-entries.ts";
+import { confirmPreviousDaemonRuntimeClosures } from "./managed-episodes.ts";
+import { RecoveryDiffWorker } from "./recovery/worker.ts";
+import { ManagedReturnCoordinator } from "./recovery/return.ts";
 import {
   acquireStateOwnership,
   STATE_CONTENTION_EXIT_STATUS,
@@ -73,18 +79,21 @@ import { ensureToken } from "./auth.ts";
 import { Registry } from "./registry.ts";
 import { observeInjections, onAutomatedDelivery, onPersonDelivery } from "./injections.ts";
 import { journalScoutPrompt } from "./scouts/prompt-journal.ts";
-import { killLiveLlmRuns, llmRunner } from "./llm/index.ts";
+import { allLlmRunners, killLiveLlmRuns, llmRunner } from "./llm/index.ts";
 import { retainedTurnOperation } from "./telemetry/experience.ts";
 import {
   claudeTransportChoice,
   codexTransportChoice,
+  geminiTransportChoice,
   getLlmConfig,
+  liveLlmRunnerAvailable,
   llmJobModel,
   llmJobRunner,
   llmRunnerChoice,
 } from "./llm/config.ts";
 import { configureClaudeRunnerTransport } from "./llm/claude.ts";
 import { configureCodexRunnerTransport } from "./llm/codex.ts";
+import { configureGeminiRunnerTransport } from "./llm/gemini.ts";
 import { WORKFLOW_PERSONA_MODEL_ENV } from "@shared/workflow.ts";
 import { desktopVoiceEndpointPath, envVar } from "@shared/harness-runtime.mjs";
 import { DESKTOP_VOICE_DAEMON_STOPPING, removeDesktopVoiceEndpoint, serveDesktopVoice } from "./voice/desktop-endpoint.ts";
@@ -103,7 +112,7 @@ import { PendingTurnManager } from "./pending-turns.ts";
 import { AfterWorkSkills, wireAfterWorkSkills } from "./shaping/after-work.ts";
 import { runtimePromptInjector } from "./sdk/deliver.ts";
 import { startAgentsShadow } from "./discovery/agents-shadow.ts";
-import { CheckLeaseManager } from "./workflows/check-lease.ts";
+import { CheckLeaseManager, CheckLeaseStore } from "./workflows/check-lease.ts";
 import { CheckRuntime } from "./workflows/check-runtime.ts";
 import { getWorkflowPolicy } from "./workflows/config.ts";
 import { WorkflowCommandArtifactService } from "./workflows/command-artifacts.ts";
@@ -112,11 +121,15 @@ import { PrConflictTracker } from "./pr-conflicts.ts";
 import { reobserveInspectorPr, startInspector } from "./inspector/worker.ts";
 import { refreshRuntimeMeta, startRuntimeMetaPoller } from "./runtime-meta.ts";
 import { startRetroWorthinessPoller } from "./retro-worthiness.ts";
+import { setLiveRetroCorrections } from "./outcome-ledger/evidence.ts";
+import { pruneSessionRetroCorrections } from "./outcome-ledger/store.ts";
 import { startUsagePoller } from "./usage.ts";
 import { setLlmSpendSink } from "./llm/spend.ts";
 import { recordSpendReport } from "./spend-ledger.ts";
 import { startGoalRefiner } from "./goal/refiner.ts";
 import { startAwayWatcher } from "./away/watcher.ts";
+import { startAchievementTracker } from "./achievements/tracker.ts";
+import { achievementAwayAlerts } from "./achievements/digest.ts";
 import { createUnpushedObserver } from "./away/unpushed-observer.ts";
 import { startHeadlessPruner } from "./goal/prune.ts";
 import { buildApp } from "./routes.ts";
@@ -131,6 +144,7 @@ import { getCostConfig, reconcileCostTelemetry, warnIfSessionAttributionDisabled
 import { refreshManagedMetricsPolicy } from "./environment/claude-managed.ts";
 import { reconcilePiExtension } from "./extensions/config.ts";
 import { reconcileSkills } from "./skills/config.ts";
+import { setPreviewHarnessGate } from "./skills/reconcile.ts";
 import { pendingPlanWriteWarnings } from "./plans/store.ts";
 import { startSkillsReloader } from "./skills/reload.ts";
 import { startTaskSourceSweeper } from "./task-sources/sweeper.ts";
@@ -166,7 +180,8 @@ import {
 import { WorktreeOperationsService } from "./worktrees/operations.ts";
 import { nativeWorktreeOwnerReferenced } from "./worktrees/owners.ts";
 import { OrphanTreeSweep } from "./worktrees/orphan-sweep.ts";
-import { HarnessModelCatalogService } from "./harness/model-catalog-service.ts";
+import { codexProviderModelIds, configureDaemonModelCatalogs, ensureProviderModelCatalog } from "./harness/model-catalog-service.ts";
+import type { LlmRunnerId } from "@shared/llm.ts";
 import { sessionScope } from "./platform/session-scope.ts";
 import { ReportManager } from "./reports.ts";
 import { FileCommentManager } from "./file-comments.ts";
@@ -179,9 +194,13 @@ import { SettingsBackupService } from "./settings-backups/service.ts";
 import { startSettingsBackupLoop } from "./settings-backups/loop.ts";
 import { DatabaseBackupService } from "./database-backups/service.ts";
 import { startDatabaseBackupLoop } from "./database-backups/loop.ts";
+import { storagePacing } from "./storage-pacing.ts";
 import { StorageHealthService, stuckReturnSource } from "./storage-health.ts";
 import { getStorageAlertState, getStorageLimitsConfig, setStorageAlertState } from "./storage-limits.ts";
+import { StorageLedgerStore } from "./storage-ledger-store.ts";
+import { storageWarnAtBytes } from "@shared/storage-limits.ts";
 import { StorageUsageMonitor } from "./storage-usage.ts";
+import { STORAGE_BASE_RECONCILE_MS } from "@shared/storage-health.ts";
 import { idleCacheSelection } from "./storage-pools.ts";
 import { knownOwnerLabels, observedSessionProcesses } from "./worktrees/known-owners.ts";
 import { inspectWorktreeOccupancy } from "./worktrees/occupancy.ts";
@@ -196,6 +215,7 @@ import {
   noteDaemonShuttingDown,
   observeDaemonStart,
   observeLoopStall,
+  observeStorageReconcile,
   observeSessionOperation,
   recheckOrganization,
   registerBuiltinTelemetry,
@@ -223,6 +243,7 @@ try {
 // Only the owner may rotate daemon.log: before this, another launcher may hold it open.
 daemonLog?.allowRotation();
 const database = openDb();
+confirmPreviousDaemonRuntimeClosures(undefined, stateOwnership);
 // The desktop window's launch colour follows the stored skin, whoever stored it.
 syncWindowBackground();
 for (const problem of pendingPlanWriteWarnings()) console.warn("Plan write recovery:", problem);
@@ -231,6 +252,7 @@ for (const problem of pendingPlanWriteWarnings()) console.warn("Plan write recov
 // config edit reaches the next call in both processes.
 configureClaudeRunnerTransport(claudeTransportChoice);
 configureCodexRunnerTransport(codexTransportChoice);
+configureGeminiRunnerTransport(geminiTransportChoice);
 ensureToken();
 // Register the telemetry catalog projection and the daemon's own sources, before anything in
 // this process can capture or project. Registration only - no timers, no network, no capture:
@@ -247,6 +269,8 @@ sweepUploads();
 // onto a fresh machine. Idempotent, so the healthy case writes nothing and reloads
 // nobody. Best-effort - it touches the operator's home directory, and a daemon that
 // refused to start because of it would be worse than one running without a skill.
+// The reconciler leaves a preview harness's skills directory alone until it is told the flag.
+setPreviewHarnessGate(() => featureEnabled(GEMINI_INTEGRATION_FLAG_ID));
 try {
   reconcileSkills();
 } catch (err) {
@@ -303,14 +327,46 @@ const leaseActivity = new LeaseActivityObserver(
     if (staleChanged) registry.emitWorktreesChanged();
   },
 );
+// The outcome ledger reads the live transcript-correction flag at completion, from either
+// writer of `done`, and keeps its durable correction rows for 180 days.
+setLiveRetroCorrections((sessionId) => registry.hasRetroCorrections(sessionId));
+if (featureEnabled(OUTCOME_LEDGER_FLAG_ID)) {
+  try {
+    pruneSessionRetroCorrections(Date.now());
+  } catch (error) {
+    console.error("[outcome-ledger] could not prune retro corrections:", error);
+  }
+}
 // One bridge for every writer, including settings restore and daemon listeners.
 let inspectorAvailable = featureEnabled(BUG_FIX_INSPECTOR_FLAG_ID);
+let geminiAvailable = featureEnabled(GEMINI_INTEGRATION_FLAG_ID);
+// The Inbox's Reports category takes the old reports-in-inbox switch's value the first time the
+// `inbox-title-bar` preview is on, here or on the change below, so every window reads one answer.
+const seedInbox = () => {
+  try {
+    if (seedInboxCategories(featureEnabled(INBOX_TITLE_BAR_FLAG_ID))) registry.emitSettingsConfigChanged("ui");
+  } catch (error) {
+    console.error("[ui-config] could not seed the Inbox categories:", error);
+  }
+};
 const stopFeatureFlags = onFeatureFlagsChanged((config) => {
   registry.emitFeatureFlags(config);
+  seedInbox();
   const available = featureEnabled(BUG_FIX_INSPECTOR_FLAG_ID);
   if (available !== inspectorAvailable) {
     inspectorAvailable = available;
     registry.replaceResidentProfiles(listLiveResidentProfiles());
+  }
+  // A preview harness's skills directory joins the reconcile when its flag turns on and
+  // has our links taken back when it turns off.
+  const gemini = featureEnabled(GEMINI_INTEGRATION_FLAG_ID);
+  if (gemini !== geminiAvailable) {
+    geminiAvailable = gemini;
+    try {
+      reconcileSkills();
+    } catch (err) {
+      console.error("[skills] could not reconcile after the Gemini preview flag changed:", err);
+    }
   }
 });
 // Mission Control's own deliveries, stored on a waiting session's wait as they are claimed, so
@@ -340,10 +396,74 @@ const stopUiSkin = onUiSkinChanged(() => registry.emitUiSkinChanged());
 const stopVoiceIndicators = onVoiceIndicatorsChanged((indicators) => registry.emitVoiceIndicators(indicators));
 // The shapers folder is read at start, and again at every shaping run: never watched.
 if (featureEnabled("task-shaping")) void announceShaperFolder();
+// Full recovery points are separate from logical Settings snapshots. They capture the whole
+// SQLite database through SQLite itself and are never restored by the running daemon.
+const databaseBackups = new DatabaseBackupService(database);
+// The storage aggregate behind Settings > Storage. It recomputes after every capture and prune
+// (the backup loop's startup prune seeds it), after every measurement or volume check that
+// moved, after every worktree maintenance pass, whenever the worktree pool publishes a change,
+// so a quarantine raises its problem at once, and when the settled task trees a restart kept
+// change.
+// The state directory's measured size and its volume's free space. `storageHealth` is assigned
+// on the next line, before any measurement or volume check can finish and call back.
+const pacing = storagePacing(process.env.MISSION_STORAGE_PACE_DIVISOR);
+const storageUsage: StorageUsageMonitor = new StorageUsageMonitor({
+  reconciled: observeStorageReconcile,
+  pacing,
+  store: new StorageLedgerStore(database, stateOwnership.generations),
+  newStateDatabase: databaseCreatedOnOpen(),
+  ledgerEnabled: featureEnabled("storage-ledger"),
+  leasedUnitPaths: () => {
+    const inventory = registry.worktreeSessionInventory();
+    return [...worktrees.store.slots().filter(slot => slot.state === "leased" || slot.state === "provisioning").map(slot => slot.path),
+      ...checkLeases.pinnedPaths(), ...inventory.hiddenCwds,
+      ...inventory.sessions.flatMap(session => session.state !== "exited" && session.cwd ? [session.cwd] : [])];
+  },
+  storageThresholds: () => {
+    const limits = getStorageLimitsConfig();
+    const warning = storageWarnAtBytes(limits);
+    return warning !== null && limits.limitBytes !== null ? {warning, limit: limits.limitBytes} : null;
+  },
+  root: STATE_DIR,
+  onChange: () => storageHealth.recompute(),
+  // The floor is judged on every free-space check, not only once the reading moves 64 MiB.
+  volumeThresholds: () => {
+    const floor = getStorageLimitsConfig().freeFloorBytes;
+    return floor === null ? [] : [floor];
+  },
+});
+const storageHealth: StorageHealthService = new StorageHealthService({
+  pacing,
+  backups: databaseBackups,
+  usage: storageUsage,
+  limits: getStorageLimitsConfig,
+  alerts: { read: getStorageAlertState, write: setStorageAlertState },
+  publish: (health) => registry.setStorageHealth(health),
+  // The fork's problem sources read managers declared further down. Nothing recomputes through
+  // them before `recomputeStorageHealth` is assigned below, after all of them exist.
+  // A check return refused for over an hour is a `stuck-return` problem. Its first appearance
+  // comes with the maintenance pass that follows the hour.
+  sources: [
+    () => leaseActivity.problems(),
+    () => orphanTrees.problems(),
+    stuckReturnSource({
+      checkRefusals: () => checkLeases.refusedReturns(),
+      slotForLease: (leaseId) => {
+        const found = worktrees.lookupLease({ leaseId });
+        return found.state === "active" ? found.lease.slotId : null;
+      },
+    }),
+    () => tasks.dirtySettledTreeProblems(),
+    () => ({ problems: quarantinedSlotProblems(worktrees.store.slots()) }),
+    () => ({ problems: orphanProcesses.problems() }),
+  ],
+});
+// Startup recovery can return a check lease or finish removing a pool slot.
+const checkoutStorage = { storageUnitSink: storageUsage };
 // The one daemon-owned native allocator. It is reconciled before Workflow check recovery,
 // then shared by task dispatch, checks, manual leases, routes, and recurring maintenance.
-// A slot entering or leaving quarantine changes the storage aggregate. The aggregate is built
-// further down, after this manager's startup reconciliation has already published. Both the
+// A slot entering or leaving quarantine changes the storage aggregate. Its problem sources are
+// wired further down, after this manager's startup reconciliation has already published. Both the
 // manager and the operations service publish through this one function: an executed preview
 // coalesces its changes into the service's own notice, which never reaches the manager's.
 let recomputeStorageHealth = () => {};
@@ -357,6 +477,7 @@ const namedOccupancy = (paths: readonly string[]) => inspectWorktreeOccupancy(pa
 });
 const worktrees = new WorktreeManager(undefined, {
   occupancy: namedOccupancy,
+  ...checkoutStorage,
   ownerReferenced: async (reference) => nativeWorktreeOwnerReferenced(reference, database),
   publishChanged: () => {
     publishWorktreesChanged();
@@ -385,7 +506,7 @@ const inboxAnnouncer = new InboxAnnouncer({
 });
 const directAnswerScan = setInterval(() => {
   try {
-    scanWrittenReplies(registry, (sessionId, requestId, evidence) => admitWrittenAnswer(registry, sessionId, requestId, evidence));
+    scanWrittenReplies(registry, (sessionId, requestId, evidence, final) => admitWrittenAnswer(registry, sessionId, requestId, evidence, final));
   } catch (error) {
     console.warn("[spoken-replies] Could not check pending written finals", error instanceof Error ? error.name : "error");
   }
@@ -473,7 +594,7 @@ const tasks = new TaskManager(
   sdkSessions,
   pendingTurns,
   archives,
-  {},
+  undefined,
   worktrees,
   legacyWorktrees,
   pauses,
@@ -502,9 +623,11 @@ const afterWorkSkills: AfterWorkSkills = new AfterWorkSkills({
   workflowSkills: (sessionId): ReadonlySet<string> => workflows.sessionActionSkills(sessionId),
   // Read at start and when task shaping is turned on again, after `workflows` exists.
   owedSessions: () => workflows.afterWorkOwedSessions(),
+  unboundWrapup: (session) => workflows.afterWorkUnboundWrapup(session),
 });
 wireAfterWorkSkills(afterWorkSkills, queues, (key) => registry.sessionForNoteKey(key)?.id ?? null);
 const personas = new PersonaManager(registry);
+const modelCatalogs = configureDaemonModelCatalogs(() => personas.refreshExecution());
 // Shares the Persona manager's store handle, so both catalogs and the workflow family are
 // read through one connection and one transaction boundary.
 const sessionActions = new SessionActionManager(registry, personas.store);
@@ -534,6 +657,10 @@ const reviewScheduler = createReviewScheduler();
 // Persona reviews it exists to pace. Constructed here and injected for the same reason: a
 // subsystem reaching for its own limiter is a subsystem whose "two" quietly becomes four.
 const checkScheduler = createCheckScheduler();
+// Unreferenced folders under the overflow and check-fallback directories. Husks and clean trees
+// are removed on each maintenance pass; a dirty one is kept and listed as `dirty-orphan-folder`,
+// and Worktrees > Unowned trees discards it through the preview below.
+const orphanTrees = new OrphanTreeSweep();
 // Workflow check leases and the runtime that takes them. The ORDERING here is the whole
 // protection, not tidiness: `workflows.start()` recovers runs and can schedule a check attempt
 // immediately, and a check must not be able to lease a tree before the daemon knows which
@@ -549,14 +676,13 @@ const checkScheduler = createCheckScheduler();
 // still writing in it, and only the second authorizes provider release. That seam is injected
 // here with a refusing default, so missing recovery keeps the resource instead of guessing.
 //
-// Not awaited: the ordering above is the pins `reconcileOnStartup` registers before its first
-// await, and resolving a recovered tree can delete a whole checkout, which held the listener
-// back for minutes. Best-effort, because one unreconcilable lease must not stop the daemon.
-// Unreferenced folders under the overflow and check-fallback directories. Husks and clean trees
-// are removed on each maintenance pass; a dirty one is kept and listed as `dirty-orphan-folder`,
-// and Worktrees > Unowned trees discards it through the preview below.
-const orphanTrees = new OrphanTreeSweep();
+// Not awaited. A recovered row keeps its tree while the pass runs - a native slot stays leased
+// to it until its return, and a Git fallback tree's path names its own attempt - and
+// `reconcileOnStartup` pins every live tree before its first await. Resolving a row runs Git
+// returns and can remove a whole checkout, which would hold the listener back. Best-effort,
+// because one unreconcilable lease must not stop the daemon.
 const checkLeases = new CheckLeaseManager(undefined, {
+  ...checkoutStorage,
   manager: worktrees,
   legacy: legacyWorktrees,
 });
@@ -619,6 +745,23 @@ const worktreeOperations = new WorktreeOperationsService(worktrees, {
   unownedTrees: orphanTrees,
   historyResumeLabel: (ownerKey) => history.slotLabel(ownerKey),
   trimIdleSelection: (status) => currentIdleSelection(status),
+  // Settings > Worktrees > Leftover checkouts. Ownership is read from the same rows every other
+  // removal is driven by; local files go through the archive library's checkout preservation.
+  leftovers: new WorktreeLeftovers({
+    roots: { task: WORKTREES_DIR, check: CHECK_WORKTREES_DIR },
+    tasks: () => registry.listTasks(),
+    // A returned lease is history: its tree was confirmed back. Every other state still names
+    // the path, `lost` included, which another token holds.
+    checkOwned: (paths) => new Set([...new CheckLeaseStore().statesForPaths(paths)]
+      .filter(([, state]) => state !== "returned").map(([path]) => path)),
+    managedOwned: (paths) => managedCheckoutPathsAmong(paths),
+    pools: () => worktrees.store.pools(),
+    slots: () => worktrees.store.slots(),
+    occupancy: (paths) => inspectWorktreeOccupancy(paths),
+    archives,
+    diskBytes: measureLeftoverBytes,
+    notifyChanged: () => registry.emitWorktreesChanged(),
+  }),
 });
 // No Warm survives a restart, so only the Warm logs a slot row still names are kept. Native
 // reconciliation above has already returned every slot a crashed Warm held.
@@ -700,18 +843,10 @@ workflows.start();
 // It starts only after the port is won, so the daemon remains the sole durable writer.
 const settingsBackups = new SettingsBackupService(personas.store, { registry });
 let stopSettingsBackups = () => {};
-// Full recovery points are separate from logical Settings snapshots. They capture the whole
-// SQLite database through SQLite itself and are never restored by the running daemon.
-const databaseBackups = new DatabaseBackupService(database);
 let stopDatabaseBackups = async () => {};
 // Shaper sign-in: held tokens and their background refresh. It starts once this process wins
 // the port, because a refresh spends a single-use refresh token.
 let stopShaperSignIns = async () => {};
-// The storage aggregate behind Settings > Storage. It recomputes after every capture and prune
-// (the backup loop's startup prune seeds it), after every measurement or volume check that
-// moved, after every worktree maintenance pass, whenever the worktree pool publishes a change,
-// so a quarantine raises its problem at once, and when the settled task trees a restart kept
-// change.
 // Processes still inside a tree whose owner has finished (a pending task return, a check
 // lease stuck in `returning`, a quarantined slot) or that has none (an available slot with no
 // lease, an unreferenced folder the sweep left).
@@ -735,50 +870,20 @@ const orphanProcesses = new OrphanProcessMonitor({
   killFinished: (kill) => worktreeOperations.recordKill(kill),
   changed: () => storageHealth.recompute(),
 });
-// The state directory's measured size and its volume's free space. `storageHealth` is assigned
-// on the next line, before any measurement or volume check can finish and call back.
-const storageUsage: StorageUsageMonitor = new StorageUsageMonitor({
-  root: STATE_DIR,
-  onChange: () => storageHealth.recompute(),
-  // The floor is judged on every free-space check, not only once the reading moves 64 MiB.
-  volumeThresholds: () => {
-    const floor = getStorageLimitsConfig().freeFloorBytes;
-    return floor === null ? [] : [floor];
-  },
+const stopLedgerFlag = onFeatureFlagsChanged(() => storageUsage.setLedgerEnabled(featureEnabled("storage-ledger")));
+databaseBackups.onChange(() => {
+  storageUsage.backupsChanged();
+  storageHealth.recompute();
 });
-// A check return refused for over an hour is a `stuck-return` problem. Its first appearance
-// comes with the maintenance pass that follows the hour.
-const storageHealth: StorageHealthService = new StorageHealthService({
-  backups: databaseBackups,
-  usage: storageUsage,
-  limits: getStorageLimitsConfig,
-  alerts: { read: getStorageAlertState, write: setStorageAlertState },
-  publish: (health) => registry.setStorageHealth(health),
-  sources: [
-    () => leaseActivity.problems(),
-    () => orphanTrees.problems(),
-    stuckReturnSource({
-      checkRefusals: () => checkLeases.refusedReturns(),
-      slotForLease: (leaseId) => {
-        const found = worktrees.lookupLease({ leaseId });
-        return found.state === "active" ? found.lease.slotId : null;
-      },
-    }),
-    () => tasks.dirtySettledTreeProblems(),
-    () => ({ problems: quarantinedSlotProblems(worktrees.store.slots()) }),
-    () => ({ problems: orphanProcesses.problems() }),
-  ],
-});
-databaseBackups.onChange(() => storageHealth.recompute());
 tasks.registerSettledTreesListener(() => storageHealth.recompute());
 recomputeStorageHealth = () => storageHealth.recompute();
-onWorktreesChanged = () => storageUsage.forgetRemovedSlots();
+onWorktreesChanged = () => { if (!featureEnabled("storage-ledger")) storageUsage.forgetRemovedSlots(); };
 currentIdleSelection = (status) => {
   const limits = getStorageLimitsConfig();
   return idleCacheSelection({
     status,
     slotBytes: (path) => storageUsage.slotBytes(path),
-    sizesMeasuredAt: storageUsage.measurement()?.measuredAt ?? null,
+    sizesMeasuredAt: storageUsage.oldestIdleMeasurement(status),
     budgetBytes: limits.poolIdleBudgetBytes,
     keepWarm: limits.poolKeepWarm,
   });
@@ -816,15 +921,21 @@ ensembles = new EnsembleManager(registry, undefined, {
   tasks: new TaskManagerGateway(tasks, registry),
   review: {
     scheduler: reviewScheduler,
-    resolveExecution: (guidance, pins) => {
+    resolveExecution: async (guidance, pins) => {
       const cfg = getLlmConfig();
-      return resolveEvaluatorExecution(guidance, pins, {
+      const deps = {
         appRunner: llmRunnerChoice(cfg),
         personaEnvModel: envVar(WORKFLOW_PERSONA_MODEL_ENV) ?? null,
         jobRunner: llmJobRunner("ensemble-comparison", cfg),
-        jobModel: (runnerId) => llmJobModel("ensemble-comparison", cfg, runnerId).id,
+        jobModel: (runnerId: LlmRunnerId) => llmJobModel("ensemble-comparison", cfg, runnerId).id,
         jobEffort: cfg.efforts?.["ensemble-comparison"],
-      });
+        available: liveLlmRunnerAvailable,
+      };
+      const execution = resolveEvaluatorExecution(guidance, pins, deps);
+      const catalog = ensureProviderModelCatalog(execution.runnerId);
+      if (!catalog) return execution;
+      await catalog;
+      return resolveEvaluatorExecution(guidance, pins, { ...deps, codexModels: codexProviderModelIds() });
     },
     runModel: (runnerId, prompt, opts) =>
       llmRunner(runnerId).run(prompt, {
@@ -933,8 +1044,23 @@ const away = startAwayWatcher(registry, undefined, {
   // `reports` is constructed further down; this runs only when an away window closes.
   reportsCountedInDigest: (ids) => reports.countedInDigest(ids),
   reportsDigestClaimed: () => reports.digestClaimed(),
+  // A stall is no registry event, so a new or cleared one reaches the tray's Inbox figure here.
+  stallsChanged: () => registry.invalidateReportCounts(),
+  // Achievements earned while away, counted in the open window's summary.
+  achievementAlerts: achievementAwayAlerts,
 });
-const stopHeadlessPruner = startHeadlessPruner();
+// Achievements: inert in a demo daemon and while the `achievements` flag is off. It follows the
+// flag itself, backfilling the first time each of its sources is on, and owns every write to the
+// achievements tables.
+const achievements = startAchievementTracker({ registry });
+// The Inbox figures fold the watcher's stalls into Stuck rows, and read the UI config, whose
+// writes broadcast no registry event (`followUiConfig`).
+registry.configureInboxFigures({ stalls: () => away.stalls() });
+registry.followUiConfig();
+// Every runner that leaves files behind declares where (`LlmRunner.litter`); the sweep reads
+// that rather than a list of its own.
+const stopHeadlessPruner = startHeadlessPruner(() =>
+  allLlmRunners().flatMap((runner) => runner.litter ? [runner.litter] : []));
 // Check-domain crash recovery rides the native manager's cadence. It still runs when no
 // native pool exists because persisted legacy check rows remain domain-owned resources.
 worktrees.startMaintenance(
@@ -1036,10 +1162,6 @@ const keepAwake = new KeepAwakeManager({
 registry.setKeepAwakeStatus(keepAwake.status());
 
 
-// One in-memory owner for live Pi discovery, freshness, and last-success fallback. It is
-// deliberately not persisted and is shared by every dashboard request through the route.
-const modelCatalogs = new HarnessModelCatalogService();
-
 // The only external writer for public product reports. Screenshot locators resolve through
 // the daemon-owned upload store and require a stable gh release with first-party attachments.
 const productIssues = new ProductIssueService({
@@ -1076,7 +1198,26 @@ onArchivesPruned = (keys) => {
 // at that field's own declaration in `routes.ts` rather than listed here - an inventory kept in
 // this comment goes stale the next time a dependency is added, which is exactly how
 // `focusTerminals` came to be missing from it.
+// Recovery diffs for explicitly ended managed episodes: capture, expiry and Restore. The
+// first pass reconciles attempts a previous daemon left before it sweeps expired items.
+// `RECOVERY_POLL_MS` exists for browser tests, like `WORKFLOW_SWEEP_MS`.
+const recovery = new RecoveryDiffWorker();
+recovery.start(Number(envVar("RECOVERY_POLL_MS")) || 30_000);
+// Guarded return of those checkouts once their recovery evidence is verified. It shares the
+// task cleanup queue's per-repository serialization and holds wherever the provider cannot
+// prove write exclusion, which on ordinary storage is every checkout.
+const managedReturns = new ManagedReturnCoordinator({
+  ...checkoutStorage,
+  worktrees,
+  evidence: recovery,
+  enqueue: (key, repoRoots, run) => tasks.enqueueManagedReturn(key, repoRoots, run),
+  publishTask: (task, displaced) => registry.publishPersistedTask(task, displaced),
+});
+managedReturns.start(Number(envVar("RECOVERY_POLL_MS")) || 30_000);
+
 const app = buildApp({
+  recovery,
+  managedReturns,
   sessionTransfers,
   registry,
   reviews,
@@ -1239,7 +1380,7 @@ const server = serve({ fetch: app.fetch, hostname: HOST, port: PORT }, (info) =>
   // read every minute, which is cheap and is what a low-space warning needs to be timely.
   stopStorageUsage = storageUsage.start({
     firstMeasureMs: 2 * 60 * 1_000,
-    measureEveryMs: 6 * 60 * 60 * 1_000,
+    measureEveryMs: STORAGE_BASE_RECONCILE_MS,
     volumeEveryMs: 60 * 1_000,
   });
   // Adopt every review the store still believes is running, so a daemon restart RESUMES a
@@ -1259,6 +1400,9 @@ const server = serve({ fetch: app.fetch, hostname: HOST, port: PORT }, (info) =>
   // daemon was down. After the port, like every other writer, and after continuation recovery,
   // so a question woken now is one whose earlier answers have already been handed on.
   stopSnoozeClock = reviews.startSnoozeClock();
+  // A config write, so after the port like the clock above: a preview already on at launch seeds
+  // the Inbox's Reports category here, and a change of flags seeds it from the listener.
+  seedInbox();
   // Startup recovery treats every open claim as abandoned, so it may begin only after
   // this daemon has won the port that makes it the single writer.
   stopSchedules = startScheduleManager(schedules);
@@ -1440,6 +1584,7 @@ async function shutdown(): Promise<void> {
   await stopDatabaseBackups();
   await databaseBackups.stop();
   await stopShaperSignIns();
+  stopLedgerFlag();
   stopStorageUsage();
   stopSettingsBackups();
   stopPoller();
@@ -1489,6 +1634,7 @@ async function shutdown(): Promise<void> {
   await stoppingWorkflows;
   ensembles.stop();
   away.stop();
+  achievements.stop();
   stopHeadlessPruner();
   // Before `worktrees.stop()`, for the reason the workflow engine is: a probe in flight is
   // reading checkouts the allocator is about to reconcile, and one still running past that
@@ -1496,6 +1642,8 @@ async function shutdown(): Promise<void> {
   stopNativeLeaseNudges();
   await retentionObserver.stop();
   await leaseActivity.stop();
+  await managedReturns.stop();
+  await recovery.stop();
   // Owed closures are durable, so stopping the sweep loses nothing: the next daemon picks up
   // any recurring mission run whose agent it has not yet observed leave.
   await tasks.stop();

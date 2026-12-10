@@ -76,7 +76,7 @@ async function waitForArgv(): Promise<void> {
 test("a session's app-server spawns the scope-wrapped argv and reads its outcome on exit", { timeout: 15_000 }, async (t) => {
   reset();
   const { scope, calls } = fakeScope(UNIT);
-  const transport = spawnAppServer(codex, ["-c", "a=1"], root, { PATH: process.env.PATH }, {
+  const transport = spawnAppServer(codex, ["-c", "a=1"], root, { PATH: process.env.PATH }, undefined, {
     label: "sdk:codex-session",
     scope,
   });
@@ -108,7 +108,7 @@ test("an app-server spawned without a session label is never wrapped", { timeout
 test("a session server that got no scope never reads an outcome on exit", { timeout: 15_000 }, async (t) => {
   reset();
   const { scope, calls } = fakeScope(null);
-  const transport = spawnAppServer(codex, [], root, { PATH: process.env.PATH }, { label: "sdk:no-scope", scope });
+  const transport = spawnAppServer(codex, [], root, { PATH: process.env.PATH }, undefined, { label: "sdk:no-scope", scope });
   t.after(() => transport.close());
   await waitForArgv();
   assert.equal(calls.wraps.length, 1, "it still asked the scope, which made no unit");
@@ -125,7 +125,7 @@ async function scopeLinesAcrossOneServer(
   reset();
   const warn = t.mock.method(console, "warn", () => {});
   const { scope, calls } = fakeScope(UNIT, verdict);
-  const transport = spawnAppServer(codex, [], root, { PATH: process.env.PATH }, { label: "sdk:oom-line", scope });
+  const transport = spawnAppServer(codex, [], root, { PATH: process.env.PATH }, undefined, { label: "sdk:oom-line", scope });
   t.after(() => transport.close());
   await waitForArgv();
   await transport.close();
@@ -182,7 +182,7 @@ test("a session server's exitCause carries an OOM stop's peak, and is null other
   for (const [unit, verdict, cause] of cases) {
     reset();
     const { scope } = fakeScope(unit, verdict);
-    const transport = spawnAppServer(codex, [], root, { PATH: process.env.PATH }, { label: "sdk:cause", scope });
+    const transport = spawnAppServer(codex, [], root, { PATH: process.env.PATH }, undefined, { label: "sdk:cause", scope });
     t.after(() => transport.close());
     await waitForArgv();
     await transport.close();
