@@ -10369,6 +10369,33 @@ export class Registry extends EventEmitter {
   }
 
   /**
+   * Fork (per-task-base-branch): the base branch the task owning stack member `url` names, or
+   * null. `StackMergeWatch` counts a merge into it as landed, besides the default branch, so a
+   * same-session stack of a task dispatched against `release/x` completes when its pull requests
+   * merge there. A member merged into another member's branch is still not landed, because that
+   * branch is never the task's base. A task stacked on another task never has a base branch
+   * (`stackCandidate` refuses it, `base-branch`), so only same-session stacks reach this.
+   *
+   * The owner is the named task, else the live task whose work-episode bindings or recorded
+   * siblings carry this pull request under any spelling (`pullRequestKey`).
+   */
+  stackTaskBaseBranch(url: string, taskId: string | null): string | null {
+    const wanted = pullRequestKey(url);
+    const owns = (task: Task): boolean => {
+      const bindings = [taskWorkEpisodeForTask(task.id), ...historicalTaskWorkEpisodeBindingsForTask(task.id)];
+      return bindings.some((binding) => binding?.prUrl && pullRequestKey(binding.prUrl) === wanted)
+        || workEpisodeSiblingPrsForTask(task.id).some((sibling) => pullRequestKey(sibling.prUrl) === wanted);
+    };
+    const candidates = taskId !== null
+      ? [this.tasks.get(taskId) ?? getDurableTask(taskId)].filter((task): task is Task => Boolean(task))
+      : [...this.tasks.values()];
+    for (const task of candidates) {
+      if (task.baseBranch && owns(task)) return task.baseBranch;
+    }
+    return null;
+  }
+
+  /**
    * Most-recently-updated task whose worktree matches this cwd. A backlog task has
    * no worktree; a cancelled or cleanly-failed task cleared its worktree fields, so
    * it can't match a cwd here. A failed-but-alive task keeps its worktree, so it

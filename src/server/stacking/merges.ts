@@ -13,7 +13,7 @@ import { correctStackBase } from "./lineage.ts";
 // and merge time, then recorded that merge as the task's outcome. Both halves live here:
 //
 //  - `directLanding`: a stacked pull request's merge completes work only when it reached the
-//    repository's default branch. Read through the stacking seam (one small GraphQL call that
+//    repository's default branch, or (fork: per-task-base-branch) the base branch its task names. Read through the stacking seam (one small GraphQL call that
 //    names both the base and the default branch) and remembered, because a merged pull
 //    request's base can never change again.
 //  - `retargetChildren`: when the poller sees a parent merge, its open stacked children are
@@ -34,6 +34,12 @@ export interface StackedPrLookup {
    */
   isStackedTaskPr(url: string, taskId: string | null): boolean;
   carriedStackLanding(url: string): { completionHold: string | null } | null;
+  /**
+   * Fork (per-task-base-branch): the base branch the task owning `url` names, or null. A merge
+   * into it lands like one into the default branch. Optional so a lookup without tasks keeps
+   * the default-branch rule.
+   */
+  stackTaskBaseBranch?(url: string, taskId: string | null): string | null;
 }
 
 export class StackMergeWatch {
@@ -47,18 +53,23 @@ export class StackMergeWatch {
    * not be read, or does not report the pull request merged yet) holds the merge for this tick
    * exactly as a merge with no reported instant is held: the next poll asks again.
    */
-  private async directLanding(url: string, cwd: string | null, github: StackGitHub): Promise<MergeLanding> {
-    const key = url.toLowerCase();
+  private async directLanding(url: string, cwd: string | null, github: StackGitHub, taskBaseBranch: string | null = null): Promise<MergeLanding> {
+    // Fork (per-task-base-branch): keyed by the task's base too, so a base set or moved after a
+    // verdict is judged again rather than read from a verdict about another target.
+    const key = `${url.toLowerCase()}\0${taskBaseBranch ?? ""}`;
     const known = this.verdicts.get(key);
     if (known) return known;
     const read = await github.prRefs(cwd, url);
     if (!read.ok || !read.value || read.value.state !== "MERGED") return "unknown";
-    const landed = mergeLandedOnDefault(read.value.baseRefName, read.value.defaultBranch);
+    // Fork (per-task-base-branch): a merge into the task's own base branch is its work landing.
+    const ontoTaskBase = Boolean(taskBaseBranch) && read.value.baseRefName === taskBaseBranch;
+    const landed = ontoTaskBase || mergeLandedOnDefault(read.value.baseRefName, read.value.defaultBranch);
     if (landed === null) return "unknown";
     const verdict = landed ? "landed" : "stray";
     this.verdicts.set(key, verdict);
     if (verdict === "stray") {
-      console.warn(`[pr] ${url} merged into ${read.value.baseRefName}, not ${read.value.defaultBranch}: its task stays open until its work reaches ${read.value.defaultBranch}`);
+      const target = taskBaseBranch ? `${taskBaseBranch} or ${read.value.defaultBranch}` : read.value.defaultBranch;
+      console.warn(`[pr] ${url} merged into ${read.value.baseRefName}, not ${target}: its task stays open until its work reaches ${target}`);
     }
     return verdict;
   }
@@ -80,7 +91,7 @@ export class StackMergeWatch {
     if (!lookup.isStackedTaskPr(url, taskId)) return null;
     const carried = lookup.carriedStackLanding(url);
     if (carried) return carried.completionHold ? "stray" : null;
-    const landing = await this.directLanding(url, cwd, github);
+    const landing = await this.directLanding(url, cwd, github, lookup.stackTaskBaseBranch?.(url, taskId) ?? null);
     return landing === "landed" ? null : landing;
   }
 

@@ -1047,7 +1047,9 @@ merged and the child has not been retargeted yet, the child merges into a branch
 finished with, and none of its code reaches the default branch.
 
 When the poller sees a stacked pull request merge, it checks the base against the repository's
-default branch. While GitHub cannot identify both branches, the Inspector shows
+default branch. A member of a same-session stack (below) whose task names its own
+[base branch](dispatch-and-backlog.md#start-a-task-from-another-branch) also lands by merging into
+that branch, as YOLO mode's base gate already accepts. While GitHub cannot identify both branches, the Inspector shows
 *Merged - checking on GitHub whether it reached main* and retries. The session keeps its
 previous PR status. An unknown base leaves task completion and dependency satisfaction pending.
 Once GitHub confirms an off-default merge, the session carries the pull
@@ -1155,8 +1157,10 @@ one pull request differently, a close counts only if no spelling was read open o
 While any of those pull requests is still open, A's merge settles nothing: the task stays
 running, its session is not closed, and tasks that depend on it stay blocked. The by-URL poller
 keeps watching them after the session moves on or goes away. Each one resolves when it merges into
-the default branch or is closed without merging. A merge into its parent's branch is not a
-landing, by the same rule as other stacked pull requests. That applies to every pull request in
+the default branch, or into the task's own base branch when the task names one, or is closed
+without merging. A merge into its parent's branch is not a landing, by the same rule as other
+stacked pull requests. For a task dispatched against `release/x`, A merged into `release/x` has
+landed, and B merged into A's branch has not. That applies to every pull request in
 the stack, including the task's `prUrl`. If the session left A's branch before the poller adopted
 A, B becomes the `prUrl` while it is still based on A's branch. B's merge then counts only once
 GitHub shows it reached the default branch. This already applies on the poll that first adopts

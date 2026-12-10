@@ -646,6 +646,35 @@ test("the stacked-merge gate recognizes a stack member under any spelling of its
     "a pull request whose number only starts with B's is not B");
 });
 
+// Fork (per-task-base-branch): a task dispatched against its own base branch lands its
+// same-session stack there, as YOLO mode's base gate already accepts.
+test("a same-session stack of a task with its own base branch lands by merging into that branch", async () => {
+  const f = fleet("base-branch-stack");
+  f.registry.upsertTask({ ...f.task(), baseBranch: "release/x" });
+  openStack(f);
+  const merged = (base: string) => ({ ok: true as const, value: { state: "MERGED" as const, isDraft: false,
+    headSha: "h".repeat(40), headRefName: "feat/x", baseRefName: base, defaultBranch: "main", mergeCommitSha: null } });
+  const github = {
+    prRefs: async (_cwd: string | null, url: string) => merged(url === A ? "release/x" : url === B ? "feat/a" : "main"),
+  } as unknown as Parameters<InstanceType<typeof StackMergeWatch>["held"]>[4];
+  const watch = new StackMergeWatch();
+  for (const taskId of [f.taskId, null]) {
+    assert.equal(f.registry.stackTaskBaseBranch(B, taskId), "release/x", "a recorded sibling resolves to its task's base");
+    assert.equal(await watch.held(A, null, taskId, f.registry, github), null,
+      "the primary merged into the task's base branch has landed");
+    assert.equal(await watch.held(B, null, taskId, f.registry, github), "stray",
+      "a member merged into another member's branch still has not");
+    assert.equal(await watch.held(C, null, taskId, f.registry, github), null,
+      "a merge into the default branch still lands, as before");
+  }
+
+  const plain = fleet("plain-stack");
+  openStack(plain);
+  assert.equal(plain.registry.stackTaskBaseBranch(A, plain.taskId), null, "a task with no base branch names none");
+  assert.equal(await new StackMergeWatch().held(A, null, plain.taskId, plain.registry, github), "stray",
+    "without a task base branch, a merge into release/x is not landing");
+});
+
 // ---- the real poller tick: a closed sibling can be reopened ----------------------------------
 
 /** GitHub behind the stacking seam: every merge it is asked about reached the default branch. */
