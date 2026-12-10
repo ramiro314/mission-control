@@ -1,3 +1,6 @@
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
+import { artifactsDir } from "../fixtures/artifacts.ts";
 import { expect, test } from "../fixtures/test.ts";
 
 /**
@@ -10,6 +13,8 @@ import { expect, test } from "../fixtures/test.ts";
  * `Tooltip` now moves a bubble onto a control that is enabled under the pointer, re-measured.
  */
 test("a refused dispatch leaves no stale tooltip over the error", async ({ dashboard, daemon }) => {
+  // Evidence only: tall enough that the button and its bubble stay in frame after the refusal.
+  if (process.env.MC_E2E_EVIDENCE) await dashboard.setViewportSize({ width: 1280, height: 960 });
   // With the grill skill off, the daemon refuses a shape dispatch before anything exists.
   const res = await fetch(`${daemon.baseURL}/api/skills/config`, {
     method: "PUT",
@@ -45,6 +50,11 @@ test("a refused dispatch leaves no stale tooltip over the error", async ({ dashb
       return !!tip && !!button && Math.abs(tip.y + tip.height - button.y) < 16;
     })
     .toBe(true);
+  if (process.env.MC_E2E_EVIDENCE) {
+    const dir = artifactsDir("dispatch-refusal-tooltip");
+    mkdirSync(dir, { recursive: true });
+    await dashboard.screenshot({ path: join(dir, "after-refusal.png") });
+  }
 
   // Hover still works afterwards, and the bubble it opens is anchored to where the button is now.
   await dashboard.mouse.move(0, 0);
@@ -53,4 +63,9 @@ test("a refused dispatch leaves no stale tooltip over the error", async ({ dashb
   const [tip, button] = await Promise.all([tooltip.boundingBox(), go.boundingBox()]);
   expect(tip && button, "both the tooltip and the button are laid out").toBeTruthy();
   expect(Math.abs(tip!.y + tip!.height - button!.y)).toBeLessThan(16);
+  if (process.env.MC_E2E_EVIDENCE) {
+    const dir = artifactsDir("dispatch-refusal-tooltip");
+    mkdirSync(dir, { recursive: true });
+    await dashboard.screenshot({ path: join(dir, "re-hover-anchored.png") });
+  }
 });
