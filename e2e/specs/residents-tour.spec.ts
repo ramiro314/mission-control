@@ -617,6 +617,11 @@ test("a startup opening that waited behind a dialog honors a debt another window
   ));
   expect((await uiConfig(daemon)).showToursOnStartup).toBe(false);
   // Hold A's settings until a dialog is open, so its startup opening has to wait behind it.
+  // Fork: leave the dashboard before installing the hold. A settings read the old page still had
+  // in flight (its stream snapshot's preference refresh) was otherwise sometimes the GET held, and
+  // the reload's own hydration then went through and opened the picker at once (#896).
+  const dashboardUrl = page.url();
+  await page.goto("about:blank");
   let release!: () => void;
   const held = new Promise<void>((resolve) => { release = resolve; });
   let holding = true;
@@ -627,7 +632,7 @@ test("a startup opening that waited behind a dialog honors a debt another window
     }
     await route.continue();
   });
-  await page.reload();
+  await page.goto(dashboardUrl);
   await expectDashboardReady(page);
   await page.keyboard.press("ControlOrMeta+k");
   const palette = page.getByRole("dialog", { name: "Search everything" });
