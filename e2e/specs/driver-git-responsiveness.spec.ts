@@ -47,6 +47,32 @@ test("daemon serves health during a stalled discovery read with 24 live SDK sess
   // for every subsequent reader once the discovery read has acquired the pipe.
   const inside = relative(daemon.home, admin);
   expect(inside.startsWith("..") || isAbsolute(inside)).toBe(false);
+  // Fork: watch the target's upserts rather than poll for its branch. The FIFO's branch lasts one
+  // discovery tick: the next refresh reads the restored HEAD, which in a pooled slot is detached
+  // (null). A poll that first lands after that tick misses it, on upstream's build too, and on a
+  // loaded CI runner it did every time. The event stream records the adoption whenever it happens.
+  const PROBE = "discovery-stall-probe";
+  const events = await fetch(url + "/events");
+  expect(events.ok).toBe(true);
+  const reader = events.body!.getReader();
+  let sawProbe = false;
+  const watching = (async () => {
+    const decoder = new TextDecoder();
+    let buffer = "";
+    for (;;) {
+      const chunk = await reader.read().catch(() => ({ done: true as const, value: undefined }));
+      if (chunk.done) return;
+      buffer += decoder.decode(chunk.value, { stream: true });
+      for (let end = buffer.indexOf("\n\n"); end >= 0; end = buffer.indexOf("\n\n")) {
+        const frame = buffer.slice(0, end);
+        buffer = buffer.slice(end + 2);
+        const data = frame.split("\n").filter(line => line.startsWith("data: ")).map(line => line.slice(6)).join("\n");
+        if (!data.includes(PROBE)) continue;
+        const event = JSON.parse(data) as { type?: string; session?: Session };
+        if (event.type === "session_upsert" && event.session?.id === target.id && event.session.gitBranch === PROBE) sawProbe = true;
+      }
+    }
+  })();
   const head = join(admin, "HEAD");
   const saved = join(admin, "HEAD.before-stall");
   const pipe = join(admin, "HEAD.fifo");
@@ -71,19 +97,20 @@ test("daemon serves health during a stalled discovery read with 24 live SDK sess
       status: response.status(), elapsedMs: Math.round(performance.now() - started),
     }));
     await delay(waitMs);
-    writeFileSync(writer!, "ref: refs/heads/discovery-stall-probe\n");
+    writeFileSync(writer!, `ref: refs/heads/${PROBE}\n`);
     closeSync(writer!);
     writer = undefined;
     const health = await probe;
     console.log(`Working SDK sessions=${sessions.length}, delayed HEAD=${waitMs}ms, health HTTP ${health.status} in ${health.elapsedMs}ms`);
     // Only the FIFO returned this value, so the reader really was the driver refresh.
-    await expect.poll(async () => (await live()).find(s => s.id === target.id)?.gitBranch,
-      { intervals: [25] }).toBe("discovery-stall-probe");
+    await expect.poll(() => sawProbe, { timeout: 20_000 }).toBe(true);
     expect(health.status).toBe(200);
     expect(health.elapsedMs).toBeLessThan(1000);
   } finally {
     if (writer !== undefined) closeSync(writer);
     // A timeout before a reader connected leaves the FIFO installed.
     if (existsSync(saved)) renameSync(saved, head);
+    await reader.cancel().catch(() => undefined);
+    await watching;
   }
 });
