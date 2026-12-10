@@ -11,6 +11,8 @@ test("the first menu is every offered kind in order, then Just chat", () => {
     "Make a plan",
     "Scout it out",
     "Update the docs",
+    // Fork: fork:shape-tasks-grill-and-tickets offers shape tasks from Home.
+    "Shape an idea",
     "Just chat",
   ]);
   const kinds = rows.flatMap((row) => (row.id === "kind" ? [row.kind] : []));

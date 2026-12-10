@@ -300,6 +300,18 @@ function everyKind(): AttentionInput {
     reports: [mkReport({ id: "rep-1", sessionId: "s-amber" }), mkReport({ id: "rep-2", sessionId: "s-amber", createdAt: 2 })],
     tasks: [failedLaunch("t-failed", 10)],
     launchFailures: true,
+    // Fork: fork:pr-merge-conflict-reactions and fork:commands-bulk-config add these two kinds,
+    // which belong to no category and no session.
+    blockedPrs: [{
+      url: "https://github.com/acme/app/pull/31", repo: "acme/app", number: 31, baseRef: "main", headSha: "abc",
+      since: 1_000, reason: "foreman-cannot-nudge", taskId: "task-1", taskTitle: "Rename the field",
+      sessionId: null, sessionName: null,
+    }],
+    commandDocumentProposals: [{
+      id: "p1", repoRoot: "/repos/monorepo", proposedAt: 2_000, taskId: "task-1", taskTitle: "Configure the monorepo",
+      document: { version: 1, commands: { lint: [{ path: "", argv: ["yarn", "lint"] }] }, testing: [] },
+      sessionId: null, sessionName: null,
+    }],
   });
 }
 
@@ -379,15 +391,17 @@ test("each session-owned ask is held by its own session", () => {
     "s-amber": { blocking: 1, stillWorking: 0 },
     "s-stuck": { blocking: 1, stillWorking: 0 },
   });
-  // The ensemble gates and the halt are counted, but belong to no session.
-  assert.equal(figures.asks, 10);
+  // The ensemble gates and the halt are counted, but belong to no session. Fork: so are the
+  // blocked PR and the command document proposal.
+  assert.equal(figures.asks, 12);
 });
 
 test("agents' questions and Did not start rows are never filtered, even with every category off", () => {
   const none = Object.fromEntries(INBOX_CATEGORIES.map((category) => [category, false]));
   const fold = foldAttention({ ...everyKind(), categories: none });
-  assert.deepEqual(fold.items.map((item) => item.kind), ["session_reviews", "launch_failure"]);
-  assert.equal(fold.total, 2);
+  // Fork: a blocked PR and a command document proposal have no category either.
+  assert.deepEqual(fold.items.map((item) => item.kind), ["session_reviews", "blocked_pr", "command_document_proposal", "launch_failure"]);
+  assert.equal(fold.total, 4);
   assert.equal(fold.toRead, 0);
   assert.equal(INBOX_CATEGORY_OF_KIND.session_reviews, null);
 });

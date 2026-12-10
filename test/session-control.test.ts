@@ -2156,7 +2156,9 @@ test("relayed Goal refuses delivery and a pending confirmation when the same imp
   assert.equal(f.registry.completionHeldByQuestion(f.target), true);
   const stopped = { ...f.task, status: "done" as const };
   f.registry.upsertTask(stopped);
-  assert.deepEqual(f.registry.taskForSession(f.target.id, f.target.cwd), stopped);
+  // Fork: an upserted task reads its `agentSessionId` from its session bindings
+  // (fork:session-history), so the stopped task carries the target's native session.
+  assert.deepEqual(f.registry.taskForSession(f.target.id, f.target.cwd), { ...stopped, agentSessionId: f.target.agentSessionId });
   assert.equal(f.registry.operatorReplyIdentity(f.target.id), identity);
   const refused = await f.propose("two", "four");
   assert.equal(refused.status, 409);
