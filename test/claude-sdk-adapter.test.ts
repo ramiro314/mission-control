@@ -43,6 +43,7 @@ import { CompactionError } from "../src/server/harness/compaction.ts";
 /** A hand-driven query: frames go in when the test says so, controls are recorded. */
 class FakeQuery implements ClaudeSdkQuery {
   recoveryProcessId: number | null = null;
+  runtimeClosed?: Promise<void>;
   readonly control: string[] = [];
   iterationStarts = 0;
   usageCalls = 0;
@@ -361,7 +362,8 @@ test("an embedded session opts in to the Artifact tool, unless the operator set 
   // tab's Publish request reaches a session that has no tool to carry it out.
   const plain = fakeDeps();
   await claudeSdkSpec(plain.deps).launch(launchOpts());
-  assert.deepEqual((await plain.started).options.env, { PATH: "/usr/bin", CLAUDE_CODE_ARTIFACT: "1" });
+  assert.deepEqual((await plain.started).options.env,
+    { PATH: "/usr/bin", CLAUDE_CODE_ARTIFACT: "1", CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR: "1" });
 
   // An operator's explicit off stays off.
   const off = fakeDeps();
@@ -377,6 +379,23 @@ test("an embedded session opts in to the Artifact tool, unless the operator set 
   await claudeSdkSpec(empty.deps).launch(launchOpts());
   assert.equal((await empty.started).options.env.CLAUDE_CODE_ARTIFACT, "");
   assert.deepEqual(emptyEnv, { CLAUDE_CODE_ARTIFACT: "" });
+});
+
+// The unchecked action stays refused either way; 2.1.337 also fails the turn, which would end the session.
+test("an embedded session keeps running past an unchecked auto-mode action, unless the operator set it", async () => {
+  const plain = fakeDeps();
+  await claudeSdkSpec(plain.deps).launch(launchOpts({ permissionMode: "auto" }));
+  assert.equal((await plain.started).options.env.CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR, "1");
+
+  // Set outside `auto` too: a running session can switch into it, and the environment is fixed at launch.
+  const manual = fakeDeps();
+  await claudeSdkSpec(manual.deps).launch(launchOpts({ permissionMode: "default" }));
+  assert.equal((await manual.started).options.env.CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR, "1");
+
+  const operator = fakeDeps();
+  operator.deps.env = () => ({ PATH: "/usr/bin", CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR: "0" });
+  await claudeSdkSpec(operator.deps).launch(launchOpts({ permissionMode: "auto" }));
+  assert.equal((await operator.started).options.env.CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR, "0");
 });
 
 test("secondary worktrees reach the driver as additionalDirectories, and only when there are any", async () => {
@@ -1032,6 +1051,8 @@ test("a stop racing authentication relaunch disposes the fresh query before atta
   const relaunchReleased = new Promise<void>((resolve) => {
     releaseRelaunch = resolve;
   });
+  let closeReplacement!: () => void;
+  const replacementClosed = new Promise<void>(resolve => { closeReplacement = resolve; });
   const deps: ClaudeSdkDeps = {
     executable: async () => "/fake/bin/claude",
     env: () => ({ PATH: "/usr/bin" }),
@@ -1039,6 +1060,7 @@ test("a stop racing authentication relaunch disposes the fresh query before atta
       const query = new FakeQuery();
       const turns: ClaudeSdkUserMessage[] = [];
       const launchIndex = starts.length;
+      query.runtimeClosed = launchIndex === 0 ? Promise.resolve() : replacementClosed;
       starts.push({ query, options, turns });
       if (launchIndex === 0) {
         void (async () => {
@@ -1076,11 +1098,21 @@ test("a stop racing authentication relaunch disposes the fresh query before atta
   await relaunchStarted;
   try {
     await handle.stop();
+    const closed = handle.runtimeClosed;
+    assert.ok(closed);
+    let confirmed = false;
+    void closed.then(() => { confirmed = true; });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(confirmed, false, "a pending launch can still acquire a child");
     releaseRelaunch();
     await assert.rejects(recovering, /this session's driver has stopped/);
     assert.equal(starts.length, 2);
     assert.deepEqual(starts[1]!.query.control, ["return"]);
     assert.equal(starts[1]!.query.iterationStarts, 0, "the stopped session must not attach it");
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(confirmed, false, "disposing the new query does not prove child exit");
+    closeReplacement();
+    await closed;
     const events = await terminal;
     const exited = events.find((event) => event.kind === "exited");
     assert.equal(exited?.kind === "exited" && exited.resumable, true);
@@ -1157,6 +1189,8 @@ test("authentication recovery resumes even when the stale process never drains a
   const handle = await claudeSdkSpec(deps).launch(launchOpts({ prompt: "" }));
   t.after(() => handle.stop());
   const stale = starts[0]!.query;
+  let closeStale!: () => void;
+  stale.runtimeClosed = new Promise<void>(resolve => { closeStale = resolve; });
   // Neither the closed input nor the SDK's own stop ends this process: `return()` never
   // settles and the stale query's stream never finishes.
   let returnCalls = 0;
@@ -1184,6 +1218,18 @@ test("authentication recovery resumes even when the stale process never drains a
   starts[1]!.query.emit({ type: "result", subtype: "success", session_id: "agent-auth-undrained" } as ClaudeSdkMessage);
   const done = await collect(handle.events, (event) => event.kind === "turn_done");
   assert.equal(done.some((event) => event.kind === "exited"), false, "the resumed session stays live");
+
+  starts[1]!.query.runtimeClosed = Promise.resolve();
+  await handle.stop();
+  await collect(handle.events, event => event.kind === "exited");
+  const closure = handle.runtimeClosed;
+  assert.ok(closure);
+  let confirmed = false;
+  void closure.then(() => { confirmed = true; });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(confirmed, false, "the stale child is still alive");
+  closeStale();
+  await closure;
 });
 
 test("authentication recovery resumes when stopping the stale process throws synchronously", async (t) => {
@@ -2324,4 +2370,43 @@ test("a sub-agent's frame during the parent's turn updates its activity without 
   assert.equal(closed.filter((e) => e.kind === "turn_done").length, 1);
   assert.equal(await handle.sendIfIdle({ text: "next" }), "started", "the session is idle once its turn ends");
   await handle.stop();
+});
+
+test("failed authentication relaunch preserves positive closure after the pidless original child exits", async () => {
+  const { starts, deps } = wedgedAuthDeps({staleIgnoresInputClose: false});
+  let replacementClosed!: () => void;
+  const replacement = new Promise<void>(resolve => { replacementClosed = resolve; });
+  const launch = deps.query;
+  deps.query = params => {
+    if (params.options.resume) {
+      params.onFailedStartClosure!(replacement);
+      return Promise.reject(new Error("fixture refused replacement start"));
+    }
+    return launch(params);
+  };
+  const handle = await claudeSdkSpec(deps).launch(launchOpts({prompt: ""}));
+  const stale = starts[0]!.query;
+  let closeChild!: () => void;
+  stale.runtimeClosed = new Promise<void>(resolve => { closeChild = resolve; });
+  stale.emit(INIT("failed-relaunch-native"));
+  await collect(handle.events, event => event.kind === "bound");
+  stale.emit(NOT_LOGGED_IN("failed-relaunch-native"));
+  await collect(handle.events, event => event.kind === "turn_done");
+  await assert.rejects(handle.send({text: "continue after login"}), /fixture refused replacement start/);
+  const events = await collect(handle.events, event => event.kind === "exited");
+  assert.ok(events.some(event => event.kind === "exited" && event.resumable));
+  assert.equal(handle.recoveryProcessId, null);
+  const closure = handle.runtimeClosed;
+  assert.ok(closure);
+  let confirmed = false;
+  void closure.then(() => { confirmed = true; });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(confirmed, false, "the original stream has ended but its child is still alive");
+  closeChild();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(confirmed, false, "a rejected constructor still owes its own child closure");
+  replacementClosed();
+  await closure;
+  assert.equal(confirmed, true);
+  assert.equal(starts.length, 1);
 });

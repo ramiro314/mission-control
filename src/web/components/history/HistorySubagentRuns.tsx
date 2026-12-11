@@ -4,7 +4,7 @@ import { AGENT_IDENTITY } from "@shared/agent.ts";
 import type { AgentType } from "@shared/types.ts";
 import { api } from "../../lib/api.ts";
 import { promptPath } from "../../lib/format.ts";
-import { transcriptRows } from "../../lib/tools.ts";
+import { transcriptRows } from "@shared/transcript-tools.ts";
 import { Tooltip } from "../Tooltip.tsx";
 import { ConversationMessages } from "../TranscriptPanel.tsx";
 import { HistoryToolCalls } from "./HistoryToolCalls.tsx";

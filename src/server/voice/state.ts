@@ -1,6 +1,7 @@
 import { dirname, join } from "node:path";
 import { stateDir } from "../../shared/harness-runtime.mjs";
-import { askAloudPossible, resolveSpeechVoice, type VoiceSpeechCatalog } from "@shared/voice-speech.ts";
+import { askAloudPossible, focusLinePossible, resolveSpeechVoice, type VoiceSpeechCatalog } from "@shared/voice-speech.ts";
+import { speakerCallSign } from "@shared/voice-announcements.ts";
 import { VoiceSpeechManager, type VoiceSynthesizer } from "./speech.ts";
 import { TranscriptPreview } from "./transcript.ts";
 import { CaptureGrants } from "./capture-grants.ts";
@@ -24,7 +25,9 @@ import {
   VOICE_LISTENER_PROTOCOL_VERSION,
   VoiceListenerIdSchema,
   VOICE_SHELL_REPORT_LAPSE_MS,
+  VOICE_DICTATION_HANDOFF_GRACE_MS,
   VOICE_MAX_HOLD_MS,
+  VOICE_LEGACY_HOLD_MS,
   voiceMode,
   voiceCaptures,
   localHoldAllowed,
@@ -87,6 +90,11 @@ export type VoiceHelloResult =
   | { ok: false; error: "unsupported_protocol" | "listener_in_use" | "invalid_listener_id" | "backend_not_selected" | "listener_exited" | "launch_unavailable"; reason: string; protocol: string };
 
 const SPEECH_PLAYBACK_OFF: VoiceCapability = { available: false, code: "speech_playback_off", reason: "Spoken replies are off." };
+
+/** Older peers use the limit negotiated in hello and receive no duration directive. */
+function supportsConfiguredCapture(hello: VoiceListenerHello | null | undefined) {
+  return hello?.backend === "fluidaudio" && hello.configurableCapture && Number(hello.version.split(".")[1]) >= 2;
+}
 
 function speechListenerBlock(hello: VoiceListenerHello | null, supervised: boolean, hasSystemVoice: boolean): VoiceCapability | null {
   if (!hello) return { available: false, reason: "No listener is running." };
@@ -154,10 +162,18 @@ export class VoiceStateStore {
   // even if their shell reports arrive after the grant changes.
   private directCapture?: { session: string; firstServedUs: number; grantFromUs: number; throughUs?: number };
   private lastLocalReleaseUs = -1;
+  /**
+   * A talk-key press that stopped a spoken reply. Once the speaker is free it is armed as a direct
+   * hold although it predates the grant, so the press is recorded instead of lost.
+   */
+  private interruptedPress?: { session?: string; press: number };
   private clippedRetryRevision?: string;
   private localKeyHistory: number[] = [];
   private discardedKeyThrough = -1;
   private latestRelease?: string;
+  /** What the capture owner last reported of dictation it has not posted yet, and since when. */
+  private dictation?: { owner: string; open: number; since: number; seq?: number };
+  private dictationExpiry?: ReturnType<typeof setTimeout>;
   // Heartbeat expiry transfers the lease but cannot close a previous owner's microphone.
   private grants?: CaptureGrants;
   private get captureGrants() { return this.grants ??= new CaptureGrants(this.speechDirectory); }
@@ -193,6 +209,15 @@ export class VoiceStateStore {
       claims: this.deps.announcementClaims,
       // Holding the talk key defers an announcement; release (the next publish) starts it.
       holdAnnouncements: () => this.state().mode === "push-to-talk",
+      // Any spoken line waits while the listener still holds dictation it has not posted, and in
+      // Push-to-talk while a message counts down: playback would close the microphone and retire the
+      // hold's grant, so a spoken Cancel could neither be heard nor proved absent.
+      dictation: () => {
+        const countdown = this.cancelWindowOpen && this.deps.config().listeningMode === "push-to-talk";
+        return { open: this.dictationOpen() || countdown, draining: this.releases.size, openCount: this.dictation?.open ?? 0, countdown };
+      },
+      // "Always say the agent's call sign": the name the roster knows the speaker by, or nothing.
+      callSign: speaker => this.deps.config().spokenReplies.sayCallSign ? speakerCallSign(speaker, this.rosterSource?.() ?? []) : null,
       target: (purpose, voice) => {
         const state = this.state();
         const instance = this.liveHello()?.speechInstance;
@@ -200,6 +225,8 @@ export class VoiceStateStore {
           return instance && voice?.engine === "neural" && this.speakerUnavailable(voice.id, state) === null ? { instance, voice } : null;
         }
         if (!instance || !state.speech.voice || (purpose === "ask" && !askAloudPossible(this.deps.config(), state))) return null;
+        // Checked again once the audio is prepared: a mute or a call that starts meanwhile silences it.
+        if (purpose === "confirmation" && !focusLinePossible(this.deps.config(), state, this.callActive())) return null;
         return { instance, voice: state.speech.voice };
       },
       changed: () => this.publish(),
@@ -227,6 +254,11 @@ export class VoiceStateStore {
     if (state.speech.model.status !== "ready") return "Mission Control voices are not downloaded.";
     if (!state.speech.catalog.neural.some(voice => voice.id === voiceId)) return "This voice is unavailable.";
     return null;
+  }
+
+  /** Whether the shell reports a call in progress now, as every spoken line checks it. */
+  callDetected(): boolean {
+    return this.callActive();
   }
 
   private callActive(): boolean {
@@ -260,6 +292,10 @@ export class VoiceStateStore {
 
   private captureListener() {
     return this.liveHello() ?? this.retainedDirectListener();
+  }
+
+  private holdLimitMs() {
+    return supportsConfiguredCapture(this.captureListener()?.hello) ? VOICE_MAX_HOLD_MS : VOICE_LEGACY_HOLD_MS;
   }
 
   ownsCapture(id: string | undefined): boolean {
@@ -346,7 +382,7 @@ export class VoiceStateStore {
         resolve(reported);
       };
       // Without a healthy listener we cannot establish that the operator stayed silent.
-      const timeout = setTimeout(() => finish(false), 30_000);
+      const timeout = setTimeout(() => finish(false), 5_000);
       timeout.unref();
       this.onsetChecks.set(id, { owner, grant, deadlineUs, offered: false, finish });
       this.publish();
@@ -384,15 +420,18 @@ export class VoiceStateStore {
     // Only names travel to the recognizer. Also bind the revision to the destinations
     // those names address, including a new session or run for the same resident.
     const recipients = JSON.stringify(state.roster.map(({ name, key, taskId, sessionId }) => [name, key, taskId, sessionId]));
-    const { inputDevice, endOfSpeechMs: configuredDelay, separatorWord } = this.deps.config();
+    const config = this.deps.config();
+    const { inputDevice, endOfSpeechMs: configuredDelay, separatorWord } = config;
+    const captureSeconds = supportsConfiguredCapture(hello) ? config.captureSeconds : undefined;
     const automaticDelay = this.cancelWindowOpen ? 500 : configuredDelay;
     // An automatic timing edit must not interrupt a hold or revoke its pending key-up delivery.
     const endOfSpeechMs = state.mode === "push-to-talk" || awaitingVoiceHold(state.mode) ? 800 : automaticDelay;
     const press = state.mode === "push-to-talk" ? this.report?.keyChangedHostUs ?? null : null;
     const last = this.lastDirective;
     const sameSession = last && last.pushToTalkSession === state.pushToTalkSession;
+    const sameInput = last && last.directive.captureSeconds === captureSeconds && last.directive.inputDevice === inputDevice;
     const previousLocal = sameSession && last.granted === granted && last.speechKey === speechKey &&
-      last.directive.inputDevice === inputDevice && last.recipients === recipients ? last.directive.localHold : undefined;
+      sameInput && last.recipients === recipients ? last.directive.localHold : undefined;
     const freshReadings = this.liveHello() && this.freshReport();
     const eligible = !!(freshReadings || previousLocal) && granted && !this.manager?.held &&
       localHoldAllowed(state, !!this.report?.report.callActive);
@@ -400,11 +439,13 @@ export class VoiceStateStore {
     if (direct && !local && direct.throughUs === undefined) direct.throughUs = this.hostNowUs();
     const directPress = press !== null && direct !== undefined && direct.session === state.pushToTalkSession &&
       press >= direct.firstServedUs && (direct.throughUs === undefined || press <= direct.throughUs);
-    const armed = eligible && (press === null ||
+    const interrupted = press !== null && this.interruptedPress?.press === press &&
+      this.interruptedPress.session === state.pushToTalkSession && !!this.report?.report.pushToTalk;
+    const armed = eligible && (press === null || interrupted ||
       (!!previousLocal && last?.issuedAt !== undefined && !!direct && press >= direct.grantFromUs));
     const capture = (!directPress || armed) && (!local || eligible) && voiceCaptures(state.mode) && granted && !this.manager?.held;
     const sameCapture = sameSession && last.speechKey === speechKey && last.mode === state.mode && last.granted === granted &&
-      !!last.directive.localHold === armed && last.directive.capture === capture && last.directive.inputDevice === inputDevice && last.recipients === recipients && last.press === press;
+      !!last.directive.localHold === armed && last.directive.capture === capture && sameInput && last.recipients === recipients && last.press === press;
     // Protocol 4.0 reopens its microphone on every revision, dropping the unfinished phrase.
     const canUpdateTiming = Number(hello?.version.split(".")[1] ?? 0) >= 1;
     // Only automatic capture ends at the separator. A hold ends on key release.
@@ -418,8 +459,9 @@ export class VoiceStateStore {
     const previousGrant = sameCapture ? last.directive.captureRevision : undefined;
     const captureRevision = automatic ? previousGrant ?? randomUUID() : undefined;
     this.timingRevision = sameCapture ? this.timingRevision + 1 : 0;
-    const localHold = armed ? previousLocal ?? { session: state.pushToTalkSession!, grant: randomUUID() } : undefined;
-    const directive = { ...(localHold && { localHold }), capture, speak: null, inputDevice, endOfSpeechMs, ...(separator && { separator }),
+    const localHold = armed ? previousLocal ?? { session: state.pushToTalkSession!, grant: randomUUID(),
+      ...(state.holdLimitMs !== undefined && { holdLimitMs: state.holdLimitMs }) } : undefined;
+    const directive = { ...(localHold && { localHold }), capture, speak: null, inputDevice, ...(captureSeconds && { captureSeconds }), endOfSpeechMs, ...(separator && { separator }),
       ...(firstPreviewVoicedMs && { firstPreviewVoicedMs }), roster: state.roster.map(entry => entry.name),
       pauseMs: null, revision: captureRevision ? `${captureRevision}:${this.timingRevision}` : localHold && press !== null ? `${localHold.grant}:${press}` : randomUUID(),
       ...(captureRevision && { captureRevision }) };
@@ -428,7 +470,7 @@ export class VoiceStateStore {
       (state.mode === "push-to-talk" && (awaitingVoiceHold(last.mode) || last.mode === "push-to-talk")) ||
       (last.mode === "push-to-talk" && awaitingVoiceHold(state.mode))
     );
-    if (last?.directive.localHold?.grant !== localHold?.grant || !keyTransition || last?.speechKey !== speechKey || last?.granted !== granted || last.directive.inputDevice !== inputDevice ||
+    if (!sameInput || last?.directive.localHold?.grant !== localHold?.grant || !keyTransition || last?.speechKey !== speechKey || last?.granted !== granted ||
         last.recipients !== recipients) this.releases.clear();
     this.latestRelease = undefined;
     this.lastDirective = { pushToTalkSession: state.pushToTalkSession, holderRevision: randomUUID(), speechKey, directive, recipients, mode: state.mode, granted, press,
@@ -457,6 +499,44 @@ export class VoiceStateStore {
   }
 
   drainingRevisions() { return [...this.releases.keys()]; }
+
+  /**
+   * The capture owner's report, on each directive poll, of how many captures still hold dictation
+   * it has not posted: an open hold, or a released one still decoding or posting. A spoken reply is
+   * not handed over while any is open, so playback can never cancel a message being dictated.
+   */
+  noteDictation(owner: string | undefined, header: string | undefined, seqHeader?: string): void {
+    if (header === undefined || !owner || !this.ownsCapture(owner)) return;
+    const open = Number(header);
+    if (!/^\d{1,4}$/u.test(header) || !Number.isSafeInteger(open)) return;
+    const seq = seqHeader !== undefined && /^\d{1,15}$/u.test(seqHeader) ? Number(seqHeader) : undefined;
+    const previous = this.dictation;
+    // Reports and polls race on separate requests: an older observation never replaces a newer one.
+    if (seq !== undefined && previous?.owner === owner && previous.seq !== undefined && seq < previous.seq) return;
+    const was = this.dictationOpen();
+    const now = this.deps.now();
+    const since = open > 0 && previous?.owner === owner && previous.open > 0 ? previous.since : now;
+    this.dictation = { owner, open, since, ...(seq !== undefined && { seq }) };
+    if (open === 0) clearTimeout(this.dictationExpiry);
+    else if (since !== previous?.since || previous.open === 0) {
+      // Bound the wait from when dictation opened, however often it is reported again, and then
+      // start what waited: at the bound nothing else would publish for it.
+      clearTimeout(this.dictationExpiry);
+      this.dictationExpiry = setTimeout(() => this.publish(), Math.max(0, since + this.dictationWaitMs() - now) + 50);
+      this.dictationExpiry.unref?.();
+    }
+    if (was && !this.dictationOpen()) this.publish();
+  }
+
+  /** How long open dictation can hold a spoken line back: the hold limit plus a grace for its post. */
+  dictationWaitMs() { return this.holdLimitMs() + VOICE_DICTATION_HANDOFF_GRACE_MS; }
+
+  /** Whether the capture owner still holds dictation, within the bounded wait. */
+  dictationOpen(): boolean {
+    const dictation = this.dictation;
+    if (!dictation || dictation.open === 0 || !this.ownsCapture(dictation.owner)) return false;
+    return this.deps.now() - dictation.since < this.dictationWaitMs();
+  }
 
   get capturePausePending() {
     if (!this.captureGrants.load()) return true;
@@ -536,7 +616,10 @@ export class VoiceStateStore {
       const { session } = directive.localHold;
       const now = this.hostNowUs();
       const firstServedUs = this.directCapture?.session === session ? this.directCapture.firstServedUs : now;
-      this.directCapture = { session, firstServedUs, grantFromUs: now };
+      // A press that stopped a spoken reply is served by this grant, which follows the reply's end.
+      const interrupted = this.interruptedPress?.session === session ? this.interruptedPress.press : undefined;
+      this.directCapture = { session, firstServedUs: Math.min(firstServedUs, interrupted ?? firstServedUs),
+        grantFromUs: Math.min(now, interrupted ?? now) };
       if (listener?.hello.reconcilesDirectOnsets) this.servedOnsetGrants++;
     }
     last.issuedAt = (this.deps.wallNow ?? Date.now)();
@@ -555,7 +638,7 @@ export class VoiceStateStore {
     const now = this.hostNowUs();
     if (press !== undefined && press > this.lastLocalReleaseUs && press <= now &&
         (press > this.lastPhysicalKeyHostUs || (press === this.report?.keyChangedHostUs && this.report.report.pushToTalk)) &&
-        now - press < VOICE_MAX_HOLD_MS * 1000) return press;
+        now - press < this.holdLimitMs() * 1000) return press;
   }
 
   /** Speech onset can reserve a spoken Cancel before the shell reports key-down.
@@ -587,8 +670,9 @@ export class VoiceStateStore {
     const clippedRetry = revision === this.clippedRetryRevision &&
       confirmed?.releasedAtUs === releaseUs && releaseUs === this.lastLocalReleaseUs;
     const sameUtteranceRetry = utteranceId !== undefined && confirmed?.retryUtteranceId === utteranceId;
+    const holdLimitUs = this.holdLimitMs() * 1000;
     if (!Number.isSafeInteger(releaseUs) || (press <= this.lastLocalReleaseUs && !clippedRetry && !sameUtteranceRetry) || releaseUs <= press || releaseUs > now ||
-        releaseUs - press >= VOICE_MAX_HOLD_MS * 1000 || now - releaseUs >= VOICE_MAX_HOLD_MS * 1000) return false;
+        releaseUs - press >= holdLimitUs || now - releaseUs >= holdLimitUs) return false;
     if (confirmed) {
       if (confirmed.releasedAtUs !== releaseUs) return false;
     } else {
@@ -692,6 +776,7 @@ export class VoiceStateStore {
     // Keep the known shortcut registration for an established pipe. Key-down itself still expires.
     const retained = (!report || !listener) ? this.retainedDirectListener() : null;
     const captureHello = hello ?? retained?.hello ?? null;
+    const holdLimitMs = supportsConfiguredCapture(captureHello) ? VOICE_MAX_HOLD_MS : undefined;
     const registration = report ?? (retained ? this.report?.report : null);
     const manager = this.speech;
     const failure = manager.listenerFailure;
@@ -734,7 +819,7 @@ export class VoiceStateStore {
     // A snapshot without a native stamp is dated at the first observed transition.
     const press = this.report?.keyChangedHostUs;
     const validPress = press != null && (!dedicated || press === report?.pushToTalkPressedAtHostUs) &&
-      this.hostNowUs() - press < VOICE_MAX_HOLD_MS * 1000;
+      this.hostNowUs() - press < (holdLimitMs ?? VOICE_LEGACY_HOLD_MS) * 1000;
     const mode = voiceMode({
       listeningMode: config.listeningMode,
       enabled: true,
@@ -761,6 +846,7 @@ export class VoiceStateStore {
     return {
       ...(this.preview?.phase && { transcript: { style: config.transcriptStyle, corner: config.transcriptCorner,
         phase: this.preview.phase, text: transcriptTail(this.preview.text, config.transcriptWords) } }),
+      ...(holdLimitMs !== undefined && { holdLimitMs }),
       ...(dedicated && captureHello?.backend === "fluidaudio" && captureHello.version === "4.3" && this.deps.enabled(VOICE_LOCAL_HOLDS_FLAG) &&
         { localHoldPolicy: { autoMuteDuringCalls: config.autoMuteDuringCalls } }),
       ...(this.pushToTalkSession && { pushToTalkSession: this.pushToTalkSession }),
@@ -787,13 +873,16 @@ export class VoiceStateStore {
   }
 
   routingState() {
-    const { mode, roster } = this.state();
+    const { mode, roster, holdLimitMs } = this.state();
     const hello = this.captureListener()?.hello;
     const reported = hello?.backend ?? null;
     const backend = reported && this.backendSelected(reported) ? reported : null;
     const longCapture = backend === "fluidaudio" && Number(hello?.version.split(".")[1] ?? 0) >= 2;
-    return { mode, roster, backend, longCapture, reportsSpeechOnset: hello?.reportsSpeechOnset === true,
-      separatorWord: this.deps.config().separatorWord, prefixRecovery: this.deps.enabled(VOICE_PREFIX_RECOVERY_FLAG) };
+    const config = this.deps.config();
+    const captureSeconds = longCapture ? (holdLimitMs !== undefined ? config.captureSeconds : 60) : undefined;
+    return { mode, roster, backend, holdLimitMs, captureSeconds, reportsSpeechOnset: hello?.reportsSpeechOnset === true,
+      separatorWord: config.separatorWord, prefixRecovery: this.deps.enabled(VOICE_PREFIX_RECOVERY_FLAG),
+      focusBringsForward: config.focusBringsForward };
   }
 
   /**
@@ -921,6 +1010,7 @@ export class VoiceStateStore {
     this.report = { at: observedAt, keyChangedHostUs, report: { ...report, pushToTalk: down } };
     if (report.microphone) this.microphone.shell = { at: observedAt, reading: { permission: report.microphone, source: "shell" } };
     if (held?.capture && !staleKey && heldSince !== null && eventAt !== undefined &&
+        eventAt - heldSince < this.holdLimitMs() * 1000 &&
         report.pushToTalkSession === this.pushToTalkSession && awaitingVoiceHold(this.state().mode)) {
       const issuedAt = this.lastDirective!.issuedAt;
       this.directive();
@@ -960,8 +1050,21 @@ export class VoiceStateStore {
         this.report?.report.callActive && this.deps.now() - this.report.at < VOICE_SHELL_REPORT_LAPSE_MS)) {
       this.manager?.stopAll("ask");
     }
-    // A detected call silences announcements even with call auto-mute off.
-    if (enabled && this.callActive()) this.manager?.stopAll("announcement");
+    // A detected call silences announcements even with call auto-mute off, and a focus
+    // confirmation whatever its stage: one already handed to the listener stops through the
+    // listener's stop handshake. Holding the talk key silences a confirmation too.
+    if (enabled && this.callActive()) {
+      this.manager?.stopAll("announcement");
+      this.manager?.stopAll("confirmation");
+    } else if (enabled && this.state().mode === "push-to-talk") {
+      this.manager?.stopAll("confirmation");
+      // Pressing the talk key interrupts a spoken reply, and that press is then recorded.
+      const press = this.report?.keyChangedHostUs;
+      if (press != null && this.interruptedPress?.press !== press && this.manager?.interruptForPress()) {
+        this.interruptedPress = { session: this.pushToTalkSession, press };
+        console.warn(`[voice] talk key interrupted a spoken reply pressUs=${press}`);
+      }
+    }
     this.manager?.revalidate();
     const state = this.state();
     if (this.lastDirective) {
@@ -1003,6 +1106,7 @@ export class VoiceStateStore {
     this.servedOnsetGrants = 0;
     this.closedPreviewThroughUs = -1;
     this.lastLocalReleaseUs = -1;
+    this.interruptedPress = undefined;
     this.clippedRetryRevision = undefined;
     this.localKeyHistory = [];
     this.discardedKeyThrough = -1;
@@ -1010,6 +1114,8 @@ export class VoiceStateStore {
     this.lastPhysicalKeyHostUs = -1;
     this.releases.clear();
     this.latestRelease = undefined;
+    this.dictation = undefined;
+    clearTimeout(this.dictationExpiry);
     this.lastDirective = undefined;
     this.grants?.close();
     this.cancelWindowOpen = false;
@@ -1038,7 +1144,7 @@ export class VoiceStateStore {
     const press = this.preview?.directPress ?? (state.mode === "push-to-talk" ? this.report?.keyChangedHostUs : null);
     if (press != null) {
       // Publication may have crossed the cutoff. Recompute immediately in that case.
-      lapses.push(now + Math.max(0, VOICE_MAX_HOLD_MS - (this.hostNowUs() - press) / 1000));
+      lapses.push(now + Math.max(0, (state.holdLimitMs ?? VOICE_LEGACY_HOLD_MS) - (this.hostNowUs() - press) / 1000));
     }
     if (lapses.length === 0) return;
     const wait = Math.min(...lapses) - now;

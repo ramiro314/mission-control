@@ -32,7 +32,7 @@ import { tmpdir } from "node:os";
  * None of those frames carry conversation text to the browser. The dashboard reads the
  * transcript from a FILE, re-derived on every poll by `resolveTranscriptPath`:
  *
- *     ~/.claude/projects/<cwd with every "/" and "." replaced by "-">/<session_id>.jsonl
+ *     ~/.claude/projects/<cwd with every character outside [a-zA-Z0-9] replaced by "-">/<session_id>.jsonl
  *
  * So a fake that only wrote to stdout would produce a live, idle, correctly-modelled card
  * with a permanently empty conversation. Writing that file is half of what this does.
@@ -1128,6 +1128,30 @@ function appendQueuedCommand(prompt) {
       attachment: { type: "queued_command", commandMode: "prompt", origin: null, prompt, timestamp },
     })}\n`,
   );
+}
+
+/**
+ * The records Claude Code writes between a request and its final when the model runs two
+ * tools at once and a hook reports back, in the CLI's own shapes: each tool result hangs
+ * off its own `tool_use` record, the later-finishing result is written last, and a
+ * scaffolding attachment continues the parent chain. Returns the record the final follows.
+ */
+function appendParallelChecks(parentUuid) {
+  const tool = (id, command, parent) => appendTurn("assistant",
+    [{ type: "tool_use", id, name: "Bash", input: { command } }], { parentUuid: parent }, { stop_reason: "tool_use" });
+  const result = (id, source) => appendTurn("user", [{ type: "tool_result", tool_use_id: id, content: "ok" }],
+    { parentUuid: source, sourceToolAssistantUUID: source, toolUseResult: { stdout: "ok" } });
+  const lint = tool("toolu_parallel_lint", "npm run lint", parentUuid);
+  const typecheck = tool("toolu_parallel_typecheck", "npm run typecheck", lint);
+  result("toolu_parallel_typecheck", typecheck);
+  const finishedLast = result("toolu_parallel_lint", lint);
+  turn += 1;
+  const attachment = `attachment-${turn}`;
+  appendFileSync(transcriptPath, `${JSON.stringify({
+    type: "attachment", uuid: attachment, parentUuid: finishedLast, isSidechain: false, userType: "external",
+    timestamp: new Date().toISOString(), attachment: { type: "edited_text_file", filename: "README.md", snippet: "" },
+  })}\n`);
+  return attachment;
 }
 
 // --- the control protocol -------------------------------------------------------------
@@ -2339,8 +2363,13 @@ rl.on("line", (line) => {
       return;
     }
     if (prompt.includes("spoken adapter probe")) {
+      const finalRecord = workProbe ? { parentUuid: userId } : {};
+      const parallelChecks = workProbe && prompt.includes("with parallel checks");
       beginHeldTurn(import("./spoken-reply-probe.mjs").then(({ probeFinal, stdioBridge }) =>
-        probeFinal(prompt, stdioBridge(missionMcpDescriptor()))), { stop_reason: "end_turn" }, workProbe ? { parentUuid: userId } : {});
+        probeFinal(prompt, stdioBridge(missionMcpDescriptor()))).then((text) => {
+        if (parallelChecks) finalRecord.parentUuid = appendParallelChecks(userId);
+        return text;
+      }), { stop_reason: "end_turn" }, finalRecord);
       return;
     }
     if (prompt.startsWith("Show the fixture receipt example")) {
@@ -2368,6 +2397,7 @@ rl.on("line", (line) => {
     }
     if (prompt.includes(SLOW_STOP)) slowStop = true;
 
+    if (prompt === "E2E_EXIT_SDK_PROCESS") process.exit(1);
     if (prompt === EXPIRE_AUTH_TURN) authenticationExpired = true;
     if (prompt === WEDGE_AUTH_TURN) authenticationExpired = authenticationWedged = true;
     if (authenticationExpired && !AUTHENTICATED_AT_START) {

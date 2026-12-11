@@ -1,7 +1,8 @@
+import { ownedScriptCommand } from "@shared/owned-runtime.mjs";
 import type { HookIngest } from "@shared/protocol.ts";
 import type { HookSubagentSignal } from "../hook-subagents.ts";
 import type { HookReading, HookSpec, WorkCycleSignal } from "../types.ts";
-import { substantivePrompt } from "./scaffolding.ts";
+import { isPeerMessage, scaffoldingOnly, substantivePrompt } from "./scaffolding.ts";
 
 // Claude Code's hook vocabulary: which events it fires, and what each one means.
 //
@@ -171,6 +172,13 @@ function submittedPromptText(evt: HookIngest): string | null {
   return evt.prompt?.trim() || null;
 }
 
+function isScaffoldingOnlyPrompt(evt: HookIngest): boolean {
+  if (evt.event !== "UserPromptSubmit" || !evt.prompt?.trim()) return false;
+  // Fork (fork:fix-held-planning-workflows): a sub-agent's hand-back is not anybody's ask
+  // either, so one arriving after a merge stays work on the merged episode.
+  return isPeerMessage(evt.prompt) || scaffoldingOnly(evt.prompt);
+}
+
 /** Claude Code's friendly label for a sub-agent in `background_tasks`, and its raw task type. */
 const AGENT_TASK_TYPES = new Set(["subagent", "local_agent"]);
 
@@ -240,6 +248,7 @@ export const claudeHooks: HookSpec = {
   workCycleSignal,
   promptText,
   submittedPromptText,
+  isScaffoldingOnlyPrompt,
   subagentSignals,
 };
 
@@ -293,7 +302,7 @@ export function missionHookShimCommand(event: string): string {
 
 /** Whether a settings.json hook command runs the shim rather than naming a script itself. */
 export function isMissionHookShimCommand(command: string): boolean {
-  return command.replace(/\\/g, "/").includes(MISSION_HOOK_SHIM);
+  return SHIM_IN_COMMAND.test(command);
 }
 
 /**
@@ -309,7 +318,8 @@ export function missionHookShimText(nodeBin: string, scriptPath: string): string
     "#!/bin/sh",
     "# Mission Control's Claude Code hook bridge for this machine, written by",
     "# `npm run install-hooks`. Re-run that to update it; never edit it by hand.",
-    `exec "${nodeBin}" "${scriptPath}" "$@"`,
+    // Escaped as the desktop installer escapes its commands: `$` or a backtick in a path must not expand.
+    `exec ${ownedScriptCommand({ command: nodeBin, env: {} }, scriptPath)} "$@"`,
     "",
   ].join("\n");
 }
@@ -344,6 +354,11 @@ const HOOK_SCRIPT = new RegExp(
   `(?:^|${SEP})(?:${MISSION_HOOK_SCRIPTS.map((name) => name.split("/").map(escapeRe).join(SEP)).join("|")})$`,
 );
 
+// Bounded on both sides, so neither `harness-hook.mjs` beside the shim nor `other.mission-control/` is taken for it.
+const SHIM_IN_COMMAND = new RegExp(
+  `(?:^|[\\\\/"'\\s])${MISSION_HOOK_SHIM.split("/").map(escapeRe).join(SEP)}(?=["'\\s\\\\]|$)`,
+);
+
 /**
  * Whether a settings.json hook command is one an installer of ours wrote.
  *
@@ -357,7 +372,11 @@ const HOOK_SCRIPT = new RegExp(
  */
 export function isMissionHookCommand(command: string): boolean {
   const normalized = command.replace(/\\/g, "/");
-  return MISSION_HOOK_SCRIPTS.some((name) => normalized.includes(name));
+  // The shim is a bare path with no extension, so a substring would also claim a user's `harness-hook.log`.
+  return (
+    isMissionHookShimCommand(command) ||
+    MISSION_HOOK_SCRIPTS.some((name) => name !== MISSION_HOOK_SHIM && normalized.includes(name))
+  );
 }
 
 /**

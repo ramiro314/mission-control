@@ -179,7 +179,13 @@ test("Remind me later releases the agent, parks the question in the inbox and co
   // The answer settles it; the agent hears it as a message, since its call already returned.
   await again.getByRole("radio", { name: /eslint/ }).check();
   await again.getByRole("button", { name: /^Submit/ }).click();
-  await expect(again.getByText("Nothing to answer")).toBeVisible();
+  // Fork: a submit that leaves nothing at all closes the inbox (#2064's InboxSplitView). The
+  // fork applies the answered question and its session's update in one render, so it usually
+  // closes; upstream's run can still list the session for one render as Waiting on you and stay
+  // open on "Nothing to answer". Either way nothing is left to answer, and the inbox is closed.
+  await expect(dashboard.locator("button.pulse-seg", { hasText: "to answer" })).toHaveCount(0);
+  if (await again.isVisible()) await dashboard.keyboard.press("Escape");
+  await expect(again).toBeHidden();
   expect(await agentWait(daemon, id)).toMatchObject({ status: "answered" });
 });
 

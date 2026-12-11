@@ -1,3 +1,5 @@
+import { createSdkChildOwner } from "./child-lifetime.ts";
+import { managedRestoreState, managedDeparture } from "../managed-episodes.ts";
 import { ResumeDeferred } from "../harness/restore-deferred.ts";
 import { OPERATOR_INPUT_TOOLS } from "../ask-channel-prompt.ts";
 import { canonicalWorktreePath } from "../worktrees/path.ts";
@@ -5,6 +7,7 @@ import { reserveWorktreeUse } from "../worktrees/use-reservation.ts";
 import type { NamedAgentEnvironment } from "../executables/named-variable.ts";
 import { launchAgentEnvironment } from "../agent-environment.ts";
 import { residentNativeCompactionForTask, residentStateForTask } from "../residents/launch.ts";
+import { voicePracticeLaunch } from "../voice-practice/launch.ts";
 import { launchWorkUnitId } from "../work-unit.ts";
 import type { PauseRelease } from "../pause/release.ts";
 import { taskHasRepository } from "@shared/task.ts";
@@ -58,7 +61,8 @@ import {
   reserveInjection,
   type HumanEchoTicket,
 } from "../injections.ts";
-import { getStandingInstructions, getTask as getDurableTask, taskIdForSession, taskSessionClosureForSession } from "../db.ts";
+import { standingInstructionsForResume } from "../instructions/resume.ts";
+import { getTask as getDurableTask, taskIdForSession, taskSessionClosureForSession } from "../db.ts";
 import type { RepoTaskSkillRecord, StandingInstructionsDelivery } from "@shared/standing-instructions.ts";
 import { noteSessionRestoring, observeSessionRestore, sessionTraceContext } from "../telemetry/index.ts";
 import {
@@ -71,6 +75,7 @@ import {
   recordSdkSessionBinding,
   setSdkSessionConversation,
   recordSdkSessionProcess,
+  recordSdkRuntimeClosed,
   sdkSessionIsLive,
   setSdkSessionEffort,
   setSdkSessionModel,
@@ -154,22 +159,6 @@ function outOfBandStandingText(delivery: StandingInstructionsDelivery | undefine
 }
 
 /**
- * What this session was sent at launch, for a resume to install again - or `""`.
- *
- * Only an out-of-band delivery is replayed. A session whose harness had no such channel
- * received its standing instructions as turn-one prose, which is already in the transcript
- * the resume reopens; re-sending it would be a second copy of a rule the operator wrote
- * once.
- */
-function standingInstructionsForResume(noteKey: string): string {
-  const snapshot = getStandingInstructions(noteKey);
-  if (!snapshot || snapshot.mechanism === "prompt-prefix" || snapshot.mechanism === "none") {
-    return "";
-  }
-  return snapshot.text;
-}
-
-/**
  * The repository a restored row works in. A task answers for its own sessions, including a
  * task with no repository. A row with no task - a History Resume, or a session whose task was
  * detached - recorded its root only in memory at launch, so it is read back from the checkout
@@ -227,6 +216,10 @@ class SessionFrozenError extends Error {}
 
 /** The refusal an automated turn meets on a paused session, held or frozen. */
 const SESSION_HELD = "this session is paused - its automated turns wait until it resumes";
+
+// `ps lstart` has whole-second resolution, and Linux derives it from boot time plus elapsed
+// ticks, so a driver's own start can read up to a second after the moment it was observed.
+const PROCESS_START_SLACK_MS = 2_000;
 
 export class SdkSupervisor {
   /** Live handles by session id. The only reference to a running driver. */
@@ -375,6 +368,12 @@ export class SdkSupervisor {
         // A detached cancellation with no owner must not launch or receive continuation.
         setSdkSessionTurnInProgress(row.id, false);
         this.registerAndEvict(row, "cancelled task no longer owns this session", "exited");
+        continue;
+      }
+      const episodeState = managedRestoreState(row.id);
+      if (episodeState && (episodeState !== "live" || row.status !== "suspended")) {
+        managedDeparture(row.id);
+        setSdkSessionStatus(row.id, "exited");
         continue;
       }
       const closure = taskSessionClosureForSession(row.id);
@@ -597,6 +596,7 @@ export class SdkSupervisor {
     const spec = sdkFor(input.agent);
     if (!spec) throw new Error(`${input.agent} has no embedded driver`);
     const id = input.sessionId ?? newSdkSessionId();
+    const childOwner = createSdkChildOwner(id);
     const stateHome = input.mcp?.env.MISSION_HOME ?? createDisposableAgentStateHome();
     // Out of band only when this pair HAS a channel. A pair without one already carries the
     // block inside `prompt`, and sending it here as well would have the agent read the same
@@ -616,8 +616,11 @@ export class SdkSupervisor {
     try {
       const residentStateDir = await residentStateForTask(input.taskId);
       namedEnvironment = await launchAgentEnvironment(!!residentStateDir || !!input.residentMcp);
+      const scriptedAgent = voicePracticeLaunch(input.taskId ? this.registry.getTask(input.taskId) : null);
       handle = await spec.launch({
         sessionId: id,
+        childOwner,
+        ...(scriptedAgent ? { scriptedAgent } : {}),
         cwd: input.cwd,
         stateHome,
         prompt: input.prompt,
@@ -686,6 +689,8 @@ export class SdkSupervisor {
         acceptedInitialPrompt: input.acceptedGoalPrompt ?? input.prompt,
         launchPresentation: input.launchPresentation,
         durable: {
+          driverInstance: childOwner.driverInstance,
+          trackedChildDaemon: childOwner.trackedChildDaemon,
           taskId: input.taskId,
           extraDirs,
           model: input.model,
@@ -756,6 +761,8 @@ export class SdkSupervisor {
      * it, so nothing durable is inferred from what a card happens to render.
      */
     durable: {
+      driverInstance?: string;
+      trackedChildDaemon?: string | null;
       taskId: string | null;
       extraDirs?: readonly string[];
       model: string | null;
@@ -805,7 +812,9 @@ export class SdkSupervisor {
         );
       }
     }
-    upsertSdkSession({
+    const instance = upsertSdkSession({
+      driverInstance: durable.driverInstance,
+      trackedChildDaemon: durable.trackedChildDaemon,
       id: registration.id,
       agent: registration.agent,
       agentSessionId: durable.agentSessionId ?? null,
@@ -837,7 +846,7 @@ export class SdkSupervisor {
       this.pendingLaunchGoalPrompts.set(registration.id, [{ prompt: input.acceptedInitialPrompt, ticket: null }]);
       this.launchGoalNoteKeys.set(registration.id, null);
     }
-    const pump = this.pump(registration.id, handle);
+    const pump = this.pump(registration.id, handle, instance);
     this.pumps.set(registration.id, pump);
     void pump.catch((err) => {
       console.error(`[sdk] detached event pump for ${registration.id} failed:`, err);
@@ -1816,8 +1825,12 @@ export class SdkSupervisor {
     try {
       const residentStateDir = await residentStateForTask(row.taskId);
       const namedEnvironment = await launchAgentEnvironment(!!residentStateDir || task?.kind === "resident");
+      const childOwner = createSdkChildOwner(row.id);
+      const scriptedAgent = voicePracticeLaunch(task);
       const handle = await spec.launch({
         sessionId: row.id,
+        childOwner,
+        ...(scriptedAgent ? { scriptedAgent } : {}),
         namedEnvironment,
         cwd: row.cwd,
         stateHome,
@@ -1901,6 +1914,8 @@ export class SdkSupervisor {
         handle,
         stateHome,
         durable: {
+          driverInstance: childOwner.driverInstance,
+          trackedChildDaemon: childOwner.trackedChildDaemon,
           taskId: row.taskId,
           extraDirs,
           model: row.model,
@@ -2057,7 +2072,7 @@ export class SdkSupervisor {
    * finishing - converges on the same eviction, because a card left behind by a driver that
    * is gone is a card whose Send button lies.
    */
-  private async pump(id: string, handle: SdkSessionHandle): Promise<void> {
+  private async pump(id: string, handle: SdkSessionHandle, instance: string): Promise<void> {
     // The final write covers a stream that returns or throws without an `exited` event; the
     // event path writes earlier too, because a daemon dying between that event and the
     // stream ending must not leave a row claiming the session is still resumable.
@@ -2075,10 +2090,15 @@ export class SdkSupervisor {
       if (pid !== observedPid) recordSdkSessionProcess(id, null);
       observedPid = pid;
       if (!pid || !Number.isSafeInteger(pid) || pid <= 0) return;
+      // The driver held this pid when the scan was asked for, so its process started by then.
+      // A scan that answers after the driver exited can find the pid reused by a process that
+      // started later, and that one must never become this session's lifetime.
+      const requestedAt = Date.now();
       lifetime = lifetime.then(async () => {
         try {
           const snapshot = await (this.deps.processSnapshot ?? listProcessesSnapshot)();
-          const child = snapshot.processes.find((p) => p.pid === pid && p.startMs > 0);
+          const child = snapshot.processes.find((p) => p.pid === pid && p.startMs > 0
+            && p.startMs <= requestedAt + PROCESS_START_SLACK_MS);
           if (!snapshot.unknownReason && child && this.lifetimeOwners.get(id) === handle && handle.recoveryProcessId === pid) {
             // Capture while this driver is owned. Fingerprinting a later lookup would
             // bless a replacement PID; retaining raw argv could disclose credentials.
@@ -2167,6 +2187,10 @@ export class SdkSupervisor {
       outcome = "failed";
     } finally {
       if ((handle.recoveryProcessId ?? null) !== observedPid) captureProcess(handle.recoveryProcessId ?? null);
+      // A pipe or event stream may close while its child lives. Only the adapter can
+      // acknowledge OS child closure (or disposal for an in-process runtime).
+      void handle.runtimeClosed?.then(() => recordSdkRuntimeClosed(id, instance))
+        .catch(error => console.warn("[sdk] runtime closure could not be confirmed", id, error));
       this.handles.delete(id);
       // A driver that ended never reports, so nobody waits on it past this point.
       this.noteReportedConversation(id, null);

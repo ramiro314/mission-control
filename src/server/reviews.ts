@@ -48,6 +48,7 @@ import {
   inTransaction,
   insertReview,
   loadReview,
+  loadPendingReviews,
   reviewRevisedBy,
   transferPendingReviews,
   loadReviewContinuationCandidates,
@@ -63,6 +64,7 @@ import {
 import { unref } from "./util/timers.ts";
 import { featureEnabled } from "./feature-flags/index.ts";
 import { isRewordedRetry } from "./review-retry.ts";
+import { forgetSessionAttention, releaseAttentionSnoozes, snoozeSweepIntervalMs } from "./attention-snoozes.ts";
 
 /**
  * How often the daemon looks for snoozed questions that are due. A sweep rather than one timer
@@ -71,6 +73,12 @@ import { isRewordedRetry } from "./review-retry.ts";
  * shortest delay anyone can pick.
  */
 export const SNOOZE_SWEEP_MS = 15_000;
+
+/**
+ * The interval this daemon sweeps at: `MISSION_SNOOZE_SWEEP_MS` when set, read once at launch so a
+ * browser spec can wait out an expiry in seconds, otherwise `SNOOZE_SWEEP_MS`.
+ */
+const LAUNCH_SNOOZE_SWEEP_MS = snoozeSweepIntervalMs(SNOOZE_SWEEP_MS);
 
 /**
  * How close together two `request_input` asks from one session must arrive to be parallel calls
@@ -217,7 +225,16 @@ export class ReviewManager {
     // eviction timer. Keying on `state === "exited"` instead would settle a live agent's
     // question on one hiccuping sweep, and there is no way back from a terminal status.
     this.registry.subscribe((e) => {
-      if (e.type === "session_remove") this.orphanReviewsFor(e.id);
+      if (e.type === "session_remove") {
+        this.orphanReviewsFor(e.id);
+        // What the operator set aside for this session in the inbox goes with it: its Stuck
+        // snooze and its rule-scoped Stuck dismissals.
+        try {
+          forgetSessionAttention(e.id, () => this.registry.emitAttentionDismissalsChanged());
+        } catch (error) {
+          console.error(`Failed to forget the inbox rules of evicted session ${e.id}:`, error);
+        }
+      }
       if (e.type === "session_transfers" && e.changed?.state === "adopted") this.retryContinuations(e.changed.sourceSessionId);
       if (e.type === "session_upsert" && this.owedContinuationSessions.has(e.session.id)) {
         this.retryContinuations(e.session.id);
@@ -389,7 +406,9 @@ export class ReviewManager {
     body: string,
     incomingDecisions: PlanDecision[] | null = null,
     options: {
+      persistWith?: (review: ReviewItem) => void;
       snoozable?: boolean;
+      workflowDecisionEligible?: boolean;
       now?: number;
       /**
        * `"message"`: the agent's call returns at once and the answer reaches it as a message.
@@ -418,6 +437,7 @@ export class ReviewManager {
     // An MCP process may still be running a previous build. Compare retries using the form
     // the operator will see, regardless of which version produced the request.
     const decisions = restoreRequestInputText(kind, incomingDecisions);
+    const workflowDecisionEligible = options.workflowDecisionEligible === true;
     // A SNOOZED twin is the same question too. Its agent was told not to ask again, and one that
     // does anyway is handed the parked row back, whose wait returns at once with the same
     // "carry on" it already got, rather than putting a second card in front of the operator.
@@ -427,6 +447,7 @@ export class ReviewManager {
     const existing = this.registry
       .outstandingReviews(sessionId)
       .find((r) => r.kind === kind && r.title === title && r.body === body && sameDecisions(r.decisions, decisions)
+        && (kind !== "input" || (r.workflowDecisionEligible ?? (r.snoozable === true)) === workflowDecisionEligible)
         && (options.revises === undefined || r.revision?.previousId === options.revises));
     if (existing) {
       if (existing.filedByVoiceAt != null) {
@@ -454,6 +475,7 @@ export class ReviewManager {
       selections: null,
       resolvedBy: null,
       ...(options.snoozable === true && kind === "input" ? { snoozable: true } : {}),
+      ...(kind === "input" ? { workflowDecisionEligible } : {}),
       ...(options.waitMode === "message" && ((options.snoozable === true && kind === "input") || kind === "plan-decisions")
         ? { waitMode: "message" as const } : {}),
       // Only a filed question keeps it: a question its agent waits on inside the call must not
@@ -483,6 +505,7 @@ export class ReviewManager {
         }
       }
       insertReview(review);
+      options.persistWith?.(review);
       for (const older of replaced) updateReviewStatus(older.id, "superseded", null, resolvedAt, null, null);
       // An open form this one revises is withdrawn by the one agent-withdrawal writer, inside
       // this transaction, so the operator never sees both cards and a failure leaves neither. It
@@ -493,13 +516,14 @@ export class ReviewManager {
     // The replaced form's withdrawal is published before the revision, so no subscriber ever
     // holds both open cards between the two events.
     revision?.withdrawal?.publish();
-    this.registry.upsertReview(review);
+    const filed = options.persistWith ? loadReview(review.id)! : review;
+    this.registry.upsertReview(filed);
     for (const older of replaced) {
       this.publishSettled({ ...older, status: "superseded", response: null, resolvedAt, resolvedBy: null, selections: null });
     }
     // After the commit and its publication: a filing is announced once, and never fails for it.
-    this.announcements.questionFiled(review, replaced);
-    return review;
+    this.announcements.questionFiled(filed, replaced);
+    return filed;
   }
 
   /**
@@ -741,8 +765,16 @@ export class ReviewManager {
     return updated;
   }
 
-  /** Wake every snoozed question that is due. Returns the ones it brought back. */
+  /**
+   * Wake every snoozed question that is due, and clear every Stuck snooze that is due, announcing
+   * that once. Returns the questions it brought back.
+   */
   sweepSnoozed(now = Date.now()): ReviewItem[] {
+    try {
+      releaseAttentionSnoozes({ dueBy: now }, () => this.registry.emitAttentionDismissalsChanged());
+    } catch (error) {
+      console.error("Failed to bring back snoozed Stuck rows:", error);
+    }
     const woken: ReviewItem[] = [];
     for (const review of this.registry.snoozedReviews()) {
       if ((review.snooze?.until ?? 0) > now) continue;
@@ -757,11 +789,11 @@ export class ReviewManager {
   }
 
   /**
-   * Start bringing snoozed questions back on time. Sweeps once at once, so a reminder that fell
-   * due while the daemon was down is not held for another interval, then every `intervalMs`.
-   * Returns the stop.
+   * Start bringing snoozed questions and snoozed Stuck rows back on time. Sweeps once at once, so
+   * a reminder that fell due while the daemon was down is not held for another interval, then
+   * every `intervalMs` (`MISSION_SNOOZE_SWEEP_MS` when set at launch). Returns the stop.
    */
-  startSnoozeClock(intervalMs = SNOOZE_SWEEP_MS): () => void {
+  startSnoozeClock(intervalMs = LAUNCH_SNOOZE_SWEEP_MS): () => void {
     this.sweepSnoozed();
     const timer = unref(setInterval(() => this.sweepSnoozed(), intervalMs));
     return () => clearInterval(timer);
@@ -1038,6 +1070,8 @@ export class ReviewManager {
      * published or any waiter is woken, so a failure leaves the review pending to retry.
      */
     persistWith?: () => void,
+    workflowDecisionVerified = false,
+    afterCommit?: () => void,
   ): ReviewItem | null {
     const cur = this.registry.getReview(id);
     if (!cur) return null;
@@ -1076,7 +1110,7 @@ export class ReviewManager {
         }
       }
     }
-    const settled = this.settle(cur, status, storedResponse, by, storedSelections, persistWith);
+    const settled = this.settle(cur, status, storedResponse, by, storedSelections, persistWith, workflowDecisionVerified, afterCommit);
     if (status === "answered") this.recordShapeFollowUp(settled);
     return settled;
   }
@@ -1161,7 +1195,8 @@ export class ReviewManager {
     return {
       persist: () => {
         noteKeys.clear();
-        closing = this.registry.outstandingReviews(sessionId).filter((review) => questionHoldsCompletion(review));
+        // A committed answer can publish a session event before the review cache sees it.
+        closing = loadPendingReviews(sessionId).filter(questionHoldsCompletion);
         if (closing.length === 0) return;
         // Mid runtime transfer the questions are moving to the successor session, so they cannot
         // be closed here. A skipped close is not a success: throw, and the merge settle keeps the
@@ -1241,12 +1276,19 @@ export class ReviewManager {
     resolvedBy: ReviewActor | null = null,
     selections: PlanDecisionAnswer[] | null = null,
     persistWith?: () => void,
+    workflowDecisionVerified = false,
+    afterCommit?: () => void,
   ): ReviewItem {
     const resolvedAt = Date.now();
-    const write = () => updateReviewStatus(cur.id, status, response, resolvedAt, selections, resolvedBy);
+    const write = () => updateReviewStatus(cur.id, status, response, resolvedAt, selections, resolvedBy, null, workflowDecisionVerified);
     if (persistWith) inTransaction(() => { write(); persistWith(); });
     else write();
-    return this.publishSettled({ ...cur, status, response, resolvedAt, resolvedBy, selections });
+    const updated = { ...cur, status, response, resolvedAt, resolvedBy, selections };
+    if (!afterCommit) return this.publishSettled(updated);
+    return this.registry.publishCommittedReview(cur.id, () => {
+      afterCommit();
+      return this.publishSettled(updated);
+    });
   }
 
   /**

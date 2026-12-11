@@ -36,6 +36,7 @@ export const protectedSettings = [
   operatorSetting("updates.alpha", "setup-checks", "The desktop updater owns signed build selection and enabling Alpha also enables previews.", "Alpha updates"),
   operatorSetting("workflows.liveEnabled", "workflow-live-delivery", "Live repair delivery requires explicit operator arming."),
   operatorSetting("workflows.repoAllowlist", "workflow-allowlist", "Grants execution in repositories."),
+  operatorSetting("workflows.autoTrustRepos", "workflow-auto-trust", "Grants execution in every repository a Claude Code session starts in."),
   operatorSetting("workflows.checksEnabled", "workflow-checks", "Arms branch-authored command execution."),
   operatorSetting("workflows.checkCommands", "workflow-check-commands", "Configures command execution."),
   operatorSetting("pipelines.repos", "conductor-repos", "Grants external engine access to repositories."),
@@ -51,5 +52,6 @@ export const protectedSettings = [
   operatorSetting("foreman.mode", "foreman-tier", "Grants live action delivery.", "Foreman action mode"),
   operatorSetting("foreman.autoApproveAccess", "foreman-tier", "Allows automated approval of access prompts.", "Foreman access approvals"),
   operatorSetting("shipping.codeRabbitAutoResolve", "yolo", "Controls automatic external review follow-up.", "CodeRabbit follow-up"),
+  operatorSetting("worktrees.preservePaths", "worktree-policy", "Preserved roots determine which ignored files stay in unattended checks.", "Preserved dependency paths"),
   operatorSetting("worktrees.repositorySetup", "worktree-policy", "Setup commands and dependency claims can run executable code.", "Repository worktree setup"),
 ];

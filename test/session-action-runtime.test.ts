@@ -23,6 +23,7 @@ import type { Source as InspectorCheckout } from "./helpers/local-inspector-acco
 import type { DiscoveredSession } from "../src/server/discovery/correlate.ts";
 import { isLlmRunnerId, type LlmRunner } from "../src/shared/llm.ts";
 import type { Session } from "../src/shared/types.ts";
+import { WORKFLOW_OPERATOR_DECISION_REFRESH_PHASE } from "../src/shared/workflow-lifecycle.ts";
 import type { InjectDeps, PromptWriteGuard } from "../src/server/actions.ts";
 import type { WorkflowEvidenceProbe } from "../src/server/workflows/context.ts";
 import type { WorkflowManagerOptions } from "../src/server/workflows/manager.ts";
@@ -33,6 +34,7 @@ import { mkMuxHandle, mkSession, mkTask, mkTaskSummary } from "./helpers/session
 import type { CiCheckRun, CiObservation, WaitForCiMergeability, WaitForCiState } from "../src/shared/wait-for-ci.ts";
 import type { CiStrictness } from "../src/shared/ci-checks.ts";
 import { prCreationFixture } from "./helpers/pr-creation-fixture.ts";
+import { settleRepositoryArtifacts } from "./helpers/repository-artifacts.ts";
 import { tempDir } from "./temp-root.mjs";
 
 const home = tempDir("session-action-runtime-");
@@ -40,7 +42,10 @@ process.env.MISSION_HOME = home;
 // The Foreman worker reads its settle window at import. Its own decision still requires a
 // settled idle; this file states that idle through hooks rather than waiting ten seconds.
 process.env.FOREMAN_QUEUE_SETTLE_MS = "0";
-after(() => rmSync(home, { recursive: true, force: true }));
+after(async () => {
+  await settleRepositoryArtifacts();
+  rmSync(home, { recursive: true, force: true });
+});
 
 const { localExecutor, audit, clean, usage, repository: inspectorRepository, enableLocalInspector } =
   await import("./helpers/local-inspector-accounting-fixture.ts");
@@ -49,6 +54,7 @@ const { sessionMessages } = await import("../src/server/harness/index.ts");
 const { PersonaManager } = await import("../src/server/workflows/personas.ts");
 const { SessionActionManager } = await import("../src/server/workflows/session-actions.ts");
 const { WorkflowStore } = await import("../src/server/workflows/store.ts");
+const { WorkflowRepositoryArtifactService, RepositoryCaptureSpaceError } = await import("../src/server/workflows/repository-artifact/service.ts");
 const { WorkflowManager, sessionPrMergeability } = await import("../src/server/workflows/manager.ts");
 const { QueueManager } = await import("../src/server/queue.ts");
 const { ReviewManager } = await import("../src/server/reviews.ts");
@@ -196,6 +202,8 @@ interface HarnessOptions {
   resolveCommit?: WorkflowManagerOptions["resolveCommit"];
   /** A reviewer AFTER the last action, so downstream activation is observable. */
   downstream?: boolean | "nonreader";
+  /** Join the upstream Persona with an independent Check before the action. */
+  upstreamJoin?: boolean;
   /** Exercise the published fresh-evidence preflight on every evaluator-bound submission. */
   evidenceReadinessPolicy?: "off" | "criterion_mapped_v1";
   verdict?: () => "pass" | "fail";
@@ -206,6 +214,10 @@ interface HarnessOptions {
   parallelActions?: boolean;
   /** Make the pane positively reject the write, the way a guard or a busy pane does. */
   refuseInject?: boolean;
+  /** Decide one write's outcome after the guards pass; null lets it land as usual. */
+  interceptInject?: (payload: string) => Promise<{ ok: false; error: string; pasted: boolean; submitVerified: false; paneBlocked?: boolean } | null>;
+  /** Awaited after the claim and before the first-write guard, as a pane mode probe is. */
+  holdBeforeWrite?: () => Promise<void>;
   clientMessageIds?: boolean;
   terminal?: InjectDeps;
   submitVerified?: boolean;
@@ -220,6 +232,9 @@ interface HarnessOptions {
   ciStrictness?: () => CiStrictness;
   /** The GitHub re-read a Recheck makes of a closed or retired pull request. */
   reobservePullRequest?: WorkflowManagerOptions["reobservePullRequest"];
+  publicationReadbackTimeoutMs?: number;
+  /** Runs inside every checkout HEAD read, so a test can change state during that await. */
+  onReadRepositoryHead?: () => void;
 }
 
 async function harness(sessionId: string, options: HarnessOptions = {}) {
@@ -276,6 +291,7 @@ async function harness(sessionId: string, options: HarnessOptions = {}) {
       key === "owner/repo#7" && session?.id === sessionId ? mergeability.value : null,
     readIntentSnapshot: options.readIntentSnapshot,
     reobservePullRequest: options.reobservePullRequest,
+    publicationReadbackTimeoutMs: options.publicationReadbackTimeoutMs,
     publicationCheckoutRevision: options.publicationCheckoutRevision ?? ((_cwd, _retained, _deadline, expectedHead) =>
       expectedHead && full(head.sha) !== expectedHead ? null : contentTree.oid),
     resumptionSettleMs: options.resumptionSettleMs,
@@ -301,13 +317,16 @@ async function harness(sessionId: string, options: HarnessOptions = {}) {
       return options.unchangedRepository
         ? { headOid, baseOid: headOid, baseRef: "origin/main", treeOid: contentTree.oid } : null;
     }),
-    readRepositoryHead: async () => ({
+    readRepositoryHead: async () => {
+      options.onReadRepositoryHead?.();
+      return {
       repositoryId: repository.root,
       root: repository.root,
       branch: repository.branch,
       headOid: full(head.sha),
       headCommittedAt: null,
-    }),
+      };
+    },
     adoptedPullRequests: options.realLedger ? undefined : () => adopted,
     readRepositoryId: options.readRepositoryId ?? (async root => root),
     // A full id short-circuits, exactly as `resolveCapturedCommit` does: an Inspector-only
@@ -338,6 +357,7 @@ async function harness(sessionId: string, options: HarnessOptions = {}) {
         options.beforeInjectWrite(payload);
       }
       const target: { clientMessageId?: string } | undefined = options.clientMessageIds ? {} : undefined;
+      if (options.holdBeforeWrite) await options.holdBeforeWrite();
       const blocked = beforeWrite?.(undefined, target);
       if (blocked) return { ok: false, error: blocked, pasted: false, submitVerified: false };
       // `pasted: false` is a POSITIVE refusal: the write was attempted and the pane rejected
@@ -346,6 +366,8 @@ async function harness(sessionId: string, options: HarnessOptions = {}) {
       if (options.refuseInject) {
         return { ok: false, error: "pane_blocked", pasted: false, paneBlocked: true, submitVerified: false };
       }
+      const intercepted = await options.interceptInject?.(payload);
+      if (intercepted) return intercepted;
       await options.onInject?.(payload, target?.clientMessageId);
       injected.push(payload);
       return { ok: true, pasted: true, submitVerified: options.submitVerified ?? true };
@@ -479,6 +501,10 @@ async function harness(sessionId: string, options: HarnessOptions = {}) {
   const nodes: unknown[] = [
     { id: "session", kind: "session", position: { x: 0, y: 0 } },
     { id: "upstream", ...(options.inspectedCheckout ? { kind: "check", slot: "inspector" } : { kind: "persona", personaId: upstreamId }), position: { x: 150, y: 0 } },
+    ...(options.upstreamJoin ? [
+      { id: "independent-check", kind: "check", slot: "test", position: { x: 150, y: 100 } },
+      { id: "approval", kind: "all_pass", position: { x: 225, y: 0 } },
+    ] : []),
     ...chain.map((entry, index) => ({
       id: entry.node,
       kind: "session_action",
@@ -501,8 +527,16 @@ async function harness(sessionId: string, options: HarnessOptions = {}) {
   ];
   const edges: unknown[] = [
     { id: "e-start", source: "session", sourcePort: "submitted", target: "upstream", targetPort: "activate" },
-    { id: "f-upstream", source: "upstream", sourcePort: "fail", target: "session", targetPort: "return_for_changes" },
+    { id: "f-upstream", source: "upstream", sourcePort: "fail",
+      target: options.upstreamJoin ? "approval" : "session", targetPort: options.upstreamJoin ? "result" : "return_for_changes" },
   ];
+  if (options.upstreamJoin) {
+    edges.push(
+      { id: "start-check", source: "session", sourcePort: "submitted", target: "independent-check", targetPort: "activate" },
+      { id: "check-pass", source: "independent-check", sourcePort: "pass", target: "approval", targetPort: "result" },
+      { id: "check-fail", source: "independent-check", sourcePort: "fail", target: "approval", targetPort: "result" },
+    );
+  }
   if (options.parallelActions) {
     // One `pass` fans out to BOTH actions, so both become ready off the same receipt.
     for (const entry of chain) {
@@ -522,14 +556,14 @@ async function harness(sessionId: string, options: HarnessOptions = {}) {
       });
     }
   } else {
-    const sequence = ["upstream", ...chain.map((entry) => entry.node)];
+    const sequence = ["upstream", ...(options.upstreamJoin ? ["approval"] : []), ...chain.map((entry) => entry.node)];
     if (options.downstream) sequence.push("downstream");
     if (options.waitForCiMinutes) sequence.push("ci");
     for (let index = 0; index < sequence.length; index += 1) {
       const from = sequence[index]!;
       const to = sequence[index + 1] ?? "end";
-      const port = from === "upstream" || from === "downstream" || from === "ci" ? "pass" : "complete";
-      const targetPort = to === "end" ? "terminal" : "activate";
+      const port = from === "upstream" || from === "approval" || from === "downstream" || from === "ci" ? "pass" : "complete";
+      const targetPort = to === "end" ? "terminal" : to === "approval" ? "result" : "activate";
       edges.push({ id: `e-${from}`, source: from, sourcePort: port, target: to, targetPort });
       if (port === "pass" && from !== "upstream") {
         edges.push({
@@ -1205,6 +1239,89 @@ test("an action activates as one waiting attempt, with no evaluator work and no 
     await h.stop();
   }
 });
+
+for (const boundary of ["queued behind a pause", "while a Check is draining", "at the write guard"] as const) {
+  test(`a late decision retires a Persona-dependent action ${boundary}`, async (t) => {
+    let beforeWrite = () => {};
+    const upstreamJoin = boundary !== "at the write guard";
+    const h = await harness(`stale-action-${boundary.replaceAll(" ", "-")}`, {
+      upstreamJoin, beforeInjectWrite: () => beforeWrite(),
+    });
+    t.after(() => h.stop());
+    h.reportPrompt("Verify the hand-back recovery policy before proceeding.");
+    const bound = h.manager.createBinding({ workflowVersionId: h.versionId, sessionId: h.sessionId });
+    assert.ok(bound.ok);
+    const answer = "Accept manual recovery for a pre-upgrade non-empty remnant and keep automatic recovery for new leases.";
+    const record = () => {
+      const run = h.store.activeRunForBinding(bound.value.id);
+      assert.ok(run?.intent);
+      const submission = h.store.latestSubmission(run.id)!;
+      assert.equal(h.store.latestAttemptForNode(submission.id, "upstream")?.state, "completed");
+      assert.ok(h.store.listReceipts(submission.id).some(receipt => receipt.edgeId === "e-upstream"));
+      if (upstreamJoin) {
+        assert.equal(h.store.latestAttemptForNode(submission.id, "independent-check")?.state, "completed");
+        assert.ok(h.store.listReceipts(submission.id).some(receipt => receipt.edgeId === "e-approval"));
+      }
+      assert.equal(h.store.latestAttemptForNode(submission.id, "act")?.state, "waiting");
+      assert.ok(h.manager.recordOperatorDecision(run.id, {
+        requestId: "a2345678-1234-4234-8234-123456789abc", decision: answer,
+      }).ok);
+    };
+    if (upstreamJoin) {
+      h.registry.setSessionPause(h.sessionId, {
+        reason: "operator", phase: "frozen", since: Date.now(), interrupted: null, stopped: true,
+      });
+    } else {
+      beforeWrite = () => {
+        beforeWrite = () => {};
+        record();
+      };
+    }
+    const initial = await h.manager.submit(bound.value.id, { requestId: "initial-action" });
+    assert.ok(initial.ok);
+    const { run, submission } = initial.value;
+    await waitFor(() => h.store.listDeliveries(run.id).some(delivery => delivery.kind === "session_action"),
+      "the passing Persona did not prepare a downstream action");
+    const [packet] = h.store.listDeliveries(run.id);
+    if (upstreamJoin) {
+      assert.equal(packet!.state, "prepared");
+      record();
+      const checkId = `${submission.id}-parallel-check`;
+      if (boundary === "while a Check is draining") {
+        h.store.insertAttempt({ id: checkId, submissionId: submission.id, nodeId: "independent-check", attempt: 2,
+          state: "running", persona: null, inputFingerprint: "parallel-check", now: Date.now() });
+      }
+      h.registry.setSessionPause(h.sessionId, null);
+      if (boundary === "while a Check is draining") {
+        await waitFor(() => h.store.getDelivery(packet!.id)?.state === "cancelled", "stale action was not retired");
+        assert.equal(h.store.getRun(run.id)?.status, "running");
+        const error = h.store.operatorDecisionRefreshReason(run.id, submission.id);
+        assert.ok(error);
+        h.store.finishAttempt(checkId, { state: "completed" }, Date.now());
+        assert.equal(h.store.holdSubmissionForOperatorDecisions(run.id, submission.id, error, Date.now()), "parked");
+      }
+    }
+    await waitFor(() => h.store.getRun(run.id)?.currentPhase === WORKFLOW_OPERATOR_DECISION_REFRESH_PHASE
+      || h.injected.length > 0, "the stale action did not settle");
+    assert.equal(h.injected.length, 0, "the action must never send on a stale Persona pass");
+    assert.equal(h.store.getRun(run.id)?.status, "waiting_for_session");
+    assert.equal(h.store.getDelivery(packet!.id)?.state, "cancelled");
+    assert.equal(h.store.getAttempt(packet!.nodeAttemptId!)?.state, "cancelled");
+    assert.deepEqual(h.store.getSubmission(submission.id)?.context, submission.context);
+    assert.equal([...h.store.runEventsOfKind(run.id, "submission_operator_decisions_stale")].length, 1);
+
+    const fresh = await h.manager.resubmit(run.id, { requestId: "refresh-action-review" });
+    assert.ok(fresh.ok, !fresh.ok ? fresh.message : undefined);
+    assert.deepEqual(WorkflowContextSnapshotSchema.parse(fresh.value.submission.context).operatorAnswers?.map(row => row.answer), [answer]);
+    await waitFor(() => h.store.listDeliveries(run.id).some(delivery =>
+      delivery.submissionId === fresh.value.submission.id && delivery.state === "delivered"), "the freshly reviewed action did not send");
+    assert.partialDeepStrictEqual(h.store.latestAttemptForNode(fresh.value.submission.id, "upstream"), {
+      state: "completed", runner: "claude",
+    });
+    assert.equal(h.injected.length, 1);
+    assert.equal(h.store.getDelivery(packet!.id)?.state, "cancelled");
+  });
+}
 
 test("Live delivers the exact snapshot prompt once and parks in waiting_for_action", async () => {
   const h = await harness("live-delivery");
@@ -2124,6 +2241,415 @@ test("a refused packet blocks the action, and no restart quietly prepares anothe
     for (let tick = 0; tick < 10; tick += 1) await new Promise((resolve) => setTimeout(resolve, 5));
     assert.equal(h.store.listDeliveriesForAttempt(attempt.id).length, 1);
     assert.deepEqual(h.injected, []);
+  } finally {
+    await h.stop();
+  }
+});
+
+/** Hold the first write open, as a driver being torn down holds a send it never accepts; `release`
+ * answers it with `answer`, and every later write lands normally. */
+function shutdownMidSend(answer: { ok: false; error: string; pasted: boolean; submitVerified: false; paneBlocked?: boolean }) {
+  let release: () => void = () => {};
+  let held = false;
+  return {
+    get held() { return held; },
+    release: () => release(),
+    interceptInject: async () => {
+      if (held) return null;
+      held = true;
+      await new Promise<void>((resolve) => { release = resolve; });
+      return answer;
+    },
+  };
+}
+
+const DRIVER_STOPPED = { ok: false as const, error: "no live driver for session shutdown", pasted: false, submitVerified: false as const };
+
+test("a daemon stopping mid-send leaves the action's packet for the restart, which sends it exactly once", async () => {
+  const send = shutdownMidSend(DRIVER_STOPPED);
+  const h = await harness("shutdown-mid-send", { interceptInject: send.interceptInject });
+  try {
+    const runId = await runToAction(h);
+    await waitFor(() => send.held && h.store.listDeliveries(runId).some((item) => item.state === "sending"),
+      "the packet never reached the write");
+    // Shutdown begins while the write is in flight, and only then does the driver refuse it.
+    const restarted = h.restartDaemon();
+    send.release();
+    await restarted;
+    await waitFor(() => h.store.listDeliveries(runId).some((item) => item.state === "delivered"),
+      "the restart did not send the interrupted packet");
+    await h.manager.sweepSessionActions(SETTLED());
+
+    const deliveries = h.store.listDeliveries(runId).filter((item) => item.kind === "session_action");
+    assert.equal(deliveries.length, 1, "one packet, re-offered rather than replaced");
+    assert.equal(h.injected.length, 1, "the instruction reached the session exactly once");
+    assert.equal(h.injected[0], deliveries[0]!.payload);
+    const events = h.store.listEvents(runId).map((event) => event.kind);
+    assert.ok(events.includes("delivery_interrupted"), events.join(","));
+    assert.ok(!events.includes("delivery_refused"), "an interruption is not a refusal");
+    assert.ok(!events.includes("session_action_blocked"), events.join(","));
+    assert.equal(h.store.getRun(runId)?.status, "waiting_for_action");
+    assert.equal(waitingAttempt(h, runId)?.id, deliveries[0]!.nodeAttemptId);
+  } finally {
+    await h.stop();
+  }
+});
+
+test("no packet starts a write once the workflow runtime is stopping", async () => {
+  const options: HarnessOptions = { refuseInject: true };
+  const h = await harness("stopping-gate", options);
+  try {
+    const runId = await runToAction(h);
+    await waitFor(() => h.store.listDeliveries(runId).some((item) => item.state === "refused"), "no refusal");
+    const delivery = h.store.listDeliveries(runId)[0]!;
+    const binding = h.store.getBinding(h.store.getRun(runId)!.bindingId)!;
+    // The session would take the write now; only the stop may hold it back.
+    options.refuseInject = false;
+    const stopping = h.manager.stop();
+    const retried = await h.manager.retryDelivery(delivery.id, {
+      requestId: "retry-while-stopping", expectedSessionId: binding.sessionId!, expectedNoteKey: binding.noteKey,
+    });
+    await stopping;
+    // Refused before anything is recorded, so the same request is still answerable after a restart.
+    assert.equal(retried.ok, false);
+    assert.equal(!retried.ok && retried.reason, "session_unavailable");
+    assert.ok(!h.store.listEvents(runId).some((event) => event.kind === "delivery_retry_completed"));
+    assert.equal(h.store.getDelivery(delivery.id)?.state, "refused", "the write was never claimed");
+    assert.deepEqual(h.injected, []);
+  } finally {
+    await h.stop();
+  }
+});
+
+test("a stop that begins before the first write holds that write for the restart", async () => {
+  let release: () => void = () => {};
+  let held = false;
+  const h = await harness("shutdown-before-write", {
+    holdBeforeWrite: async () => {
+      if (held) return;
+      held = true;
+      await new Promise<void>((resolve) => { release = resolve; });
+    },
+  });
+  try {
+    const runId = await runToAction(h);
+    await waitFor(() => held, "the packet never reached its first write");
+    const restarted = h.restartDaemon();
+    release();
+    await restarted;
+    await waitFor(() => h.store.listDeliveries(runId).some((item) => item.state === "delivered"), "never redelivered");
+    const interrupted = h.store.listEvents(runId).find((event) => event.kind === "delivery_interrupted");
+    assert.equal((interrupted?.payload as { reason?: string } | undefined)?.reason, "workflow_runtime_stopping");
+    assert.equal(h.injected.length, 1, "nothing was written while stopping, and the restart wrote it once");
+  } finally {
+    await h.stop();
+  }
+});
+
+test("a pane that refuses the write while the daemon stops keeps the refusal", async () => {
+  const send = shutdownMidSend({ ok: false, error: "pane_blocked", pasted: false, paneBlocked: true, submitVerified: false });
+  const h = await harness("shutdown-pane-refusal", { interceptInject: send.interceptInject });
+  try {
+    const runId = await runToAction(h);
+    await waitFor(() => send.held, "the packet never reached the write");
+    const restarted = h.restartDaemon();
+    send.release();
+    await restarted;
+    await h.manager.sweepSessionActions(SETTLED());
+    const delivery = h.store.listDeliveries(runId).find((item) => item.kind === "session_action")!;
+    assert.equal(delivery.state, "refused", "a pane refusal is not the shutdown's doing");
+    assert.ok(!h.store.listEvents(runId).some((event) => event.kind === "delivery_interrupted"));
+    assert.deepEqual(h.injected, []);
+    // Still one click from being sent, on the operator's word.
+    assert.equal(h.store.runSummary(runId)?.recovery?.redeliversSessionAction, true);
+  } finally {
+    await h.stop();
+  }
+});
+
+test("an uncertain write at shutdown stays uncertain: never resent, never offered as a retry", async () => {
+  const send = shutdownMidSend({ ok: false, error: "the driver closed mid-turn", pasted: true, submitVerified: false });
+  const h = await harness("shutdown-uncertain", { interceptInject: send.interceptInject });
+  try {
+    const runId = await runToAction(h);
+    await waitFor(() => send.held, "the packet never reached the write");
+    const restarted = h.restartDaemon();
+    send.release();
+    await restarted;
+    await h.manager.sweepSessionActions(SETTLED());
+    const delivery = h.store.listDeliveries(runId).find((item) => item.kind === "session_action")!;
+    assert.equal(delivery.state, "uncertain");
+    assert.deepEqual(h.injected, [], "a write that may have landed is never typed again");
+    const run = h.store.getRun(runId)!;
+    assert.equal(run.status, "blocked");
+    assert.ok(!h.store.runSummary(runId)?.recovery?.operations.includes("retry"));
+    const retried = h.manager.retry(runId, { requestId: "retry-uncertain" });
+    assert.equal(retried.ok, false);
+    assert.equal(h.store.listDeliveries(runId).filter((item) => item.kind === "session_action").length, 1);
+  } finally {
+    await h.stop();
+  }
+});
+
+test("Retry re-arms an action blocked on a refused packet and sends it once, without a round", async () => {
+  const options: HarnessOptions = { refuseInject: true };
+  const h = await harness("refused-retry", options);
+  try {
+    const runId = await runToAction(h);
+    await waitFor(() => h.store.listDeliveries(runId).some((item) => item.state === "refused"), "no refusal");
+    await h.manager.sweepSessionActions(SETTLED());
+    assert.equal(h.store.getRun(runId)?.currentPhase, "session_action_blocked");
+    const recovery = h.store.runSummary(runId)?.recovery;
+    assert.ok(recovery?.operations.includes("retry"), JSON.stringify(recovery));
+    assert.equal(recovery?.primary, "retry");
+
+    options.refuseInject = false;
+    const retried = h.manager.retry(runId, { requestId: "redeliver-refused" });
+    assert.equal(retried.ok, true, JSON.stringify(retried));
+    await waitFor(() => h.store.listDeliveries(runId).some((item) => item.state === "delivered"), "never redelivered");
+    assert.equal(h.injected.length, 1);
+    assert.equal(h.store.getRun(runId)?.status, "waiting_for_action");
+    assert.equal(h.store.latestSubmission(runId)?.round, 1, "re-sending a refused packet spends no round");
+    assert.equal(h.store.listDeliveries(runId).filter((item) => item.kind === "session_action").length, 1);
+
+    const replay = h.manager.retry(runId, { requestId: "redeliver-refused" });
+    assert.equal(replay.ok && replay.idempotent, true);
+    const again = h.manager.retry(runId, { requestId: "redeliver-refused-twice" });
+    assert.equal(again.ok, false, "a delivered packet is never sent a second time");
+    await h.settle();
+    assert.equal(h.injected.length, 1);
+  } finally {
+    await h.stop();
+  }
+});
+
+test("retrying a refused action packet from Deliveries re-arms its blocked action instead of parking the run", async () => {
+  const options: HarnessOptions = { refuseInject: true };
+  const h = await harness("refused-delivery-retry", options);
+  try {
+    const runId = await runToAction(h);
+    await waitFor(() => h.store.listDeliveries(runId).some((item) => item.state === "refused"), "no refusal");
+    await h.manager.sweepSessionActions(SETTLED());
+    const delivery = h.store.listDeliveries(runId)[0]!;
+    const binding = h.store.getBinding(h.store.getRun(runId)!.bindingId)!;
+    options.refuseInject = false;
+    const retried = await h.manager.retryDelivery(delivery.id, {
+      requestId: "deliveries-tab-retry", expectedSessionId: binding.sessionId!, expectedNoteKey: binding.noteKey,
+    });
+    assert.equal(retried.ok, true, JSON.stringify(retried));
+    assert.equal(retried.ok && retried.value.state, "delivered");
+    assert.equal(h.store.getRun(runId)?.status, "waiting_for_action");
+    assert.notEqual(h.store.getRun(runId)?.currentPhase, "delivery_blocked");
+    assert.equal(h.injected.length, 1);
+  } finally {
+    await h.stop();
+  }
+});
+
+/** An action blocked on its refused packet, with the session now willing to take a write. */
+async function blockedOnRefusal(name: string, extra: HarnessOptions = {}, beforeBlock?: (h: Harness, deliveryId: string) => Promise<void>) {
+  const options: HarnessOptions = { refuseInject: true, ...extra };
+  const h = await harness(name, options);
+  const runId = await runToAction(h);
+  await waitFor(() => h.store.listDeliveries(runId).some((item) => item.state === "refused"), "no refusal");
+  await beforeBlock?.(h, h.store.listDeliveries(runId)[0]!.id);
+  await h.manager.sweepSessionActions(SETTLED());
+  assert.equal(h.store.getRun(runId)?.currentPhase, "session_action_blocked");
+  options.refuseInject = false;
+  const delivery = h.store.listDeliveries(runId)[0]!;
+  const binding = h.store.getBinding(h.store.getRun(runId)!.bindingId)!;
+  return { h, runId, delivery, binding, attemptId: delivery.nodeAttemptId! };
+}
+
+/** Every way back refuses: nothing offered, Retry and the re-arm answer no, and nothing is typed. */
+async function assertNotRedeliverable(h: Harness, runId: string, deliveryId: string, label: string) {
+  assert.equal(h.store.recoverableRefusedSessionAction(h.store.getRun(runId)!), null, label);
+  assert.notEqual(h.store.runSummary(runId)?.recovery?.redeliversSessionAction, true, label);
+  assert.equal(h.manager.retry(runId, { requestId: "retry-" + label }).ok, false, label);
+  assert.equal(h.store.rearmRefusedSessionAction({ runId, deliveryId, requestId: null, now: Date.now() }), null, label);
+  await h.settle();
+  assert.equal(h.store.getDelivery(deliveryId)?.state, "refused", label);
+  assert.deepEqual(h.injected, [], label);
+  assert.ok(!h.store.listEvents(runId).some((event) => event.kind === "session_action_redelivery_armed"), label);
+}
+
+test("a refused packet whose skill invocation went stale is never offered for redelivery", async () => {
+  let command = "/mission-pull-request";
+  const { h, runId, delivery, binding } = await blockedOnRefusal("refused-stale-skill", {
+    actions: [{ id: "act", prompt: "# Create a pull request\n", skillId: "pull-request" }],
+    requireSkill: () => ({ ok: true, command }),
+  }, async (h, deliveryId) => {
+    // The skill was re-linked before a retry: these exact bytes can never send again.
+    command = "/renamed-pull-request";
+    await (h.manager as unknown as { deliverPrepared(id: string, retry: boolean): Promise<void> })
+      .deliverPrepared(deliveryId, true);
+  });
+  try {
+    assert.equal(h.store.getDelivery(delivery.id)?.error, "required_skill_invocation_stale");
+    await assertNotRedeliverable(h, runId, delivery.id, "stale-skill");
+    const fromDeliveries = await h.manager.retryDelivery(delivery.id, {
+      requestId: "deliveries-retry-stale", expectedSessionId: binding.sessionId!, expectedNoteKey: binding.noteKey,
+    });
+    assert.equal(fromDeliveries.ok, false);
+    assert.equal(!fromDeliveries.ok && fromDeliveries.reason, "invalid_delivery_state");
+    assert.match(!fromDeliveries.ok ? fromDeliveries.message : "", /cannot be sent again from here/);
+    assert.equal(h.store.getDelivery(delivery.id)?.state, "refused");
+    assert.deepEqual(h.injected, []);
+  } finally {
+    await h.stop();
+  }
+});
+
+test("a Preview binding is never offered Send the action again", async () => {
+  const h = await harness("refused-preview", { deliveryMode: "preview" });
+  try {
+    const runId = await runToAction(h);
+    await waitFor(() => h.store.listDeliveries(runId).length === 1, "no packet was prepared");
+    const delivery = h.store.listDeliveries(runId)[0]!;
+    // What a reattach does to a prepared packet: it waits, refused, for its target to be confirmed.
+    assert.ok(h.store.requireDeliveryRetryConfirmation(delivery.id));
+    await h.manager.sweepSessionActions(SETTLED());
+    assert.equal(h.store.getRun(runId)?.currentPhase, "session_action_blocked");
+    await assertNotRedeliverable(h, runId, delivery.id, "preview");
+  } finally {
+    await h.stop();
+  }
+});
+
+test("a refused packet addressed to another session or conversation is not re-armed", async () => {
+  const { h, runId, delivery, binding } = await blockedOnRefusal("refused-moved-binding");
+  try {
+    // The binding now names another session, and the packet's target was never confirmed for it.
+    h.store.reattachBinding(binding.id, {
+      noteKey: "moved-conversation", sessionId: "moved-session", sessionAgent: binding.sessionAgent,
+      sessionName: binding.sessionName, sessionCwd: binding.sessionCwd, sessionRepoRoot: binding.sessionRepoRoot,
+    });
+    assert.equal(h.store.getRun(runId)?.status, "blocked");
+    await assertNotRedeliverable(h, runId, delivery.id, "moved-binding");
+  } finally {
+    await h.stop();
+  }
+});
+
+test("a refused packet whose binding is no longer active is not re-armed", async () => {
+  const { h, runId, delivery, binding } = await blockedOnRefusal("refused-paused-binding");
+  try {
+    const block = h.store.getRun(runId)!.gateState;
+    assert.ok(h.store.pauseBinding(binding.id, "conversation_changed"));
+    // Keep the action's own block in place, so only the inactive binding can refuse.
+    h.store.setRunState(runId, "blocked", "session_action_blocked", block, Date.now());
+    assert.equal(h.store.getAttempt(delivery.nodeAttemptId!)?.state, "error");
+    await assertNotRedeliverable(h, runId, delivery.id, "paused-binding");
+    const fromDeliveries = await h.manager.retryDelivery(delivery.id, {
+      requestId: "deliveries-retry-paused", expectedSessionId: binding.sessionId!, expectedNoteKey: binding.noteKey,
+    });
+    assert.equal(fromDeliveries.ok, false);
+    assert.deepEqual(h.injected, []);
+  } finally {
+    await h.stop();
+  }
+});
+
+test("a refused packet is not re-armed while another packet for its attempt is live", async () => {
+  const { h, runId, delivery, attemptId } = await blockedOnRefusal("refused-sibling-live");
+  try {
+    // A second packet for the same attempt already exists, so re-arming would deliver twice.
+    h.store.prepareDelivery({
+      id: "refused-sibling-live-second", runId, submissionId: delivery.submissionId, kind: "session_action",
+      nodeAttemptId: attemptId, sessionId: delivery.sessionId, noteKey: delivery.noteKey,
+      payload: delivery.payload + "\n", payloadSha256: "refused-sibling-live-second-sha",
+    });
+    await assertNotRedeliverable(h, runId, delivery.id, "sibling-live");
+  } finally {
+    await h.stop();
+  }
+});
+
+test("Retry naming another attempt, or losing the re-arm race, leaves a refused packet unsent", async () => {
+  const { h, runId, delivery } = await blockedOnRefusal("refused-retry-mismatch");
+  try {
+    const elsewhere = h.manager.retry(runId, { requestId: "retry-other-attempt", nodeAttemptId: "another-attempt" });
+    assert.equal(elsewhere.ok, false);
+    assert.equal(h.store.getDelivery(delivery.id)?.state, "refused");
+
+    // Offered, then gone by the time the re-arm transaction runs.
+    const rearm = h.store.rearmRefusedSessionAction;
+    h.store.rearmRefusedSessionAction = () => null;
+    try {
+      const raced = h.manager.retry(runId, { requestId: "retry-raced" });
+      assert.equal(raced.ok, false);
+      assert.equal(!raced.ok && raced.reason, "not_infrastructure_failure");
+      assert.match(!raced.ok ? raced.message : "", /no longer waiting to be sent again/);
+    } finally {
+      h.store.rearmRefusedSessionAction = rearm;
+    }
+    await h.settle();
+    assert.equal(h.store.getDelivery(delivery.id)?.state, "refused");
+    assert.deepEqual(h.injected, []);
+  } finally {
+    await h.stop();
+  }
+});
+
+test("a run an older build parked at delivery_blocked after retrying a refused action is offered Retry", async () => {
+  const options: HarnessOptions = { refuseInject: true };
+  const h = await harness("legacy-delivery-blocked", options);
+  try {
+    const runId = await runToAction(h);
+    await waitFor(() => h.store.listDeliveries(runId).some((item) => item.state === "refused"), "no refusal");
+    await h.manager.sweepSessionActions(SETTLED());
+    // What the previous build's Deliveries retry did: send the packet alone, which the blocked
+    // attempt refuses as `session_action_not_waiting` and which parks the run at `delivery_blocked`.
+    const delivery = h.store.listDeliveries(runId)[0]!;
+    await (h.manager as unknown as { deliverPrepared(id: string, retry: boolean): Promise<void> })
+      .deliverPrepared(delivery.id, true);
+    assert.equal(h.store.getDelivery(delivery.id)?.error, "session_action_not_waiting");
+    assert.equal(h.store.getRun(runId)?.currentPhase, "delivery_blocked");
+    const recovery = h.store.runSummary(runId)?.recovery;
+    assert.equal(recovery?.primary, "retry", JSON.stringify(recovery));
+    assert.equal(recovery?.redeliversSessionAction, true);
+
+    options.refuseInject = false;
+    assert.equal(h.manager.retry(runId, { requestId: "retry-legacy-block" }).ok, true);
+    await waitFor(() => h.store.getDelivery(delivery.id)?.state === "delivered", "never redelivered");
+    assert.equal(h.injected.length, 1);
+    assert.equal(h.store.getRun(runId)?.status, "waiting_for_action");
+  } finally {
+    await h.stop();
+  }
+});
+
+test("a run whose session closed names reattach as its way out, and reattaching resumes it", async () => {
+  const options: HarnessOptions = { refuseInject: true };
+  const h = await harness("closed-session", options);
+  try {
+    const runId = await runToAction(h);
+    await waitFor(() => h.store.listDeliveries(runId).some((item) => item.state === "refused"), "no refusal");
+    await h.manager.sweepSessionActions(SETTLED());
+    // The operator closes the session. Its `session_remove` lands after an 8 s linger, so the
+    // orphan it writes is applied directly; `workflow-blocked-resubmit.spec.ts` drives the route.
+    h.registry.applyDiscovery([]);
+    h.store.orphanBinding(h.store.getRun(runId)!.bindingId, "session_disappeared");
+    assert.equal(h.store.getRun(runId)?.currentPhase, "session_disappeared");
+    const gone = h.store.runSummary(runId)?.recovery;
+    assert.deepEqual(gone?.operations, ["cancel"], "nothing argument-free revives a run with no session");
+    assert.match(gone?.resubmit?.refusal ?? "", /Reattach the workflow to a live session in the same checkout to resume this run/);
+
+    options.refuseInject = false;
+    const bindingId = h.store.getRun(runId)!.bindingId;
+    h.registry.applyDiscovery([discovered("closed-session-successor")]);
+    const reattached = h.manager.reattach(bindingId, "closed-session-successor");
+    assert.equal(reattached.ok, true, JSON.stringify(reattached));
+    assert.equal(h.store.getRun(runId)?.currentPhase, "reattached_resubmit_required");
+    assert.equal(h.store.runSummary(runId)?.recovery?.primary, "resubmit");
+    // The work moved on while the session was gone, as it does when a step is done by hand.
+    h.head.sha = "head-after-close";
+    const resumed = await h.manager.resubmit(runId, { requestId: "resume-after-close" });
+    assert.equal(resumed.ok, true, resumed.ok ? "" : resumed.message);
+    await waitFor(() => h.store.listDeliveries(runId).some((item) => item.kind === "session_action"
+      && item.state === "delivered" && item.sessionId === "closed-session-successor"), "the action never reached the successor");
+    assert.equal(h.injected.length, 1, "the refused packet never landed, and its successor landed once");
+    assert.equal(h.store.getRun(runId)?.status, "waiting_for_action");
   } finally {
     await h.stop();
   }
@@ -3267,6 +3793,547 @@ process.stdout.write(JSON.stringify({ data: { repository: { pullRequest } } }));
   });
 }
 
+// ---- a completed publication whose Pull Request action kept a readback gap ---------------------
+//
+// The Pull Request action completes on adoption and records the adoption ledger's head as it
+// stood at that moment. GitHub is polled every ninety seconds, so that head is routinely absent
+// (the row was adopted before its first poll) or still the previous push. The run then reaches
+// End with a correct accepted tree but no usable published head, and the author's next idle is
+// claimed by Foreman seconds later. These replays drive that whole transition through the real
+// pieces: the action decides from the real ledger, the daemon restarts, Foreman's own
+// `processPromptedWrapup` posts the claim over the daemon's HTTP routes, and the bounded readback
+// goes through the real `reobserveInspectorPr` to a scripted `gh`.
+const READBACK_SCENARIOS = [
+  "missing head", "stale head", "missing head with a concurrent evaluation", "readback unavailable",
+  "readback hangs", "readback names another head", "readback reports merged", "readback names another branch",
+  "pull request owned by another session", "changed content", "human instruction",
+  "ledger moves before the claim is written", "poller already observed the head",
+  "poller observed the head at the action's reading", "poller observed the head before the action's reading",
+  "readback names an abbreviated head", "ledger row now resolves to another repository",
+  "pull request closes before the claim is written", "pull request changes owner before the claim is written",
+  "pull request changes branch before the claim is written",
+  "pull request is retargeted to another checkout before the claim is written",
+  "new commit with the published tree", "stale head, then a new commit with the published tree",
+  "reobserved head is not the captured commit",
+  "observation time is cleared before the claim is written",
+  "observation time moves before the action's reading before the claim is written",
+  "delayed poll replaces the proving observation before the claim is written", "a newer poll of the same head lands before the claim is written",
+  "checkout HEAD read fails during the readback", "repository identity read fails during the readback",
+] as const;
+for (const [index, scenario] of READBACK_SCENARIOS.entries()) {
+  test(`Foreman idle handoff after a publication readback gap: ${scenario}`, async t => {
+    const { adoptInspectorPr, getInspectorPr, openDb, retargetInspectorPrCheckout, updateInspectorPr } = await import("../src/server/db.ts");
+    const { reobserveInspectorPr } = await import("../src/server/inspector/worker.ts");
+    const number = 2140 + index;
+    let afterProbe: (() => void) | undefined;
+    const key = `owner/repo#${number}`;
+    const url = `https://github.com/owner/repo/pull/${number}`;
+    const stale = scenario === "stale head" || scenario === "pull request owned by another session"
+      || scenario === "stale head, then a new commit with the published tree";
+    // After the action the author commits again without changing any file, and pushes it.
+    const recommitted = scenario.endsWith("new commit with the published tree");
+    // The poller, not a claim-time read, supplies the head: GitHub answers nothing in these.
+    const polled = scenario.startsWith("poller");
+    // GitHub, as the scripted `gh` reports it. Absent means the read fails.
+    const recordPath = join(home, `readback-record-${number}.json`);
+    const callsPath = join(home, `readback-calls-${number}.log`);
+    const fakeGh = join(home, `readback-gh-${number}`);
+    writeFileSync(fakeGh, `#!${process.execPath}
+const fs = require("node:fs");
+fs.appendFileSync(${JSON.stringify(callsPath)}, "read\\n");
+if (!process.argv.includes("graphql") || !process.argv.includes("number=${number}") || !fs.existsSync(${JSON.stringify(recordPath)})) process.exit(1);
+process.stdout.write(JSON.stringify({ data: { repository: { pullRequest: JSON.parse(fs.readFileSync(${JSON.stringify(recordPath)}, "utf8")) } } }));
+`);
+    chmodSync(fakeGh, 0o755);
+    const previousGh = process.env.MISSION_GH_BIN;
+    process.env.MISSION_GH_BIN = fakeGh;
+    t.after(() => {
+      if (previousGh === undefined) delete process.env.MISSION_GH_BIN;
+      else process.env.MISSION_GH_BIN = previousGh;
+    });
+    const githubReads = () => {
+      try { return readFileSync(callsPath, "utf8").split("\n").filter(Boolean).length; } catch { return 0; }
+    };
+    let readbacks = 0;
+    // The observation time the readback proved, when a race later rewrites it.
+    let provedObservedAt: number | null | undefined;
+    const concurrent = scenario === "missing head with a concurrent evaluation";
+    // Checkout HEAD reads, counted from just before Foreman evaluates: each claim's readback makes one.
+    let headReads = 0;
+    // Concurrent claims must share one in-flight read, so hold that read until both have arrived.
+    let releaseRead: (() => void) | undefined;
+    const heldRead = concurrent ? new Promise<void>(resolve => { releaseRead = resolve; }) : Promise.resolve();
+    // Set after End: the row the action adopted now resolves to a different repository.
+    let repositoryMoved = false;
+    // Armed only once Foreman evaluates, so the action itself still reads the checkout normally.
+    let localReadFails = false;
+    const h: Harness = await harness(`readback-gap-${scenario.replaceAll(" ", "-")}`, {
+      readRepositoryId: async root => {
+        if (localReadFails && scenario === "repository identity read fails during the readback" && root === h.repository.root) {
+          throw new Error("git rev-parse --git-common-dir failed");
+        }
+        return repositoryMoved && root === h.repository.root ? "/another-repository" : root;
+      },
+      onReadRepositoryHead: () => {
+        headReads++;
+        if (localReadFails && scenario === "checkout HEAD read fails during the readback") throw new Error("git rev-parse HEAD failed");
+      },
+      // The head-pinned revision read would also refuse another head. Accept any head here so
+      // this scenario proves the readback itself never offers a commit other than the captured one.
+      ...(scenario === "reobserved head is not the captured commit" ? {
+        publicationCheckoutRevision: () => h.contentTree.oid,
+      } : {}),
+      // A head-pinned revision read would also refuse an abbreviated head. Accept a prefix here
+      // so this scenario proves the readback's own full-object-ID check refuses it.
+      ...(scenario === "readback names an abbreviated head" ? {
+        publicationCheckoutRevision: (_cwd: string, _retained: readonly unknown[], _deadline?: number, expectedHead?: string) =>
+          expectedHead && !h.full(h.head.sha).startsWith(expectedHead) ? null : h.contentTree.oid,
+      } : {}),
+      pullRequest: true, realLedger: true, probeEvidence: true, evidenceReadinessPolicy: "criterion_mapped_v1",
+      afterEvidenceProbe: () => afterProbe?.(),
+      // Only the hung read needs a short bound; real `gh` spawns use the daemon's own.
+      ...(scenario === "readback hangs" ? { publicationReadbackTimeoutMs: 250 } : {}),
+      reobservePullRequest: prKey => {
+        readbacks++;
+        return scenario === "readback hangs" ? new Promise(() => {})
+          : heldRead.then(() => reobserveInspectorPr(h.registry, prKey));
+      },
+    });
+    try {
+      // A repository identity of its own: the ledger is shared by every test in this file.
+      h.repository.root = `/repo/readback-${number}`;
+      const row = (patch: Partial<Parameters<typeof adoptInspectorPr>[0]>) => adoptInspectorPr({
+        key, url, owner: "owner", repo: "repo", number, repoRoot: h.repository.root, cwd: "/repo",
+        sessionId: h.sessionId, source: "hook", state: "open", headSha: null, reviewPosture: null, round: 0,
+        lastReviewedAt: null, lastError: null, failCount: 0, lastFailKind: null, nextAttemptAt: null,
+        lastAttemptSha: null, mergedAt: null, mergeBlock: null, observedHeadSha: null, observedState: null,
+        observedAt: null, headRefName: null, title: null, adoptedAt: Date.now(), updatedAt: Date.now(), ...patch,
+      });
+      if (stale) {
+        // The pull request already exists from an earlier push, and the poller saw that push.
+        const seen = Date.now() - 1_000;
+        row({ observedHeadSha: h.full("previous-push"), observedState: "OPEN", observedAt: seen, headRefName: "feature",
+          adoptedAt: seen, updatedAt: seen,
+          sessionId: scenario === "pull request owned by another session" ? "another-session" : h.sessionId });
+      }
+      const runId = await runToAction(h, true);
+      await waitFor(() => h.store.listDeliveries(runId).some(d => d.state === "delivered"), "no PR action");
+      h.reportPrompt(h.store.listDeliveries(runId).find(d => d.state === "delivered")!.payload);
+      // The author pushes the reviewed content and opens (or updates) the pull request.
+      h.head.sha = "published";
+      h.runActionTurn();
+      // Adopted from the hook before GitHub was ever polled: no branch, head or state yet.
+      if (!stale) row({});
+      await h.manager.sweepSessionActions(SETTLED());
+      await waitFor(() => h.store.getRun(runId)?.status === "completed", "publication did not complete");
+
+      // The completed action retained exactly the gap observed live.
+      const action = h.store.listSubmissions(runId).flatMap(s => h.store.listAttempts(s.id)).find(a => a.sessionAction)!;
+      const output = action.output as { expectation: { branch: string | null; expectedHeadOid: string | null;
+        acceptedContentTreeOid: string; observedAt: number }; warnings: Array<{ detail: string }> };
+      assert.equal(output.expectation.acceptedContentTreeOid, h.contentTree.oid);
+      if (stale) {
+        assert.equal(output.expectation.expectedHeadOid, h.full("previous-push"));
+        assert.match(output.warnings[0]!.detail, /did not match the checked ref/);
+      } else {
+        assert.equal(output.expectation.branch, null);
+        assert.equal(output.expectation.expectedHeadOid, null);
+        assert.match(output.warnings[0]!.detail, /branch, pushed ref, pull-request state were not available/);
+      }
+      const accepted = h.store.listSubmissions(runId).map(s => s.id);
+
+      // GitHub now reports the pull request as the scenario states it.
+      const published = h.full("published");
+      const github = {
+        state: scenario === "readback reports merged" ? "MERGED" : "OPEN",
+        headRefName: scenario === "readback names another branch" ? "another-branch" : "feature",
+        headRefOid: recommitted ? h.full("republished")
+          : scenario === "readback names another head" || scenario === "reobserved head is not the captured commit"
+            ? h.full("someone-elses-push")
+          : scenario === "readback names an abbreviated head" ? published.slice(0, 12) : published,
+        isDraft: false,
+      };
+      if (scenario !== "readback unavailable" && !polled) writeFileSync(recordPath, JSON.stringify(github));
+      if (polled) {
+        // The poller's own sweep reached the pull request between End and the claim. The action's
+        // reading is the adoption instant here, so place the observation after, at, or before it.
+        const reading = output.expectation.observedAt;
+        assert.equal(reading, getInspectorPr(key)?.adoptedAt);
+        const observedAt = scenario === "poller already observed the head" ? reading + 1
+          : scenario === "poller observed the head at the action's reading" ? reading : reading - 1;
+        updateInspectorPr(key, { observedHeadSha: published, observedState: "OPEN", observedAt, headRefName: "feature" }, observedAt);
+      }
+
+      // Restart between End and Foreman's claim; the readback state is entirely durable.
+      await h.restartDaemon();
+      const objective = "Publish the reviewed plan";
+      if (scenario === "human instruction") {
+        h.registry.upsertGoal(h.sessionId, {
+          prompt: "Also show the alias", text: objective, objective, focus: "Also show the alias",
+          relationship: "amend", rationale: "Follow-up", objectiveVersion: 1,
+          promptRevision: 2, resolvedPromptRevision: 2, pendingPrompts: [], source: "heuristic",
+        }, Date.now());
+      }
+      if (scenario === "changed content") h.contentTree.oid = h.full("edited-after-publication");
+      // Same accepted tree, but a commit the workflow never saw published.
+      if (recommitted) h.head.sha = "republished";
+      // The checkout still reports the action's repository; only the ledger row's root moved.
+      if (scenario === "ledger row now resolves to another repository") repositoryMoved = true;
+      // The author settles idle after publication: the boundary Foreman claims.
+      h.runActionTurn();
+      const cycle = h.registry.getSession(h.sessionId)!.workCycle!;
+      const { client, cfg, claims } = configurePublicationForeman(t, h);
+      const session = h.registry.getSession(h.sessionId)!;
+      const evaluate = () => processPromptedWrapup(client, cfg, session, [session], h.registry.getQueue(h.sessionId), new Set());
+      if (scenario === "ledger moves before the claim is written") {
+        // The readback proved the checkout's head; the poller then sees a later push while the
+        // checkout probe is in flight. The write re-reads the row and must refuse.
+        afterProbe = () => {
+          afterProbe = undefined;
+          const now = Date.now();
+          updateInspectorPr(key, { observedHeadSha: h.full("later-push"), observedAt: now }, now);
+        };
+      }
+      if (scenario === "pull request closes before the claim is written") {
+        // The readback proved an open pull request at the checkout's head; the Inspector's sweep
+        // then reads it closed, at that same head, while the checkout probe is in flight. It
+        // retires the row exactly as its own closed read does. The write re-reads the row.
+        afterProbe = () => {
+          afterProbe = undefined;
+          const now = Date.now();
+          updateInspectorPr(key, { state: "closed", observedState: "CLOSED", observedAt: now }, now);
+        };
+      }
+      // Identity races: the head and open state stay exactly as the readback proved them, and
+      // only one identity field of the row moves while the checkout probe is in flight.
+      const identityRace: Partial<Record<typeof scenario, () => void>> = {
+        // Nothing in the daemon rewrites a row's owner after adoption today; this stands in
+        // for any writer that ever does, so the write-time owner check stays meaningful.
+        "pull request changes owner before the claim is written": () =>
+          openDb().prepare("UPDATE inspector_prs SET session_id = ? WHERE key = ?").run("another-session", key),
+        // The poller re-records the head branch on every read.
+        "pull request changes branch before the claim is written": () => {
+          const now = Date.now();
+          updateInspectorPr(key, { headRefName: "another-branch" }, now);
+        },
+        // The branch poller's measured checkout correction.
+        "pull request is retargeted to another checkout before the claim is written": () =>
+          assert.ok(retargetInspectorPrCheckout(key, "/another-checkout", "/another-checkout", Date.now())),
+        // Only adoption writes a null observation time, and it never overwrites a row; this stands
+        // in for any writer that ever clears it, so the write-time freshness check stays meaningful.
+        "observation time is cleared before the claim is written": () =>
+          openDb().prepare("UPDATE inspector_prs SET observed_at = NULL WHERE key = ?").run(key),
+        // A sweep tick stamps its observation with the tick's START, so a slow tick that began
+        // before the action finishes after the readback; a wall-clock step back does the same.
+        "observation time moves before the action's reading before the claim is written": () => {
+          updateInspectorPr(key, { observedAt: output.expectation.observedAt - 1 }, Date.now());
+        },
+        // The same slow tick, but one that began after the action's reading. Its time still
+        // passes the read-time floor, yet it replaces the exact observation the readback proved
+        // with an earlier one, so the receipt would cite an observation the ledger no longer holds.
+        "delayed poll replaces the proving observation before the claim is written": () => {
+          const proved = getInspectorPr(key)!.observedAt!;
+          assert.ok(proved - 1 >= output.expectation.observedAt, "the delayed poll is still after the action's reading");
+          updateInspectorPr(key, { observedAt: proved - 1 }, Date.now());
+        },
+        // A later sweep observes the same head again: a newer observation only strengthens the proof.
+        "a newer poll of the same head lands before the claim is written": () => {
+          provedObservedAt = getInspectorPr(key)!.observedAt;
+          updateInspectorPr(key, { observedAt: provedObservedAt! + 1 }, Date.now());
+        },
+      };
+      const race = identityRace[scenario];
+      if (race) afterProbe = () => { afterProbe = undefined; race(); };
+      headReads = 0;
+      localReadFails = true;
+      const evaluations = concurrent ? await (async () => {
+        const both = Promise.all([evaluate(), evaluate()]);
+        // Both claims read the checkout and reach the readback while the first GitHub read is
+        // still held, so a second claim cannot pass by arriving after the first one finished.
+        await waitFor(() => readbacks === 1 && headReads === 2, "both claims must reach the readback while the first read is held");
+        for (let tick = 0; tick < 5; tick++) await new Promise(resolve => setImmediate(resolve));
+        assert.equal(readbacks, 1, "the second claim joined the in-flight read instead of starting its own");
+        releaseRead!();
+        return both;
+      })() : [await evaluate()];
+      assert.ok(evaluations.some(Boolean), "Foreman claimed the verified idle");
+      assert.equal(h.registry.getQueue(h.sessionId)?.promptedConsumedGeneration, cycle.generation, "the generation was spent");
+      assert.equal(new Set(claims.map(claim => claim.expectedWorkCycle.generation)).size, 1);
+
+      const binding = h.store.getRun(runId)!.bindingId;
+      const runs = () => h.store.listRuns().filter(run => run.bindingId === binding);
+      const reused = ["missing head", "stale head", "missing head with a concurrent evaluation",
+        "poller already observed the head", "poller observed the head at the action's reading",
+        "a newer poll of the same head lands before the claim is written"].includes(scenario);
+      if (reused) {
+        assert.deepEqual(runs().map(run => run.id), [runId], `${scenario}: unchanged accepted work started no new review`);
+        assert.deepEqual(h.store.listSubmissions(runId).map(s => s.id), accepted, "and captured nothing new");
+        assert.equal(h.store.publicationHandoffTree(runId, cycle.generation), null, "the accepted handoff was spent");
+        if (polled) {
+          assert.equal(readbacks, 0, "a qualifying ledger observation needs no GitHub read");
+          assert.equal(githubReads(), 0);
+        } else assert.equal(githubReads(), 1, "one bounded GitHub readback, shared by concurrent evaluations");
+        assert.equal(getInspectorPr(key)?.observedHeadSha, published);
+        const receipt = h.store.listEvents(runId).findLast(event => event.kind === "workflow_completion_claimed")!;
+        assert.deepEqual((receipt.payload as { publicationReadback?: unknown }).publicationReadback,
+          { prKey: key, headSha: published, observedAt: provedObservedAt ?? getInspectorPr(key)!.observedAt });
+        // Re-evaluating the spent generation changes nothing and reads GitHub no more.
+        assert.equal(await evaluate(), false);
+        assert.deepEqual(runs().map(run => run.id), [runId]);
+        assert.equal(githubReads(), polled ? 0 : 1);
+        // An explicit Run again still starts a fresh review of the same content.
+        const again = h.manager.enqueueSubmit(binding, { requestId: `run-again-${number}` });
+        assert.ok(again.ok);
+        assert.notEqual(again.value.run.id, runId);
+        assert.equal(again.value.run.triggerSource, "manual");
+        return;
+      }
+      const latest = h.store.latestRunForBinding(binding)!;
+      assert.notEqual(latest.id, runId, `${scenario} must earn a fresh review`);
+      assert.equal(runs().length, 2);
+      assert.equal(latest.triggerSource, "foreman");
+      await waitFor(() => h.store.latestSubmission(latest.id)?.status === "waiting_for_evidence_readiness",
+        "the fresh review must pass evidence readiness");
+      assert.notEqual(h.store.publicationHandoffTree(runId, cycle.generation), null, "the accepted handoff stays unspent");
+      assert.deepEqual(h.store.listSubmissions(runId).map(s => s.id), accepted);
+      if (scenario === "human instruction") {
+        assert.equal(readbacks, 0, "new intent is never offered the accepted publication");
+      } else if (scenario === "pull request owned by another session") {
+        assert.equal(readbacks, 0, "a readback cannot transfer ownership, so none is spent");
+        assert.equal(getInspectorPr(key)?.observedHeadSha, h.full("previous-push"));
+      } else if (scenario === "checkout HEAD read fails during the readback") {
+        // An unreadable checkout proves nothing, so no GitHub read is spent on it.
+        assert.ok(headReads >= 1, "the readback attempted the checkout HEAD read");
+        assert.equal(readbacks, 0);
+        assert.equal(githubReads(), 0);
+      } else if (scenario === "repository identity read fails during the readback") {
+        // GitHub answered with the right head, but the row's repository could not be identified.
+        assert.equal(readbacks, 1);
+        assert.equal(getInspectorPr(key)?.observedHeadSha, published, "the head was recorded but not accepted");
+      } else if (scenario === "readback hangs") {
+        assert.equal(readbacks, 1, "the readback was attempted once and abandoned at its deadline");
+      } else if (scenario === "pull request closes before the claim is written") {
+        assert.equal(readbacks, 1);
+        const closed = getInspectorPr(key);
+        assert.equal(closed?.observedHeadSha, published, "only the open state changed after the readback");
+        assert.equal(closed?.state, "closed");
+        assert.equal(closed?.observedState, "CLOSED");
+      } else if (identityRace[scenario]) {
+        assert.equal(readbacks, 1);
+        const moved = getInspectorPr(key)!;
+        assert.equal(moved.observedHeadSha, published, "the head is still the one the readback proved");
+        assert.equal(moved.state, "open");
+        assert.equal(moved.observedState, "OPEN");
+        assert.deepEqual([moved.sessionId, moved.headRefName, moved.repoRoot, moved.observedAt],
+          scenario === "pull request changes owner before the claim is written" ? ["another-session", "feature", h.repository.root, moved.observedAt]
+            : scenario === "pull request changes branch before the claim is written" ? [h.sessionId, "another-branch", h.repository.root, moved.observedAt]
+              : scenario === "observation time is cleared before the claim is written" ? [h.sessionId, "feature", h.repository.root, null]
+                : scenario === "observation time moves before the action's reading before the claim is written"
+                  ? [h.sessionId, "feature", h.repository.root, output.expectation.observedAt - 1]
+                  : scenario === "delayed poll replaces the proving observation before the claim is written"
+                    // Still after the action's reading, so only the proving-observation rule refuses it.
+                    ? [h.sessionId, "feature", h.repository.root, moved.observedAt]
+                    : [h.sessionId, "feature", "/another-checkout", moved.observedAt]);
+        if (scenario === "delayed poll replaces the proving observation before the claim is written") {
+          assert.ok(moved.observedAt! >= output.expectation.observedAt, "the delayed poll passes the read-time floor");
+        }
+      } else if (recommitted) {
+        assert.equal(h.contentTree.oid, output.expectation.acceptedContentTreeOid, "the tree is still the accepted one");
+        assert.equal(readbacks, 0, "a commit after publication is never offered a readback");
+        assert.equal(githubReads(), 0);
+        assert.equal(getInspectorPr(key)?.observedHeadSha, stale ? h.full("previous-push") : null);
+      } else if (scenario === "reobserved head is not the captured commit") {
+        assert.equal(readbacks, 1);
+        assert.equal(getInspectorPr(key)?.observedHeadSha, h.full("someone-elses-push"), "GitHub's other head was recorded, not offered");
+      } else if (scenario === "readback names an abbreviated head") {
+        assert.equal(readbacks, 1);
+        assert.equal(getInspectorPr(key)?.observedHeadSha, published.slice(0, 12), "GitHub's abbreviated answer was recorded, not accepted");
+      } else if (scenario === "ledger row now resolves to another repository") {
+        assert.equal(readbacks, 1);
+        assert.equal(getInspectorPr(key)?.observedHeadSha, published, "the row names the right head but not the action's repository");
+      } else if (scenario === "poller observed the head before the action's reading") {
+        // The row names the checkout's head, but older than what the action read: it is not
+        // accepted, the one GitHub read finds nothing, and the head stays unproven.
+        assert.equal(readbacks, 1, "an observation older than the action's reading is not proof");
+        assert.equal(githubReads(), 1);
+        assert.equal(getInspectorPr(key)?.observedAt, h.store.listSubmissions(runId).flatMap(s => h.store.listAttempts(s.id))
+          .map(a => (a.output as { expectation?: { observedAt: number } } | null)?.expectation?.observedAt)
+          .find((at): at is number => typeof at === "number")! - 1, "the earlier observation was left as it was");
+      } else {
+        assert.equal(readbacks, 1, "exactly one bounded readback");
+        assert.equal(githubReads(), 1);
+      }
+    } finally { await h.stop(); }
+  });
+}
+
+// Human instructions the Goal pipeline resolved while the review was in flight, or after its
+// publication and before the author's idle. Steering never changes acceptance criteria, so the
+// accepted publication still owns that idle; an amendment, even one followed by steering, does not.
+const STEERING_SCENARIOS = [
+  "no later instruction", "steering before the PR action", "steering after End", "amendment before the PR action",
+  "amendment followed by steering",
+] as const;
+for (const [index, scenario] of STEERING_SCENARIOS.entries()) {
+  test(`Foreman idle handoff after a publication with ${scenario}`, async t => {
+    const { adoptInspectorPr, readSessionGoalSteering, updateInspectorPr } = await import("../src/server/db.ts");
+    const number = 2290 + index;
+    const key = `owner/repo#${number}`;
+    const objective = "Publish the reviewed plan";
+    const h: Harness = await harness(`steering-publication-${index}`, {
+      pullRequest: true, realLedger: true, probeEvidence: true, evidenceReadinessPolicy: "criterion_mapped_v1",
+    });
+    // The refiner's own write: a steer records its durable note, anything else records none.
+    const resolve = (instruction: string, relationship: "steer" | "amend") => {
+      const revision = h.registry.getGoal(h.sessionId)!.promptRevision + 1;
+      h.registry.resolveGoal(h.sessionId, {
+        prompt: instruction, text: objective, objective, focus: instruction, relationship,
+        rationale: relationship === "steer" ? "Sequence only" : "Adds a criterion", objectiveVersion: 1,
+        promptRevision: revision, resolvedPromptRevision: revision, pendingPrompts: [], source: "model",
+      }, instruction);
+    };
+    const steeringRevisions = (noteKey: string) =>
+      readSessionGoalSteering(noteKey, Number.MAX_SAFE_INTEGER).map(note => note.revision);
+    try {
+      h.repository.root = `/repo/steering-${number}`;
+      const runId = await runToAction(h, true);
+      const noteKey = h.store.getBinding(h.store.getRun(runId)!.bindingId)!.noteKey;
+      await waitFor(() => h.store.listDeliveries(runId).some(d => d.state === "delivered"), "no PR action");
+      if (scenario === "steering before the PR action") resolve("Okay, I bypassed what was blocking you", "steer");
+      if (scenario.startsWith("amendment")) resolve("Also show the alias", "amend");
+      if (scenario === "amendment followed by steering") resolve("Carry on with the workflow", "steer");
+      const revisionBefore = h.registry.getGoal(h.sessionId)!.promptRevision;
+      const notesBefore = steeringRevisions(noteKey);
+      // The PR action's own echo is the daemon's words: it is neither a revision nor steering.
+      h.reportPrompt(h.store.listDeliveries(runId).find(d => d.state === "delivered")!.payload);
+      assert.equal(h.registry.getGoal(h.sessionId)!.promptRevision, revisionBefore, "the PR packet echo moved the Goal");
+      assert.deepEqual(steeringRevisions(noteKey), notesBefore, "the PR packet echo was recorded as steering");
+      h.head.sha = "published";
+      h.runActionTurn();
+      adoptInspectorPr({
+        key, url: `https://github.com/owner/repo/pull/${number}`, owner: "owner", repo: "repo", number,
+        repoRoot: h.repository.root, cwd: "/repo", sessionId: h.sessionId, source: "hook", state: "open",
+        headSha: null, reviewPosture: null, round: 0, lastReviewedAt: null, lastError: null, failCount: 0,
+        lastFailKind: null, nextAttemptAt: null, lastAttemptSha: null, mergedAt: null, mergeBlock: null,
+        observedHeadSha: null, observedState: null, observedAt: null, headRefName: null, title: null,
+        adoptedAt: Date.now(), updatedAt: Date.now(),
+      });
+      await h.manager.sweepSessionActions(SETTLED());
+      await waitFor(() => h.store.getRun(runId)?.status === "completed", "publication did not complete");
+      assert.equal(h.store.getRun(runId)?.intent?.intentSource?.promptRevision, 1, "the run froze the opening revision");
+      const accepted = h.store.listSubmissions(runId).map(s => s.id);
+      const reading = Date.now();
+      updateInspectorPr(key, { observedHeadSha: h.full("published"), observedState: "OPEN", observedAt: reading + 1,
+        headRefName: "feature" }, reading + 1);
+
+      await h.restartDaemon();
+      if (scenario === "steering after End") resolve("Resubmit a bug report if that is a real issue", "steer");
+      h.runActionTurn();
+      const cycle = h.registry.getSession(h.sessionId)!.workCycle!;
+      const { client, cfg, claims } = configurePublicationForeman(t, h);
+      const session = h.registry.getSession(h.sessionId)!;
+      assert.ok(await processPromptedWrapup(client, cfg, session, [session], h.registry.getQueue(h.sessionId), new Set()));
+      assert.equal(h.registry.getQueue(h.sessionId)?.promptedConsumedGeneration, cycle.generation);
+      const control = scenario === "no later instruction";
+      assert.ok(claims.length > 0 && claims.every(claim => (claim.expectedIntent.promptRevision > 1) !== control),
+        control ? "the control claim kept the frozen revision" : "the claim carried the later revision");
+      const binding = h.store.getRun(runId)!.bindingId;
+      const runs = h.store.listRuns().filter(run => run.bindingId === binding);
+      if (control || scenario.startsWith("steering")) {
+        assert.deepEqual(runs.map(run => run.id), [runId], `${scenario}: unchanged accepted work started no new review`);
+        assert.deepEqual(h.store.listSubmissions(runId).map(s => s.id), accepted, "and captured nothing new");
+        assert.equal(h.store.publicationHandoffTree(runId, cycle.generation), null, "the accepted handoff was spent");
+        return;
+      }
+      assert.equal(runs.length, 2, `${scenario} must earn a fresh review`);
+      const latest = h.store.latestRunForBinding(binding)!;
+      assert.notEqual(latest.id, runId);
+      assert.equal(latest.triggerSource, "foreman");
+      assert.notEqual(h.store.publicationHandoffTree(runId, cycle.generation), null, "the accepted handoff stays unspent");
+    } finally { await h.stop(); }
+  });
+}
+
+// The readback awaits Git and GitHub before the claim reaches the store. A claim whose
+// publication offers no comparison probe used to reach the store with what it read before that
+// await: a repository that became a target meanwhile was never reviewed, and a blocker or a
+// declared wait raised meanwhile still spent the generation.
+for (const [index, change] of (["a repository target changes", "a blocker is reported", "the session declares a wait"] as const).entries()) {
+test(`${change} during the publication readback: the claim fails closed`, async () => {
+  const { adoptInspectorPr } = await import("../src/server/db.ts");
+  const sibling = `/readback-sibling-checkout-${index}`;
+  let duringHeadRead: (() => void) | undefined;
+  const options: HarnessOptions = {
+    pullRequest: true, realLedger: true, probeEvidence: true,
+    onReadRepositoryHead: () => { const change = duringHeadRead; duringHeadRead = undefined; change?.(); },
+  };
+  const h = await harness(`readback-claim-race-${index}`, options);
+  try {
+    h.repository.root = `/repo/readback-claim-race-${index}`;
+    const base = h.full("base");
+    const task = mkTask({
+      id: h.sessionId, sessionId: h.sessionId, status: "running", worktreePath: "/repo",
+      branch: "feature", baseSha: base, provider: "git",
+      extraRepos: [{ repoRoot: sibling, worktreePath: sibling, branch: "feature", provider: "git",
+        worktreeLeaseId: null, baseSha: base, prUrl: null, prState: null, mergedAt: null }],
+    });
+    h.registry.upsertTask(task);
+    h.registry.bindTaskToWorkEpisode(task.id, h.sessionId);
+    // Only the primary changed, so the sibling is not a target yet.
+    h.registry.recordWorktreeHeads(new Map([["/repo", h.full("primary")], [sibling, base]]));
+    const runId = await runToAction(h, true);
+    await waitFor(() => h.store.listDeliveries(runId).some(d => d.state === "delivered"), "no PR action");
+    h.head.sha = "published";
+    // The continuation records no content tree, so the completed publication offers the later
+    // claim no comparison probe while its handoff, built from the reviewed parent, stays due.
+    options.omitContentTree = true;
+    h.runActionTurn();
+    const now = Date.now();
+    adoptInspectorPr({
+      key: `owner/repo#${2190 + index}`, url: `https://github.com/owner/repo/pull/${2190 + index}`, owner: "owner", repo: "repo",
+      number: 2190 + index, repoRoot: h.repository.root, cwd: "/repo", sessionId: h.sessionId, source: "hook",
+      state: "open", headSha: null, reviewPosture: null, round: 0, lastReviewedAt: null, lastError: null,
+      failCount: 0, lastFailKind: null, nextAttemptAt: null, lastAttemptSha: null, mergedAt: null,
+      mergeBlock: null, observedHeadSha: null, observedState: null, observedAt: null, headRefName: null,
+      title: null, adoptedAt: now, updatedAt: now,
+    });
+    await h.manager.sweepSessionActions(SETTLED());
+    await waitFor(() => h.store.getRun(runId)?.status === "completed", "publication did not complete");
+    assert.ok(h.store.publicationHandoff(runId, h.registry.getSession(h.sessionId)!.workCycle!.generation + 1)
+      ?? h.store.publicationHandoff(runId, h.registry.getSession(h.sessionId)!.workCycle!.generation), "the handoff is due");
+    h.runActionTurn();
+    const { logicalKey, generation } = h.registry.getSession(h.sessionId)!.workCycle!;
+    const claim = {
+      completionKind: "prompted" as const, marker: "d".repeat(64), summary: "Author finished follow-through",
+      evidenceFingerprint: "later-transcript", expectedWorkCycle: { logicalKey, generation },
+      expectedIntent: { objective: "Publish the reviewed plan", objectiveVersion: 1, promptRevision: 1, episodeKey: "intent:1:1" },
+    };
+    let headReads = 0;
+    // While the readback reads the checkout's HEAD, the session or its targets change.
+    duringHeadRead = () => {
+      headReads++;
+      if (change === "a repository target changes") {
+        // The sibling's worktree changes, which makes it a repository this conversation must review.
+        h.registry.recordWorktreeHeads(new Map([[sibling, h.full("sibling-changed")]]));
+      } else if (change === "a blocker is reported") {
+        assert.ok(h.registry.reportBlocker(h.sessionId, { kind: "dependency", reason: "Release signoff still pending",
+          waitingOn: "Release owner", resumeWhen: "Approved", referenceUrl: null, details: null }).ok);
+      } else {
+        assert.ok(h.registry.reportAwaiting(h.sessionId, { what: "Waiting for CI checks", wakeSource: "command",
+          expectedBy: Date.now() + 60_000, referenceUrl: null, details: null }).ok);
+      }
+    };
+    const runsBefore = h.store.listRuns().length;
+    await assert.rejects(h.manager.claimCompletion(h.sessionId, claim),
+      change === "a repository target changes" ? /repository ownership changed/ : /session is no longer idle for handoff/);
+    assert.equal(headReads, 1, "the readback awaited the checkout HEAD read");
+    assert.equal(h.store.listRuns().length, runsBefore, "no run was created against the stale targets");
+    assert.notEqual(h.registry.getQueue(h.sessionId)?.promptedConsumedGeneration, generation, "the generation stays armed for a fresh claim");
+    assert.notEqual(h.store.publicationHandoffTree(runId, generation), null, "the handoff stays unspent");
+  } finally { await h.stop(); }
+});
+}
+
 // ---- the same handoff across a full daemon restart, claimed by the real Foreman worker -----------
 //
 // Above, a test builds the claim and calls `claimCompletion`. Here nothing about the claim is
@@ -3884,6 +4951,8 @@ for (const [downstream, outcome] of [
   ["nonreader", "runs its downstream non-reader without recapturing the upstream snapshot"],
   ["disabled", "skips its disabled downstream Inspector and reaches End without a capture or claim"],
   [true, "captures a fresh snapshot for its downstream reader"],
+  ["ENOSPC", "retries the manual action continuation and seals its pending action after ENOSPC"],
+  ["artifact_storage_space", "offers Retry repository capture for a manual action continuation after the free-space guard"],
 ] as const) {
   test(`interrupted Pull Request continuation after snapshot cleanup ${outcome}`, async t => {
     const { execFileSync } = await import("node:child_process");
@@ -3902,7 +4971,8 @@ for (const [downstream, outcome] of [
       applyFeatureFlagIntent({ kind: "flag", id: "local-inspector-opt-in", enabled: preview });
       rmSync(source.repo, { recursive: true, force: true });
     });
-    const h = await harness(`reviewed-pr-${downstream}`, { pullRequest: true, inspectedCheckout: source, downstream: downstream !== "paused" && (downstream === "disabled" || downstream) });
+    const spaceRetry = downstream === "ENOSPC" || downstream === "artifact_storage_space";
+    const h = await harness(`reviewed-pr-${downstream}`, { pullRequest: true, inspectedCheckout: source, downstream: downstream !== "paused" && (downstream === "disabled" || spaceRetry || downstream) });
     try {
       const runId = await runToAction(h);
       const attempt = waitingAttempt(h, runId)!;
@@ -3918,7 +4988,6 @@ for (const [downstream, outcome] of [
       assert.equal(review.baseRef, "refs/remotes/origin/main");
       assert.equal(review.mergeBase, source.base);
 
-      const { WorkflowRepositoryArtifactService } = await import("../src/server/workflows/repository-artifact/service.ts");
       const service = WorkflowRepositoryArtifactService.forRoot(h.store);
       await waitFor(() => !service.artifacts().some(row => row.digest === h.reviewedDigests[0]), "parent digest remains charged");
       const prepare = t.mock.method(service, "prepare");
@@ -3932,6 +5001,29 @@ for (const [downstream, outcome] of [
       h.head.sha = git("rev-parse", "HEAD");
       h.runActionTurn();
       h.adoptPr({ atHead: h.head.sha });
+      if (spaceRetry) {
+        assert.equal(parent.triggerSource, "manual");
+        const { runNextMove } = await import("../src/web/workflows/run-actions.ts");
+        prepare.mock.mockImplementation(() => { throw new RepositoryCaptureSpaceError(downstream, new Error("disk full")); });
+        await h.manager.sweepSessionActions(SETTLED());
+        const child = h.store.latestSubmission(runId)!;
+        assert.partialDeepStrictEqual(child, { triggerSource: "manual", triggerKey: `session_action:${attempt.id}:${parent.evidenceFingerprint}`,
+          parentSubmissionId: parent.id, continuationNodeAttemptId: attempt.id, status: "failed" });
+        assert.equal(runNextMove(h.store.runDetail(runId)!)?.label, "Retry repository capture");
+        assert.equal(h.store.runSummary(runId)?.recovery?.resubmit?.captureSubmissionId, child.id);
+        assert.equal(h.store.getAttempt(attempt.id)?.state, "waiting");
+        assert.deepEqual(h.store.listReceipts(child.id), []);
+        prepare.mock.restore();
+        const retry = { requestId: "resume-action-child", captureSubmissionId: child.id };
+        assert.ok((await h.manager.resubmit(runId, retry)).ok);
+        assert.ok((await h.manager.resubmit(runId, retry)).ok);
+        await waitFor(() => h.store.getRun(runId)?.status === "completed", "retried action never reached End");
+        assert.equal(h.store.getAttempt(attempt.id)?.state, "completed");
+        assert.deepEqual(h.store.listSubmissions(runId).map(s => s.id), [parent.id, child.id]);
+        assert.deepEqual(h.store.listReceipts(child.id).filter(r => r.edgeId === "e-act").map(r => r.sourceAttemptId), [attempt.id]);
+        assert.equal(h.store.listEvents(runId).filter(e => e.kind === "session_action_completed").length, 1);
+        return;
+      }
       // Stop at the durable capture / action receipt boundary. On restart a
       // segment without readers may seal this captured context without an active claim.
       const seal = t.mock.method(h.store, "completeSessionActionContinuation", () => null);
@@ -5199,7 +6291,7 @@ for (const { parentProof, childProof, changed, number, disableInspector = false,
             assert.equal(freshSubmission.round, child.round + 1,
               "an unchanged published tree still needs its outstanding full review");
             assert.equal(freshSubmission.triggerSource, "session");
-            assert.equal(h.store.submissionRequiresFreshPublishedReview(freshSubmission.id), true);
+            assert.equal(h.store.submissionAllowsUnchangedReview(freshSubmission.id), true);
             assert.equal(h.store.priorPassedJudge(runId, "upstream", freshSubmission.round), null);
             assert.equal(h.head.sha, "packaged", "automatic review must not require another push");
             return { ok: true };

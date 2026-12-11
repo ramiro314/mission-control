@@ -7,7 +7,7 @@ import {
 import { verifySupervisorReport, type SupervisorReportState } from "./supervisor-auth.ts";
 import { announcementName, SpeechHolds, SUPERVISOR_DIRECTORY, type Hold } from "./speech-holds.ts";
 import type { AnnouncementClaims } from "./announcement-claims.ts";
-import { boundedSpokenLine } from "@shared/voice-announcements.ts";
+import { boundedSpokenLine, withCallSign } from "@shared/voice-announcements.ts";
 
 export interface VoiceSynthesizer {
   synthesize(text: string, voice: VoiceSpeechVoice, signal?: AbortSignal): Promise<{ wav: Uint8Array<ArrayBuffer>; durationMs: number }>;
@@ -36,6 +36,18 @@ interface SpeechDeps {
    * A waiting announcement keeps its place and starts at `resume()`, if it is still valid.
    */
   holdAnnouncements?(): boolean;
+  /**
+   * Dictation the listener has not posted yet: whether any is open (an open hold, or a released one
+   * still decoding or posting), how many captures hold it, and the released holds the daemon still
+   * accepts. Every spoken line waits while `open` holds and starts at `resume()`, so playback can
+   * never cut off a message being dictated.
+   */
+  dictation?(): { open: boolean; openCount: number; draining: number; countdown?: boolean };
+  /**
+   * The call sign to say before a speaker's line, or null for none: null unless the operator
+   * turned on "Always say the agent's call sign" and the speaker has a name on the roster.
+   */
+  callSign?(speaker: string): string | null;
 }
 
 /**
@@ -55,6 +67,11 @@ export interface AnnouncementJob {
   priority: "interactive" | "background";
   /** The speaker's exact built-in voice. Never replaced by the global or a system voice. */
   voice: VoiceSpeechVoice;
+  /**
+   * Who speaks: the speaker's source key (`session:<id>` or `resident:<profile id>`). The manager
+   * reads the speaker's call sign from it, so no producer adds or forgets the name itself.
+   */
+  speaker: string;
   /** Apply live opt-outs to the producer's queued decision before evaluating it. */
   refreshPolicy?(): void;
   /** Whether it may still be heard. A superseded start may finish once its audio reached the listener. */
@@ -62,18 +79,45 @@ export interface AnnouncementJob {
   /**
    * The line as current policy renders it (privacy, the latest title). The manager speaks it only
    * within the shared budget (`boundedSpokenLine`: two sentences, 25 words) and drops a line over
-   * it without cropping, so a producer that wants a fallback renders the fallback itself.
+   * it without cropping, so a producer that wants a fallback renders the fallback itself. The
+   * speaker's call sign is the manager's to add, after that budget: never render it here.
    */
   render(): string;
   /** Check ownership before handoff and before serving the first audio fetch. Pending withholds audio. */
   checkHandoff?(): boolean | "pending";
   /** Told once the handoff is recorded, so the producer can freeze what was said. */
   handedOff?(): void;
+  /**
+   * Told exactly once per admitted announcement how it ended, when the manager lets go of it:
+   * - `finished`: the listener reported the line ended and no stop was requested. Nothing else
+   *   is `finished`, so a line cut short, never handed off or never confirmed is not.
+   * - `stopped`: stopped before or during playback (Stop, a talk-key press, a policy check
+   *   before handoff, a refused handoff, an over-budget line, or a handed-off line retired by
+   *   `revalidate` or discarded by `dispose`).
+   * - `failed`: synthesis, the preparation deadline, the listener or its hold ledger failed.
+   * - `timed-out`: the listener never started or never ended the line in time.
+   * - `dropped`: retired by the manager before any listener could play any of it: evicted from
+   *   the queue under pressure, withdrawn while certainly unplayed (`withdrawUnplayed`), or
+   *   retired by `revalidate` or discarded by `dispose` before it was handed to a listener. A line
+   *   already handed off that either of those two ends settles as `stopped`, because some of it
+   *   may have been heard; `dropped` never describes audio that may have played.
+   * `open` returning null means the job was never admitted and this is never called; the
+   * producer treats that refusal as `dropped` itself. Must not throw; an error is ignored.
+   */
+  settled?(outcome: AnnouncementOutcome): void;
 }
 
-/** The line an announcement may speak now, or null when its rendered line is over budget. */
-function spokenLine(announcement: AnnouncementJob): string | null {
-  return boundedSpokenLine(announcement.render());
+/** How an admitted announcement ended. See `AnnouncementJob.settled`. */
+export type AnnouncementOutcome = "finished" | "stopped" | "failed" | "timed-out" | "dropped";
+
+/**
+ * The line an announcement speaks: the producer's rendered line within the shared budget, then
+ * the call sign before it. Null when the rendered line is over budget. The budget is checked
+ * before the name is added, so the name never counts against the speaker's own words.
+ */
+function spokenLine(announcement: AnnouncementJob, callSign: string | null): string | null {
+  const line = boundedSpokenLine(announcement.render());
+  return line === null ? null : withCallSign(line, callSign);
 }
 
 interface HandoffClock {
@@ -94,10 +138,22 @@ interface Playback {
   confirmBy?: number;
   onStop?: "failed" | "stopped" | "timed-out" | "finished";
   announcement?: AnnouncementJob;
+  /** The manager chose to retire this announcement unheard: its outcome is `dropped`. */
+  dropped?: boolean;
+  /** The producer was told how this announcement ended. */
+  settled?: boolean;
   /** Preparation began: the job is the active line and keeps its place ahead of later work. */
   started?: boolean;
   /** The holder fetched this job's audio or reported it started: it may have been heard. */
   delivered?: boolean;
+  /**
+   * The call sign the prepared audio says, decided when its line was last synthesized. Later
+   * checks compare against it, so turning the setting on or off never stops a line already
+   * prepared or playing; it applies from the next line.
+   */
+  callSign?: string | null;
+  /** When this line first waited for open dictation, for the handoff log line. */
+  dictationWaitFrom?: number;
 }
 
 const MAX_PENDING_JOBS = 2;
@@ -105,8 +161,8 @@ const MAX_PENDING_JOBS = 2;
 const MAX_PENDING_ANNOUNCEMENTS = 3;
 /** Synthesis attempts for one announcement: a transient failure retries once, before handoff only. */
 const ANNOUNCEMENT_ATTEMPTS = 2;
-// The listener can buffer 120 seconds of capture and retry its POST for another 55 seconds.
-const PLAYBACK_HISTORY_MS = 180_000;
+// The listener can buffer 330 seconds in a hold and retry its POST for another 55 seconds.
+const PLAYBACK_HISTORY_MS = 390_000;
 
 function playbackInterval(start: HandoffClock, ended: number, monotonic: number) {
   // Across a backward step, buffered frames can be dated on either side of
@@ -171,6 +227,16 @@ export class VoiceSpeechManager {
     for (const { job } of this.items().reverse()) if (!purpose || job.purpose === purpose) this.stop(job.id);
   }
   get held() { return this.items().some(i => i.hold); }
+  /**
+   * The talk key went down while a line holds the speaker: stop that line, through the listener's
+   * stop handshake, so the microphone can open for the press. Lines still waiting keep their place.
+   * Returns whether any line held the speaker.
+   */
+  interruptForPress(): boolean {
+    const holding = this.items().filter(item => item.hold);
+    for (const { job } of holding) this.stop(job.id);
+    return holding.length > 0;
+  }
   launchExited(instance: string) {
     return this.ledger.exitRecorded(announcementName(instance));
   }
@@ -194,7 +260,7 @@ export class VoiceSpeechManager {
   private pruneHistory(now: number) {
     const cutoff = now - PLAYBACK_HISTORY_MS;
     let count = 0;
-    while (count < this.history.length && this.history[count]!.monotonic < cutoff) {
+    while (count < this.history.length && this.history[count]!.monotonic <= cutoff) {
       this.discardedThrough = Math.max(this.discardedThrough, this.history[count++]!.until);
     }
     if (count) this.history.splice(0, count);
@@ -213,7 +279,10 @@ export class VoiceSpeechManager {
     if (this.items().some(i => i.handoff && time >= playbackInterval(i.handoff, wall, monotonic).from)) return "while-speaking";
     // At millisecond precision the first captured frame and the playback confirmation
     // can share a timestamp. Only a valid capture grant issued at that boundary counts.
-    if (this.history.some(h => time >= h.from && (time < h.until || (time === h.until && (h.ambiguous || grantTime !== time))))) return "while-speaking";
+    // A capture granted after a line ended opened its microphone after that line stopped, so none of
+    // its audio is the line, even when clock skew dates its first frame a moment earlier.
+    if (this.history.some(h => (h.ambiguous || grantTime === undefined || grantTime < h.until) && time >= h.from &&
+      (time < h.until || (time === h.until && (h.ambiguous || grantTime !== time))))) return "while-speaking";
     return this.awaitingRestartGrant || time <= this.discardedThrough ? "stale" : null;
   }
   private holds() { return this.items().flatMap(item => item.hold ? [item.hold] : []); }
@@ -329,7 +398,10 @@ export class VoiceSpeechManager {
     if (announcement?.priority === "background") {
       const queued = waiting.filter(background);
       // Under pressure the oldest pending notice is the stalest: drop it, never the active line.
-      if (queued.length >= MAX_PENDING_ANNOUNCEMENTS) this.finish(queued[0]!, "stopped");
+      if (queued.length >= MAX_PENDING_ANNOUNCEMENTS) {
+        queued[0]!.dropped = true;
+        this.finish(queued[0]!, "stopped");
+      }
     }
     const job: VoiceSpeechJob = { id: randomUUID(), purpose, text, cardId, state: "preparing",
       holder: null, voice: null, durationMs: null };
@@ -352,6 +424,10 @@ export class VoiceSpeechManager {
     for (const item of sorted) this.jobs.set(item.job.id, item);
   }
 
+  private callSign(announcement: AnnouncementJob): string | null {
+    return this.deps.callSign?.(announcement.speaker) ?? null;
+  }
+
   /** Recheck every announcement after a policy change: drop what is no longer eligible. */
   revalidate() {
     for (const item of this.items()) {
@@ -359,8 +435,12 @@ export class VoiceSpeechManager {
       if (!announcement || item.job.state === "stopping") continue;
       announcement.refreshPolicy?.();
       // Handed-off audio cannot be rebuilt: stop it if its words no longer match policy.
-      const stale = item.hold && spokenLine(announcement) !== item.job.text;
-      if (!announcement.valid(item.delivered) || stale) this.stop(item.job.id);
+      const stale = item.hold && spokenLine(announcement, item.callSign ?? null) !== item.job.text;
+      if (!announcement.valid(item.delivered) || stale) {
+        // Once handed off, the listener may be playing it: that is a stop, not a drop.
+        if (!item.hold) item.dropped = true;
+        this.stop(item.job.id);
+      }
     }
   }
 
@@ -373,7 +453,17 @@ export class VoiceSpeechManager {
   withdrawUnplayed(eventKey: string): boolean {
     const item = this.items().find(candidate => candidate.announcement?.eventKey === eventKey);
     if (!item || item.delivered || item.job.state === "speaking") return false;
-    if (item.job.state !== "stopping") this.stop(item.job.id);
+    if (item.job.state !== "stopping") {
+      item.dropped = true;
+      this.stop(item.job.id);
+    }
+    return true;
+  }
+
+  /** Whether open dictation holds this line back, noting when it first did. */
+  private awaitDictation(item: Playback): boolean {
+    if (!this.deps.dictation?.().open) return false;
+    item.dictationWaitFrom ??= this.deps.now();
     return true;
   }
 
@@ -389,7 +479,7 @@ export class VoiceSpeechManager {
     const announcement = item.announcement;
     announcement?.refreshPolicy?.();
     if (announcement && !announcement.valid()) return this.finish(item, "stopped");
-    if (announcement && this.deps.holdAnnouncements?.()) {
+    if ((announcement && this.deps.holdAnnouncements?.()) || this.awaitDictation(item)) {
       // Not started: it keeps its claim and its place, and `resume` tries again on release.
       item.started = false;
       return;
@@ -406,7 +496,9 @@ export class VoiceSpeechManager {
       for (let attempt = 1; ; attempt++) {
         if (announcement) {
           // The shared budget, for every producer: an over-budget line is dropped, never cropped.
-          const line = spokenLine(announcement);
+          // The call sign is this one choke point's too, so every producer's line carries it.
+          item.callSign = this.callSign(announcement);
+          const line = spokenLine(announcement, item.callSign);
           if (line === null) return this.finish(item, "stopped");
           job.text = line;
         }
@@ -418,7 +510,7 @@ export class VoiceSpeechManager {
           delete item.synthesis;
           announcement?.refreshPolicy?.();
           // A policy change during synthesis (private mode, a newer title) rebuilds the line once.
-          if (announcement && announcement.valid() && spokenLine(announcement) !== job.text && attempt < ANNOUNCEMENT_ATTEMPTS) continue;
+          if (announcement && announcement.valid() && spokenLine(announcement, this.callSign(announcement)) !== job.text && attempt < ANNOUNCEMENT_ATTEMPTS) continue;
           item.wav = audio.wav;
           job.durationMs = audio.durationMs;
           break;
@@ -438,9 +530,9 @@ export class VoiceSpeechManager {
   private handOff(item: Playback, deadline: number) {
     const { job, announcement } = item;
     if (this.deps.now() >= deadline) return this.finish(item, "failed");
-    if (announcement && this.deps.holdAnnouncements?.()) {
-      // The talk key went down during synthesis. Nothing was handed off: wait for `resume`, which
-      // prepares again (the synthesizer's cache makes that cheap) and rechecks every policy.
+    if ((announcement && this.deps.holdAnnouncements?.()) || this.awaitDictation(item)) {
+      // The talk key went down, or dictation opened, during synthesis. Nothing was handed off: wait
+      // for `resume`, which prepares again (the synthesizer's cache makes that cheap) and rechecks every policy.
       this.clear(item);
       delete item.wav;
       job.durationMs = null;
@@ -452,7 +544,7 @@ export class VoiceSpeechManager {
         current.voice.id !== job.voice.id) return this.finish(item, "failed");
     if (announcement) {
       announcement.refreshPolicy?.();
-      if (!announcement.valid() || spokenLine(announcement) !== job.text) return this.finish(item, "stopped");
+      if (!announcement.valid() || spokenLine(announcement, item.callSign ?? null) !== job.text) return this.finish(item, "stopped");
       const ready = announcement.checkHandoff?.();
       if (ready === "pending") {
         // Continue at the next page without synthesizing again or extending the preparation deadline.
@@ -470,6 +562,15 @@ export class VoiceSpeechManager {
       return this.finish(item, "failed");
     }
     job.holder = current.instance;
+    const dictation = this.deps.dictation?.();
+    if (item.dictationWaitFrom !== undefined || dictation?.openCount) {
+      // Never the words: only how long the line waited and what dictation was still open.
+      console.warn(`[voice] speech handoff waited for dictation purpose=${job.purpose} ` +
+        `waitedMs=${item.dictationWaitFrom === undefined ? 0 : this.deps.now() - item.dictationWaitFrom} ` +
+        `dictationOpen=${dictation?.openCount ?? 0} draining=${dictation?.draining ?? 0}` +
+        (dictation?.countdown ? " countdown=true" : "") +
+        (dictation?.openCount ? " waitExpired=true" : ""));
+    }
     item.handoff = this.handoffClock(false);
     job.state = "ready";
     this.armPlayback(item, VOICE_SPEECH_START_LIMIT_MS);
@@ -534,10 +635,17 @@ export class VoiceSpeechManager {
       if (!this.held) this.unknown = false;
     }
     if (item.job.purpose === "audition") this.lastAudition = { id: item.job.id, state };
+    this.settle(item, item.dropped ? "dropped" : state);
     this.deps.changed();
     const next = this.jobs.values().next().value;
     if (wasFirst && this.enabled && !this.held && next?.job.state === "preparing" && !next.started) void this.prepare(next);
     return true;
+  }
+
+  private settle(item: Playback, outcome: AnnouncementOutcome) {
+    if (!item.announcement?.settled || item.settled) return;
+    item.settled = true;
+    try { item.announcement.settled(outcome); } catch { /* A producer's bookkeeping cannot break playback. */ }
   }
 
   private confirm(item: Playback) {
@@ -574,6 +682,7 @@ export class VoiceSpeechManager {
     for (const item of this.items()) {
       this.clear(item);
       item.synthesis?.abort();
+      this.settle(item, item.hold ? "stopped" : "dropped");
     }
     this.jobs.clear();
     this.synth.stop();

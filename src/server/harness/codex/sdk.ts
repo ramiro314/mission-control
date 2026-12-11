@@ -447,6 +447,8 @@ class CodexSdkSession implements SdkSessionHandle {
     return this.config.residentCompactionTokenLimit;
   }
 
+  get runtimeClosed(): Promise<void> | undefined { return this.client.runtimeClosed; }
+
   get recoveryProcessId(): number | null {
     return this.client.pid;
   }
@@ -1592,6 +1594,7 @@ export function codexSdkSpec(deps: CodexSdkDeps = defaultCodexSdkDeps): SdkSpec 
         opts.cwd,
         opts.stateHome,
         {
+          ...(opts.childOwner ? {childOwner: opts.childOwner} : {}),
           ...(opts.namedEnvironment ? { namedEnvironment: opts.namedEnvironment } : {}),
           ...(overlay ? { codexHome: overlay } : {}),
           ...(opts.residentStateDir ? { residentStateDir: opts.residentStateDir } : {}),

@@ -720,6 +720,10 @@ function stubRegistry(operational: string[]) {
     reconcilePrUrlMergeability: () => {},
     reconcilePrMerges: (m: Map<string, number>) => merges.push(new Map(m)),
     reconcilePrClosures: () => {},
+    // No same-session stack siblings here: nothing closed to re-read, reopen or settle.
+    closedStackedPrUrls: () => [],
+    reconcileReopenedSiblingPrs: () => {},
+    reconcileClosedSiblingPrs: () => {},
     // No stacked pull requests here: every merge passes the stacked-merge gate unread.
     isStackedTaskPr: () => false,
   };

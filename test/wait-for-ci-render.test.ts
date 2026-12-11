@@ -155,13 +155,23 @@ test("one function picks each member kind's chip for every run view", async () =
   assert.equal(memberPipelineStatus("check", "pass", { checkOutcome: "skipped" }).label, "Skipped");
   assert.equal(memberPipelineStatus("persona", "fail").label, "Changes requested");
   assert.equal(memberPipelineStatus("session_action", undefined).tone, "waiting");
-  // The three views call it rather than keeping their own ternary chains.
+  // The two views call it rather than keeping their own ternary chains.
   const { readFileSync } = await import("node:fs");
-  for (const view of ["RunPipeline.tsx", "WorkflowLadder.tsx", "WorkflowLadderPeek.tsx"]) {
+  for (const view of ["RunPipeline.tsx", "WorkflowLadder.tsx"]) {
     const source = readFileSync(new URL(`../src/web/workflows/${view}`, import.meta.url), "utf8");
     assert.match(source, /memberPipelineStatus\(/, view);
     assert.doesNotMatch(source, /waitForCiStatus\(|reviewerStatus\(/, `${view} re-derives a member chip`);
   }
+  // The peek draws the shared stage walk, whose member status is the same chooser, so a Wait
+  // for CI member reads the Wait for CI words there too.
+  const peek = readFileSync(new URL("../src/web/workflows/WorkflowLadderPeek.tsx", import.meta.url), "utf8");
+  assert.match(peek, /walkWorkflowStages\(/, "WorkflowLadderPeek.tsx");
+  assert.doesNotMatch(peek, /waitForCiStatus\(|reviewerStatus\(/, "WorkflowLadderPeek.tsx re-derives a member chip");
+  const { stageMemberStatus } = await import("../src/shared/workflow-stage-status.ts");
+  const ci = { nodeId: "ci", kind: "wait_for_ci", timeoutMinutes: 30 } as unknown as Parameters<typeof stageMemberStatus>[0];
+  assert.equal(stageMemberStatus(ci, "waiting", null, null, null).label, "Waiting for CI");
+  assert.equal(stageMemberStatus(ci, "error", null, null, null).label, "Blocked");
+  assert.equal(stageMemberStatus(ci, "pass", null, null, null).label, "CI passed");
 });
 
 // ---- node settings ---------------------------------------------------------------------------

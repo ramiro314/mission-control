@@ -12,8 +12,8 @@ import { ResidentDrawerInertNote } from "../components/ResidentPlacementPanel.ts
 import { residentModelSpendAvailable } from "@shared/resident-spend.ts";
 import { AGENT_IDENTITY } from "@shared/agent.ts";
 import { capabilitiesFor } from "@shared/harness-capabilities.ts";
+import { useOfferedResidentAgents } from "./offered-agents.ts";
 import {
-  RESIDENT_AGENTS,
   RESIDENT_LIMITS,
   RESIDENT_MARKER_COLORS,
   RESIDENT_MARKER_LABEL_MAX,
@@ -28,8 +28,9 @@ import {
   type ResidentProfileSectionId,
 } from "@shared/residents.ts";
 import type { ThinkingLevel } from "@shared/types.ts";
-import { personasForDisplay, type PersonaView } from "@shared/workflow.ts";
+import { personaChoiceLabel, personaChoicesForDisplay, personasForDisplay, type PersonaView } from "@shared/workflow.ts";
 import { Tooltip } from "../components/Tooltip.tsx";
+import { missionRouteHash } from "../workflows/useWorkflowRoute.ts";
 import { AttachedRepoChips } from "../components/AttachedRepoChips.tsx";
 import { RepoCombobox } from "../components/RepoCombobox.tsx";
 import { fetchRepos } from "../lib/api.ts";
@@ -180,9 +181,16 @@ function IdentitySection({ draft, update, disabled, profileId = null }: Resident
 }
 
 function PersonaSection({ draft, update, personas, disabled, onCreatePersona }: ResidentEditorSectionProps): React.JSX.Element {
-  const live = personasForDisplay(personas).filter((persona) => persona.archivedAt === null);
-  const selected = personas.find((persona) => persona.id === draft.persona.personaId) ?? null;
-  const stranded = draft.persona.personaId && !live.some((persona) => persona.id === draft.persona.personaId);
+  const { personaId } = draft.persona;
+  // The same list every other Persona picker offers, keeping the profile's own choice when it has
+  // since been archived, or is a built-in shadowed by an operator Persona of the same name: the
+  // daemon still resolves a shadowed built-in by id, so the built-in Sidekick keeps its Persona.
+  const choices = personaChoicesForDisplay(personas, personaId ? [personaId] : []);
+  const selected = personas.find((persona) => persona.id === personaId) ?? null;
+  const listed = !personaId || choices.some(({ persona }) => persona.id === personaId);
+  // The Library lists what `personasForDisplay` keeps: archived Personas stay, but a built-in
+  // shadowed by an operator Persona of the same name does not, so its id opens nothing there.
+  const openable = selected !== null && personasForDisplay(personas).some((persona) => persona.id === selected.id);
   return (
     <div className="resident-fields">
       <label className="field">
@@ -200,14 +208,12 @@ function PersonaSection({ draft, update, personas, disabled, onCreatePersona }: 
             }}
           >
             <option value="">No Persona</option>
-            {stranded && (
-              <option value={draft.persona.personaId} disabled>
-                {selected ? `${selected.name} (archived)` : "A Persona that no longer exists"}
-              </option>
+            {!listed && (
+              <option value={personaId} disabled>A Persona that no longer exists</option>
             )}
-            {live.map((persona) => (
-              <option key={persona.id} value={persona.id}>
-                {persona.name}{persona.builtin ? " · built-in" : ""}
+            {choices.map(({ persona, retained }) => (
+              <option key={persona.id} value={persona.id} disabled={persona.archivedAt !== null}>
+                {personaChoiceLabel(persona, retained)}{persona.builtin && !retained ? " · built-in" : ""}
               </option>
             ))}
             {onCreatePersona && <option value={CREATE_PERSONA_OPTION}>＋ Create a new Persona…</option>}
@@ -215,6 +221,18 @@ function PersonaSection({ draft, update, personas, disabled, onCreatePersona }: 
         </Tooltip>
       </label>
       {selected?.description && <p className="field-hint resident-persona-blurb">{selected.description}</p>}
+      {selected && openable && (
+        // A plain link, so the router's own hashchange handling (and its unsaved-changes gate)
+        // applies, and a modified click still opens the Persona in a new tab.
+        <Tooltip label={`Open ${selected.name} in the Library`}>
+          <a
+            className="resident-persona-link"
+            href={missionRouteHash({ page: "library", shelf: "personas", assetId: selected.id })}
+          >
+            View {selected.name} in the Library
+          </a>
+        </Tooltip>
+      )}
     </div>
   );
 }
@@ -242,6 +260,8 @@ function ExecutionSection({ draft, update, changeHarness, useMcpDefault, disable
   const { resolve: resolveModels } = useHarnessModelCatalogs();
   const levels = capabilitiesFor(agent).effort?.levels ?? [];
   const [pendingHarness, setPendingHarness] = useState<ResidentAgent | null>(null);
+  // A preview harness is offered only while its flag is on, but a saved choice stays listed.
+  const harnesses = useOfferedResidentAgents([agent]);
   const pendingSources = pendingHarness && capabilitiesFor(pendingHarness).mcpSelection?.allNativeSources;
   const chooseHarness = (next: ResidentAgent): void => {
     if (next === agent) return;
@@ -264,7 +284,7 @@ function ExecutionSection({ draft, update, changeHarness, useMcpDefault, disable
             disabled={disabled}
             onChange={(event) => chooseHarness(event.target.value as ResidentAgent)}
           >
-            {RESIDENT_AGENTS.map((id) => (
+            {harnesses.map((id) => (
               <option key={id} value={id}>{AGENT_IDENTITY[id].label}</option>
             ))}
           </select>

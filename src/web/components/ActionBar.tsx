@@ -1,4 +1,6 @@
 import { AnswerAloud, useAnswerAvailability } from "./AnswerAloud.tsx";
+import { sessionEndActions } from "../lib/session-end-actions.ts";
+import { useFeatureFlag } from "../useFeatureFlag.ts";
 import { VoiceIndicator, useVoiceComposerHint } from "./VoiceIndicators.tsx";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import type { Session } from "@shared/types.ts";
@@ -15,7 +17,7 @@ import {
 import { api, type ActionResult } from "../lib/api.ts";
 import { retroOffer, retroOutcome } from "../lib/retro-offer.ts";
 import { composerAnswerCommand, inputCommandDraft, pastedCommandDraft, recalledCommandDraft } from "../lib/answer-command-draft.ts";
-import { clearDraft, draftAnswerChecked, readDraft, readDraftPaste, writeDraft } from "../lib/drafts.ts";
+import { clearDraft, draftAnswerChecked, markDraftRecalled, readDraft, readDraftPaste, readDraftRecalled, writeDraft } from "../lib/drafts.ts";
 import { useComposerActivity } from "../lib/composer-activity.ts";
 import { formatChord, useKeybindings } from "../lib/keybindings.ts";
 import { clearInterrupting, interruptReport, markInterrupting } from "../lib/interrupting.ts";
@@ -208,7 +210,9 @@ export function ActionBar({
   const movableBase = session.task ? movableBaseBranch(session.task) : null;
 
   // Written once so every control tells the same story about the click.
-  const completeLabel = session.task
+  const preview = useFeatureFlag("managed-session-completion");
+  const { enrolled, showComplete, task: completionTask } = sessionEndActions(session, preview);
+  const completeLabel = enrolled ? "Complete this managed session" : session.task
     ? `Record an outcome for "${session.task.title}" and close this session (${formatChord(bindings.complete)})`
     : "This session has no Mission Control task to complete";
   const killLabel = killsMux
@@ -241,7 +245,8 @@ export function ActionBar({
     const text = raw.trim();
     if (!text) return;
     const command = composerAnswerCommand(raw, readDraftPaste(session.id, "send"));
-    const r = await run("send", () => api.sendText(session.id, text, true, answerAloud || undefined, command));
+    const recalledTurnId = readDraftRecalled(session.id, "send");
+    const r = await run("send", () => api.sendText(session.id, text, true, answerAloud || undefined, command, recalledTurnId));
     if (r.ok) {
       const confirmation = sdkDeliveryConfirmation(r.delivery);
       if (confirmation) {
@@ -271,6 +276,7 @@ export function ActionBar({
         restore: (text) => {
           input.value = text;
           writeDraft(session.id, "send", text, recalledCommandDraft(text, latestEditable.answerCommand ?? (latestEditable.answerChoice === false ? false : undefined)), latestEditable.answerChoice === true);
+          markDraftRecalled(session.id, "send", latestEditable.spokenWords !== undefined ? latestEditable.id : undefined);
           setChecked(latestEditable.answerChoice === true);
           input.focus();
           input.setSelectionRange(text.length, text.length);
@@ -373,12 +379,12 @@ export function ActionBar({
   // owns its own Escape, so the chord and the button reach the identical flow.
   function requestComplete() {
     closeComposer();
-    onComplete?.();
+    if (showComplete) onComplete?.();
   }
 
   function requestKill() {
     closeComposer();
-    onKill?.();
+    if (!enrolled) onKill?.();
   }
 
   function requestRequeue() {
@@ -644,18 +650,19 @@ export function ActionBar({
               </button>
             </Tooltip>
           )}
-          {onComplete && (
+          {session.managedEpisode?.refusal && <span>{session.managedEpisode.refusal}</span>}
+          {onComplete && showComplete && (
             <Tooltip label={completeLabel}>
               <button
                 className="act act-complete"
                 onClick={requestComplete}
-                disabled={!session.task}
+                disabled={!completionTask && !enrolled}
               >
                 <Keycap action="complete" /> complete
               </button>
             </Tooltip>
           )}
-          {onKill && (
+          {onKill && !enrolled && (
             <Tooltip label={killLabel}>
               <button className="act act-danger" onClick={requestKill}>
                 <Keycap action="kill" /> kill

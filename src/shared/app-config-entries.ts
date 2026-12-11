@@ -168,6 +168,7 @@ const terminalsFields = {
 
 const worktreesFields = {
   taskRetentionDays: "setting",
+  recoveryDiffRetentionDays: "setting",
   enabled: "setting",
   maxSlots: "setting",
   staleLeaseDays: "setting",
@@ -235,6 +236,7 @@ const workflowFields = {
   skipPassedJudges: "setting",
   checkTestLease: "setting",
   checkTestConcurrency: "setting",
+  autoTrustRepos: "setting",
 } satisfies Record<keyof WorkflowPolicy, AppConfigValueClass>;
 
 const taskSourcesFields = {
@@ -245,6 +247,7 @@ const llmFields = {
   runner: "setting",
   claudeTransport: "setting",
   codexTransport: "setting",
+  geminiTransport: "setting",
   models: "setting",
   runners: "setting",
   efforts: "setting",
@@ -307,6 +310,8 @@ const uiFields = {
   residentCardNameStyles: "setting",
   keybindings: "setting",
   alerts: "setting",
+  inbox: "setting",
+  inboxCategoriesSeeded: "setting",
   richText: "setting",
   keybindingHints: "setting",
   guidedDispatch: "setting",
@@ -329,6 +334,10 @@ const uiFields = {
   compactTopbarItems: "setting",
   pauseCardControls: "setting",
   pauseConsoleControls: "setting",
+  // `operational` until Settings > Achievements gives them an owner and a control; that change
+  // reclassifies both as `setting`. See `docs/plans/achievements/phase-4-page.md`.
+  achievementsEnabled: "operational",
+  achievementsChime: "operational",
   voice: "setting",
 } satisfies Record<keyof UiConfig, AppConfigValueClass>;
 
@@ -341,6 +350,7 @@ const voiceFields = {
   listeningMode: "setting",
   hotkey: "setting",
   autoMuteDuringCalls: "setting",
+  captureSeconds: "setting",
   endOfSpeechMs: "setting",
   separatorWord: "setting",
   showTranscript: "setting",
@@ -352,6 +362,9 @@ const voiceFields = {
   spokenReplies: "setting",
   whenUnsure: "setting",
   planFormsByVoice: "setting",
+  focusBringsForward: "setting",
+  focusSpoken: "setting",
+  heardLog: "setting",
   inputDevice: "setting",
   decisionProvider: "setting",
   backend: "setting",
@@ -395,9 +408,11 @@ const TelemetryIdentitySchema = z.object({
   epoch: z.number().int().min(1),
 });
 
-// Earlier preview builds allowed CODEX_HOME. Preserve the other names on read and restore.
+// Earlier builds allowed CODEX_HOME and GEMINI_CLI_HOME, which the launcher now reserves.
+// Preserve the other names on read and restore.
+const NOW_RESERVED_AGENT_VARIABLES = new Set(["CODEX_HOME", "GEMINI_CLI_HOME"]);
 const StoredAgentEnvironmentSchema = AgentEnvironmentConfigSchema.extend({
-  names: z.array(z.string()).transform((names) => names.filter((name) => name !== "CODEX_HOME"))
+  names: z.array(z.string()).transform((names) => names.filter((name) => !NOW_RESERVED_AGENT_VARIABLES.has(name)))
     .pipe(AgentEnvironmentConfigSchema.shape.names),
 }).default({ names: [] });
 
@@ -546,6 +561,8 @@ export const APP_CONFIG_ENTRIES = {
    * installation it would date a warning that never happened there.
    */
   storageAlerts: wholeEntry("storage.alerts", StorageAlertStateSchema, "operational", null),
+  /** Incomplete native slot observations on this machine, retried after restart. */
+  storagePoolSlotRetries: wholeEntry("storage.poolSlotRetries", z.array(z.string()), "operational", null),
   /**
    * When each storage problem without a timestamp of its own was first and last seen, so its
    * occurrence id survives a restart and a pass that briefly misses it. `operational` with no

@@ -46,6 +46,11 @@ export interface ProcessInspector {
 /** How a read runs. `timeoutScale` multiplies its usual timeout, for a caller's retry. */
 export interface ReadOptions {
   timeoutScale?: number;
+  /**
+   * `listProcesses` prints each start in UTC, for comparison with a persisted UTC timestamp:
+   * a local time is ambiguous in the hour a daylight-saving change repeats.
+   */
+  utcStart?: boolean;
 }
 
 export interface ProcessRow {
@@ -55,7 +60,7 @@ export interface ProcessRow {
   state: string;
   /** The controlling terminal as the system names it, before `normTty`. */
   tty: string;
-  /** The start time as the system prints it (`Fri Jul 31 15:15:37 2026`). */
+  /** The start time as the system prints it (`Fri Jul 31 15:15:37 2026`), in UTC under `utcStart`. */
   start: string;
   /** Full argv, or "" when the command read did not cover this pid. */
   command: string;
@@ -63,6 +68,8 @@ export interface ProcessRow {
 
 export interface ProcessTable {
   rows: ProcessRow[];
+  /** The identity read printed a nonempty row it could not parse, so `rows` misses a process. */
+  incompleteRows?: boolean;
   /** The first read that did not answer completely, or null when every read did. */
   failure: RunResult | null;
   /**

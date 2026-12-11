@@ -1,3 +1,4 @@
+import { ENTERPRISE_PACKAGES_FLAG, type RecommendedPackageView } from "./enterprise-packages.ts";
 import { MACOS_TERMINAL_ID } from "./terminal.ts";
 import { z } from "zod";
 import {
@@ -6,6 +7,7 @@ import {
 } from "./environment-checks.ts";
 import type { PipelineProviderId } from "./pipeline.ts";
 import type { FeatureFlagId } from "./feature-flags.ts";
+import { FACTORY_DROID_PREVIEW_FLAG_ID, GEMINI_INTEGRATION_FLAG_ID } from "./feature-flag-registry.ts";
 import { VOICE_FLAG } from "./voice.ts";
 
 // External tooling Mission Control can explain, split from the daemon probes for the same
@@ -46,6 +48,12 @@ export const SETUP_DEPENDENCY_IDS = [
   "voice-model",
   "voice-microphone",
   MACOS_TERMINAL_ID,
+  "factory-droid-cli",
+  "factory-droid-key",
+  "gemini-cli",
+  "gemini-mcp-trust",
+  "agy-cli",
+  "agy-auth",
 ] as const;
 
 export type SetupDependencyId = (typeof SETUP_DEPENDENCY_IDS)[number];
@@ -82,6 +90,7 @@ export const SETUP_FAMILY_IDS = [
   "pipelines",
   "runtime",
   "voice",
+  "factory-droid",
 ] as const;
 
 export type SetupFamilyId = (typeof SETUP_FAMILY_IDS)[number];
@@ -144,6 +153,12 @@ export const SETUP_FAMILY_INFO: Record<SetupFamilyId, SetupFamilyInfo> = {
     description: "What voice addressing needs before it can listen on this machine.",
     flag: VOICE_FLAG,
   },
+  "factory-droid": {
+    id: "factory-droid",
+    label: "Factory Droid",
+    description: "Readiness preview only. Mission Control cannot dispatch Factory Droid sessions yet.",
+    flag: FACTORY_DROID_PREVIEW_FLAG_ID,
+  },
 };
 
 /**
@@ -181,7 +196,7 @@ export interface SetupGuideLink {
  * fact about this machine right now, and it is the one an operator with Herdr installed is
  * far more likely to be missing.
  */
-export const SETUP_SERVICE_IDS = ["herdr-server", "cmux-app", "cmux-socket-control", "claude-mcp-trust", "codex-mcp-trust"] as const;
+export const SETUP_SERVICE_IDS = ["herdr-server", "cmux-app", "cmux-socket-control", "claude-mcp-trust", "codex-mcp-trust", "gemini-mcp-trust"] as const;
 
 export type SetupServiceId = (typeof SETUP_SERVICE_IDS)[number];
 
@@ -211,6 +226,13 @@ export const SETUP_SERVICE_INFO: Record<
     label: "Codex Mission Control MCP trust",
     started: "Mission Control MCP is allowed by default in Codex. Explicit restrictions still apply. Restart sessions to apply.",
     refused: "The Codex MCP trust setting could not be written.",
+    retry: "Fix the file named above as described, then press Re-check.",
+  },
+  "gemini-mcp-trust": {
+    id: "gemini-mcp-trust",
+    label: "Gemini CLI Mission Control MCP trust",
+    started: "Mission Control MCP is trusted in Gemini CLI. Policy rules still apply. Restart sessions to apply.",
+    refused: "The Gemini CLI MCP trust setting could not be written.",
     retry: "Fix the file named above as described, then press Re-check.",
   },
   "herdr-server": {
@@ -396,6 +418,11 @@ export interface SetupDependencyInfo {
    * away from the install it follows. Must name a row in the same family.
    */
   after?: ActiveSetupDependencyId;
+  /**
+   * A preview feature flag this row follows inside an otherwise always-shown family.
+   * While off, the row is neither probed nor listed.
+   */
+  flag?: FeatureFlagId;
 }
 
 /** The catalog remedy this host is offered for one dependency. */
@@ -794,15 +821,101 @@ export const SETUP_DEPENDENCY_INFO: Record<ActiveSetupDependencyId, SetupDepende
       label: "Terminal automation guide",
     }),
   },
+  "factory-droid-cli": {
+    id: "factory-droid-cli",
+    label: "Factory Droid CLI",
+    family: "factory-droid",
+    requirement: "optional",
+    enables: "Checks whether the daemon can resolve an executable named droid, without launching it.",
+    remedies: everywhere({ kind: "link", url: "https://docs.factory.com/droid-cli/quickstart", label: "Install Droid on the daemon host" }),
+  },
+  "factory-droid-key": {
+    id: "factory-droid-key",
+    label: "Factory Droid API key",
+    family: "factory-droid",
+    requirement: "optional",
+    enables: "Checks key presence only. Create a private FACTORY_API_KEY file in the daemon's Mission Control state directory (mode 0600), then press Re-check.",
+    remedies: everywhere({ kind: "link", url: "https://docs.factory.com/sdk/typescript", label: "Factory API key guide" }),
+  },
+  "gemini-cli": {
+    id: "gemini-cli",
+    label: "Gemini CLI",
+    family: "agents",
+    requirement: "recommended",
+    flag: GEMINI_INTEGRATION_FLAG_ID,
+    enables: "Without it, Gemini CLI sessions cannot launch or resume.",
+    remedies: everywhere({
+      kind: "command",
+      purpose: "install",
+      argv: ["npm", "install", "-g", "@google/gemini-cli"],
+      note: "Install the official Google Gemini CLI npm package globally. This installer requires external Node and npm.",
+    }),
+  },
+  "gemini-mcp-trust": {
+    id: "gemini-mcp-trust",
+    label: "Gemini CLI Mission Control MCP trust",
+    family: "extensions",
+    requirement: "recommended",
+    flag: GEMINI_INTEGRATION_FLAG_ID,
+    enables: "Lets Gemini CLI sessions you start yourself call Mission Control MCP tools without a confirmation prompt. Sessions Mission Control starts carry their own launch policy. Policy rules still apply.",
+    remedies: everywhere({
+      kind: "service",
+      service: "gemini-mcp-trust",
+      label: "Trust Mission Control in Gemini CLI",
+      note: "Set trust to true on mcpServers.mission-control in ~/.gemini/settings.json, preserving other settings and a recovery copy. Restart Gemini CLI sessions to apply. Needs the MCP server registered in Gemini CLI; this offers Install Claude integrations when it is not.",
+    }),
+  },
+  // Google's Antigravity CLI, where Mission Control's Gemini sessions are moving: Google
+  // refuses personal accounts in the Gemini CLI. Detection only for now, so both rows are
+  // optional - no session runs on `agy` yet.
+  "agy-cli": {
+    id: "agy-cli",
+    label: "Antigravity CLI",
+    family: "agents",
+    requirement: "optional",
+    flag: GEMINI_INTEGRATION_FLAG_ID,
+    enables: "Gemini sessions are moving to Google's Antigravity CLI (agy), which accepts a personal Google account. Mission Control reads its location and version; nothing runs on it yet.",
+    remedies: everywhere({ kind: "link", url: "https://antigravity.google", label: "Get Antigravity" }),
+  },
+  "agy-auth": {
+    id: "agy-auth",
+    label: "Antigravity CLI sign-in",
+    family: "agents",
+    requirement: "optional",
+    flag: GEMINI_INTEGRATION_FLAG_ID,
+    after: "agy-cli",
+    enables: "Checked with agy usage --json, which reads the account's quota and sends no prompt. No sign-in starts during detection.",
+    remedies: everywhere({
+      kind: "command",
+      purpose: "sign-in",
+      argv: ["agy", "acp", "--login"],
+      note: "Sign the Antigravity CLI in with your Google account in a terminal, then press Re-check.",
+    }),
+  },
 };
 
 /**
- * Every preview flag a Setup reading depends on: a family that follows one. A dashboard re-reads
+ * Whether a dependency row's own preview flag (and its family's preview flag) are on.
+ * Without `flagOn`, every flag counts as on (matching `setupFamilyFlagOn`).
+ */
+export function setupDependencyFlagOn(
+  id: ActiveSetupDependencyId,
+  flagOn?: (flag: FeatureFlagId) => boolean,
+): boolean {
+  const info = SETUP_DEPENDENCY_INFO[id];
+  if (!setupFamilyFlagOn(info.family, flagOn)) return false;
+  return info.flag === undefined || flagOn === undefined || flagOn(info.flag);
+}
+
+/**
+ * Every preview flag a Setup reading depends on: a family or dependency row that follows one. A dashboard re-reads
  * Setup when any of these changes, so a row never reports a flag as it was before the switch.
  */
-export const SETUP_FLAG_INPUTS: readonly FeatureFlagId[] = [...new Set<FeatureFlagId>(
-  Object.values(SETUP_FAMILY_INFO).flatMap((family) => (family.flag ? [family.flag] : [])),
-)];
+export const SETUP_FLAG_INPUTS: readonly FeatureFlagId[] = [...new Set<FeatureFlagId>([
+  ...Object.values(SETUP_FAMILY_INFO).flatMap((family) => (family.flag ? [family.flag] : [])),
+  ...Object.values(SETUP_DEPENDENCY_INFO).flatMap((dep) => (dep.flag ? [dep.flag] : [])),
+  ENTERPRISE_PACKAGES_FLAG,
+])];
 
 /**
  * The resolved state of `SETUP_FLAG_INPUTS` as one string, one character per flag.
@@ -813,16 +926,20 @@ export function setupFlagsKey(flagOn: (flag: FeatureFlagId) => boolean): string 
 
 /**
  * The flags a Setup reading is stamped with (`SetupChecksView.flagsKey`): `setupFlagsKey` while a
- * family that follows a flag is on, and nothing otherwise. Only then does any reading depend on
- * these flags, and with every such family off the response stays the one an install without
+ * gated family, gated dependency row, or the enterprise package preview is on, and nothing otherwise. Only then does any reading depend on
+ * these flags, and with every such flag off the response stays the one an install without
  * them gave. The dashboard computes the live stamp the same way and re-reads on a mismatch.
  */
 export function setupReadingFlags(flagOn: (flag: FeatureFlagId) => boolean): string | undefined {
-  const gated = SETUP_FAMILY_IDS.some((family) => {
+  const gatedFamily = SETUP_FAMILY_IDS.some((family) => {
     const flag = SETUP_FAMILY_INFO[family].flag;
     return flag !== undefined && flagOn(flag);
   });
-  return gated ? setupFlagsKey(flagOn) : undefined;
+  const gatedDependency = ACTIVE_SETUP_DEPENDENCY_IDS.some((id) => {
+    const flag = SETUP_DEPENDENCY_INFO[id].flag;
+    return flag !== undefined && flagOn(flag);
+  });
+  return gatedFamily || gatedDependency || flagOn(ENTERPRISE_PACKAGES_FLAG) ? setupFlagsKey(flagOn) : undefined;
 }
 
 /**
@@ -886,6 +1003,7 @@ export const DEFAULT_SETUP_BANNER_DISMISSAL: SetupBannerDismissal = {
 };
 
 export interface SetupRowView {
+  recommendations?: RecommendedPackageView[];
   rowId: SetupRowId;
   label: string;
   family: SetupFamilyId;
@@ -897,6 +1015,7 @@ export interface SetupRowView {
 }
 
 export interface SetupChecksView {
+  packageCatalogError?: string;
   /** Absent on older daemons. Never infer a bundled runtime from the connected UI. */
   runtime?: SetupRuntimeView;
   /** Positive readiness from Setup's Pi CLI probe; consumers do not reconstruct it from rows. */
@@ -917,8 +1036,8 @@ export interface SetupChecksView {
    */
   home: string;
   /**
-   * The flags this reading was taken under (`setupReadingFlags`): present only while a family
-   * that follows a flag (Voice) is on. The dashboard re-reads when the live stamp differs,
+   * The flags this reading was taken under (`setupReadingFlags`): present only while a gated family
+   * or the enterprise package preview is on. The dashboard re-reads when the live stamp differs,
    * including a switch made between this read and its first snapshot.
    */
   flagsKey?: string;

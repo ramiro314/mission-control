@@ -1,3 +1,4 @@
+import { managedEndDisposition, type ManagedEpisodeView } from "@shared/types.ts";
 import { markReportRead, type ReportItem } from "@shared/reports.ts";
 import type { SpeakerSummary } from "@shared/voice-announcements.ts";
 import type { InboxMessageKind } from "@shared/inbox.ts";
@@ -5,6 +6,8 @@ import type { TaskPlanInputChange } from "@shared/managed-plans.ts";
 import type { FeatureFlagIntent, FeatureFlagsConfig } from "@shared/feature-flags.ts";
 import { HEADLESS_SETUP_ROUTES, type HeadlessSetupRead, type HeadlessSetupLine, type SetupStepId } from "@shared/headless-setup.ts";
 import type { HeardEntry, VoiceCard } from "@shared/voice-routing.ts";
+import type { HeardLogPage, HeardLogStatus } from "@shared/voice-heard-log.ts";
+import { VOICE_PRACTICE_TOUR_ID, type VoicePracticeAgent, type VoicePracticeLeftover } from "@shared/voice-practice.ts";
 import { VOICE_DASHBOARD_CONFIRM_MS } from "@shared/voice-answers.ts";
 import type { VoiceConfig, VoiceConfigPatch, VoiceIndicatorId, VoiceInputDevice, VoiceModelState, VoiceProviderIntent, VoiceRevision, VoiceState } from "@shared/voice.ts";
 import type { VoiceDecisionKeyReport, VoiceKeyProvider } from "@shared/voice-decide.ts";
@@ -124,6 +127,8 @@ import type {
   WorktreesConfigPatch,
   AttentionDismissal,
   AttentionDismissalWrite,
+  AttentionSnooze,
+  SnoozeAttentionItem,
   InspectorFindingsResponse,
   ReportGuidanceView,
 } from "@shared/protocol.ts";
@@ -142,6 +147,7 @@ import type {
   WorktreeActionRequest,
   WorktreeActionSubmitResult,
   WorktreeInventory,
+  WorktreeLeftoversView,
   WorktreeRiskKey,
 } from "@shared/worktrees.ts";
 import type {
@@ -398,6 +404,10 @@ export async function fetchHarnessModelCatalogs(
 export const fetchWorktrees = (signal?: AbortSignal) =>
   fetchJsonWithSignal<WorktreeInventory>("/api/worktrees", signal);
 
+/** Settings > Worktrees > Leftover checkouts alone, for Storage's overview. Null when unavailable. */
+export const fetchWorktreeLeftovers = (signal?: AbortSignal) =>
+  fetchJsonWithSignal<WorktreeLeftoversView>("/api/worktrees/leftovers", signal);
+
 async function fetchJsonWithSignal<T>(path: string, signal?: AbortSignal): Promise<T | null> {
   try {
     const res = await actionFetch(path, { signal });
@@ -614,7 +624,23 @@ export async function fetchVoiceCardTime(signal: AbortSignal, header = "X-Voice-
   }
 }
 export const fetchRecentlyHeard = (signal: AbortSignal) =>
-  fetchJsonWithSignal<{ entries: HeardEntry[] }>("/api/voice/heard", signal);
+  fetchJsonWithSignal<{ entries: HeardEntry[]; log?: HeardLogStatus }>("/api/voice/heard", signal);
+/**
+ * A page of the heard log, newest first: strictly below a `before`/`beforeId` cursor, heard at or
+ * after `since`, the rows named in `ids`, or from the newest when `from` is null. Null on a failed read.
+ */
+export async function fetchHeardLogPage(from: { before: number; beforeId: string } | { since: number } | { ids: readonly string[] } | null,
+  limit: number, signal: AbortSignal) {
+  const query = new URLSearchParams({ limit: String(limit) });
+  if (from && "since" in from) query.set("since", String(from.since));
+  else if (from && "ids" in from) query.set("ids", from.ids.join(","));
+  else if (from) {
+    query.set("before", String(from.before));
+    query.set("beforeId", from.beforeId);
+  }
+  const read = await fetchJsonWithSignal<{ log: HeardLogPage }>("/api/voice/heard?" + query.toString(), signal);
+  return read?.log ?? null;
+}
 /** The live listener's input devices, or null while the `voice` flag is off or on a failed read. */
 export const fetchVoiceDevices = (signal?: AbortSignal) => fetchJson<{ devices: VoiceInputDevice[]; listener: boolean }>("/api/voice/devices", { signal });
 /** The decision provider in use and each provider's key source; never a key. Null while voice is off. */
@@ -1311,9 +1337,9 @@ export async function fetchRepos(options: { rescan?: boolean } = {}): Promise<st
  */
 export type RepoReadOutcome = "answered" | "held" | "failed" | "dropped";
 
-/** `fetchRepos`, with how the read ended. Never throws. */
+/** `fetchRepos`, with how the read ended. Never throws; a read that `signal` stops ends as a failed one. */
 export async function fetchReposAnswer(
-  options: { rescan?: boolean } = {},
+  options: { rescan?: boolean; signal?: AbortSignal } = {},
 ): Promise<{ repos: string[]; outcome: RepoReadOutcome }> {
   // Captured before the request: one sent before the directories changed answers for the
   // directories that were, and is dropped rather than cached or returned.
@@ -1326,7 +1352,7 @@ export async function fetchReposAnswer(
       ? { repos: held(), outcome: "dropped" }
       : { repos: held(), outcome: lastRepos ? "held" : "failed" };
   try {
-    const res = await actionFetch(options.rescan ? "/api/repos?rescan=1" : "/api/repos");
+    const res = await actionFetch(options.rescan ? "/api/repos?rescan=1" : "/api/repos", options.signal ? { signal: options.signal } : {});
     if (!res.ok || generation !== repoCacheGeneration) return failure();
     const data = (await res.json()) as unknown;
     if (!Array.isArray(data) || generation !== repoCacheGeneration) return failure();
@@ -1436,6 +1462,13 @@ const put = <T extends ActionResult = ActionResult>(path: string, body?: unknown
   request<T>("PUT", path, body, options);
 const patch = (path: string, body?: unknown) => request("PATCH", path, body);
 const del = (path: string) => request("DELETE", path);
+
+/**
+ * How long voice practice waits for start or stop, and for the repository list a start needs.
+ * Start and stop may wait on the daemon closing up to two earlier agents, 10 seconds each
+ * (`PRACTICE_STOP_WAIT_MS` in `routes.ts`), so this leaves room.
+ */
+export const VOICE_PRACTICE_REQUEST_MS = 60_000;
 
 function voiceSpeechRequestOptions(cancel?: AbortSignal): { signal: AbortSignal } {
   const deadline = AbortSignal.timeout(5000);
@@ -1596,6 +1629,10 @@ export async function fetchQueue(
     return { ok: false };
   }
 }
+
+/** The newest turns of a session's conversation, or null on a failed read. */
+export const fetchTranscriptTail = (id: string, signal?: AbortSignal) =>
+  fetchJsonWithSignal<{ messages?: TranscriptMessage[] }>(`/api/sessions/${encodeURIComponent(id)}/transcript`, signal);
 
 /**
  * The page of turns immediately before a byte offset - the conversation panel's
@@ -2143,8 +2180,8 @@ export const api = {
       `/api/sessions/${encodeURIComponent(id)}/file/open`,
       { path, target },
     ),
-  sendText: (id: string, text: string, submit = true, answerAloud?: boolean, answerCommand?: boolean) =>
-    post(`/api/sessions/${encodeURIComponent(id)}/send`, { text, submit, answerAloud, answerCommand }),
+  sendText: (id: string, text: string, submit = true, answerAloud?: boolean, answerCommand?: boolean, recalledTurnId?: string) =>
+    post(`/api/sessions/${encodeURIComponent(id)}/send`, { text, submit, answerAloud, answerCommand, recalledTurnId }),
   /** Queue a Stuck row's fixed Nudge, Continue or push message. */
   sendInboxMessage: (id: string, kind: InboxMessageKind) =>
     post(`/api/sessions/${encodeURIComponent(id)}/inbox-message`, { kind }),
@@ -2223,6 +2260,17 @@ export const api = {
   /** End a session's declared wait. `awaitingId` refuses a wait the session re-declared since. */
   clearAwaiting: (id: string, awaitingId: string) =>
     post(`/api/sessions/${encodeURIComponent(id)}/awaiting/clear`, { awaitingId }),
+  managedHistory: () => fetchJson<import("@shared/types.ts").ManagedEpisodeView[]>("/api/managed-episodes"),
+  endEpisode: (episode: ManagedEpisodeView) => post(`/api/managed-episodes/${encodeURIComponent(episode.id)}/end`, {
+    expectedSessionId: episode.sessionId, expectedTaskId: episode.taskId, expectedDisposition: managedEndDisposition(episode)
+  }),
+  resumeEpisode: (id: string, backend: string) => post(`/api/managed-episodes/${encodeURIComponent(id)}/resume`, {backend,payload:"agent"}),
+  /** Retry the guarded return of an ended episode's held checkouts; every guard is rechecked. */
+  retryEpisodeReturn: (id: string) => post(`/api/managed-episodes/${encodeURIComponent(id)}/return`, {}),
+  /** Restore a recovery diff to a separate checkout. The daemon replays and verifies before handoff. */
+  restoreRecoveryItem: (itemId: string, destination: string) =>
+    post<ActionResult & { restore?: import("@shared/types.ts").RecoveryRestoreView; baseOid?: string }>(
+      `/api/recovery-items/${encodeURIComponent(itemId)}/restore`, { destination }),
   kill: (id: string) => post(`/api/sessions/${encodeURIComponent(id)}/kill`),
   /** Pause one session: freeze it now, or once its current turn ends. */
   pauseSession: (id: string, mode: SessionPauseMode = "now") =>
@@ -2420,8 +2468,11 @@ export const api = {
     selections?: PlanDecisionAnswer[] | null,
     approveFutureBundles = false,
     voiceSubmitId?: string,
+    workflowDecisionRequestId?: string,
+    goalAmendmentClick?: string,
   ) =>
-    post(`/api/reviews/${encodeURIComponent(id)}/resolve`, { action, response, selections, approveFutureBundles, voiceSubmitId }),
+    post<ActionResult & { code?: string }>(`/api/reviews/${encodeURIComponent(id)}/resolve`,
+      { action, response, selections, approveFutureBundles, voiceSubmitId, workflowDecisionRequestId, goalAmendmentClick }),
   /**
    * "Remind me later" on a `request_input` question: park it for `delay` and release the agent
    * with what to do meanwhile. The daemon adds the delay to its own clock.
@@ -2441,10 +2492,10 @@ export const api = {
    * model, kind, Workflow, MCP posture - is fixed by the named tour's server-side recipe, so
    * these stay one narrow doorway per tour rather than a second general dispatcher.
    */
-  startTourDemo: (tourId: TourId, repoRoot: string) =>
+  startTourDemo: (tourId: TourId, repoRoot: string, expectedModel: string) =>
     post<ActionResult & { task?: Task }>(
       `/api/tours/${encodeURIComponent(tourId)}/dispatch`,
-      { repoRoot },
+      { repoRoot, expectedModel },
     ),
   /** Launch the fixed conversation a tour uses when it starts on an empty fleet. */
   startTourPreview: (tourId: TourId, repoRoot: string) =>
@@ -2460,6 +2511,28 @@ export const api = {
     post<ActionResult & { runId?: string; seeded?: boolean }>(
       `/api/tours/${encodeURIComponent(tourId)}/seed-run`,
     ),
+  /**
+   * Launch voice practice's two agents in `repoRoot`, closing any an earlier run left open. The
+   * call signs are the daemon's choice: the first of each fixed list no real agent answers to.
+   */
+  /**
+   * Launch the practice agents for the page's run (`runId`), which its stop names when it leaves.
+   * Bounded, like stop, so one answer that never comes cannot hold the page's later calls.
+   */
+  startVoicePractice: (repoRoot: string, runId?: string) =>
+    post<ActionResult & { agents?: VoicePracticeAgent[] }>(`/api/tours/${VOICE_PRACTICE_TOUR_ID}/start`,
+      { repoRoot, ...(runId ? { runId } : {}) }, { signal: AbortSignal.timeout(VOICE_PRACTICE_REQUEST_MS) }),
+  /** Close the practice agents a page launched (`taskIds`, its `runId`), or with neither every one still open. */
+  stopVoicePractice: (taskIds?: readonly string[], runId?: string) => post<ActionResult & { closed?: number; failed?: VoicePracticeLeftover[] }>(
+    `/api/tours/${VOICE_PRACTICE_TOUR_ID}/stop`, taskIds?.length || runId
+      ? { ...(taskIds?.length ? { taskIds } : {}), ...(runId ? { runId } : {}) } : undefined,
+    { signal: AbortSignal.timeout(VOICE_PRACTICE_REQUEST_MS) }),
+  /**
+   * The practice page's typed fallback: route one typed line the way a heard one is routed, among
+   * the practice agents only. `accepted` is false when voice is off.
+   */
+  sendVoicePracticeLine: (text: string) =>
+    post<ActionResult & { accepted?: boolean }>("/api/voice/practice/utterance", { text }),
   /** Record the tour's fixed outcome and close any session it launched. */
   completeTourTask: (tourId: TourId, taskId: string) =>
     post<ActionResult & { task?: Task }>(
@@ -2587,6 +2660,15 @@ export const api = {
       accepted?: { itemId: string; revision: number }[];
       superseded?: string[];
     }>(`/api/attention/dismissals`, { items }),
+  // Stuck rows set aside with Remind me later (`src/server/attention-snoozes.ts`), under the
+  // `inbox-title-bar` preview. Null from the read means "not known", never "nothing snoozed".
+  listAttentionSnoozes: () =>
+    fetchJsonWithSignal<{ snoozes: AttentionSnooze[] }>("/api/attention/snoozes"),
+  // The daemon sets the return time from its own clock and the chosen preset.
+  snoozeAttentionItem: (snooze: SnoozeAttentionItem) =>
+    post<ActionResult & { snooze?: AttentionSnooze }>(`/api/attention/snoozes`, snooze),
+  // Show now: brings the row back before its time, through the sweep's own clear path.
+  clearAttentionSnooze: (itemId: string) => del(`/api/attention/snoozes/${encodeURIComponent(itemId)}`),
   reportLaunchFailure: (taskId: string, repoRoot: string) =>
     post<ActionResult & { task?: Task; existing?: boolean }>(`/api/launch-failures/report`, { taskId, repoRoot }),
   retryLaunchFailure: (taskId: string) =>
@@ -2725,6 +2807,7 @@ export const api = {
     return signal.aborted ? { ok: false, error: "The request timed out." } : result;
   },
   clearRecentlyHeard: (signal: AbortSignal) => request("DELETE", "/api/voice/heard", undefined, { signal }),
+  clearHeardLog: (signal: AbortSignal) => request("DELETE", "/api/voice/heard/log", undefined, { signal }),
   setVoiceIndicator: (id: VoiceIndicatorId, enabled: boolean, signal: AbortSignal) =>
     put<VoiceUiWriteResult>("/api/voice/indicators", { id, enabled }, { signal }),
   setVoiceMuted: (muted: boolean, signal: AbortSignal) =>
@@ -2961,8 +3044,8 @@ export const api = {
   reattachQueue: (id: string, noteKey: string) =>
     post(`/api/sessions/${encodeURIComponent(id)}/queue/reattach`, { noteKey }),
   /** Deliver a whole multi-line prompt as one bracketed-paste submission. */
-  injectPrompt: (id: string, text: string, buffer = true, answerAloud?: boolean, answerCommand?: boolean) =>
-    post(`/api/sessions/${encodeURIComponent(id)}/inject`, { text, buffer, answerAloud, answerCommand }),
+  injectPrompt: (id: string, text: string, buffer = true, answerAloud?: boolean, answerCommand?: boolean, recalledTurnId?: string) =>
+    post(`/api/sessions/${encodeURIComponent(id)}/inject`, { text, buffer, answerAloud, answerCommand, recalledTurnId }),
 
   // ---- Session History ----
 

@@ -72,6 +72,10 @@ export const STATE_DENY_FILES = [
   "foreman-spend-quarantine.*",
   // The desktop shell's voice endpoint for one port, which carries its connection details.
   "desktop-voice-*.json",
+  // The operator's enterprise package catalog for Setup.
+  "enterprise-packages.json",
+  // The Factory Droid API key file Setup checks for.
+  "FACTORY_API_KEY",
 ] as const;
 
 export const STATE_DENY_DIRS = [
@@ -108,6 +112,8 @@ export const STATE_DENY_DIRS = [
   "voice",
   // Sealed repository snapshots submitted for Persona review, other tasks' content.
   "workflow-repositories",
+  // Expiring diffs of ended checkouts' unfinished work, other tasks' content.
+  "recovery-diffs",
 ] as const;
 
 /** Dispatched worktrees live in the state dir, and the Inspector reviews one of them. */

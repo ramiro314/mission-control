@@ -15,6 +15,7 @@ export interface Proc {
   /** Raw `lstart` string, used as a stable component of session identity. */
   startRaw: string;
   startMs: number;
+  zombie?: boolean;
   /** Full argv as reported by ps. */
   command: string;
   /** Which agent this process is, if any. */
@@ -199,10 +200,29 @@ export function backgroundAgentOf(command: string): AgentType | null {
   return found && !isSession(found.harness, command) ? found.harness.id : null;
 }
 
+/**
+ * Locate the token index where a harness's own CLI flags/subcommands begin: right after
+ * argv[0] for a direct binary (`gemini --acp`, `claude daemon run`), or right after the
+ * script path matching `h.detect.argvSignatures` when launched through an interpreter
+ * (`node /.../gemini-cli/dist/index.js --acp`). Only the two tokens immediately after that
+ * entry are inspected so prompt prose further down argv can never match.
+ */
+function roleArgsStart(h: Harness, tokens: readonly string[]): number {
+  const base = (tokens[0] ?? "").replace(/.*\//, "");
+  if (h.detect.commands.includes(base)) return 1;
+  const sigIndex = tokens.findIndex(
+    (tok, index) => index > 0 && h.detect.argvSignatures.some((sig) => tok.includes(sig)),
+  );
+  return sigIndex >= 0 ? sigIndex + 1 : 1;
+}
+
 /** The role check itself, against one harness's declared vocabulary. */
 function isSession(h: Harness, command: string): boolean {
   const { subcommands, flags } = h.detect.background;
-  const [, one, two] = command.split(/\s+/).filter(Boolean);
+  const tokens = command.split(/\s+/).filter(Boolean);
+  const start = roleArgsStart(h, tokens);
+  const one = tokens[start];
+  const two = tokens[start + 1];
   if (one === undefined) return true;
   if (flags.includes(one) || subcommands.includes(one)) return false;
   return !(two !== undefined && subcommands.includes(`${one} ${two}`));
@@ -295,6 +315,8 @@ export function describeFailure(result: RunResult): string {
 }
 
 export interface ProcessSnapshot {
+  /** The identity pass contained a nonempty row it could not parse. */
+  incompleteLifetimes?: boolean;
   processes: Proc[];
   /** Non-null when either system-wide ps read did not produce a complete answer. */
   unknownReason: string | null;
@@ -315,21 +337,27 @@ export async function listProcessesSnapshot(
   options?: ReadOptions,
 ): Promise<ProcessSnapshot> {
   // A function is a test's command runner: the POSIX inspector's reads, issued through it.
+  const readOptions = typeof source === "function" ? options : source ?? options;
   const table = typeof source === "function"
-    ? await createPosixProcessInspector({ ...defaultCommandRunner, run: source }).listProcesses(options)
-    : await processInspector().listProcesses(source ?? options);
+    ? await createPosixProcessInspector({ ...defaultCommandRunner, run: source }).listProcesses(readOptions)
+    : await processInspector().listProcesses(readOptions);
   const procs: Proc[] = [];
+  // A nonempty identity row the listing could not parse, or a start it could not date.
+  let incompleteLifetimes = table.incompleteRows === true;
   const cwdScopePids: number[] = [];
   const effectiveUid = typeof process.geteuid === "function" ? process.geteuid() : null;
   for (const row of table.rows) {
     if (effectiveUid !== null && row.uid === effectiveUid && !row.state.startsWith("Z")) cwdScopePids.push(row.pid);
+    const startMs = parseStart(row.start + (readOptions?.utcStart ? " UTC" : ""));
+    if (startMs <= 0) incompleteLifetimes = true;
     const match = matchAgent(row.command);
     procs.push({
       pid: row.pid,
       ppid: row.ppid,
       tty: normTty(row.tty),
       startRaw: row.start,
-      startMs: parseStart(row.start),
+      startMs,
+      ...(row.state.startsWith("Z") ? {zombie: true} : {}),
       command: row.command,
       agent: match?.agent ?? null,
       agentNative: match?.native ?? false,
@@ -337,6 +365,7 @@ export async function listProcessesSnapshot(
   }
   return {
     processes: procs,
+    incompleteLifetimes,
     unknownReason: table.failure
       ? `process listing failed: ${describeFailure(table.failure)}`
       : effectiveUid === null

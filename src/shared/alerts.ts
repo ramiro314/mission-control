@@ -64,7 +64,13 @@ export type AlertKind =
    */
   | "report"
   /** A conflicting pull request entered the daemon's blocked set: nothing is handling it. */
-  | "pr-conflict";
+  | "pr-conflict"
+  /**
+   * An achievement unlocked while away. Never raised by `detectAlerts` and never delivered: the
+   * daemon folds one per unlock into the open away window, only so the away card's summary
+   * counts it. The return digest reads achievements from their own store.
+   */
+  | "achievement";
 export type AlertSeverity = "attention" | "info";
 
 /**

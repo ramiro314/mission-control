@@ -15,9 +15,11 @@ import { LAUNCH_SCRIPT_FILE } from "../terminal/launch-process.ts";
 import { beginResumeLaunch, createResumeLease, reconcileResumeLeases, resumeLeaseRoot,
   revokeResumeLease, writeResumeRecord, type ResumeLease } from "../terminal/resume-lease.ts";
 import { harnessFor, resumeArgvFor } from "./index.ts";
+import { standingInstructionsForResume } from "../instructions/resume.ts";
 
 export interface ResumeContext {
   managed: boolean;
+  directoryGrants?: readonly import("../terminal/directory-grant.ts").DirectoryGrant[];
   resolveNamedEnvironment?: (launchHome: string) => Promise<NamedAgentEnvironment | undefined>;
   requiredTools: readonly MissionMcpTool[];
   extraDirs: readonly string[];
@@ -46,6 +48,7 @@ export interface PreparedResume extends Pick<ResumeContext, "resolveNamedEnviron
   cwd: string;
   argv: string[];
   wrappedArgv: string[];
+  extraDirs?: readonly string[];
   stateHome: string;
   lease: ResumeLease;
   requiredTools: readonly MissionMcpTool[];
@@ -134,13 +137,21 @@ export async function prepareTerminalResume(
   const dispose = () => { preparing.delete(lease.id); return revokeResumeLease(lease); };
   try {
     const harness = harnessFor(session.agent);
-    // SDK launch history has no durable subset ledger. Preserve the complete vocabulary.
+    // SDK launch history has no durable subset ledger. Preserve the complete vocabulary - for a
+    // harness that has one. A harness with no Mission tools integration (`missionTools: null`)
+    // launched this conversation without tools on either runtime, so being managed asks it to
+    // carry nothing; tools the task itself requires still refuse below, exactly as dispatch does.
+    const carriesTools = harness.missionTools !== null;
     const requiredTools = [...new Set([...context.requiredTools,
-      ...(session.runtime === "sdk" ? MISSION_MCP_TOOLS : [])])];
-    const needsTools = context.managed || requiredTools.length > 0;
+      ...(session.runtime === "sdk" && carriesTools ? MISSION_MCP_TOOLS : [])])];
+    const needsTools = (carriesTools && context.managed) || requiredTools.length > 0;
     if (needsTools && requiredTools.length === 0) requiredTools.push(...MISSION_MCP_TOOLS);
     let descriptor: MissionMcpDescriptor | null = null;
     let instrumented = false;
+    let toolsEnv: Record<string, string> = {};
+    // The launch's snapshot, carried whether or not this resume is managed: a conversation whose
+    // task is gone resumes unmanaged and still has the rules it launched with.
+    const standingInstructions = standingInstructionsForResume(session.agentSessionId ?? session.id);
     if (needsTools) {
       const available = await missionToolsAvailability(session.agent);
       if (!available.available) throw new Error(available.reason ?? "Mission tools are unavailable");
@@ -155,10 +166,15 @@ export async function prepareTerminalResume(
         const checked = await verifyMissionMcpTools(requiredTools, descriptor);
         if (!checked.ok) throw new Error(checked.reason);
       }
-      const rendered = await harness.resumeTools({ descriptor, stateHome: lease.home,
-        requiredTools });
+      const rendered = await harness.resumeTools({ descriptor, stateHome: lease.home, cwd: session.cwd,
+        requiredTools, standingInstructions });
       argv.push(...rendered.args);
+      toolsEnv = rendered.env ?? {};
       instrumented = rendered.instrumented;
+    } else if (standingInstructions && harness.resumeStandingInstructions) {
+      const rendered = await harness.resumeStandingInstructions({ stateHome: lease.home, cwd: session.cwd, standingInstructions });
+      argv.push(...rendered.args);
+      toolsEnv = rendered.env ?? {};
     }
     const scope = harness.multiRepoDispatch;
     if (context.extraDirs.length && scope?.kind === "flags") argv.push(...scope.launchArgs([...context.extraDirs]));
@@ -168,16 +184,16 @@ export async function prepareTerminalResume(
     argv.push(...advisor.args);
     const workUnitId = context.workUnitId ?? null;
     const env = agentSubprocessEnv({}, { stateHome: lease.home, loopbackAccess: true, cwd: session.cwd,
-      extraEnv: { ...advisor.env, ...workUnitEnv(workUnitId) } });
+      extraEnv: { ...advisor.env, ...toolsEnv, ...workUnitEnv(workUnitId) } });
     dropPaneIdentityEnv(env);
     delete env.MISSION_SESSION_ID;
     env.MISSION_AGENT_SESSION_ID = forkSessionId ?? session.agentSessionId;
-    writeResumeRecord(join(lease.home, "launch.json"), { argv, env, cwd: session.cwd });
+    writeResumeRecord(join(lease.home, "launch.json"), { argv, env, cwd: session.cwd, directoryGrants: context.directoryGrants });
     const wrapper = join(lease.home, LAUNCH_SCRIPT_FILE);
     // This tiny shell holds no config or credential. The guard claims before reading either.
     const command = resumeGuardArgv(runtime.command, guard, lease);
     writeFileSync(wrapper, `#!/bin/sh\n${runtime.env.ELECTRON_RUN_AS_NODE ? "export ELECTRON_RUN_AS_NODE=1\n" : ""}exec ${shellCommand(command)}\n`, { mode: 0o700 });
-    return { cwd: session.cwd, argv, wrappedArgv: [FIXED_OS_EXECUTABLES.sh, wrapper],
+    return { cwd: session.cwd, argv, extraDirs: context.extraDirs, wrappedArgv: [FIXED_OS_EXECUTABLES.sh, wrapper],
       resolveNamedEnvironment: context.resolveNamedEnvironment, stateHome: lease.home,
       lease, descriptor, requiredTools, instrumented, workUnitId, conversationKey: session.agentSessionId, dispose,
       beginLaunch: (startedAt) => { beginResumeLaunch(lease, startedAt); preparing.delete(lease.id); } };

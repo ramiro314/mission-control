@@ -162,7 +162,6 @@ function withoutRuntimeFields(options: ClaudeSdkOneShotQueryOptions): Record<str
   const { abortController, stderr, env, ...rest } = options;
   assert.ok(abortController instanceof AbortController);
   assert.equal(typeof stderr, "function");
-  // Upstream #1836's connector switch, on top of the fork's strict MCP config and deny list.
   assert.deepEqual(env, { PATH: "/usr/bin", MISSION_HEADLESS: "1", ENABLE_CLAUDEAI_MCP_SERVERS: "false" });
   return rest;
 }
@@ -394,6 +393,22 @@ test("a schema-carrying one-shot is given the turns StructuredOutput actually co
     SCHEMA_TURN_BUDGET,
     "a schema costs an answer, the StructuredOutput enforcement, and one Ajv revalidation",
   );
+});
+
+test("direct persona reviews have three turns to return a verdict with tools disabled", async () => {
+  const fake = fakeDeps([SPEND_FRAME], ({ options }) => {
+    assert.equal(options.maxTurns, 3);
+    assert.deepEqual(options.tools, []);
+  });
+  assert.equal((await runClaudeSdkOneShot("review", { role: "workflow:persona" }, fake.deps)).text, SPEND_FRAME.result);
+});
+
+test("a turn-limit result retains its typed cause and the SDK diagnostic", async () => {
+  const fake = fakeDeps([{ type: "result", subtype: "error_max_turns", is_error: true,
+    terminal_reason: "max_turns", errors: ["Reached maximum number of turns (3)"] }]);
+  await assert.rejects(runClaudeSdkOneShot("review", { role: "workflow:persona" }, fake.deps), {
+    kind: "turn_limit", message: /error_max_turns.*Reached maximum number of turns \(3\)/,
+  });
 });
 
 test("a schema-less one-shot keeps its single turn", async () => {

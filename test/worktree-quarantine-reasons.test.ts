@@ -102,7 +102,6 @@ const OTHER_QUARANTINE_REASONS = new Set([
   "available slot has dirty or untracked work",
   "dependency claim state could not be recorded",
   "interrupted return did not reach its requested exact HEAD",
-  "interrupted return is occupied or dirty",
   "return reset failed",
   "return verification failed",
   "startup found an interrupted provisioning intent",
@@ -117,6 +116,10 @@ const OTHER_QUARANTINE_REASONS = new Set([
   "orphaned slot was occupied before its removal",
   "orphaned slot removal failed",
   "orphaned slot removal could not be verified",
+  // Upstream's guarded return (#2002): an interrupted return found on a branch rather than at
+  // its detached target, which proves nothing about the work and is never cleared unattended.
+  "interrupted return is attached to a branch",
+  "interrupted return is dirty",
 ]);
 
 test("Forget's write-ahead is a reason no pass may clear or repair", () => {

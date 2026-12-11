@@ -4,7 +4,7 @@ import { MISSION_TEST_MCP_DEPS } from "./helpers/mission-mcp-deps.ts";
 import { ensureNativeStateLockAddon } from "./helpers/native-state-lock.ts";
 import { test, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, rmSync } from "node:fs";
+import { existsSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tempDir } from "./temp-root.mjs";
 
@@ -46,6 +46,8 @@ const { pipelineCredentialFromDescriptor } = await import("./helpers/pipeline-cr
 const { reportBucket } = await import("../src/shared/session.ts");
 const { stateDisplay } = await import("../src/web/lib/format.ts");
 const { mkTask } = await import("./helpers/session-fixture.ts");
+const { TOUR_DEMO_LABEL } = await import("../src/shared/protocol.ts");
+const { VOICE_PRACTICE_LABEL, VOICE_PRACTICE_TITLES, voicePracticeIntent } = await import("../src/shared/voice-practice.ts");
 
 type Handle = import("../src/server/harness/types.ts").LaunchedSdkSession;
 type SdkEvent = import("../src/server/harness/types.ts").SdkEvent;
@@ -490,6 +492,53 @@ test("a slow process scan never holds the agent's identity back from the registr
   assert.deepEqual(getSdkSessionProcess(session.id), { pid: 41101, startMs: 4110100 });
 });
 
+test("a late scan never records a process that took the driver's pid after the scan was asked for", async (t) => {
+  const handle = fakeHandle();
+  let pid: number | null = null;
+  Object.defineProperty(handle, "recoveryProcessId", { get: () => pid });
+  const fake = withFakeDriver(async () => handle);
+  t.after(fake.restore);
+  const registry = new Registry();
+  let releaseScan!: () => void;
+  const scanHeld = new Promise<void>((resolve) => { releaseScan = resolve; });
+  const supervisor = new SdkSupervisor(registry, { processSnapshot: async () => {
+    await scanHeld;
+    return { processes: [{ pid: 41501, ppid: 1, tty: null, startRaw: "fixture", startMs: Date.now() + 60_000,
+      command: "unrelated", agent: null, agentNative: false }], unknownReason: null, cwdScopePids: [], completedCollectorPids: [] };
+  } });
+  const session = await supervisor.start(START);
+  pid = 41501;
+  handle.push({ kind: "bound", agentSessionId: "agent-reused-pid", transcriptPath: null, modelId: null, pid });
+  await drain();
+  handle.end();
+  await drain();
+  releaseScan();
+  await drain();
+  assert.equal(getSdkSessionProcess(session.id), null, "a reused pid's process is not this driver's lifetime");
+});
+
+test("a driver whose whole-second start time reads after the scan was asked for still records its lifetime", async (t) => {
+  const handle = fakeHandle();
+  let pid: number | null = null;
+  Object.defineProperty(handle, "recoveryProcessId", { get: () => pid });
+  const fake = withFakeDriver(async () => handle);
+  t.after(fake.restore);
+  const registry = new Registry();
+  let startMs = 0;
+  const supervisor = new SdkSupervisor(registry, { processSnapshot: async () => {
+    startMs = Math.ceil((Date.now() + 1) / 1000) * 1000;
+    return { processes: [{ pid: 41601, ppid: 1, tty: null, startRaw: "fixture", startMs,
+      command: "fixture", agent: null, agentNative: false }], unknownReason: null, cwdScopePids: [], completedCollectorPids: [] };
+  } });
+  const session = await supervisor.start(START);
+  pid = 41601;
+  handle.push({ kind: "bound", agentSessionId: "agent-late-lstart", transcriptPath: null, modelId: null, pid });
+  await drain();
+  assert.deepEqual(getSdkSessionProcess(session.id), { pid: 41601, startMs });
+  handle.end();
+  await drain();
+});
+
 test("a session adopted under the same id never inherits its predecessor's late scan", async (t) => {
   // Teardown no longer waits on a scan, so once the old card's linger evicts it, a new handle
   // can be adopted under that id while the old driver's scan is still outstanding.
@@ -673,6 +722,43 @@ test("Codex SDK sessions carry their synthetic identity into Mission MCP", async
     secondHandle.end();
     fake.restore();
   }
+});
+
+// A voice practice task runs the scripted player instead of `claude` (docs/voice.md, "The practice
+// agents"), on a fresh start and on a restart's resume alike; every other task launches as before.
+test("start and restore hand a practice task's launch the scripted player, and no other task's", async (t) => {
+  const script = join(home, "voice-practice-agent.mjs");
+  writeFileSync(script, "// fixture: the driver is faked, so this never runs\n");
+  process.env.MISSION_VOICE_PRACTICE_AGENT = script;
+  t.after(() => { delete process.env.MISSION_VOICE_PRACTICE_AGENT; });
+  const fake = withFakeDriver(async () => fakeHandle());
+  t.after(fake.restore);
+  const registry = new Registry();
+  const practice = (id: string, over: Partial<import("../src/shared/types.ts").Task> = {}) => mkTask({
+    id, kind: "chat", title: VOICE_PRACTICE_TITLES.agent, intent: voicePracticeIntent("agent", "Echo"),
+    labels: [TOUR_DEMO_LABEL, VOICE_PRACTICE_LABEL], callSign: "Echo", ...over,
+  });
+  registry.upsertTask(practice("task-practice"));
+  registry.upsertTask(mkTask({ id: "task-ordinary", kind: "chat" }));
+  const supervisor = new SdkSupervisor(registry, MISSION_TEST_MCP_DEPS);
+  t.after(() => supervisor.stopAll());
+
+  await supervisor.start({ ...START, taskId: "task-practice" });
+  await supervisor.start({ ...START, cwd: "/wt/two", taskId: "task-ordinary" });
+  assert.equal(fake.calls[0]?.scriptedAgent?.script, script);
+  assert.equal(fake.calls[0]?.scriptedAgent?.runtime.command, process.execPath);
+  assert.equal(fake.calls[1]?.scriptedAgent, undefined);
+
+  registry.upsertTask(practice("task-practice-restored", { status: "running", sessionId: "sdk:practice-restored" }));
+  upsertSdkSession({
+    id: "sdk:practice-restored", agent: "claude", agentSessionId: "practice-conversation",
+    cwd: "/wt/practice-restored", taskId: "task-practice-restored", model: null,
+    effort: null, permissionMode: null, status: "suspended", turnInProgress: false,
+  });
+  await supervisor.restore();
+  const resumed = fake.calls.find((call) => call.resume === "practice-conversation");
+  assert.ok(resumed, "the restart resumed the practice agent");
+  assert.equal(resumed.scriptedAgent?.script, script);
 });
 
 test("start persists a row, registers the card, and records the binding", async () => {
@@ -3982,4 +4068,63 @@ test("a taskless session that cannot be resumed still names its repository on th
   assert.ok(announced.every((root) => root === realpathSync(main)), `announced roots: ${announced.join(", ")}`);
   t.mock.timers.tick(30_000);
   await drain();
+});
+
+test("a pidless SDK shutdown stays pending after a failed stop until the driver confirms closure", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 2_000_000 });
+  const { applyFeatureFlagIntent } = await import("../src/server/feature-flags/index.ts");
+  const { endManagedEpisode, managedEpisode } = await import("../src/server/managed-episodes.ts");
+  applyFeatureFlagIntent({kind: "flag", id: "managed-session-completion", enabled: true});
+  t.after(() => { applyFeatureFlagIntent({kind: "flag", id: "managed-session-completion", enabled: false}); });
+  let confirmClose!: () => void;
+  const handle = Object.assign(fakeHandle(), {runtimeClosed: new Promise<void>(resolve => {confirmClose = resolve;})});
+  handle.stop = async () => { throw new Error("fixture driver refused stop"); };
+  const fake = withFakeDriver(async () => handle);
+  t.after(fake.restore);
+  const registry = new Registry();
+  const supervisor = new SdkSupervisor(registry, MISSION_TEST_MCP_DEPS);
+  const tasks = new TaskManager(registry, undefined, supervisor);
+  t.after(() => tasks.stopMissionSessionClosures());
+  const session = await supervisor.start({...START, cwd: tempDir("pidless-shutdown-")});
+  handle.push({kind: "bound", agentSessionId: "pidless-native", transcriptPath: null, modelId: null, pid: null});
+  await drain();
+  registry.applyDiscovery([]);
+  const episode = registry.getSession(session.id)!.managedEpisode!;
+  assert.ok(episode);
+  const shutdown = () => openDb().prepare("SELECT shutdown_at, shutdown_session_id FROM managed_episodes WHERE id=?").get(episode.id)!;
+  endManagedEpisode(episode.id);
+  await tasks.sweepMissionSessionClosures();
+  assert.match(managedEpisode(episode.id)?.holdReason ?? "", /fixture driver refused stop/);
+  assert.equal(shutdown().shutdown_at, null);
+  handle.end();
+  await drain();
+  t.mock.timers.tick(9_000);
+  await drain();
+  assert.equal(registry.getSession(session.id), undefined);
+  assert.equal(supervisor.handleFor(session.id), null);
+  assert.equal(getSdkSessionProcess(session.id), null);
+  await tasks.sweepMissionSessionClosures();
+  assert.equal(managedEpisode(episode.id)?.state, "ending");
+  assert.equal(managedEpisode(episode.id)?.holdReason, "Runtime departure has not been verified");
+  assert.equal(shutdown().shutdown_at, null);
+  confirmClose();
+  await drain();
+  await tasks.sweepMissionSessionClosures();
+  assert.equal(managedEpisode(episode.id)?.state, "ended");
+  assert.equal(managedEpisode(episode.id)?.holdReason, null);
+  assert.ok(shutdown().shutdown_at);
+  assert.equal(shutdown().shutdown_session_id, session.id);
+});
+
+test("a late runtime closure cannot confirm a replacement SDK driver", async () => {
+  const {recordSdkRuntimeClosed, sdkRuntimeClosed} = await import("../src/server/sdk/store.ts");
+  const row = {...START, id: "sdk:late-closure", agentSessionId: "same-native", status: "running" as const, turnInProgress: false};
+  const original = upsertSdkSession(row);
+  const successor = upsertSdkSession(row);
+  recordSdkRuntimeClosed(row.id, original);
+  assert.equal(sdkRuntimeClosed(row.id), false);
+  recordSdkRuntimeClosed(row.id, successor);
+  assert.equal(sdkRuntimeClosed(row.id), true);
+  upsertSdkSession(row);
+  assert.equal(sdkRuntimeClosed(row.id), false);
 });

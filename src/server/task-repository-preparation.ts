@@ -45,11 +45,16 @@ export async function resolveTaskRepositorySelector(selector: string): Promise<
     };
   }
   const candidates = new Set<string>();
+  let unanswered: string | null = null;
   for (const match of matches) {
     const resolved = await resolveTaskRepoRoot(match);
     if (resolved.ok) candidates.add(resolved.repoRoot);
+    else if (resolved.unanswered) unanswered ??= resolved.error;
   }
   const canonical = [...candidates].sort();
+  // A match git did not answer for is neither missing nor ruled out, so it can make a sole
+  // candidate ambiguous; only two answered candidates prove ambiguity without it.
+  if (unanswered && canonical.length <= 1) return { ok: false, status: 409, error: unanswered };
   if (canonical.length === 0) {
     return {
       ok: false,
@@ -72,7 +77,8 @@ export async function resolveTaskRepositorySelector(selector: string): Promise<
 /**
  * Resolve one repository selector the way `create_task`'s `repository` is resolved - an
  * absolute path, or a unique repository directory name - to its canonical repository root.
- * 400 when nothing matches, 409 when a name is ambiguous. No kind or harness policy applies:
+ * 400 when nothing matches, 409 when a name is ambiguous or git did not answer for the path.
+ * No kind or harness policy applies:
  * this names a repository, it does not prepare a task for one.
  */
 export async function resolveRepositorySelector(selector: string): Promise<
@@ -82,7 +88,8 @@ export async function resolveRepositorySelector(selector: string): Promise<
   const selected = await resolveTaskRepositorySelector(selector);
   if (!selected.ok) return selected;
   const resolved = await resolveTaskRepoRoot(selected.path);
-  if (!resolved.ok) return { ok: false, status: 400, error: resolved.error };
+  // An unanswered git probe is not a missing repository: 409, as the task selector answers it.
+  if (!resolved.ok) return { ok: false, status: resolved.unanswered ? 409 : 400, error: resolved.error };
   return { ok: true, repoRoot: resolved.repoRoot };
 }
 

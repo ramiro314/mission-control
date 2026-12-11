@@ -2,7 +2,7 @@ import { useState } from "react";
 import type { HistoryToolResult } from "@shared/history.ts";
 import type { AgentType, ToolCall } from "@shared/types.ts";
 import { api } from "../../lib/api.ts";
-import { toolChip } from "../../lib/tools.ts";
+import { toolChip } from "@shared/transcript-tools.ts";
 import { Tooltip } from "../Tooltip.tsx";
 
 /**

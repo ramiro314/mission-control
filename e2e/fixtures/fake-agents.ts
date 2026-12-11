@@ -35,6 +35,9 @@ export interface FakeAgents {
     claude: string;
     codex: string;
     pi: string;
+    gemini: string;
+    /** The Antigravity CLI stand-in (`fake-agy.mjs`), shaped from the recorded agy frames. */
+    agy: string;
     cmux: string;
     herdr: string;
     wezterm: string;
@@ -90,8 +93,8 @@ export function piSdkModelsPath(home: string): string {
   return join(home, "fake-pi-sdk-models.json");
 }
 
-/** The two outcomes the Codex catalog probe drives, from its own control file. */
-export type FakeCodexCatalogMode = "success" | "failure";
+/** The Codex catalog probe's response, controlled independently of session launches. */
+export type FakeCodexCatalogMode = "success" | "new-sol" | "failure";
 
 /** Where the Codex fake reads its per-request `model/list` behavior. */
 export function codexCatalogControlPath(home: string): string {
@@ -1223,6 +1226,14 @@ export function writeFakeAgents(home: string): FakeAgents {
   // so a spec can widen it without restarting the daemon.
   writeFileSync(piSdkModelsPath(home), JSON.stringify(FAKE_PI_SDK_MODELS, null, 2));
 
+  const gemini = join(binDir, "fake-gemini");
+  copyFileSync(fileURLToPath(new URL("./fake-gemini.mjs", import.meta.url)), gemini);
+  chmodSync(gemini, 0o755);
+
+  const agy = join(binDir, "fake-agy");
+  copyFileSync(fileURLToPath(new URL("./fake-agy.mjs", import.meta.url)), agy);
+  chmodSync(agy, 0o755);
+
   const cmux = writeNativeTerminalProbe(binDir, "cmux", FAKE_CMUX);
   const herdr = writeNativeTerminalProbe(binDir, "herdr", FAKE_HERDR);
 
@@ -1260,6 +1271,6 @@ export function writeFakeAgents(home: string): FakeAgents {
 
   return {
     recordDir,
-    bins: { claude, codex, pi, cmux, herdr, wezterm, keepAwake, gh, jira, acli, systemdRun, systemctl, choom },
+    bins: { claude, codex, pi, gemini, agy, cmux, herdr, wezterm, keepAwake, gh, jira, acli, systemdRun, systemctl, choom },
   };
 }

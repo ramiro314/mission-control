@@ -1,4 +1,7 @@
+import { amendmentDetails, loadAmendmentProposal } from "./goal/amendment-proposal.ts";
+import { isGoalAmendmentReview, resolvedSessionIntent } from "@shared/goal.ts";
 import { repositoryProbeEvidence } from "./workflows/repository-probe-evidence.ts";
+import { isWorkDependency, type WorkDependency } from "@shared/task-dependency.ts";
 import { workflowGraphFingerprint } from "./workflows/graph-fingerprint.ts";
 import { RETENTION_OBSERVE_INTERVAL_MS, worktreeRetentionCutoff } from "@shared/worktree-retention.ts";
 import type { SdkUsage, TranscriptBoundary, TranscriptSession } from "./harness/types.ts";
@@ -10,8 +13,9 @@ import type { CodeRabbitFinding, CodeRabbitSummary } from "@shared/code-rabbit.t
 import { TaskPlanInputsSchema, ManagedPlanPolicySchema, PlanIdentitySchema } from "@shared/managed-plans.ts";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { ACTIVE_TASK_STATUSES } from "@shared/task-status.ts";
+import { LESSON_CHANGES, LESSON_STATES, OUTCOME_ORIGINS, OUTCOME_REASONS, RETRO_REPORT_RESULTS, TASK_OUTCOMES } from "@shared/outcome-ledger.ts";
 import { bindTaskLeaseDispatch } from "./worktrees/owners.ts";
-import { taskHasWorktrees } from "@shared/task-repos.ts";
+import { taskHasWorktrees, taskRepoRefs } from "@shared/task-repos.ts";
 import { z } from "zod";
 import { TaskShapingSchema, TaskSkillPromptSchema, type TaskShaping, type TaskSkillPrompt } from "@shared/shaping.ts";
 import type { PlanPublicationContext } from "@shared/plan-publication.ts";
@@ -19,7 +23,7 @@ import type { TaskSourceRef } from "@shared/task-source.ts";
 import { createHash } from "node:crypto";
 import { mkdirSync, statSync } from "node:fs";
 import { dirname } from "node:path";
-import { WORKFLOW_STEERING_LIMITS, type WorkflowSteeringNote } from "@shared/workflow.ts";
+import { WORKFLOW_STEERING_LIMITS, type WorkflowOperatorAnswer, type WorkflowSteeringNote } from "@shared/workflow.ts";
 import { CiObservationSchema, type CiObservation } from "@shared/wait-for-ci.ts";
 import { requiredChecksRollup } from "@shared/ci-checks.ts";
 import {
@@ -78,7 +82,6 @@ import type {
   InspectorInspection,
   InspectorPr,
   InspectorPrState,
-  PrState,
   InspectorSeverity,
   NoteDisposition,
   PaneDialogSummary,
@@ -92,6 +95,7 @@ import type {
   ReviewSnooze,
   ReviewClosedReason,
   ReviewStatus,
+  PrState,
   SessionCost,
   CostBasis,
   SessionGoal,
@@ -199,6 +203,7 @@ import { parseTaskHibernation } from "@shared/hibernation.ts";
 import { TASK_AUTOMATIC_CLEANUP_DETAIL_LIMIT } from "@shared/types.ts";
 import type { GoalRecentPrompt } from "@shared/types.ts";
 import { parseStackObservation, type StackObservation } from "@shared/stacking.ts";
+import { noteAchievementActivity } from "./achievements/activity.ts";
 import {
   parseReviewEnvelope,
   REVIEW_MESSAGE_TURN_PREFIX,
@@ -388,10 +393,42 @@ let db: DatabaseSync | undefined;
 // 93: remember superseding Local Inspector owners after their workflow history expires.
 // 94: preserve the newest expired review owner even before a pull request is adopted.
 // 95: retain the primary PR poll's disposition and observation time across restarts.
-// 96: fork - the fork's own 19 and 20, shipped before upstream's 19 to 95 arrived, combined
-//     above upstream's 95 so a fork database stamped anywhere from 19 to 95 takes its recovery
-//     point before the combined upgrade. The syncs before 2026-12-02 numbered this entry 70, and
-//     the 2026-12-02 sync numbered it 84. (The fork's 21, Grill me first, is upstream's 30 now.)
+// 96: persist managed episode enrollment, provisional completion, delivery, launch and verified shutdown.
+// 97: persist supervisor lease cleanup claims and confirmed lease deletion.
+// 98: verify the roots of a cached dependency installation after pooled checkout cleanup.
+// 99: remember the ordinary install files verified at the last completed return.
+// 100: persist the published citation on every frozen text artifact, including historical rows.
+// 101–102: persist pool setup history and ignored-file return handling.
+// 103: retain explicit workflow decision provenance independently of review snoozability.
+// 104: order review answers and direct workflow decisions recorded in the same millisecond.
+// 105: keep eligible review answers linked to their run across session reattachment.
+// 106: record the start of the current attachment for review-answer eligibility.
+// 107: retain desktop verification of operator review answers.
+// 108: bind relayed Goal amendments to reviews and freeze them on a conversation’s first workflow run.
+// 109: record recovery diff captures and restores for ended managed sessions, and why a capture is held.
+// 110: persist storage ledger measurements, walk history, and scheduling handoffs.
+// 111: record the pull requests a ship session created beside its primary (work_episode_sibling_prs).
+// 112: settle guarded returns of ended managed checkouts through write-ahead intents and release receipts.
+// 113: Stuck rows the operator asked to be reminded about later (`attention_snoozes`), a new empty table.
+// 114: bind individually measured storage units to the physical state directory they measured.
+// 115: keep the committed direct handoff receipt time for after-work recovery.
+// 116: the voice heard log (`voice_heard_log`), a new empty table: the text of what voice heard,
+//      never audio, kept for seven days and at most 5,000 entries.
+// 117: index the telemetry journal and settled deliveries for age-based retention.
+// 118: achievements (`achievement_unlocks`, `achievement_batches`, `achievement_progress`,
+//      `achievement_meta`), four new empty tables written only while the `achievements` flag is on.
+// 119: `achievement_pr_observations`, the per-pull-request CI and Inspector observations the live
+//      craft achievements read, written only by the achievements store while the flag is on.
+// 120: `worktree_slots.setup_stale`, set when the ignored-file sweep moves output out of a slot.
+// 121: the outcome ledger (`task_outcomes`, `task_outcome_lessons`, `session_retro_corrections`),
+//      three new empty tables written only while the `outcome-ledger` flag is on.
+// 122: `retro_outcome_reports`, what each retro told the outcome ledger, a new empty table
+//      written only while the `outcome-ledger` flag is on.
+// 123: fork - the fork's own 19 and 20, shipped before upstream's 19 to 122 arrived, combined
+//     above upstream's 122 so a fork database stamped anywhere from 19 to 122 takes its recovery
+//     point before the combined upgrade. The syncs before 2026-12-02 numbered this entry 70, the
+//     2026-12-02 sync numbered it 84, and the 2026-12-03 sync numbered it 96. (The fork's 21,
+//     Grill me first, is upstream's 30 now.)
 //     A fork database stamped 39 by the syncs that numbered this entry 39 is below 54, 62 and
 //     63, so it still takes upstream's version-gated steps there, as one stamped 33 took 38's
 //     one-time CodeRabbit rollout. One stamped 70 is below upstream's 80, so it takes that
@@ -400,7 +437,10 @@ let db: DatabaseSync | undefined;
 //     stamped 84 is below upstream's 85, 90, 91 and 94, so it takes the snapshot-removal
 //     journal backfill, the fleet usage totals rebuild with its session spend repair, the
 //     first-run evidence eligibility backfill and the expired review owner step, exactly as an
-//     upstream database stamped 83 does; upstream's own 84 has no version-gated step.
+//     upstream database stamped 83 does; upstream's own 84 has no version-gated step. One
+//     stamped 96 is below upstream's 110 and 114, so it takes the storage ledger tables and
+//     their `resolved_root` column exactly as an upstream database stamped 95 does; upstream's
+//     own 96 has no version-gated step.
 //     They are, as fork entries numbered then:
 //     - 19: the fork's own 10 to 14 (renumbered by the sync that brought upstream's 10 to 18):
 //       the stored testing settings catalog (`testing_settings`), pending Command document
@@ -417,14 +457,14 @@ let db: DatabaseSync | undefined;
 //     The fork's unversioned Warm log column (`worktree_slots.deps_log_path`) rides on this entry.
 //     None of these migrations is gated by this number: each is `CREATE ... IF NOT EXISTS` or
 //     `addColumn` in `migrate()`, as are upstream's schema steps, so a fork database stamped 28,
-//     33, 39, 70 or 84 still gains upstream's later columns and tables. Upstream's only
+//     33, 39, 70, 84 or 96 still gains upstream's later columns and tables. Upstream's only
 //     version-gated steps are one-time rollouts, replacements and backfills (`migrateMockupsSkill`
 //     below 23, `migrateCodeRabbitFollowUp` below 38, the two repository artifact trigger drops
 //     below 54 and 62, the Voice hotkey replacement below 63, the reply-binding rewrite below 80,
-//     and the steps below 85, 90, 91 and 94), and every boundary sits under this entry. When the
-//     next upstream sync brings its own 96, renumber this entry above upstream's highest, as
-//     this sync did.
-export const CURRENT_DATABASE_SCHEMA_VERSION = 96;
+//     the steps below 85, 90, 91 and 94, and the storage ledger steps below 110 and 114), and
+//     every boundary sits under this entry. When the next upstream sync brings its own 123,
+//     renumber this entry above upstream's highest, as this sync did.
+export const CURRENT_DATABASE_SCHEMA_VERSION = 123;
 
 function databaseSchemaVersion(d: DatabaseSync): number {
   const row = d.prepare("PRAGMA user_version").get() as { user_version: number };
@@ -492,9 +532,17 @@ export function openDb(): DatabaseSync {
       { cause: error },
     );
   }
+  createdOnOpen = !existingDatabase;
   ranMigrationOnOpen = pendingMigration;
   db = opened;
   return opened;
+}
+
+let createdOnOpen = false;
+
+/** Whether this daemon opened a new state database. An empty walk history alone cannot prove first use. */
+export function databaseCreatedOnOpen(): boolean {
+  return createdOnOpen;
 }
 
 let ranMigrationOnOpen = false;
@@ -509,6 +557,32 @@ let ranMigrationOnOpen = false;
 export function databaseMigratedOnOpen(): boolean {
   return ranMigrationOnOpen;
 }
+
+const CREATE_SUBMISSION_TEXT_ARTIFACTS = `
+  CREATE TABLE IF NOT EXISTS workflow_submission_text_artifacts (
+    id                    TEXT PRIMARY KEY,
+    citation_id           TEXT NOT NULL,
+    submission_id         TEXT NOT NULL,
+    staging_id            TEXT NOT NULL,
+    ordinal               INTEGER NOT NULL,
+    display_name          TEXT NOT NULL,
+    caption               TEXT NOT NULL,
+    repository_scope      TEXT NOT NULL,
+    mime_type             TEXT NOT NULL,
+    bytes                 INTEGER NOT NULL,
+    sha256                TEXT NOT NULL,
+    content               TEXT NOT NULL,
+    availability          TEXT NOT NULL,
+    pruned_at             INTEGER,
+    -- Carry-forward provenance. NULL on every row this submission captured itself.
+    inherited_from_submission_id TEXT,
+    origin_round                 INTEGER,
+    origin_repository_fingerprint TEXT,
+    created_at            INTEGER NOT NULL,
+    UNIQUE(submission_id, ordinal),
+    UNIQUE(submission_id, staging_id)
+  );
+`;
 
 const CREATE_APP_CONFIG = `
   CREATE TABLE IF NOT EXISTS app_config (
@@ -531,6 +605,13 @@ function createAppConfig(d: DatabaseSync): void {
   d.exec(CREATE_APP_CONFIG);
   d.prepare("INSERT INTO app_config (key, value) VALUES (?, ?)")
     .run(APP_CONFIG_ENTRIES.inspector.key, JSON.stringify({ enabled: true, mode: "live" }));
+  // A fresh install has no allowlist anyone curated, so it starts with auto-trust on and says so
+  // in the row. An existing database has no such row until its operator saves a Workflows policy,
+  // and reads auto-trust as off (`keepPreFieldCommandConsent`): this write is the only thing that
+  // tells the two apart. `checksEnabled` is written at its shipped default so the row does not
+  // read as a policy that predates that switch.
+  d.prepare("INSERT INTO app_config (key, value) VALUES (?, ?)")
+    .run(APP_CONFIG_ENTRIES.workflows.key, JSON.stringify({ checksEnabled: true, autoTrustRepos: true }));
 }
 
 /**
@@ -598,7 +679,7 @@ export function upgradeDatabaseToCurrentSchema(d: DatabaseSync): void {
   migrateTelemetry(d);
   migrate(d);
   installSessionUsageTotals(d);
-  // Early retention previews used schema numbers 89-93 before the fleet migrations landed.
+  // Early retention and managed completion previews used schema numbers 89-93 before the fleet migrations landed.
   // Their legacy spend index also identifies them if a previous upgrade stopped partway.
   const legacySpendIndex = version < 94 && d.prepare(
     "SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = 'idx_ledger_automation_window'",
@@ -627,6 +708,7 @@ export function upgradeDatabaseToCurrentSchema(d: DatabaseSync): void {
  */
 function createSchemaObjects(d: DatabaseSync): void {
   createAppConfig(d);
+  createStorageLedgerTables(d);
   d.exec(`
     CREATE TABLE IF NOT EXISTS pr_branch_update_attempts (
       pr_url TEXT NOT NULL,
@@ -833,6 +915,70 @@ function createSchemaObjects(d: DatabaseSync): void {
     );
     CREATE INDEX IF NOT EXISTS idx_task_repos_worktree ON task_repos(worktree_path);
 
+    CREATE TABLE IF NOT EXISTS managed_launches (
+      home TEXT PRIMARY KEY, session_id TEXT, pid INTEGER, started_at INTEGER, extra_dirs TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_managed_launch_session ON managed_launches(session_id,pid,started_at);
+    CREATE TABLE IF NOT EXISTS managed_episodes (
+      id TEXT PRIMARY KEY, session_id TEXT NOT NULL, task_id TEXT, source TEXT NOT NULL,
+      name TEXT NOT NULL, grants TEXT NOT NULL, attachments TEXT NOT NULL, provenance TEXT NOT NULL,
+      refusal TEXT, state TEXT NOT NULL, disposition TEXT, ended_at INTEGER, end_session_id TEXT,
+      receipt TEXT UNIQUE, launcher TEXT, claim_state TEXT, submitted_at INTEGER, resume_hook_at INTEGER, launcher_joined INTEGER NOT NULL DEFAULT 0,
+      delivery_at INTEGER, delivery_outcome TEXT, shutdown_at INTEGER, shutdown_session_id TEXT, hold_reason TEXT
+    );
+    CREATE TABLE IF NOT EXISTS managed_episode_checkouts (
+      episode_id TEXT NOT NULL REFERENCES managed_episodes(id), repo_root TEXT NOT NULL,
+      path TEXT NOT NULL UNIQUE, generation TEXT NOT NULL, end_requested_at INTEGER, end_session_id TEXT, shutdown_at INTEGER, shutdown_session_id TEXT,
+      PRIMARY KEY(episode_id,repo_root)
+    );
+    -- One row per capture attempt for an ended episode's owned checkout. The staging path and
+    -- promoted item path are committed before any resource is created, so startup can retire
+    -- exactly this attempt's bytes. Recovery bytes live under the state home, outside archives.
+    CREATE TABLE IF NOT EXISTS managed_recovery_captures (
+      id TEXT PRIMARY KEY, episode_id TEXT NOT NULL, repo_root TEXT NOT NULL, path TEXT NOT NULL,
+      generation TEXT NOT NULL, end_requested_at INTEGER NOT NULL, state TEXT NOT NULL, writer TEXT NOT NULL,
+      staging_path TEXT NOT NULL, item_path TEXT NOT NULL, base_oid TEXT, head_oid TEXT, head_tree TEXT,
+      index_tree TEXT, work_tree TEXT, work_bytes TEXT, fingerprint TEXT, origin_url TEXT, branch TEXT, digest TEXT,
+      created_at INTEGER NOT NULL, published_at INTEGER, expires_at INTEGER, expired_at INTEGER,
+      cleanup_pending INTEGER NOT NULL DEFAULT 1, reason TEXT
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_managed_recovery_result ON managed_recovery_captures(episode_id,repo_root,generation)
+      WHERE state IN ('capturing','published','empty','expired');
+    CREATE TABLE IF NOT EXISTS managed_recovery_restores (
+      id TEXT PRIMARY KEY, capture_id TEXT NOT NULL REFERENCES managed_recovery_captures(id), destination TEXT NOT NULL,
+      private_path TEXT NOT NULL, state TEXT NOT NULL, writer TEXT NOT NULL, reserved_identity TEXT, promoted_identity TEXT,
+      promoted_manifest TEXT, workspace_identity TEXT, workspace_manifest TEXT, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL, completed_at INTEGER, error TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_managed_recovery_restore_capture ON managed_recovery_restores(capture_id,state);
+    -- Phase 3 guarded return. One write-ahead row per destructive attempt on an ended episode's
+    -- owned checkout generation: the exact lease or Git registration, the source fingerprint and
+    -- the recovery evidence (item and digest, or an empty proof) that authorized it, the daemon
+    -- incarnation and Git worker that may act on it, and its settlement. A restart replays from
+    -- this row, never from the slot's mutable fields.
+    CREATE TABLE IF NOT EXISTS managed_return_intents (
+      id TEXT PRIMARY KEY, episode_id TEXT NOT NULL, repo_root TEXT NOT NULL, generation TEXT NOT NULL,
+      provider TEXT NOT NULL, path TEXT NOT NULL, pool_id TEXT, slot_id TEXT, lease_id TEXT, owner_key TEXT,
+      registration TEXT, fingerprint TEXT NOT NULL, evidence_id TEXT NOT NULL, evidence_kind TEXT NOT NULL,
+      evidence_digest TEXT, evidence_expires_at INTEGER, writer TEXT NOT NULL, worker_pid INTEGER, worker_started_at INTEGER,
+      state TEXT NOT NULL, reason TEXT, created_at INTEGER NOT NULL, settled_at INTEGER
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_managed_return_open ON managed_return_intents(episode_id,repo_root,generation)
+      WHERE state='authorized';
+    CREATE INDEX IF NOT EXISTS idx_managed_return_path ON managed_return_intents(path) WHERE state='authorized';
+    -- Immutable release receipts for native pool returns, written in the same transaction that
+    -- publishes the slot as available. Keyed by pool, slot, lease, owner and checkout generation
+    -- so a later tenant of the same slot can never overwrite or satisfy it. Retired only with or
+    -- after the settlement of the end obligation it belongs to.
+    CREATE TABLE IF NOT EXISTS managed_release_receipts (
+      pool_id TEXT NOT NULL, slot_id TEXT NOT NULL, lease_id TEXT NOT NULL, owner_key TEXT NOT NULL, generation TEXT NOT NULL,
+      episode_id TEXT NOT NULL, repo_root TEXT NOT NULL, intent_id TEXT NOT NULL, released_at INTEGER NOT NULL, settled_at INTEGER,
+      PRIMARY KEY (pool_id, slot_id, lease_id, owner_key, generation)
+    );
+    CREATE INDEX IF NOT EXISTS idx_managed_release_obligation ON managed_release_receipts(episode_id,repo_root,generation);
+    CREATE INDEX IF NOT EXISTS idx_managed_episode_session ON managed_episodes(session_id,state);
+    CREATE INDEX IF NOT EXISTS idx_managed_episode_task ON managed_episodes(task_id);
+    CREATE INDEX IF NOT EXISTS idx_managed_episode_history ON managed_episodes(state,shutdown_at) WHERE refusal IS NULL;
+
     CREATE TABLE IF NOT EXISTS session_work_episodes (
       session_id       TEXT PRIMARY KEY,
       episode_id       TEXT NOT NULL UNIQUE,
@@ -887,6 +1033,35 @@ function createSchemaObjects(d: DatabaseSync): void {
     );
     CREATE INDEX IF NOT EXISTS idx_work_episode_prs_task ON work_episode_prs(task_id);
     CREATE INDEX IF NOT EXISTS idx_work_episode_prs_url ON work_episode_prs(pr_url);
+
+    -- Every pull request ONE work episode's own agent was observed creating (gh pr create,
+    -- seen by its hook or its driver), so a session that splits its change into a stack of
+    -- same-repository pull requests keeps all of them, not only the one on
+    -- session_work_episodes.pr_url. That scalar stays the episode's primary deliverable; any
+    -- other row here in the primary's repository is a sibling the task's completion, its
+    -- session's closure and its dependents' release wait on until it merges, closes, or an
+    -- operator's stated completion resolves it (see unresolvedSiblingPrsForTask).
+    --
+    -- Proof-grade only: a URL the agent merely printed, viewed or named in a message never
+    -- reaches this table.
+    CREATE TABLE IF NOT EXISTS work_episode_sibling_prs (
+      episode_id  TEXT NOT NULL,
+      pr_url      TEXT NOT NULL,
+      session_id  TEXT NOT NULL,
+      task_id     TEXT,
+      branch      TEXT,               -- the session's branch when it ran the command, if known
+      in_checkout_repo INTEGER,       -- 1 when the PR's repository is a remote of the session's checkout, 0 when not, NULL when unknown
+      needs_decision INTEGER NOT NULL DEFAULT 0, -- 1 when opened from a branch not built on the episode's own branch: the operator decides
+      pr_state    TEXT,               -- open | merged | closed, as of the last observation
+      merged_at   INTEGER,
+      closed_at   INTEGER,
+      resolved_at INTEGER,            -- an operator's stated completion released it
+      recorded_at INTEGER NOT NULL,
+      updated_at  INTEGER NOT NULL,
+      PRIMARY KEY (episode_id, pr_url)
+    );
+    CREATE INDEX IF NOT EXISTS idx_work_episode_sibling_prs_task ON work_episode_sibling_prs(task_id);
+    CREATE INDEX IF NOT EXISTS idx_work_episode_sibling_prs_url ON work_episode_sibling_prs(pr_url);
 
     CREATE TABLE IF NOT EXISTS task_work_episode_bindings (
       task_id          TEXT PRIMARY KEY,
@@ -1330,6 +1505,7 @@ function createSchemaObjects(d: DatabaseSync): void {
       main_checkout_root     TEXT    NOT NULL,
       pool_path              TEXT    NOT NULL,
       ordinal_high_water     INTEGER NOT NULL DEFAULT 0,
+      setup_history_known    INTEGER NOT NULL DEFAULT 0,
       last_reconciled_at     INTEGER,
       reconciliation_error  TEXT,
       created_at             INTEGER NOT NULL,
@@ -1356,6 +1532,7 @@ function createSchemaObjects(d: DatabaseSync): void {
       state                     TEXT    NOT NULL,
       version                   INTEGER NOT NULL,
       requested_head_sha        TEXT,
+      return_cleanup_ignored    TEXT,
       current_head_sha          TEXT,
       active_lease_id           TEXT,
       active_owner_kind         TEXT,
@@ -1380,6 +1557,8 @@ function createSchemaObjects(d: DatabaseSync): void {
       deps_state                TEXT,
       deps_fingerprint          TEXT,
       deps_fingerprint_sha      TEXT,
+      deps_installed_roots      TEXT,
+      returned_install_proof    TEXT,
       deps_claimed_at           INTEGER,
       deps_last_error           TEXT,
       -- The full log of the most recent Warm that held this slot, under the state directory.
@@ -1771,6 +1950,7 @@ function createSchemaObjects(d: DatabaseSync): void {
     CREATE TABLE IF NOT EXISTS workflow_repository_local_owners (
       workload_id TEXT PRIMARY KEY REFERENCES workflow_repository_workloads(id) ON DELETE CASCADE,
       group_pid INTEGER, group_identity TEXT, lease_id TEXT UNIQUE, lease_nonce TEXT,
+      lease_cleanup_claimed INTEGER NOT NULL DEFAULT 0, lease_deleted INTEGER NOT NULL DEFAULT 0,
       home_path TEXT, home_dev TEXT, home_ino TEXT,
       CHECK ((group_pid IS NULL) = (group_identity IS NULL)),
       CHECK (group_pid > 1 AND length(group_identity) > 0),
@@ -1990,32 +2170,7 @@ function createSchemaObjects(d: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_workflow_submission_evidence_coverage_staging
       ON workflow_submission_evidence_coverage(staging_id);
 
-    CREATE TABLE IF NOT EXISTS workflow_submission_text_artifacts (
-      id                    TEXT PRIMARY KEY,
-      submission_id         TEXT NOT NULL,
-      staging_id            TEXT NOT NULL,
-      ordinal               INTEGER NOT NULL,
-      display_name          TEXT NOT NULL,
-      caption               TEXT NOT NULL,
-      repository_scope      TEXT NOT NULL,
-      mime_type             TEXT NOT NULL,
-      bytes                 INTEGER NOT NULL,
-      sha256                TEXT NOT NULL,
-      content               TEXT NOT NULL,
-      availability          TEXT NOT NULL,
-      pruned_at             INTEGER,
-      -- Carry-forward provenance. NULL on every row this submission captured itself.
-      inherited_from_submission_id TEXT,
-      origin_round                 INTEGER,
-      origin_repository_fingerprint TEXT,
-      created_at            INTEGER NOT NULL,
-      UNIQUE(submission_id, ordinal),
-      UNIQUE(submission_id, staging_id)
-    );
-    CREATE INDEX IF NOT EXISTS idx_workflow_submission_text_artifacts_submission
-      ON workflow_submission_text_artifacts(submission_id, ordinal);
-    CREATE INDEX IF NOT EXISTS idx_workflow_submission_text_artifacts_availability
-      ON workflow_submission_text_artifacts(availability, created_at, id);
+    ${CREATE_SUBMISSION_TEXT_ARTIFACTS}
 
     -- A database-first cleanup ledger makes every body deletion retryable after a crash.
     CREATE TABLE IF NOT EXISTS workflow_image_cleanup (
@@ -2453,14 +2608,21 @@ function createSchemaObjects(d: DatabaseSync): void {
     -- installation fact the work queue gates on. Non-hook records need their own
     -- tables for exactly this reason.
     --
-    -- Keyed on note_key, never on session_id: a session id is synthetic (tty+pid+start)
+    -- Keyed on note_key, not on session_id: a session id is synthetic (tty+pid+start)
     -- and re-mints on every restart, while this record is meant to outlive the session
     -- that made it. OTel's session.id attribute IS the agent session id, which is what
     -- noteKeyFor already prefers.
+    --
+    -- One read also matches session_id, and only beside note_key: sessionSpendSince, the
+    -- Resident spend guardrail. A Gemini Resident's compaction starts a new agent
+    -- conversation, so its note_key changes while the Mission session id does not, and the
+    -- guardrail would otherwise lose the spend before the compaction. It passes the run's
+    -- own sdk_sessions ids, which a daemon restart keeps, so the re-mint above does not
+    -- reach it, and note_key stays the key everywhere else.
     CREATE TABLE IF NOT EXISTS usage_ledger (
       id            INTEGER PRIMARY KEY AUTOINCREMENT,
       note_key      TEXT NOT NULL,           -- agentSessionId (OTel session.id)
-      session_id    TEXT,                    -- provenance only; never joined on
+      session_id    TEXT,                    -- provenance; matched only by sessionSpendSince (see above)
       otel_session_id TEXT,                  -- automation's OTel identity when it differs from its turn key
       agent         TEXT NOT NULL DEFAULT 'claude',
       -- Both NOT NULL with an empty-string "unknown", and that is load-bearing rather
@@ -2587,6 +2749,11 @@ function createSchemaObjects(d: DatabaseSync): void {
     CREATE UNIQUE INDEX IF NOT EXISTS idx_runtime_transfer_task
       ON session_runtime_transfers(task_id) WHERE task_id IS NOT NULL AND state NOT IN ('adopted', 'aborted', 'failed');
 
+    CREATE TABLE IF NOT EXISTS sdk_child_lifetimes (
+      id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, driver_instance TEXT NOT NULL, daemon_instance TEXT NOT NULL,
+      pid INTEGER NOT NULL, birth TEXT, closed INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS idx_sdk_child_lifetimes_session ON sdk_child_lifetimes(session_id);
     CREATE TABLE IF NOT EXISTS sdk_sessions (
       id                TEXT PRIMARY KEY NOT NULL,
       agent             TEXT NOT NULL,
@@ -2667,6 +2834,7 @@ function createSchemaObjects(d: DatabaseSync): void {
       branch          TEXT,
       wrapup_asked_at INTEGER,            -- the drain ask fires exactly once
       wrapup_answer   TEXT,
+      direct_handoff_delivered_at INTEGER,
       prompted_goal   TEXT,               -- historical intent guard for upgrade bootstrap
       prompted_evidence TEXT,             -- historical evidence guard, compatibility only
       prompted_activity_at INTEGER,       -- historical activity watermark, compatibility only
@@ -4283,6 +4451,10 @@ function migrateOperatorDeliveries(d: DatabaseSync): void {
         WHERE final_record_id IS NULL AND receipt IS NULL AND proposed_final_hash IS NULL
           AND native_reply_cursor LIKE 'turn:%' AND instr(legacy_final_hash, '/') = 0`);
     }
+    // Metadata only: why the scan last gave up on a pending row, and the evidence that settled it.
+    addColumn(d, "operator_request_deliveries", "settle_blocker", "TEXT");
+    addColumn(d, "operator_request_deliveries", "settle_blocker_at", "INTEGER");
+    addColumn(d, "operator_request_deliveries", "final_evidence", "TEXT");
     addColumn(d, "pending_turns", "operator_initial_identity", "TEXT");
     addColumn(d, "pending_turns", "answer_command", "INTEGER");
     addColumn(d, "pending_turns", "answer_choice", "INTEGER");
@@ -4315,11 +4487,98 @@ function migrateOperatorDeliveries(d: DatabaseSync): void {
   }
 }
 
+/** Freeze the historical public ID once, before any reader uses the new schema. */
+function migrateTextArtifactCitations(d: DatabaseSync): void {
+  const citation = d.prepare(
+    `SELECT "notnull" AS required FROM pragma_table_info('workflow_submission_text_artifacts') WHERE name = 'citation_id'`,
+  ).get();
+  const indexes = `
+    CREATE INDEX IF NOT EXISTS idx_workflow_submission_text_artifacts_submission
+      ON workflow_submission_text_artifacts(submission_id, ordinal);
+    CREATE INDEX IF NOT EXISTS idx_workflow_submission_text_artifacts_availability
+      ON workflow_submission_text_artifacts(availability, created_at, id);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_workflow_submission_text_citation
+      ON workflow_submission_text_artifacts(submission_id, citation_id);
+  `;
+  if (citation?.required) {
+    d.exec(indexes);
+    return;
+  }
+  // SQLite cannot add a required column with a row-dependent default. Rebuild so
+  // upgraded and fresh databases enforce the same constraint on subsequent writes.
+  const publishedId = citation ? "COALESCE(citation_id, id)" : "id";
+  const fields = `submission_id, staging_id, ordinal, display_name, caption, repository_scope,
+    mime_type, bytes, sha256, content, availability, pruned_at, inherited_from_submission_id,
+    origin_round, origin_repository_fingerprint, created_at`;
+  d.exec("BEGIN IMMEDIATE");
+  try {
+    d.exec(`ALTER TABLE workflow_submission_text_artifacts RENAME TO workflow_text_artifacts_before_citations;
+      ${CREATE_SUBMISSION_TEXT_ARTIFACTS}
+      INSERT INTO workflow_submission_text_artifacts (id, citation_id, ${fields})
+        SELECT id, ${publishedId}, ${fields} FROM workflow_text_artifacts_before_citations;
+      DROP TABLE workflow_text_artifacts_before_citations;`);
+    d.exec(indexes);
+    d.exec("COMMIT");
+  } catch (error) {
+    d.exec("ROLLBACK");
+    throw error;
+  }
+}
+
 /**
  * Schema migrations, run once per open after the CREATE TABLEs. Each must be
  * idempotent - this block runs on every start, not just on an upgrade.
  */
+function createStorageLedgerTables(d: DatabaseSync): void {
+  d.exec(`
+    CREATE TABLE IF NOT EXISTS storage_units (
+      key TEXT PRIMARY KEY, bytes INTEGER NOT NULL, measured_at INTEGER NOT NULL,
+      source TEXT NOT NULL, walk_ms INTEGER, interval_ms INTEGER
+    );
+    CREATE TABLE IF NOT EXISTS storage_top_level_directories (
+      key TEXT PRIMARY KEY REFERENCES storage_units(key) ON DELETE CASCADE
+    );
+    CREATE TABLE IF NOT EXISTS storage_reconciles (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, started_at INTEGER NOT NULL, finished_at INTEGER,
+      trigger TEXT NOT NULL, outcome TEXT NOT NULL, walked_bytes INTEGER, ledger_bytes INTEGER,
+      drift_bytes INTEGER, abs_drift_bytes INTEGER, detail_json TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS storage_schedule (
+      singleton INTEGER PRIMARY KEY CHECK (singleton = 1), baseline INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS storage_retained_walk (
+      singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+      updated_at INTEGER NOT NULL, measurement_json TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS storage_ledger_update (
+      singleton INTEGER PRIMARY KEY CHECK (singleton = 1), updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS storage_ledger_adoption (
+      singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+      started_at INTEGER NOT NULL, finished_at INTEGER NOT NULL
+    );
+  `);
+  addColumn(d, "storage_reconciles", "duration_ms", "INTEGER");
+  addColumn(d, "storage_ledger_adoption", "duration_ms", "INTEGER");
+  d.exec(`INSERT INTO storage_ledger_adoption (singleton, started_at, finished_at, duration_ms)
+      SELECT 1, started_at, finished_at, duration_ms FROM storage_reconciles
+      WHERE NOT EXISTS (SELECT 1 FROM storage_ledger_adoption)
+        AND finished_at IS NOT NULL AND json_extract(detail_json, '$.adopted') = 1
+      ORDER BY id DESC LIMIT 1;
+  `);
+  addColumn(d, "storage_ledger_adoption", "resolved_root", "TEXT");
+  if (addColumn(d, "storage_ledger_adoption", "partial", "TEXT")) {
+    d.exec(`UPDATE storage_ledger_adoption AS a SET partial='Some files could not be read, so sizes may be low.'
+      WHERE EXISTS (SELECT 1 FROM storage_reconciles AS r WHERE r.started_at=a.started_at
+        AND r.finished_at=a.finished_at AND r.outcome='partial' AND json_extract(r.detail_json, '$.adopted')=1)`);
+  }
+  addColumn(d, "storage_schedule", "owner_generation", "TEXT");
+  addColumn(d, "storage_schedule", "handed_off", "INTEGER NOT NULL DEFAULT 0");
+}
+
 function migrate(d: DatabaseSync): void {
+  if (databaseSchemaVersion(d) < 110) createStorageLedgerTables(d);
+  if (databaseSchemaVersion(d) < 114) addColumn(d, "storage_units", "resolved_root", "TEXT");
   // Preview databases already have these tables. Enforce the key invariant there
   // without rebuilding tables that own outstanding removal charges.
   if (databaseSchemaVersion(d) < 85) {
@@ -4501,6 +4760,9 @@ function migrate(d: DatabaseSync): void {
   addColumn(d, "task_session_closures", "retired_at", "INTEGER");
   migrateWorktreeOrdinalHighWater(d);
   migrateHistoryCatalog(d);
+  // Retired: the sweep no longer waits for a setup review. Kept because columns are append-only.
+  addColumn(d, "worktree_pools", "setup_history_known", "INTEGER NOT NULL DEFAULT 0");
+  addColumn(d, "worktree_slots", "return_cleanup_ignored", "TEXT");
   addColumn(d, "worktree_slots", "task_claim_lease_id", "TEXT");
   addColumn(d, "worktree_slots", "task_claim_dispatch", "INTEGER");
   if (hasColumn(d, "task_kill_receipt_leases", "referenced")) {
@@ -4514,6 +4776,8 @@ function migrate(d: DatabaseSync): void {
   addColumn(d, "worktree_slots", "deps_state", "TEXT");
   addColumn(d, "worktree_slots", "deps_fingerprint", "TEXT");
   addColumn(d, "worktree_slots", "deps_fingerprint_sha", "TEXT");
+  addColumn(d, "worktree_slots", "deps_installed_roots", "TEXT");
+  addColumn(d, "worktree_slots", "returned_install_proof", "TEXT");
   addColumn(d, "worktree_slots", "deps_claimed_at", "INTEGER");
   addColumn(d, "worktree_slots", "deps_last_error", "TEXT");
   // The most recent Warm's log. Null on every existing slot, which is exact: no Warm ran before
@@ -4521,6 +4785,8 @@ function migrate(d: DatabaseSync): void {
   addColumn(d, "worktree_slots", "deps_log_path", "TEXT");
   migrateWorktreeQuarantineCategory(d);
   addColumn(d, "worktree_slots", "quarantined_at", "INTEGER");
+  // Set when the ignored-file sweep moved output out of a slot, so its setup command runs again.
+  addColumn(d, "worktree_slots", "setup_stale", "INTEGER NOT NULL DEFAULT 0");
 
   // HTML preview comments originally persisted only a line-wide quote. When compact HTML
   // puts several elements on one line, that cannot distinguish a paragraph from its inline
@@ -4583,7 +4849,12 @@ function migrate(d: DatabaseSync): void {
   addColumn(d, "workflow_bindings", "session_cwd", "TEXT");
   addColumn(d, "workflow_bindings", "session_repo_root", "TEXT");
   addColumn(d, "workflow_bindings", "has_run", "INTEGER NOT NULL DEFAULT 0");
-  if (databaseSchemaVersion(d) < 91) {
+  // The cleanup preview also used version 91, before it had this marker or trigger.
+  // The trigger is installed after the backfill, so an interrupted upgrade can retry.
+  const bindingsVersion = databaseSchemaVersion(d);
+  if (bindingsVersion < 91 || (bindingsVersion === 91 && !d.prepare(
+    "SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='workflow_binding_mark_run'",
+  ).get())) {
     d.exec(`UPDATE workflow_bindings SET has_run = 1 WHERE has_run = 0 AND EXISTS (
       SELECT 1 FROM workflow_runs r WHERE r.binding_id = workflow_bindings.id)`);
   }
@@ -4591,6 +4862,56 @@ function migrate(d: DatabaseSync): void {
   // The marker commits with that insert and survives retention on this binding.
   d.exec(`CREATE TRIGGER IF NOT EXISTS workflow_binding_mark_run AFTER INSERT ON workflow_runs
     BEGIN UPDATE workflow_bindings SET has_run = 1 WHERE id = NEW.binding_id AND has_run = 0; END`);
+
+  d.exec("SAVEPOINT goal_amendment_schema");
+  try {
+    // Deliveries for this Goal share a token until a run commits. Clearing it here also
+    // invalidates a delivery whose binding and run are deleted before the SDK returns.
+    addColumn(d, "session_goals", "amendment_delivery_token", "TEXT");
+    d.exec(`CREATE TRIGGER IF NOT EXISTS expire_goal_amendment_deliveries AFTER INSERT ON workflow_runs BEGIN
+      UPDATE session_goals SET amendment_delivery_token = NULL
+        WHERE note_key = (SELECT note_key FROM workflow_bindings WHERE id = NEW.binding_id)
+          AND amendment_delivery_token IS NOT NULL;
+    END`);
+
+    // Freeze open proposals in the same transaction as the run, even if its binding was
+    // installed after filing. Keep the binding id when reset or retention removes history.
+    const createAmendments = `
+      CREATE TABLE IF NOT EXISTS goal_amendment_proposals (
+        review_id TEXT PRIMARY KEY REFERENCES reviews(id) ON DELETE CASCADE,
+        note_key TEXT NOT NULL,
+        proposal TEXT NOT NULL,
+        frozen_by_binding_id TEXT
+      )`;
+    d.exec(createAmendments);
+    if (!hasColumn(d, "goal_amendment_proposals", "note_key")) {
+      addColumn(d, "goal_amendment_proposals", "frozen_by_binding_id", "TEXT");
+      d.exec(`
+        DROP TRIGGER IF EXISTS freeze_goal_amendments_on_workflow_run;
+        DROP INDEX IF EXISTS idx_goal_amendments_unfrozen_note;
+        ALTER TABLE goal_amendment_proposals RENAME TO legacy_goal_amendment_proposals;
+        ${createAmendments};
+        INSERT INTO goal_amendment_proposals (review_id, note_key, proposal, frozen_by_binding_id)
+          SELECT review_id, json_extract(proposal, '$.noteKey'), json_remove(proposal, '$.noteKey'), frozen_by_binding_id
+          FROM legacy_goal_amendment_proposals;
+        DROP TABLE legacy_goal_amendment_proposals;
+      `);
+    }
+    d.exec(`
+      CREATE INDEX IF NOT EXISTS idx_goal_amendments_unfrozen_note
+        ON goal_amendment_proposals(note_key) WHERE frozen_by_binding_id IS NULL;
+      CREATE TRIGGER IF NOT EXISTS freeze_goal_amendments_on_workflow_run AFTER INSERT ON workflow_runs BEGIN
+        UPDATE goal_amendment_proposals SET frozen_by_binding_id = NEW.binding_id
+        WHERE frozen_by_binding_id IS NULL
+          AND note_key = (SELECT note_key FROM workflow_bindings WHERE id = NEW.binding_id)
+          AND EXISTS (SELECT 1 FROM reviews WHERE reviews.id = goal_amendment_proposals.review_id AND status IN ('pending', 'snoozed'));
+      END;
+    `);
+    d.exec("RELEASE goal_amendment_schema");
+  } catch (error) {
+    d.exec("ROLLBACK TO goal_amendment_schema; RELEASE goal_amendment_schema");
+    throw error;
+  }
 
   // ---- The binding's repository dimension ---------------------------------------------
   //
@@ -4829,6 +5150,7 @@ function migrate(d: DatabaseSync): void {
     addColumn(d, table, "origin_round", "INTEGER");
     addColumn(d, table, "origin_repository_fingerprint", "TEXT");
   }
+  migrateTextArtifactCitations(d);
   // Coverage carries the same provenance for a different reason. A carried claim is retained
   // in full, and this column is what lets readiness tell a claim the author declared HERE from
   // the ancestry standing behind it, rather than reading the two as competing declarations.
@@ -5145,6 +5467,60 @@ function migrate(d: DatabaseSync): void {
   addColumn(d, "historical_task_work_episode_bindings", "work_head_sha", "TEXT");
   addColumn(d, "task_work_episode_bindings", "repo_changes", "TEXT");
   addColumn(d, "historical_task_work_episode_bindings", "repo_changes", "TEXT");
+  d.exec("SAVEPOINT managed_episode_upgrade");
+  try {
+    addColumn(d, "sdk_sessions", "driver_instance", "TEXT");
+    addColumn(d, "sdk_sessions", "observed_boot", "TEXT");
+    addColumn(d, "sdk_sessions", "retired_child_earliest", "INTEGER");
+    addColumn(d, "sdk_sessions", "retired_child_latest", "INTEGER");
+    addColumn(d, "sdk_sessions", "retired_owner_json", "TEXT");
+    addColumn(d, "sdk_sessions", "runtime_closed_at", "INTEGER");
+    if (addColumn(d, "sdk_sessions", "tracked_child_daemon", "TEXT")) {
+      // Save the current driver's tracking provenance before compacting historical closes.
+      d.exec(`UPDATE sdk_sessions AS s SET tracked_child_daemon=c.daemon_instance
+        FROM sdk_child_lifetimes c WHERE c.session_id=s.id AND c.driver_instance=s.driver_instance;
+        DELETE FROM sdk_child_lifetimes WHERE closed=1`);
+    }
+    addColumn(d, "managed_episodes", "provisional_completed_at", "INTEGER");
+    addColumn(d, "managed_episodes", "observed_pr_url", "TEXT");
+    if (addColumn(d, "managed_episodes", "observed_pr_state", "TEXT")) {
+      // Older bindings attest the URL and merge time, but cannot distinguish open from closed.
+      d.exec(`WITH known AS (
+        SELECT episode_id, session_id, pr_url, merged_at FROM session_work_episodes WHERE pr_url IS NOT NULL
+        UNION ALL SELECT episode_id, session_id, pr_url, merged_at FROM task_work_episode_bindings WHERE pr_url IS NOT NULL
+        UNION ALL SELECT episode_id, session_id, pr_url, merged_at FROM historical_task_work_episode_bindings WHERE pr_url IS NOT NULL
+      ), primary_pr AS (
+        SELECT episode_id, session_id, MIN(pr_url) AS pr_url, MAX(merged_at) AS merged_at
+        FROM known GROUP BY episode_id, session_id HAVING COUNT(DISTINCT pr_url)=1
+      ) UPDATE managed_episodes AS e SET observed_pr_url=k.pr_url,
+        observed_pr_state=CASE WHEN k.merged_at IS NULL THEN 'observed' ELSE 'merged' END
+        FROM primary_pr k WHERE e.id=k.episode_id AND e.session_id=k.session_id`);
+    }
+    d.exec(`CREATE INDEX IF NOT EXISTS idx_managed_observed_pr ON managed_episodes(observed_pr_url)
+      WHERE observed_pr_url IS NOT NULL`);
+    d.exec(`
+      CREATE INDEX IF NOT EXISTS idx_current_pending_merge ON task_work_episode_bindings(task_id)
+        WHERE pr_url IS NOT NULL AND merged_at IS NULL;
+      CREATE INDEX IF NOT EXISTS idx_historical_pending_merge ON historical_task_work_episode_bindings(task_id)
+        WHERE pr_url IS NOT NULL AND merged_at IS NULL;
+      CREATE INDEX IF NOT EXISTS idx_secondary_pending_merge ON work_episode_prs(task_id)
+        WHERE task_id IS NOT NULL AND merged_at IS NULL;
+    `);
+    // Phase 2 recovery: the visible reason an ended checkout's capture is still pending.
+    addColumn(d, "managed_episode_checkouts", "recovery_hold", "TEXT");
+    // Phase 3 guarded return: the settled outcome and the visible reason a return is held.
+    // NULL return_state is a pending obligation; absence of an end request means legacy rows.
+    addColumn(d, "managed_episode_checkouts", "return_state", "TEXT");
+    addColumn(d, "managed_episode_checkouts", "return_hold", "TEXT");
+    addColumn(d, "managed_episode_checkouts", "returned_at", "INTEGER");
+    // A settled return gives up the path (it is UNIQUE, and the next tenant may need it): the
+    // original moves here and `path` becomes a tombstone that no checkout path can equal.
+    addColumn(d, "managed_episode_checkouts", "released_path", "TEXT");
+    d.exec("RELEASE managed_episode_upgrade");
+  } catch (error) {
+    d.exec("ROLLBACK TO managed_episode_upgrade; RELEASE managed_episode_upgrade");
+    throw error;
+  }
   d.exec(`
     WITH ranked AS (
       SELECT id, ROW_NUMBER() OVER (
@@ -5281,6 +5657,9 @@ function migrate(d: DatabaseSync): void {
   // Nullable with no default: NULL means no legacy guard needs compatibility handling.
   addColumn(d, "foreman_queues", "prompted_goal", "TEXT");
 
+  // Old answer text has no trustworthy timestamp: updated_at also tracks queue edits.
+  addColumn(d, "foreman_queues", "direct_handoff_delivered_at", "INTEGER");
+
   // `prompted_evidence`: the historical proof axis paired with `prompted_goal`.
   // Current completion claims carry their own evidence fingerprint, while lifecycle
   // selection reads only `prompted_consumed_generation`. Keep the column readable for
@@ -5370,6 +5749,41 @@ function migrate(d: DatabaseSync): void {
   // default: an existing row reads as a question that was never snoozed and does not offer it,
   // which is exactly what every row written before this was.
   addColumn(d, "reviews", "snoozable", "INTEGER");
+  addColumn(d, "reviews", "workflow_decision_eligible", "INTEGER");
+  addColumn(d, "reviews", "workflow_decision_verified", "INTEGER NOT NULL DEFAULT 0");
+  // Both sources take their sequence from the same table inside the recording statement.
+  // Eligibility for evaluation is checked by the reader independently of recording order.
+  // Older records keep their deterministic fallback because their cross-source order is unknown.
+  d.exec(`
+    CREATE TABLE IF NOT EXISTS workflow_decision_recording_order (
+      ordinal INTEGER PRIMARY KEY AUTOINCREMENT,
+      review_id TEXT UNIQUE REFERENCES reviews(id) ON DELETE CASCADE,
+      workflow_event_id INTEGER UNIQUE REFERENCES workflow_events(id) ON DELETE CASCADE,
+      CHECK ((review_id IS NULL) <> (workflow_event_id IS NULL))
+    );
+    CREATE TABLE IF NOT EXISTS workflow_run_retained_review_answers (
+      run_id TEXT NOT NULL REFERENCES workflow_runs(id) ON DELETE CASCADE,
+      review_id TEXT NOT NULL REFERENCES reviews(id) ON DELETE CASCADE,
+      PRIMARY KEY (run_id, review_id)
+    );
+    CREATE TABLE IF NOT EXISTS workflow_run_review_attachment_boundaries (
+      run_id TEXT PRIMARY KEY NOT NULL REFERENCES workflow_runs(id) ON DELETE CASCADE,
+      attached_at INTEGER NOT NULL,
+      recording_order INTEGER NOT NULL
+    );
+    CREATE TRIGGER IF NOT EXISTS workflow_order_human_input_answer
+    AFTER UPDATE OF status, resolved_at, resolved_by ON reviews
+    WHEN NEW.kind = 'input' AND NEW.status = 'answered' AND NEW.resolved_by = 'human' AND NEW.resolved_at IS NOT NULL
+    BEGIN
+      INSERT INTO workflow_decision_recording_order (review_id) VALUES (NEW.id)
+        ON CONFLICT(review_id) DO NOTHING;
+    END;
+    CREATE TRIGGER IF NOT EXISTS workflow_order_direct_decision
+    AFTER INSERT ON workflow_events WHEN NEW.event_kind = 'operator_decision_recorded'
+    BEGIN
+      INSERT INTO workflow_decision_recording_order (workflow_event_id) VALUES (NEW.id);
+    END;
+  `);
   addColumn(d, "reviews", "snoozed_at", "INTEGER");
   addColumn(d, "reviews", "snoozed_until", "INTEGER");
   addColumn(d, "reviews", "snooze_mode", "TEXT");
@@ -5850,6 +6264,8 @@ function migrate(d: DatabaseSync): void {
   addColumn(d, "workflow_check_leases", "tree_registration_identity", "TEXT");
   // 0 is the truth about every earlier row: no build before this one barred a path.
   addColumn(d, "workflow_check_leases", "guarded", "INTEGER NOT NULL DEFAULT 0");
+  addColumn(d, "workflow_repository_local_owners", "lease_cleanup_claimed", "INTEGER NOT NULL DEFAULT 0");
+  addColumn(d, "workflow_repository_local_owners", "lease_deleted", "INTEGER NOT NULL DEFAULT 0");
 
   // A worktree return that keeps being refused is recorded rather than silent: when the
   // owner's return was first refused, and the latest refusal (a JSON reason plus any blocking
@@ -5987,6 +6403,220 @@ function migrate(d: DatabaseSync): void {
       occurrence   TEXT NOT NULL,
       dismissed_at INTEGER NOT NULL
     );
+  `);
+
+  // Stuck rows held back by "Remind me later" (schema 113, `src/server/attention-snoozes.ts`).
+  // One row per Stuck row, keyed by its item id `stuck:<sessionId>`, so a newer snooze of the same
+  // session replaces the older one. `rule` is the stall kind it hides: a stall under any other
+  // rule shows the row at once. `until` is the daemon's own clock, never a browser's; the review
+  // snooze sweep deletes the row once it has passed. A new table, so it is created here beside
+  // its upgrade path, and an upgraded database opens with no snoozes.
+  d.exec(`
+    CREATE TABLE IF NOT EXISTS attention_snoozes (
+      item_id    TEXT PRIMARY KEY,
+      rule       TEXT NOT NULL,
+      until      INTEGER NOT NULL,
+      snoozed_at INTEGER NOT NULL
+    );
+  `);
+
+  // The voice heard log (schema 116, `src/server/voice/heard-log.ts`): one row per Recently heard
+  // entry, rewritten as its outcome settles, while Settings > Voice keeps the log on. Text only,
+  // never audio. The owner deletes rows older than seven days and past the newest 5,000 on every
+  // insert and when the daemon starts, and deletes them all on Clear. Diagnostics never read it.
+  // A new table, so it is created here beside its upgrade path, and an upgraded database opens
+  // with an empty log.
+  d.exec(`
+    CREATE TABLE IF NOT EXISTS voice_heard_log (
+      id                     TEXT PRIMARY KEY,
+      heard_at               INTEGER NOT NULL,
+      mode                   TEXT CHECK (mode IS NULL OR mode IN ('push-to-talk', 'always-on')),
+      text                   TEXT NOT NULL,
+      outcome                TEXT NOT NULL,
+      rule                   TEXT NOT NULL,
+      matched_name           TEXT,
+      matched_reference_name INTEGER NOT NULL DEFAULT 0,
+      prefix                 TEXT,
+      suggested_json         TEXT,
+      pause_ms               INTEGER,
+      detail                 TEXT NOT NULL DEFAULT '',
+      closest_name           TEXT,
+      closest_position       INTEGER,
+      closest_match          TEXT CHECK (closest_match IS NULL OR closest_match IN ('exact', 'sound-alike')),
+      closest_reference_name INTEGER NOT NULL DEFAULT 0,
+      updated_at             INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_voice_heard_log_heard ON voice_heard_log(heard_at, id);
+  `);
+
+  // Achievements (schema 118, `src/server/achievements/store.ts`, the one writer). Never pruned,
+  // and not part of a settings snapshot. An unlock row is never deleted or rewritten: an unlock is
+  // permanent even when the task, pull request or history that earned it is gone. Every unlock
+  // names the batch it arrived in, so one evaluation pass is one celebration. A batch's `status`
+  // spellings are append-only (`ACHIEVEMENT_BATCH_STATUSES`); `merged_into` names the `back-on`
+  // batch a quiet batch was folded into. `achievement_progress` holds ladder values only, and
+  // `achievement_meta` the tracker's markers (`backfilled_sources`, `first_enabled_at`). New
+  // tables, so they are created here beside their upgrade path, and an upgraded database opens
+  // with no achievements.
+  d.exec(`
+    CREATE TABLE IF NOT EXISTS achievement_unlocks (
+      key         TEXT PRIMARY KEY,
+      unlocked_at INTEGER NOT NULL,
+      source      TEXT NOT NULL CHECK (source IN ('backfill', 'live')),
+      batch_id    TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_achievement_unlocks_batch ON achievement_unlocks(batch_id);
+    CREATE TABLE IF NOT EXISTS achievement_batches (
+      id            TEXT PRIMARY KEY,
+      kind          TEXT NOT NULL,
+      status        TEXT NOT NULL,
+      created_at    INTEGER NOT NULL,
+      level_before  INTEGER NOT NULL,
+      level_reached INTEGER,
+      merged_into   TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_achievement_batches_status ON achievement_batches(status, created_at);
+    CREATE TABLE IF NOT EXISTS achievement_progress (
+      key        TEXT PRIMARY KEY,
+      value      INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS achievement_meta (
+      key   TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
+  `);
+
+  // Per-pull-request observations for the live craft achievements (schema 119,
+  // `src/server/achievements/pr-observations.ts`, the one writer). GitHub keeps no history the
+  // daemon could backfill from, and the Inspector keeps only its current state, so these are
+  // recorded as the pull request poller and the Inspector see them, and only while achievements
+  // are on. Keyed by `pullRequestKey`. `pr_created_at` is null until the poller reads the pull
+  // request (the Inspector can finish a review first); only pull requests created after
+  // `first_enabled_at` count. `first_head_ci` is the rolled-up CI outcome of the first head seen,
+  // `passed` or `failed`, null until it settles (and forever, if the head moved first).
+  // `inspector_first_outcome` is `clean`, `findings`, or `late` for a first review this daemon
+  // never saw. `latest_ci` is the most recent settled reading before the merge (`passed`,
+  // `failed`, or `pending` while a new head's checks run), so Back to green can require CI to have
+  // recovered rather than a red merge. Never pruned: the rows are tiny and an unlock they earned is permanent anyway.
+  d.exec(`
+    CREATE TABLE IF NOT EXISTS achievement_pr_observations (
+      pr_key                  TEXT PRIMARY KEY,
+      pr_url                  TEXT NOT NULL,
+      pr_created_at           INTEGER,
+      first_head_sha          TEXT,
+      first_head_ci           TEXT,
+      ci_ever_failed          INTEGER NOT NULL DEFAULT 0,
+      latest_ci               TEXT,
+      inspector_first_outcome TEXT,
+      inspector_comments      INTEGER,
+      merged                  INTEGER NOT NULL DEFAULT 0,
+      first_observed_at       INTEGER NOT NULL,
+      updated_at              INTEGER NOT NULL
+    );
+  `);
+
+  // The outcome ledger (schema 121, `src/server/outcome-ledger/`, the one writer), written only
+  // while the `outcome-ledger` flag is on. `task_outcomes` holds one row per task completion,
+  // keyed `(task_id, completed_at)` so a replayed completion adds nothing and a reopened task's
+  // second completion adds its own row; the task fields are snapshots, so a deleted task still
+  // reads. `outcome` is null exactly while `reason` is `retro-pending`. `task_outcome_lessons`
+  // holds one row per memory file a retro changed, written only once a report attaches to an
+  // outcome row, and its foreign key refuses one that names no row. `session_retro_corrections` is the durable
+  // transcript half of retro worthiness, pruned after 180 days. Enum CHECKs are built from the
+  // shared contract, whose values are fixed. See `docs/outcome-ledger.md`.
+  const sqlIn = (values: readonly string[]) => values.map((value) => `'${value}'`).join(", ");
+  d.exec(`
+    CREATE TABLE IF NOT EXISTS task_outcomes (
+      id              TEXT PRIMARY KEY,
+      task_id         TEXT NOT NULL,
+      completed_at    INTEGER NOT NULL,
+      episode_id      TEXT,
+      session_id      TEXT,
+      repo_root       TEXT NOT NULL,
+      task_title      TEXT NOT NULL,
+      task_kind       TEXT NOT NULL,
+      origin_surface  TEXT CHECK (origin_surface IS NULL OR origin_surface IN (${sqlIn(OUTCOME_ORIGINS)})),
+      outcome         TEXT CHECK (outcome IS NULL OR outcome IN (${sqlIn(TASK_OUTCOMES)})),
+      reason          TEXT NOT NULL CHECK (reason IN (${sqlIn(OUTCOME_REASONS)})),
+      retro_reasons   TEXT NOT NULL DEFAULT '[]',
+      review_id       TEXT,
+      retro_task_id   TEXT,
+      work_pr_url     TEXT,
+      work_merged_at  INTEGER,
+      work_merge_sha  TEXT,
+      recorded_at     INTEGER NOT NULL,
+      settled_at      INTEGER,
+      updated_at      INTEGER NOT NULL,
+      UNIQUE (task_id, completed_at),
+      CHECK ((outcome IS NULL) = (reason = 'retro-pending'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_task_outcomes_repo_completed ON task_outcomes(repo_root, completed_at);
+    CREATE INDEX IF NOT EXISTS idx_task_outcomes_updated ON task_outcomes(updated_at);
+    CREATE INDEX IF NOT EXISTS idx_task_outcomes_task ON task_outcomes(task_id);
+    CREATE TABLE IF NOT EXISTS task_outcome_lessons (
+      outcome_id        TEXT NOT NULL REFERENCES task_outcomes(id),
+      repo_root         TEXT NOT NULL,
+      path              TEXT NOT NULL,
+      change            TEXT NOT NULL CHECK (change IN (${sqlIn(LESSON_CHANGES)})),
+      content_sha256    TEXT,
+      commit_sha        TEXT NOT NULL,
+      review_id         TEXT NOT NULL,
+      state             TEXT NOT NULL CHECK (state IN (${sqlIn(LESSON_STATES)})),
+      approval          TEXT,
+      pr_url            TEXT,
+      merge_sha         TEXT,
+      published_at      INTEGER,
+      published_sha256  TEXT,
+      receipt_problem   TEXT,
+      approved_at       INTEGER,
+      committed_at      INTEGER,
+      recorded_at       INTEGER NOT NULL,
+      updated_at        INTEGER NOT NULL,
+      PRIMARY KEY (outcome_id, repo_root, path)
+    );
+    CREATE INDEX IF NOT EXISTS idx_task_outcome_lessons_repo_updated ON task_outcome_lessons(repo_root, updated_at);
+    CREATE INDEX IF NOT EXISTS idx_task_outcome_lessons_updated ON task_outcome_lessons(updated_at);
+    CREATE TABLE IF NOT EXISTS session_retro_corrections (
+      session_id   TEXT PRIMARY KEY,
+      observed_at  INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_session_retro_corrections_observed ON session_retro_corrections(observed_at);
+  `);
+
+  // What each retro told the outcome ledger (schema 122, `src/server/outcome-ledger/report.ts`
+  // checks it, `store.ts` writes it), only while the `outcome-ledger` flag is on. A report targets
+  // one completion, `(task_id, episode_key)`, where `episode_key` is the work episode id or `none`;
+  // a post-merge follow-up's report targets its SOURCE task, and `reporter_task_id` names the task
+  // whose session made it (the follow-up), whose pull request carries the lessons. `commits` and
+  // `lessons` are JSON, computed by the daemon at report time; nothing serves them until the
+  // report attaches. `outcome_id` is null until the report attaches to a `task_outcomes` row,
+  // and that is when the lesson rows are written. `retired_at` is set on the task's other waiting
+  // reports when a completion takes one: that completion ended their cycle, so a later completion
+  // never takes them. A target has at most one open (unattached, unretired) report, an outcome
+  // row at most one report.
+  d.exec(`
+    CREATE TABLE IF NOT EXISTS retro_outcome_reports (
+      id                TEXT PRIMARY KEY,
+      task_id           TEXT NOT NULL,
+      episode_key       TEXT NOT NULL,
+      session_id        TEXT NOT NULL,
+      reporter_task_id  TEXT NOT NULL,
+      review_id         TEXT,
+      result            TEXT NOT NULL CHECK (result IN (${sqlIn(RETRO_REPORT_RESULTS)})),
+      commits           TEXT NOT NULL DEFAULT '[]',
+      lessons           TEXT NOT NULL DEFAULT '[]',
+      outcome_id        TEXT REFERENCES task_outcomes(id),
+      reported_at       INTEGER NOT NULL,
+      attached_at       INTEGER,
+      retired_at        INTEGER,
+      updated_at        INTEGER NOT NULL,
+      CHECK ((outcome_id IS NULL) = (attached_at IS NULL)),
+      CHECK (outcome_id IS NULL OR retired_at IS NULL)
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_retro_outcome_reports_unattached
+      ON retro_outcome_reports(task_id, episode_key) WHERE outcome_id IS NULL AND retired_at IS NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_retro_outcome_reports_outcome ON retro_outcome_reports(outcome_id);
   `);
 
   // Agent reports (schema 46, `src/server/reports.ts`). One row per posted report, never deleted:
@@ -6678,6 +7308,7 @@ interface ReviewRow {
   mcp_wait_detached_at: number | null;
   continuation_queued_at: number | null;
   snoozable?: number | null;
+  workflow_decision_eligible?: number | null;
   snoozed_at?: number | null;
   snoozed_until?: number | null;
   snooze_mode?: string | null;
@@ -6699,10 +7330,12 @@ function rowToReview(r: ReviewRow): ReviewItem {
   const kind = r.kind as ReviewKind;
   const status = r.status as ReviewStatus;
   const decisions = parseJsonArray<PlanDecision>(r.decisions);
+  const proposal = isGoalAmendmentReview({ kind, decisions }) ? loadAmendmentProposal(openDb(), r.id) : null;
   return {
     id: r.id,
     sessionId: r.session_id,
     kind,
+    ...(proposal ? { goalAmendment: amendmentDetails(proposal) } : {}),
     title: r.title,
     body: r.body,
     status,
@@ -6716,6 +7349,7 @@ function rowToReview(r: ReviewRow): ReviewItem {
     // Spread only when set, so a row that never offered or used "Remind me later" decodes to
     // exactly the item it always did.
     ...(r.snoozable === 1 ? { snoozable: true } : {}),
+    ...(r.workflow_decision_eligible != null ? { workflowDecisionEligible: r.workflow_decision_eligible === 1 } : {}),
     ...(snooze ? { snooze } : {}),
     // Spread only when set, like the snooze, so a call-mode row decodes exactly as it always did.
     // An unknown wait mode reads as call mode: the conservative reading holds and delivers less.
@@ -6782,9 +7416,9 @@ export function insertReview(r: ReviewItem): void {
   const message = r.waitMode === "message";
   openDb()
     .prepare(
-      `INSERT INTO reviews (id, session_id, kind, title, body, status, response, decisions, snoozable, created_at, resolved_at,
+      `INSERT INTO reviews (id, session_id, kind, title, body, status, response, decisions, snoozable, workflow_decision_eligible, created_at, resolved_at,
                             wait_mode, meanwhile, mcp_wait_detached_at, revises_review_id, revision, voice_conversion_blocked)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
     )
     .run(
       r.id,
@@ -6796,6 +7430,7 @@ export function insertReview(r: ReviewItem): void {
       r.response,
       jsonArrayColumn(r.decisions),
       r.snoozable === true ? 1 : null,
+      r.workflowDecisionEligible === undefined ? null : Number(r.workflowDecisionEligible),
       r.createdAt,
       r.resolvedAt,
       message ? "message" : null,
@@ -6943,14 +7578,17 @@ export function updateReviewStatus(
   resolvedBy: ReviewActor | null = null,
   /** Why the daemon closed it unanswered, written in the same statement as the settle. */
   closedReason: ReviewClosedReason | null = null,
+  workflowDecisionVerified = false,
 ): void {
   openDb()
     .prepare(
       `UPDATE reviews
-          SET status = ?, response = ?, resolved_at = ?, selections = ?, resolved_by = ?, closed_reason = ?
+          SET status = ?, response = ?, resolved_at = ?, selections = ?, resolved_by = ?, closed_reason = ?,
+              workflow_decision_verified = ?
         WHERE id = ?`,
     )
-    .run(status, response, resolvedAt, jsonArrayColumn(selections), resolvedBy, closedReason, id);
+    .run(status, response, resolvedAt, jsonArrayColumn(selections), resolvedBy, closedReason,
+      Number(workflowDecisionVerified), id);
 }
 
 /**
@@ -7258,10 +7896,11 @@ export function transferPendingReviews(sourceId: string, successorId: string, no
  * Every review still awaiting a human, reloaded into the registry on start: the pending ones,
  * and the snoozed ones, which are just as unanswered and must come back on time after a restart.
  */
-export function loadPendingReviews(): ReviewItem[] {
+export function loadPendingReviews(sessionId?: string): ReviewItem[] {
+  const sessionFilter = sessionId === undefined ? "" : "AND session_id = ?";
   const rows = openDb()
-    .prepare(`SELECT * FROM reviews WHERE status IN ('pending', 'snoozed') ORDER BY created_at ASC`)
-    .all() as unknown as ReviewRow[];
+    .prepare(`SELECT * FROM reviews WHERE status IN ('pending', 'snoozed') ${sessionFilter} ORDER BY created_at ASC`)
+    .all(...(sessionId === undefined ? [] : [sessionId])) as unknown as ReviewRow[];
   return withStandingApprovalEligibility(rows.map(rowToReview));
 }
 
@@ -7387,6 +8026,68 @@ export function loadResolvedWorkflowReviews(sessionId: string, limit = 100): Rev
     )
     .all(sessionId, limit) as unknown as ReviewRow[];
   return rows.map(rowToReview);
+}
+
+export function workflowDecisionRecordingOrder(db: DatabaseSync = openDb()): number {
+  const row = db.prepare(
+    "SELECT COALESCE(MAX(ordinal), 0) AS ordinal FROM workflow_decision_recording_order",
+  ).get() as { ordinal: number };
+  return row.ordinal;
+}
+
+// Only rows without explicit provenance use the historical request_input snooze marker.
+// Recording order determines which side of the freeze an answer belongs to when both ordinals exist.
+const operatorReviewAnswerFilter = `
+  reviews.kind = 'input' AND COALESCE(workflow_decision_eligible, snoozable) = 1
+    AND status = 'answered' AND resolved_by = 'human' AND workflow_decision_verified = 1
+    AND COALESCE(recorded.ordinal > :decisionOrderAtFreeze, resolved_at > :frozenAt)
+    AND trim(response) <> ''
+`;
+
+// Closed attachments contribute only their retained review IDs. A live attachment uses
+// recording order when available, so a review answered in the same millisecond can fall
+// on either side of the attachment. The initial attachment uses the run's freeze cutoff.
+const operatorReviewAnswerInCurrentAttachment = `
+  reviews.session_id = :sessionId AND EXISTS (
+    SELECT 1 FROM workflow_runs AS run JOIN workflow_bindings AS binding ON binding.id = run.binding_id
+     LEFT JOIN workflow_run_review_attachment_boundaries AS boundary ON boundary.run_id = run.id
+     WHERE run.id = :runId AND binding.state = 'active' AND binding.session_id = :sessionId
+       AND COALESCE(recorded.ordinal > boundary.recording_order,
+         reviews.resolved_at > COALESCE(boundary.attached_at, (
+           SELECT ts FROM workflow_events WHERE run_id = run.id AND event_kind = 'binding_reattached'
+           ORDER BY id DESC LIMIT 1
+         )), 1)
+  )
+`;
+
+/** Keep the departing session's eligible answers with the run without copying review content. */
+export function retainWorkflowOperatorAnswers(db: DatabaseSync, runId: string, sessionId: string,
+  frozenAt: number, decisionOrderAtFreeze?: number): void {
+  db.prepare(`
+    INSERT INTO workflow_run_retained_review_answers (run_id, review_id)
+    SELECT :runId, reviews.id
+      FROM reviews LEFT JOIN workflow_decision_recording_order AS recorded ON recorded.review_id = reviews.id
+     WHERE ${operatorReviewAnswerInCurrentAttachment} AND ${operatorReviewAnswerFilter}
+    ON CONFLICT (run_id, review_id) DO NOTHING
+  `).run({ runId, sessionId, frozenAt, decisionOrderAtFreeze: decisionOrderAtFreeze ?? null });
+}
+
+/** Yield complete operator answers so the prompt budget can be checked without reading unbounded history. */
+export function* loadWorkflowOperatorAnswers(runId: string, sessionId: string, frozenAt: number, decisionOrderAtFreeze?: number):
+  Iterable<{ record: WorkflowOperatorAnswer; recordingOrder: number | null }> {
+  const rows = openDb().prepare(
+    `SELECT reviews.id AS reviewId, resolved_at AS answeredAt, response AS answer, title, body, ordinal AS recordingOrder
+       FROM reviews LEFT JOIN workflow_decision_recording_order AS recorded ON recorded.review_id = reviews.id
+      WHERE ((${operatorReviewAnswerInCurrentAttachment}) OR reviews.id IN (
+        SELECT review_id FROM workflow_run_retained_review_answers WHERE run_id = :runId
+      )) AND ${operatorReviewAnswerFilter}
+      ORDER BY resolved_at ASC, reviews.id ASC`,
+  ).iterate({ runId, sessionId, frozenAt, decisionOrderAtFreeze: decisionOrderAtFreeze ?? null }) as Iterable<{
+    reviewId: string; answeredAt: number; answer: string; title: string; body: string; recordingOrder: number | null;
+  }>;
+  for (const { reviewId, answeredAt, answer, title, body, recordingOrder } of rows) {
+    if (answer.trim()) yield { record: { reviewId, answeredAt, answer, question: `${title}\n${body}`.trim() }, recordingOrder };
+  }
 }
 
 export function logEvent(sessionId: string, ts: number, kind: string, payload: unknown): void {
@@ -9226,6 +9927,30 @@ function invalidateTaskOwnershipInTransaction(
   return rows.map((row) => row.task_id);
 }
 
+/** Move a verified successor's bindings and open dependency edges in the caller's adoption transaction. */
+export function rebindWorkEpisodeSession(episodeId: string, sourceSessionId: string, successorId: string,
+  nativeId: string, taskId: string | null) {
+  const db = openDb();
+  if (!db.isTransaction) throw new Error("Work episode adoption requires a transaction");
+  for (const table of ["session_work_episodes", "session_work_episode_prompts", "task_work_episode_bindings", "work_episode_prs", "work_episode_sibling_prs"]) {
+    db.prepare(`UPDATE ${table} SET session_id=? WHERE session_id=? AND episode_id=?`).run(successorId, sourceSessionId, episodeId);
+  }
+  const changes: {updated: Task; displaced: string[]}[] = [];
+  const now = Date.now();
+  const candidates = db.prepare("SELECT * FROM tasks WHERE instr(dependencies,?)>0").all(episodeId) as unknown as TaskRow[];
+  for (const dependent of rowsToTasks(candidates)) {
+    const belongs = (edge: Task["dependencies"][number]): edge is WorkDependency => isWorkDependency(edge) && edge.satisfiedAt === null &&
+      edge.sessionId === sourceSessionId && edge.episodeId === episodeId && edge.agentSessionId === nativeId &&
+      (edge.type === "session" || edge.taskId === taskId);
+    if (!dependent.dependencies.some(belongs)) continue;
+    const dependencies = dependent.dependencies.map(edge => belongs(edge) ? { ...edge, sessionId: successorId } : edge);
+    writeTaskDependencyRewrites(db, [{taskId: dependent.id, dependencies, updatedAt: now}]);
+    changes.push({ updated: { ...dependent, dependencies, updatedAt: now }, displaced: [] as string[] });
+  }
+  recordAgentBinding(successorId, nativeId, now);
+  return changes;
+}
+
 export function replaceSessionWorkEpisodeWithDependencies(
   episode: SessionWorkEpisode,
   rewrites: TaskDependencyRewrite[],
@@ -9454,7 +10179,10 @@ export function bindTaskWorkEpisode(binding: TaskWorkEpisodeBinding): void {
            AND task_work_episode_bindings.branch IS excluded.branch
            THEN task_work_episode_bindings.work_head_sha ELSE NULL END,
          merged_at        = excluded.merged_at,
-         bound_at         = excluded.bound_at,
+         -- Keep the earliest binding for this episode, including a recovered earlier start.
+         bound_at         = CASE WHEN task_work_episode_bindings.episode_id = excluded.episode_id
+           AND task_work_episode_bindings.agent_session_id = excluded.agent_session_id
+           THEN MIN(task_work_episode_bindings.bound_at, excluded.bound_at) ELSE excluded.bound_at END,
          updated_at       = excluded.updated_at`,
     ).run(
       binding.taskId,
@@ -9538,6 +10266,37 @@ export function taskWorkEpisodeForTask(taskId: string): TaskWorkEpisodeBinding |
     .prepare(`SELECT * FROM task_work_episode_bindings WHERE task_id = ?`)
     .get(taskId) as unknown as TaskWorkEpisodeRow | undefined;
   return row ? taskWorkEpisodeFromRow(row) : null;
+}
+
+/** An exact primary binding can introduce a URL. By-URL polling only updates its existing
+ * associations. Once merged, that URL cannot regress on a later open or closed observation. */
+export function recordManagedPrObservation(url: string, state: PrState, binding?: Pick<SessionWorkEpisode, "episodeId" | "sessionId">, source: "creation" | "poll" = "poll"): boolean {
+  const predicate = binding ? "id=? AND session_id=?" : "observed_pr_url=?";
+  const key = binding ? [binding.episodeId, binding.sessionId] : [url];
+  // Creation seeds the first state for a URL. Only polling changes that URL's state.
+  const changed = source === "creation" ? "observed_pr_url IS NOT ?" :
+    "(observed_pr_url IS NOT ? OR (observed_pr_state IS NOT ? AND observed_pr_state IS NOT 'merged'))";
+  return !!openDb().prepare(`UPDATE managed_episodes SET observed_pr_url=?, observed_pr_state=?
+    WHERE refusal IS NULL AND ${predicate} AND ${changed}`)
+    .run(url, state, ...key, url, ...(source === "creation" ? [] : [state])).changes;
+}
+
+/** Keep each pending PR with its owning episode. Delivery by the current binding settles
+ * the task even when an older managed episode left an unmerged PR. Unresolved edges
+ * retain their own historical sources through Registry.completedDependencySources(). */
+export function managedTasksAwaitingPrMerge(): string[] {
+  return openDb().prepare(`WITH pending AS (
+    SELECT task_id, session_id, episode_id FROM task_work_episode_bindings WHERE pr_url IS NOT NULL AND merged_at IS NULL
+    UNION ALL SELECT task_id, session_id, episode_id FROM historical_task_work_episode_bindings WHERE pr_url IS NOT NULL AND merged_at IS NULL
+    UNION ALL SELECT task_id, session_id, episode_id FROM work_episode_prs WHERE task_id IS NOT NULL AND merged_at IS NULL
+  ) SELECT DISTINCT e.task_id FROM pending p JOIN managed_episodes e
+    ON e.id=p.episode_id AND e.session_id=p.session_id AND e.task_id=p.task_id
+    WHERE e.refusal IS NULL AND e.state <> 'superseded' AND e.delivery_outcome IS NULL
+      AND NOT EXISTS (
+        SELECT 1 FROM task_work_episode_bindings current JOIN managed_episodes delivered
+          ON delivered.id=current.episode_id AND delivered.session_id=current.session_id AND delivered.task_id=current.task_id
+        WHERE current.task_id=e.task_id AND delivered.delivery_outcome IS NOT NULL
+      )`).all().map(row => String(row.task_id));
 }
 
 export function historicalTaskWorkEpisodeBindings(): Array<TaskWorkEpisodeBinding & { endedAt: number | null }> {
@@ -9938,6 +10697,626 @@ export function workEpisodeRepoPr(
   return row ? rowToWorkEpisodeRepoPr(row) : null;
 }
 
+/** One pull request a work episode's own agent was observed creating. */
+export interface WorkEpisodeSiblingPr {
+  episodeId: string;
+  prUrl: string;
+  sessionId: string;
+  taskId: string | null;
+  branch: string | null;
+  /** Whether the pull request's repository is one of the creating checkout's remotes; null when unknown. */
+  inCheckoutRepo: boolean | null;
+  /**
+   * Opened from a branch not built on the episode's own branch, such as one cut from the default
+   * branch: it holds the task like any sibling, and whether it belongs to the task is the
+   * operator's decision (Mark done resolves it).
+   */
+  needsDecision: boolean;
+  prState: string | null;
+  mergedAt: number | null;
+  closedAt: number | null;
+  resolvedAt: number | null;
+  recordedAt: number;
+  updatedAt: number;
+}
+
+interface WorkEpisodeSiblingPrRow {
+  episode_id: string;
+  pr_url: string;
+  session_id: string;
+  task_id: string | null;
+  branch: string | null;
+  in_checkout_repo: number | null;
+  needs_decision: number;
+  pr_state: string | null;
+  merged_at: number | null;
+  closed_at: number | null;
+  resolved_at: number | null;
+  recorded_at: number;
+  updated_at: number;
+}
+
+function rowToWorkEpisodeSiblingPr(r: WorkEpisodeSiblingPrRow): WorkEpisodeSiblingPr {
+  return {
+    episodeId: r.episode_id,
+    prUrl: r.pr_url,
+    sessionId: r.session_id,
+    taskId: r.task_id,
+    branch: r.branch,
+    inCheckoutRepo: r.in_checkout_repo === null ? null : r.in_checkout_repo === 1,
+    needsDecision: r.needs_decision === 1,
+    prState: r.pr_state,
+    mergedAt: r.merged_at,
+    closedAt: r.closed_at,
+    resolvedAt: r.resolved_at,
+    recordedAt: r.recorded_at,
+    updatedAt: r.updated_at,
+  };
+}
+
+const PULL_REQUEST_URL = /^https?:\/\/([^/]+)\/([^/]+)\/([^/]+)\/pull\/(\d+)(?:[/?#].*)?$/i;
+
+/**
+ * The host part of a pull request's identity, by one strict rule. `github.com` and
+ * `www.github.com` are the same host. Every other host is compared exactly as written, lowercased,
+ * with any explicit port kept: no `www.` or port is removed. Scheme (http or https), a trailing
+ * path, owner and repository case, and a query or fragment never reach the key, so they never
+ * tell two pull requests apart. No other URL normalization applies.
+ */
+function canonicalHost(authority: string): string {
+  const host = authority.toLowerCase();
+  return host === "www.github.com" ? "github.com" : host;
+}
+
+/** `host/owner/repo`, lowercased, of a pull request URL; null for anything else. */
+export function pullRequestRepoKey(url: string): string | null {
+  const match = PULL_REQUEST_URL.exec(url.trim());
+  return match ? `${canonicalHost(match[1]!)}/${match[2]}/${match[3]}`.toLowerCase() : null;
+}
+
+/**
+ * `host/owner/repo#number`, lowercased: the one canonical key every same-session stack
+ * comparison, match and state change uses for a pull request, so two spellings of one pull
+ * request on one host (owner case, a trailing path) are never two pull requests, and pull
+ * requests on two hosts are never one. Anything that is not a pull request URL falls back to its
+ * trimmed, lowercased text.
+ *
+ * Deliberately not `parsePrUrl` from `inspector/github.ts`. That key is `owner/repo#number`, as
+ * spelled, for `https://github.com` URLs only, and the Inspector, task-per-PR stacking and
+ * GitHub reads address pull requests by it. This one must also tell hosts apart and fold owner
+ * case, because recorded creations and poller reads can spell one pull request differently. The
+ * two are meant to differ: same-session stack identity changes here, the rest there.
+ */
+export function pullRequestKey(url: string): string {
+  const match = PULL_REQUEST_URL.exec(url.trim());
+  return match ? `${pullRequestRepoKey(url)}#${match[4]}` : url.trim().toLowerCase();
+}
+
+function samePullRequest(a: string | null | undefined, b: string | null | undefined): boolean {
+  return Boolean(a && b) && pullRequestKey(a!) === pullRequestKey(b!);
+}
+
+/**
+ * A SQL `LIKE` pattern that every stored spelling of this pull request matches: it narrows a
+ * query by the pull request's number, never by its spelling. It also admits other pull requests
+ * whose number starts with the same digits, so every caller filters the rows it returns with
+ * `samePullRequest`, which compares the canonical `pullRequestKey`.
+ */
+function pullRequestLike(url: string): string {
+  const number = PULL_REQUEST_URL.exec(url.trim())?.[4];
+  return number ? `%/pull/${number}%` : `%${url.trim()}%`;
+}
+
+/**
+ * Record that this work episode's own agent created a pull request.
+ *
+ * The caller holds proof-grade creation evidence for the CURRENT episode of the session (see
+ * `Registry.recordCreatedPr`). Idempotent: a replayed hook or driver event leaves the first
+ * row as it was. Whether the row is a sibling at all is decided on READ, against the
+ * episode's primary pull request as it stands then - so the order in which the poller
+ * associated the primary and the agent ran its commands cannot change the answer.
+ */
+export function recordWorkEpisodeCreatedPr(
+  entry: Pick<WorkEpisodeSiblingPr, "episodeId" | "prUrl" | "sessionId" | "taskId" | "branch"> &
+    Partial<Pick<WorkEpisodeSiblingPr, "needsDecision">>,
+  checkoutRemotes: readonly string[] | null,
+  now: number,
+): boolean {
+  const repo = pullRequestRepoKey(entry.prUrl);
+  if (repo === null) return false;
+  const inCheckoutRepo = checkoutRemotes === null ? null : checkoutRemotes.includes(repo) ? 1 : 0;
+  const d = openDb();
+  // One pull request, one row: a second spelling of one already recorded for this episode
+  // (owner case, a trailing path) is the same creation reported again.
+  const recorded = d
+    .prepare(`SELECT pr_url FROM work_episode_sibling_prs WHERE episode_id = ?`)
+    .all(entry.episodeId) as Array<{ pr_url: string }>;
+  const known = recorded.find((row) => samePullRequest(row.pr_url, entry.prUrl));
+  if (known && known.pr_url !== entry.prUrl) return false;
+  const result = d.prepare(
+    `INSERT INTO work_episode_sibling_prs
+       (episode_id, pr_url, session_id, task_id, branch, in_checkout_repo, needs_decision, pr_state, merged_at,
+        closed_at, resolved_at, recorded_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 'open', NULL, NULL, NULL, ?, ?)
+     ON CONFLICT(episode_id, pr_url) DO UPDATE SET
+       task_id = COALESCE(work_episode_sibling_prs.task_id, excluded.task_id),
+       in_checkout_repo = COALESCE(work_episode_sibling_prs.in_checkout_repo, excluded.in_checkout_repo)
+     WHERE (work_episode_sibling_prs.task_id IS NULL AND excluded.task_id IS NOT NULL)
+        OR (work_episode_sibling_prs.in_checkout_repo IS NULL AND excluded.in_checkout_repo IS NOT NULL)`,
+  ).run(entry.episodeId, entry.prUrl, entry.sessionId, entry.taskId, entry.branch, inCheckoutRepo,
+    entry.needsDecision ? 1 : 0, now, now);
+  return Number(result.changes) > 0;
+}
+
+/** `github.com/owner/repo`, lowercased, of every GitHub remote URL in the list: `pullRequestRepoKey`'s shape. */
+export function gitHubRepoKeys(remoteUrls: readonly string[]): string[] {
+  const keys = new Set<string>();
+  for (const url of remoteUrls) {
+    const scp = /^(?:[^@\s]+@)?github\.com:([\w.-]+)\/([\w.-]+?)(?:\.git)?\/?$/i.exec(url.trim());
+    if (scp) {
+      keys.add(`github.com/${scp[1]}/${scp[2]}`.toLowerCase());
+      continue;
+    }
+    // The host and any port exactly as the remote writes them, never as a URL parser normalizes
+    // them: by the same rule as a pull request's identity, `github.com:8443` is another host.
+    const remote = /^[a-z][a-z0-9+.-]*:\/\/(?:[^@/\s]+@)?([^/\s]+)\/([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/i.exec(url.trim());
+    if (remote && canonicalHost(remote[1]!) === "github.com") keys.add(`github.com/${remote[2]}/${remote[3]}`.toLowerCase());
+  }
+  return [...keys];
+}
+
+/**
+ * Is this URL a task's own tracked pull request - its primary binding, a retained episode's,
+ * or one of its secondary repositories'? Any such owner other than `taskId` takes the URL out
+ * of `taskId`'s sibling set: a same-repo stack built as separate tasks puts each child on its
+ * own task. The task's own secondary rows count too, because the multi-repo quorum already
+ * owns those.
+ */
+function prUrlTrackedElsewhere(d: DatabaseSync, prUrl: string, taskId: string): boolean {
+  return tasksTrackingPrElsewhere(d, prUrl, taskId, true).length > 0;
+}
+
+/**
+ * The tasks other than `taskId` that track this pull request as their own. A secondary
+ * repository row counts for any task, `taskId` included (its quorum owns that pull request);
+ * `includeOwnSecondary` names `taskId` in that case.
+ */
+function tasksTrackingPrElsewhere(d: DatabaseSync, prUrl: string, taskId: string, includeOwnSecondary = false): string[] {
+  // Narrow by the pull request number in SQL, then compare the one identity in code, so a URL
+  // spelled differently (owner case, a trailing path) still names the same owned pull request.
+  const pattern = pullRequestLike(prUrl);
+  const rows = d.prepare(
+    `SELECT pr_url, task_id FROM task_work_episode_bindings WHERE pr_url LIKE ? AND task_id IS NOT ?
+     UNION ALL SELECT pr_url, task_id FROM historical_task_work_episode_bindings WHERE pr_url LIKE ? AND task_id IS NOT ?
+     UNION ALL SELECT pr_url, task_id FROM work_episode_prs WHERE pr_url LIKE ? AND task_id IS NOT NULL AND (? OR task_id IS NOT ?)`,
+  ).all(pattern, taskId, pattern, taskId, pattern, includeOwnSecondary ? 1 : 0, taskId) as Array<{
+    pr_url: string | null;
+    task_id: string | null;
+  }>;
+  return [...new Set(rows.filter((row) => samePullRequest(row.pr_url, prUrl)).map((row) => row.task_id ?? ""))].sort();
+}
+
+/**
+ * The siblings recorded against a task: pull requests one of the task's own work episodes
+ * created in the SAME repository as that episode's primary pull request, other than the
+ * primary itself and other than any pull request some task tracks as its own.
+ *
+ * Scoped to episodes the task still owns - its current binding or a retained historical one -
+ * so a binding invalidated by a reset, reassignment or reschedule takes its rows out of the
+ * decision with it. An episode with no primary pull request yet has no siblings: there is no
+ * stack until there is a base for one.
+ */
+export function workEpisodeSiblingPrsForTask(taskId: string): WorkEpisodeSiblingPr[] {
+  const d = openDb();
+  const rows = d
+    .prepare(`SELECT * FROM work_episode_sibling_prs WHERE task_id = ? ORDER BY recorded_at ASC, pr_url ASC`)
+    .all(taskId) as unknown as WorkEpisodeSiblingPrRow[];
+  if (rows.length === 0) return [];
+  const primaries = new Map<string, string | null>();
+  for (const binding of d
+    .prepare(
+      `SELECT episode_id, pr_url FROM task_work_episode_bindings WHERE task_id = ?
+       UNION ALL SELECT episode_id, pr_url FROM historical_task_work_episode_bindings WHERE task_id = ?`,
+    )
+    .all(taskId, taskId) as Array<{ episode_id: string; pr_url: string | null }>) {
+    if (!primaries.get(binding.episode_id)) primaries.set(binding.episode_id, binding.pr_url);
+  }
+  return rows.filter((row) => {
+    const primary = primaries.get(row.episode_id);
+    if (!primary || samePullRequest(primary, row.pr_url)) return false;
+    const repo = pullRequestRepoKey(row.pr_url);
+    return repo !== null && repo === pullRequestRepoKey(primary) && !prUrlTrackedElsewhere(d, row.pr_url, taskId);
+  }).map(rowToWorkEpisodeSiblingPr);
+}
+
+/** A sibling still owed follow-through: not merged, not closed, not released by an operator. */
+export function siblingPrIsUnresolved(row: Pick<WorkEpisodeSiblingPr, "mergedAt" | "closedAt" | "resolvedAt">): boolean {
+  return row.mergedAt === null && row.closedAt === null && row.resolvedAt === null;
+}
+
+/** The siblings that still hold this task open. Empty for nearly every task. */
+export function unresolvedSiblingPrsForTask(taskId: string): WorkEpisodeSiblingPr[] {
+  return workEpisodeSiblingPrsForTask(taskId).filter(siblingPrIsUnresolved);
+}
+
+/**
+ * The pull requests of the task's same-session stacks whose ownership is the operator's call:
+ * ones opened from a branch not built on the episode's own branch. That holds whichever of them
+ * the poller adopted first. A flagged sibling stays on the list while it is unresolved, and a
+ * flagged primary while it is itself still open and unresolved, whatever its siblings have done:
+ * its siblings closing or landing first does not settle whether it belongs to this task. Each
+ * leaves the list when it lands, closes, or Mark done resolves it.
+ */
+export function stackDecisionPrsForTask(taskId: string): string[] {
+  const siblings = workEpisodeSiblingPrsForTask(taskId);
+  if (siblings.length === 0) return [];
+  const d = openDb();
+  const urls: string[] = [];
+  for (const episodeId of new Set(siblings.map((row) => row.episodeId))) {
+    const flagged = flaggedOpenPrimary(d, taskId, episodeId);
+    if (flagged) urls.push(flagged.prUrl);
+    for (const row of siblings) {
+      if (row.episodeId === episodeId && row.needsDecision && siblingPrIsUnresolved(row)) urls.push(row.prUrl);
+    }
+  }
+  return urls;
+}
+
+/**
+ * An episode's primary pull request when its creation was flagged for an operator decision and
+ * it is still open: not merged, not closed, not resolved. The poller's merge and close
+ * reconciliation stamps creation rows by URL, the primary's as well as a sibling's. Returns the
+ * primary's bound URL and the spellings of its flagged creation rows, or null.
+ */
+function flaggedOpenPrimary(d: DatabaseSync, taskId: string, episodeId: string): { prUrl: string; creationUrls: string[] } | null {
+  const primary = d
+    .prepare(
+      `SELECT pr_url, merged_at FROM task_work_episode_bindings WHERE task_id = ? AND episode_id = ? AND pr_url IS NOT NULL
+       UNION ALL SELECT pr_url, merged_at FROM historical_task_work_episode_bindings
+         WHERE task_id = ? AND episode_id = ? AND pr_url IS NOT NULL
+       LIMIT 1`,
+    )
+    .get(taskId, episodeId, taskId, episodeId) as { pr_url: string; merged_at: number | null } | undefined;
+  if (!primary || primary.merged_at !== null) return null;
+  const creationUrls = (d
+    .prepare(
+      `SELECT pr_url FROM work_episode_sibling_prs
+       WHERE episode_id = ? AND needs_decision = 1 AND merged_at IS NULL AND closed_at IS NULL AND resolved_at IS NULL`,
+    )
+    .all(episodeId) as Array<{ pr_url: string }>)
+    .map((row) => row.pr_url)
+    .filter((url) => samePullRequest(url, primary.pr_url));
+  return creationUrls.length > 0 ? { prUrl: primary.pr_url, creationUrls } : null;
+}
+
+/** A stacked episode whose primary pull request another task also tracks as its own. */
+export interface StackOwnershipConflict {
+  episodeId: string;
+  prUrl: string;
+  otherTaskIds: string[];
+}
+
+/**
+ * The task's stacked episodes whose primary pull request some other task also tracks: which
+ * task the stack's base belongs to is ambiguous, and Mission Control does not guess. Such a
+ * stack holds the task's merge-driven completion and its dependents, whatever its pull requests
+ * do, until an operator's stated completion (Mark done) resolves it - which stamps every
+ * sibling of the episode resolved and takes it off this list.
+ */
+export function stackOwnershipConflictsForTask(taskId: string): StackOwnershipConflict[] {
+  const siblings = workEpisodeSiblingPrsForTask(taskId);
+  if (siblings.length === 0) return [];
+  const d = openDb();
+  const conflicts: StackOwnershipConflict[] = [];
+  for (const episodeId of new Set(siblings.map((row) => row.episodeId))) {
+    if (siblings.every((row) => row.episodeId !== episodeId || row.resolvedAt !== null)) continue;
+    const primary = d
+      .prepare(
+        `SELECT pr_url FROM task_work_episode_bindings WHERE task_id = ? AND episode_id = ? AND pr_url IS NOT NULL
+         UNION ALL SELECT pr_url FROM historical_task_work_episode_bindings
+           WHERE task_id = ? AND episode_id = ? AND pr_url IS NOT NULL
+         LIMIT 1`,
+      )
+      .get(taskId, episodeId, taskId, episodeId) as { pr_url: string } | undefined;
+    if (!primary) continue;
+    const otherTaskIds = tasksTrackingPrElsewhere(d, primary.pr_url, taskId);
+    if (otherTaskIds.length > 0) conflicts.push({ episodeId, prUrl: primary.pr_url, otherTaskIds });
+  }
+  return conflicts;
+}
+
+/**
+ * Did this work episode open a pull request `taskId` owns: its adopted primary, one of the
+ * task's secondary repositories', or one its agent was observed creating in the checkout's own
+ * repository that no other task tracks? A follow-up episode with none has delivered nothing a
+ * dependent could still be waiting for. A creation in an unrelated repository, or one another
+ * task owns, is not the task's work and never counts.
+ */
+export function episodeHasOwnPullRequests(episodeId: string, taskId: string): boolean {
+  const d = openDb();
+  const adopted = d
+    .prepare(
+      `SELECT 1 FROM task_work_episode_bindings WHERE episode_id = ? AND pr_url IS NOT NULL
+       UNION ALL SELECT 1 FROM historical_task_work_episode_bindings WHERE episode_id = ? AND pr_url IS NOT NULL
+       UNION ALL SELECT 1 FROM session_work_episodes WHERE episode_id = ? AND pr_url IS NOT NULL
+       UNION ALL SELECT 1 FROM work_episode_prs WHERE episode_id = ?
+       LIMIT 1`,
+    )
+    .get(episodeId, episodeId, episodeId, episodeId) !== undefined;
+  if (adopted) return true;
+  const created = d
+    .prepare(`SELECT pr_url FROM work_episode_sibling_prs WHERE episode_id = ? AND in_checkout_repo = 1`)
+    .all(episodeId) as Array<{ pr_url: string }>;
+  return created.some((row) => !prUrlTrackedElsewhere(d, row.pr_url, taskId));
+}
+
+/**
+ * The work episodes of a task's same-session stacks, once nothing in them holds the task any
+ * more (every sibling merged, closed or resolved, and no ownership conflict open). What such
+ * an episode delivered is read from its binding by the caller, against the task's full merge
+ * quorum: a follow-up prompt may have rolled the task onto an episode with no pull request of
+ * its own, and an operator's stated completion is then judged on the stack's episode. Empty
+ * when the task has no stack or the stack still holds.
+ */
+export function settledStackEpisodesForTask(taskId: string): string[] {
+  const siblings = workEpisodeSiblingPrsForTask(taskId);
+  if (siblings.length === 0 || stackHoldsTaskCompletion(taskId)) return [];
+  return [...new Set(siblings.map((row) => row.episodeId))];
+}
+
+/**
+ * Does this task's same-session stack still hold its merge-driven completion and dependents?
+ * True while a sibling is unresolved, or while the stack's primary is disputed with another task.
+ */
+export function stackHoldsTaskCompletion(taskId: string): boolean {
+  return unresolvedSiblingPrsForTask(taskId).length > 0 || stackOwnershipConflictsForTask(taskId).length > 0;
+}
+
+/**
+ * Is this URL part of a same-session stack: a recorded sibling of some task, or the primary
+ * pull request of a task episode that has siblings? Every member counts, the primary included,
+ * because which one the poller adopted first is an accident of timing: a session that left A's
+ * branch before A was adopted makes B the primary and A its sibling, and B is still based on
+ * A's branch. So any member's merge must be shown to reach the default branch before it counts.
+ * That holds from the first poll that adopts a member, before any primary is bound: two
+ * creations of one task episode in one repository are already a stack.
+ */
+export function isSameSessionStackPr(prUrl: string, forTaskId: string | null = null): boolean {
+  const d = openDb();
+  if (createdBesideAnotherInItsRepo(d, prUrl, forTaskId)) return true;
+  const pattern = pullRequestLike(prUrl);
+  const candidates = new Set((d
+    .prepare(
+      `SELECT task_id, pr_url FROM work_episode_sibling_prs WHERE pr_url LIKE ? AND task_id IS NOT NULL
+       UNION SELECT task_id, pr_url FROM task_work_episode_bindings WHERE pr_url LIKE ?
+       UNION SELECT task_id, pr_url FROM historical_task_work_episode_bindings WHERE pr_url LIKE ?`,
+    )
+    .all(pattern, pattern, pattern) as Array<{ task_id: string; pr_url: string }>)
+    .filter((row) => samePullRequest(row.pr_url, prUrl) && (forTaskId === null || row.task_id === forTaskId))
+    .map((row) => row.task_id));
+  for (const taskId of candidates) {
+    const siblings = workEpisodeSiblingPrsForTask(taskId);
+    if (siblings.length === 0) continue;
+    if (siblings.some((sibling) => samePullRequest(sibling.prUrl, prUrl))) return true;
+    // A primary another task also tracks is disputed: its merge handling stays with each
+    // owner's own rules, and this task's completion waits for an explicit decision instead
+    // (see `stackOwnershipConflictsForTask`).
+    if (prUrlTrackedElsewhere(d, prUrl, taskId)) continue;
+    const stackedEpisodes = new Set(siblings.map((sibling) => sibling.episodeId));
+    const primaryOfStack = d
+      .prepare(
+        `SELECT episode_id, pr_url FROM task_work_episode_bindings WHERE task_id = ? AND pr_url LIKE ?
+         UNION SELECT episode_id, pr_url FROM historical_task_work_episode_bindings WHERE task_id = ? AND pr_url LIKE ?`,
+      )
+      .all(taskId, pattern, taskId, pattern) as Array<{ episode_id: string; pr_url: string }>;
+    if (primaryOfStack.some((row) => samePullRequest(row.pr_url, prUrl) && stackedEpisodes.has(row.episode_id))) return true;
+  }
+  return false;
+}
+
+/**
+ * Did a task's own work episode create this pull request together with another one in the same
+ * repository? That is a same-session stack before any primary is bound: the poll that first
+ * adopts a member can already read it merged, and it may have merged into the other member's
+ * branch. Scoped like the sibling set - an episode the task still binds, current or retained,
+ * and only creations no other task tracks as its own, the queried pull request included. Once
+ * the episode has a primary pull request, only creations in the primary's repository count;
+ * before it does, only creations in a repository the creating checkout has as a GitHub remote.
+ */
+function createdBesideAnotherInItsRepo(d: DatabaseSync, prUrl: string, forTaskId: string | null): boolean {
+  const repo = pullRequestRepoKey(prUrl);
+  if (repo === null) return false;
+  const mine = d
+    .prepare(
+      `SELECT c.episode_id, c.task_id FROM work_episode_sibling_prs c
+       WHERE c.pr_url LIKE ? AND c.task_id IS NOT NULL AND (? IS NULL OR c.task_id = ?)
+         AND EXISTS (
+           SELECT 1 FROM task_work_episode_bindings b WHERE b.task_id = c.task_id AND b.episode_id = c.episode_id
+           UNION ALL SELECT 1 FROM historical_task_work_episode_bindings h
+             WHERE h.task_id = c.task_id AND h.episode_id = c.episode_id
+         )`,
+    )
+    .all(pullRequestLike(prUrl), forTaskId, forTaskId) as Array<{
+      episode_id: string;
+      task_id: string;
+    }>;
+  for (const row of mine) {
+    const others = d
+      .prepare(`SELECT pr_url, in_checkout_repo FROM work_episode_sibling_prs WHERE episode_id = ? AND task_id = ?`)
+      .all(row.episode_id, row.task_id) as Array<{ pr_url: string; in_checkout_repo: number | null }>;
+    const self = others.find((other) => samePullRequest(other.pr_url, prUrl));
+    if (!self) continue;
+    // A pull request another task owns keeps its owner's merge handling: this task's creation
+    // record never puts it under this task's stack.
+    if (prUrlTrackedElsewhere(d, prUrl, row.task_id)) continue;
+    // Once the episode has a primary, only its repository's pull requests make up its stack.
+    const primary = d
+      .prepare(
+        `SELECT pr_url FROM task_work_episode_bindings WHERE task_id = ? AND episode_id = ? AND pr_url IS NOT NULL
+         UNION ALL SELECT pr_url FROM historical_task_work_episode_bindings
+           WHERE task_id = ? AND episode_id = ? AND pr_url IS NOT NULL
+         LIMIT 1`,
+      )
+      .get(row.task_id, row.episode_id, row.task_id, row.episode_id) as { pr_url: string } | undefined;
+    if (primary && pullRequestRepoKey(primary.pr_url) !== repo) continue;
+    // Before that, only the checkout's own repository: a pair created in a repository the
+    // checkout does not have as a remote, or whose repository was never read, is unrelated work.
+    const inScope = (created: { in_checkout_repo: number | null }) => primary !== undefined || created.in_checkout_repo === 1;
+    if (!inScope(self)) continue;
+    if (others.some((other) =>
+      !samePullRequest(other.pr_url, prUrl) &&
+      pullRequestRepoKey(other.pr_url) === repo &&
+      inScope(other) &&
+      !prUrlTrackedElsewhere(d, other.pr_url, row.task_id))) return true;
+  }
+  return false;
+}
+
+/** Stamp a recorded creation merged by URL, once. Returns the task ids whose rows moved. */
+export function markWorkEpisodeSiblingPrMerged(prUrl: string, mergedAt: number, now: number): string[] {
+  const tasks = updateCreationRowsFor(
+    prUrl,
+    "merged_at IS NULL",
+    "merged_at = ?, pr_state = 'merged', closed_at = NULL, updated_at = MAX(updated_at, ?)",
+    [mergedAt, now],
+  );
+  if (tasks.length > 0) noteAchievementActivity();
+  return tasks;
+}
+
+/**
+ * A recorded creation that was closed has been observed open again. The close stops counting:
+ * the pull request holds its task once more until it merges, closes again, or is resolved.
+ * Returns the task ids whose rows moved.
+ */
+export function reopenWorkEpisodeSiblingPr(prUrl: string, now: number): string[] {
+  return updateCreationRowsFor(
+    prUrl,
+    "merged_at IS NULL AND closed_at IS NOT NULL AND resolved_at IS NULL",
+    "closed_at = NULL, pr_state = 'open', updated_at = MAX(updated_at, ?)",
+    [now],
+  );
+}
+
+/**
+ * Siblings of this task that were closed without merging and could still be reopened. A
+ * close is only as current as its last observation, so these stay on the by-URL poll for as
+ * long as their task can still complete.
+ */
+export function closedSiblingPrsForTask(taskId: string): WorkEpisodeSiblingPr[] {
+  return workEpisodeSiblingPrsForTask(taskId)
+    .filter((row) => row.mergedAt === null && row.closedAt !== null && row.resolvedAt === null);
+}
+
+/**
+ * The pull requests this episode's agent is in the middle of shipping for `taskId` in the
+ * session's own repository: ones it created that have neither merged nor closed, whose
+ * repository is a GitHub remote of the checkout it was created from, that no task tracks as its
+ * own other than `taskId` (no other task's binding and no secondary-repository row), and that
+ * are in the same repository as the episode's primary pull request once there is one. A pull
+ * request in another repository, or one another task owns, is never evidence on its own.
+ */
+export function openStackCreationsForEpisode(
+  episodeId: string,
+  taskId: string,
+  primaryPrUrl: string | null,
+): Array<{ prUrl: string; branch: string | null; repo: string | null }> {
+  const d = openDb();
+  const rows = d
+    .prepare(
+      `SELECT pr_url, branch FROM work_episode_sibling_prs
+       WHERE episode_id = ? AND in_checkout_repo = 1
+         AND merged_at IS NULL AND closed_at IS NULL AND resolved_at IS NULL`,
+    )
+    .all(episodeId) as Array<{ pr_url: string; branch: string | null }>;
+  const primaryRepo = primaryPrUrl ? pullRequestRepoKey(primaryPrUrl) : null;
+  // Counted once per pull request: two spellings of one creation are one pull request.
+  const seen = new Set<string>();
+  return rows
+    .filter((row) =>
+      (primaryRepo === null || pullRequestRepoKey(row.pr_url) === primaryRepo) &&
+      (samePullRequest(row.pr_url, primaryPrUrl) || !prUrlTrackedElsewhere(d, row.pr_url, taskId)))
+    .filter((row) => {
+      const identity = pullRequestKey(row.pr_url);
+      if (seen.has(identity)) return false;
+      seen.add(identity);
+      return true;
+    })
+    .map((row) => ({ prUrl: row.pr_url, branch: row.branch, repo: pullRequestRepoKey(row.pr_url) }));
+}
+
+/** Stamp a recorded creation closed unmerged by URL, once. Returns the task ids whose rows moved. */
+export function markWorkEpisodeSiblingPrClosed(prUrl: string, now: number): string[] {
+  return updateCreationRowsFor(
+    prUrl,
+    "merged_at IS NULL AND closed_at IS NULL",
+    "closed_at = ?, pr_state = 'closed', updated_at = MAX(updated_at, ?)",
+    [now, now],
+  );
+}
+
+/**
+ * Apply one observed state change to every creation row of the pull request `prUrl` names,
+ * however each row spells it: the poller reports a pull request under one spelling, and a
+ * creation row may hold another for the same pull request (an owner cased differently). Rows
+ * match by pull request identity, as every reader of these rows compares them. Returns the
+ * tasks whose rows changed.
+ */
+function updateCreationRowsFor(
+  prUrl: string,
+  stateWhere: string,
+  assignments: string,
+  values: Array<number | null>,
+): string[] {
+  const d = openDb();
+  const candidates = d
+    .prepare(`SELECT episode_id, pr_url FROM work_episode_sibling_prs WHERE pr_url LIKE ? AND ${stateWhere}`)
+    .all(pullRequestLike(prUrl)) as Array<{ episode_id: string; pr_url: string }>;
+  const tasks = new Set<string>();
+  for (const row of candidates) {
+    if (!samePullRequest(row.pr_url, prUrl)) continue;
+    const changed = d
+      .prepare(
+        `UPDATE work_episode_sibling_prs SET ${assignments}
+         WHERE episode_id = ? AND pr_url = ? AND ${stateWhere}
+         RETURNING task_id`,
+      )
+      .all(...values, row.episode_id, row.pr_url) as Array<{ task_id: string | null }>;
+    for (const { task_id } of changed) if (task_id) tasks.add(task_id);
+  }
+  return [...tasks];
+}
+
+/**
+ * Record an operator's stated completion as the resolution of every sibling still open on the
+ * task, and of every sibling of a stack whose primary another task also tracks (the operator's
+ * decision on that ambiguous ownership). Only a stated completion reaches this; a merge-driven
+ * one never does, because those are refused while the stack holds the task.
+ */
+export function resolveWorkEpisodeSiblingPrs(taskId: string, now: number): number {
+  const disputed = new Set(stackOwnershipConflictsForTask(taskId).map((conflict) => conflict.episodeId));
+  const siblings = workEpisodeSiblingPrsForTask(taskId);
+  const open = new Set(siblings
+    .filter((row) => row.resolvedAt === null && (siblingPrIsUnresolved(row) || disputed.has(row.episodeId)))
+    .map((row) => `${row.episodeId}\0${row.prUrl}`));
+  const d = openDb();
+  let changed = 0;
+  // An open primary still awaiting the operator's ownership decision: Mark done is that
+  // decision, so its creation rows are stamped resolved too and it leaves the decision list.
+  for (const episodeId of new Set(siblings.map((row) => row.episodeId))) {
+    for (const url of flaggedOpenPrimary(d, taskId, episodeId)?.creationUrls ?? []) open.add(`${episodeId}\0${url}`);
+  }
+  if (open.size === 0) return 0;
+  for (const key of open) {
+    const [episodeId, prUrl] = key.split("\0") as [string, string];
+    changed += Number(d.prepare(
+      `UPDATE work_episode_sibling_prs SET resolved_at = ?, updated_at = MAX(updated_at, ?)
+       WHERE episode_id = ? AND pr_url = ? AND resolved_at IS NULL`,
+    ).run(now, now, episodeId, prUrl).changes);
+  }
+  return changed;
+}
+
 /** One repository's pull request on a task, in the shape every per-repo surface reads. */
 export interface TaskRepoPrRecord {
   prUrl: string | null;
@@ -10156,13 +11535,30 @@ export function markWorkEpisodeMerged(
          WHERE session_id = ? AND episode_id = ? AND pr_url = ?`,
       )
       .run(now, now, sessionId, episodeId, prUrl);
+    // The episode's record of the pull requests its agent created, so a primary merged on its
+    // own branch no longer reads as open work there either - under whichever spelling of the
+    // pull request its creation was recorded.
+    const created = (d.prepare(`SELECT pr_url FROM work_episode_sibling_prs WHERE episode_id = ?`)
+      .all(episodeId) as Array<{ pr_url: string }>).filter((row) => samePullRequest(row.pr_url, prUrl));
+    for (const row of created) {
+      d.prepare(
+        `UPDATE work_episode_sibling_prs
+         SET merged_at = COALESCE(merged_at, ?), pr_state = 'merged', closed_at = NULL, updated_at = MAX(updated_at, ?)
+         WHERE episode_id = ? AND pr_url = ?`,
+      ).run(now, now, episodeId, row.pr_url);
+    }
+    if (session.changes || binding.changes || historical.changes) {
+      recordManagedPrObservation(prUrl, "merged", {episodeId, sessionId});
+    }
     if (ownsTransaction) d.exec("COMMIT");
-    return (
+    const stamped =
       Number(session.changes) > 0 ||
       Number(binding.changes) > 0 ||
       Number(historical.changes) > 0 ||
-      Number(repo.changes) > 0
-    );
+      Number(repo.changes) > 0;
+    // A merge is what most achievements count, and a stamp raises no registry event of its own.
+    if (stamped || created.length > 0) noteAchievementActivity();
+    return stamped;
   } catch (error) {
     if (ownsTransaction && d.isTransaction) d.exec("ROLLBACK");
     throw error;
@@ -10200,6 +11596,7 @@ export function deleteTask(id: string): boolean {
     d.prepare(`DELETE FROM pipeline_commissions WHERE task_id = ?`).run(id);
     d.prepare(`DELETE FROM task_repos WHERE task_id = ?`).run(id);
     d.prepare(`DELETE FROM work_episode_prs WHERE task_id = ?`).run(id);
+    d.prepare(`DELETE FROM work_episode_sibling_prs WHERE task_id = ?`).run(id);
     d.prepare(`DELETE FROM task_work_episode_bindings WHERE task_id = ?`).run(id);
     d.prepare(`DELETE FROM historical_task_work_episode_bindings WHERE task_id = ?`).run(id);
     // The retention ledger is keyed on a task that is about to stop existing. Left behind it
@@ -11187,6 +12584,32 @@ export interface RetentionClaimInput {
 }
 
 /**
+ * The paths, of those given, that a managed session's checkout or an open managed return names.
+ * Settings > Worktrees > Leftover checkouts treats every one of them as owned.
+ */
+export function managedCheckoutPathsAmong(paths: readonly string[]): Set<string> {
+  if (paths.length === 0) return new Set();
+  const d = openDb();
+  const marks = paths.map(() => "?").join(",");
+  const rows = [
+    ...d.prepare(`SELECT path FROM managed_episode_checkouts WHERE path IN (${marks})`).all(...paths),
+    ...d.prepare(`SELECT path FROM managed_return_intents WHERE state='authorized' AND path IN (${marks})`).all(...paths),
+  ];
+  return new Set(rows.map((row) => String(row.path)));
+}
+
+/** An authorized, unsettled managed removal still owns this exact path. */
+export function managedRemovalPendingAt(path: string): boolean {
+  return !!openDb().prepare("SELECT 1 FROM managed_return_intents WHERE path=? AND state='authorized' AND provider='git'").get(path);
+}
+
+/** A previously queued job may carry an older task binding for a path now held by an episode. */
+export function managedCheckoutHeld(task: Task, paths: readonly string[] = []): boolean {
+  const reserved = openDb().prepare("SELECT 1 FROM managed_episode_checkouts WHERE path=?");
+  return paths.some(path => !!reserved.get(path)) || taskRepoRefs(task).some(ref => !!ref.worktreePath && !!reserved.get(ref.worktreePath));
+}
+
+/**
  * Take exclusive durable ownership of one task's cleanup, or say exactly why not.
  *
  * The fingerprint equality check is the load-bearing one and it is why this takes a
@@ -11223,6 +12646,7 @@ export function claimTaskWorktreeCleanup(
     // by `isRetentionCandidate` here would refuse every attempt that could finish it.
     const current = getTask(taskId);
     if (!current || !isRetentionRetryable(current)) return refuse("not-a-candidate");
+    if (managedCheckoutHeld(current)) return refuse("not-a-candidate");
     if (taskResourceGeneration(current) !== generation) return refuse("generation-moved");
     if (existing.generation !== generation) return refuse("generation-moved");
     if (existing.fingerprint !== fingerprint) return refuse("activity-changed");
@@ -14339,6 +15763,21 @@ export function isSessionGoalSteering(noteKey: string, revision: number, instruc
     .get(noteKey, revision, instruction);
 }
 
+/**
+ * Whether every prompt revision after `after`, through `through`, resolved as recorded steering.
+ * A missing row - an amendment, a replacement, an unclear instruction that paused wrap-up, or a
+ * pruned note - answers false, so a caller can only ever widen on proof that nothing but steering
+ * came between. An unclear instruction resolved with newer prompts queued is stored as steering
+ * by `Registry.resolveGoal`, and counts.
+ */
+export function sessionGoalSteeringCovers(noteKey: string, after: number, through: number): boolean {
+  if (!Number.isSafeInteger(after) || !Number.isSafeInteger(through) || after < 0 || through < after) return false;
+  if (through === after) return true;
+  const row = openDb().prepare(`SELECT COUNT(*) AS n FROM session_goal_steering
+    WHERE note_key = ? AND revision > ? AND revision <= ?`).get(noteKey, after, through) as { n: number } | undefined;
+  return Number(row?.n) === through - after;
+}
+
 /** The caller must have observed sessions; an empty live-key set then means none remain. */
 export function pruneSessionGoalSteering(liveKeys: Iterable<string>, olderThan: number): number {
   const keys = [...new Set(liveKeys)];
@@ -16494,14 +17933,22 @@ export interface AutomationRoleSpend {
   runs: number;
 }
 
-/** Session-ledger spend strictly inside a rolling window; any unpriced row makes the total unknown. */
-export function sessionSpendSince(noteKeys: readonly string[], tsMs: number): {
+/**
+ * Session-ledger spend strictly inside a rolling window; any unpriced row makes the total unknown.
+ *
+ * `sessionIds` also counts rows by the Mission session that wrote them, for a caller that must
+ * follow one session across every conversation it has held: a Gemini Resident's compaction moves
+ * it to a new conversation id, and the rows of the earlier one keep that id as their note key.
+ */
+export function sessionSpendSince(noteKeys: readonly string[], tsMs: number, sessionIds: readonly string[] = []): {
   costUsd: number | null; entries: Array<{ at: number; costUsd: number | null }>;
 } {
-  if (noteKeys.length === 0) return { costUsd: 0, entries: [] };
+  if (noteKeys.length === 0 && sessionIds.length === 0) return { costUsd: 0, entries: [] };
+  const byNote = noteKeys.length > 0 ? `note_key IN (${noteKeys.map(() => "?").join(",")})` : "0";
+  const bySession = sessionIds.length > 0 ? ` OR session_id IN (${sessionIds.map(() => "?").join(",")})` : "";
   const rows = openDb().prepare(`SELECT ts, cost_usd, cost_known FROM usage_ledger
-    WHERE spend_kind = 'session' AND note_key IN (${noteKeys.map(() => "?").join(",")}) AND ts > ?
-    ORDER BY ts`).all(...noteKeys, tsMs) as Array<{ ts: number; cost_usd: number; cost_known: number }>;
+    WHERE spend_kind = 'session' AND (${byNote}${bySession}) AND ts > ?
+    ORDER BY ts`).all(...noteKeys, ...sessionIds, tsMs) as Array<{ ts: number; cost_usd: number; cost_known: number }>;
   const entries = rows.map((r) => ({ at: r.ts, costUsd: r.cost_known === 1 ? r.cost_usd : null }));
   return { costUsd: entries.some((r) => r.costUsd === null) ? null : entries.reduce((sum, r) => sum + r.costUsd!, 0), entries };
 }
@@ -17162,6 +18609,8 @@ function settleDeliveredPendingTurn(id: string, revision: number, deliveredAt: n
       d.prepare(`INSERT INTO operator_request_deliveries
         (request_id, session_id, resident_run_id, channel, delivered_at, caller_identity, answer_policy, scan_file, scan_offset, request_fingerprints) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
         .run(id, retired.operatorSessionId, retired.operatorRunId, retired.spoken ? "voice" : "typed", deliveredAt, callerIdentity === AWAITING_INITIAL_SDK_IDENTITY ? retired.initialIdentity ?? callerIdentity : callerIdentity ?? null, retired.answerPolicy, retired.scanFile, retired.scanOffset, retired.fingerprint ? JSON.stringify([retired.fingerprint]) : null);
+      // A spoken delivery raises no registry event, and it is what Speak up counts.
+      if (retired.spoken) noteAchievementActivity();
     }
     if (retired && state === "uncertain") discardUnconfirmedSpokenReservation(d, retired.reservationId, deliveredAt, false);
     if (retired?.spoken && retired.generation !== null) {
@@ -17328,6 +18777,7 @@ interface QueueRow {
   branch: string | null;
   wrapup_asked_at: number | null;
   wrapup_answer: string | null;
+  direct_handoff_delivered_at: number | null;
   prompted_goal: string | null;
   prompted_evidence: string | null;
   prompted_activity_at: number | null;
@@ -17341,6 +18791,8 @@ interface QueueRow {
   updated_at: number;
 }
 
+type StoredQueue = Omit<SessionQueue, "items"> & { directHandoffDeliveredAt: number | null };
+
 /**
  * One row -> object mapping, shared by every queue reader.
  *
@@ -17348,13 +18800,14 @@ interface QueueRow {
  * reached whichever copies its author happened to grep. Missing the current consumed
  * generation in one reader would make the same completed cycle appear eligible again.
  */
-function toQueueRow(r: QueueRow): Omit<SessionQueue, "items"> {
+function toQueueRow(r: QueueRow): StoredQueue {
   return {
     noteKey: r.note_key,
     cwd: r.cwd,
     branch: r.branch,
     wrapupAskedAt: r.wrapup_asked_at,
     wrapupAnswer: r.wrapup_answer,
+    directHandoffDeliveredAt: r.direct_handoff_delivered_at,
     promptedGoal: r.prompted_goal,
     promptedEvidence: r.prompted_evidence,
     promptedActivityAt: r.prompted_activity_at,
@@ -17626,19 +19079,20 @@ function parseGaps(raw: string | null): TrackedGap[] {
   }
 }
 
-export function upsertQueue(q: Omit<SessionQueue, "items">): void {
+export function upsertQueue(q: Omit<SessionQueue, "items"> & Partial<Pick<StoredQueue, "directHandoffDeliveredAt">>): void {
   openDb()
     .prepare(
       `INSERT INTO foreman_queues
-         (note_key, cwd, branch, wrapup_asked_at, wrapup_answer, prompted_goal,
+         (note_key, cwd, branch, wrapup_asked_at, wrapup_answer, direct_handoff_delivered_at, prompted_goal,
           prompted_evidence, prompted_activity_at, prompted_legacy_cutover_generation,
           prompted_consumed_generation, prompted_direct_handoff_kind,
           prompted_direct_handoff_episode, prompted_direct_handoff_generation,
           prompted_decision, prompted_recovery, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(note_key) DO UPDATE SET
          cwd=excluded.cwd, branch=excluded.branch, wrapup_asked_at=excluded.wrapup_asked_at,
-         wrapup_answer=excluded.wrapup_answer, prompted_goal=excluded.prompted_goal,
+         wrapup_answer=excluded.wrapup_answer, direct_handoff_delivered_at=excluded.direct_handoff_delivered_at,
+         prompted_goal=excluded.prompted_goal,
          prompted_evidence=excluded.prompted_evidence,
          prompted_activity_at=excluded.prompted_activity_at,
          prompted_legacy_cutover_generation=excluded.prompted_legacy_cutover_generation,
@@ -17662,6 +19116,7 @@ export function upsertQueue(q: Omit<SessionQueue, "items">): void {
       q.branch,
       q.wrapupAskedAt,
       q.wrapupAnswer,
+      q.directHandoffDeliveredAt ?? null,
       q.promptedGoal,
       q.promptedEvidence,
       q.promptedActivityAt,
@@ -17681,7 +19136,7 @@ export function upsertQueue(q: Omit<SessionQueue, "items">): void {
     );
 }
 
-export function getQueueRow(noteKey: string): Omit<SessionQueue, "items"> | undefined {
+export function getQueueRow(noteKey: string): StoredQueue | undefined {
   const r = openDb().prepare(`SELECT * FROM foreman_queues WHERE note_key = ?`).get(noteKey) as
     | unknown as QueueRow | undefined;
   return r ? toQueueRow(r) : undefined;
@@ -17902,6 +19357,7 @@ export function consumePromptedGeneration(
          WHEN ? = 1 THEN excluded.wrapup_asked_at ELSE foreman_queues.wrapup_asked_at END,
        wrapup_answer = CASE
          WHEN ? = 1 THEN NULL ELSE foreman_queues.wrapup_answer END,
+       direct_handoff_delivered_at = NULL,
        updated_at = excluded.updated_at
      WHERE (
          foreman_queues.prompted_consumed_generation IS NULL
@@ -18497,8 +19953,9 @@ export function hasAppConfig(entry: AppConfigEntry): boolean {
 /** Read a registered JSON-encoded config blob, or undefined when unset/corrupt JSON. */
 export function getAppConfig<Entry extends AppConfigEntry>(
   entry: Entry,
+  db = openDb(),
 ): AppConfigValue<Entry> | undefined {
-  const r = openDb().prepare(`SELECT value FROM app_config WHERE key = ?`).get(entry.key) as
+  const r = db.prepare(`SELECT value FROM app_config WHERE key = ?`).get(entry.key) as
     | { value: string }
     | undefined;
   if (!r) return undefined;
@@ -19084,6 +20541,21 @@ function stackAtomically<T>(fn: () => T): T {
   return openDb().isTransaction ? fn() : inTransaction(fn);
 }
 
+/** A parent landing proves publication. A verifier hold on this task still owns completion. */
+export function readCarriedMergeLanding(row: InspectorPr): { completionHold: string | null } | null {
+  const stack = row.stack;
+  if (!stack?.observation?.childMergeInLandedParent || stack.observation.parentUrl !== stack.parentPrUrl) return null;
+  const binding = taskWorkEpisodeForTask(stack.taskId);
+  if (binding?.episodeId === stack.episode) {
+    const decision = getQueueRow(binding.agentSessionId)?.promptedDecision;
+    if (decision?.outcome === "held" && decision.decidedAt >= binding.boundAt
+        && (!decision.episodeKey || decision.episodeKey === resolvedSessionIntent(getSessionGoal(binding.agentSessionId) ?? null)?.episodeKey)) {
+      return { completionHold: decision.gaps[0]?.detail || decision.summary };
+    }
+  }
+  return { completionHold: null };
+}
+
 /**
  * One page of the stacked children the ledger retired as closed (not merged): the rows whose
  * recovery action still depends on a parent that can move. Ordered by key and resumed after
@@ -19107,6 +20579,10 @@ export function loadClosedStackChildren(afterKey = "", limit = 50): InspectorPr[
                   json_extract(stack_state, '$.parentUnreadSince') IS NOT NULL
                   OR json_extract(stack_state, '$.baseRefName') IS NULL
                   OR json_extract(stack_state, '$.defaultBranch') IS NULL
+                  -- Candidate only: awaitingParentLanding decides whether this row needs GitHub reads.
+                  OR (json_extract(stack_state, '$.baseRefName') = json_extract(stack_state, '$.parentHeadRefName')
+                    AND json_extract(stack_state, '$.baseRefName') <> json_extract(stack_state, '$.defaultBranch')
+                    AND json_extract(stack_state, '$.childMergeInLandedParent') IS NULL)
                   -- Merged into its finished parent's branch, with a fact the recovery prompt
                   -- needs still unreported (\`strayMergeUndecided\`).
                   OR (json_extract(stack_state, '$.parentState') = 'MERGED'

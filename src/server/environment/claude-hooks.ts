@@ -261,7 +261,7 @@ export const claudeHookScriptCheck: EnvironmentCheckImpl = {
     return {
       warning:
         `${sentences.join(" ")} Every one of those events fails with MODULE_NOT_FOUND, prints its stack into the session transcript, and reports nothing back, so terminal sessions on this machine show no state. ` +
-        `The path was baked in by an installer and does not follow a checkout or app that moved. To point the hooks at a script that exists, ${REPAIR}.`,
+        `The path was baked in by an installer and does not follow a checkout or app that moved. To point the hooks at a script that exists, ${shimEvents.size > 0 ? `run \`${REPAIR_COMMAND}\` from a Mission Control checkout` : REPAIR}.`,
       detail: `${settingsPath} names ${missing.map(({ script }) => shortPath(script)).join(", ")}`,
     };
   },
@@ -293,7 +293,7 @@ export const claudeHookEventsCheck: EnvironmentCheckImpl = {
     if (read === null || read.truncated) return { warning: null, detail: null };
     const { settingsPath, settings } = read;
 
-    // Hooks wired through the fork's shim name their script only in the shim's `exec` line.
+    // Hooks wired through the shim name their script only in the shim's `exec` line.
     const viaShim = hookCommands(settings).some(({ command }) => isMissionHookShimCommand(command));
     const shimRead = viaShim ? await deps.readText(join(deps.homeDir, MISSION_HOOK_SHIM)) : null;
     const shimText = shimRead?.ok ? shimRead.text : null;

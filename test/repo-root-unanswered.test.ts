@@ -12,7 +12,7 @@ import { tempDir } from "./temp-root.mjs";
 const home = realpathSync(tempDir("mission-repo-root-"));
 process.env.HARNESS_HOME = join(home, "state");
 
-const { resolveRepoRoot, resolveTaskRepoRoot, REPO_ROOT_TIMEOUT_MS } = await import("../src/server/repos.ts");
+const { resolveRepoPath, resolveRepoRoot, resolveTaskRepoRoot, REPO_ROOT_TIMEOUT_MS } = await import("../src/server/repos.ts");
 const originalGitOverride = process.env.MISSION_GIT_BIN;
 
 after(() => {
@@ -95,4 +95,63 @@ test("a directory git answers 'no' for is still not a git repository", async () 
     ok: false,
     error: `not a git repository: ${plain}`,
   });
+});
+
+/** A fake `git` that answers `--show-toplevel` with `repo`, and on its second call runs `second`. */
+function secondCall(name: string, repo: string, second: string): string {
+  const count = join(home, name, "calls");
+  return [
+    'const { existsSync, readFileSync, writeFileSync } = require("node:fs");',
+    `const count = ${JSON.stringify(count)};`,
+    'const calls = existsSync(count) ? Number(readFileSync(count, "utf8")) : 0;',
+    "writeFileSync(count, String(calls + 1));",
+    `const answer = () => process.stdout.write(${JSON.stringify(`${repo}\n`)});`,
+    `if (calls >= 1) { ${second} } else answer();`,
+    "",
+  ].join("\n");
+}
+
+test("a subdirectory whose second rev-parse is stopped is not reported as the repository root", async () => {
+  const repo = mkRepo("path-stopped");
+  const sub = join(repo, "packages", "web");
+  mkdirSync(sub, { recursive: true });
+  const script = secondCall("bin-path-dies", repo, 'process.kill(process.pid, "SIGKILL");');
+  assert.equal(await withFakeGit("bin-path-dies", script, () => resolveRepoPath(sub)), null);
+});
+
+test("a subdirectory whose second rev-parse is slower than run's 4s default keeps its subpath", async () => {
+  const repo = mkRepo("path-slow");
+  const sub = join(repo, "packages", "web");
+  mkdirSync(sub, { recursive: true });
+  const script = secondCall("bin-path-slow", repo, "setTimeout(answer, 5_000);");
+  assert.deepEqual(await withFakeGit("bin-path-slow", script, () => resolveRepoPath(sub)), {
+    repoRoot: repo,
+    path: realpathSync(sub),
+  });
+});
+
+test("a git that cannot start is unanswered, not 'not a git repository'", async () => {
+  const repo = mkRepo("cannot-start");
+  const previous = process.env.MISSION_GIT_BIN;
+  process.env.MISSION_GIT_BIN = join(home, "no-such-git", "git");
+  try {
+    const resolved = await resolveTaskRepoRoot(repo);
+    assert.ok(!resolved.ok);
+    assert.equal(resolved.unanswered, true);
+    assert.doesNotMatch(resolved.error, /not a git repository/);
+    assert.match(resolved.error, /`git rev-parse --show-toplevel` could not start/);
+    assert.equal(await resolveRepoRoot(repo), null);
+  } finally {
+    if (previous === undefined) delete process.env.MISSION_GIT_BIN;
+    else process.env.MISSION_GIT_BIN = previous;
+  }
+});
+
+test("a subdirectory whose second rev-parse cannot start is not reported as the repository root", async () => {
+  const repo = mkRepo("path-cannot-start");
+  const sub = join(repo, "packages", "web");
+  mkdirSync(sub, { recursive: true });
+  // Answers the first probe, then removes itself, so the second one finds no git to start.
+  const script = `process.stdout.write(${JSON.stringify(`${repo}\n`)});\nrequire("node:fs").unlinkSync(__filename);\n`;
+  assert.equal(await withFakeGit("bin-path-vanishes", script, () => resolveRepoPath(sub)), null);
 });

@@ -21,6 +21,7 @@ import { WorkflowRepositoryArtifactService } from "./repository-artifact/service
 import { LocalPersonaWorkloadExecutor } from "./persona-workload/executor.ts";
 import type { PersonaWorkloadExecutor } from "./persona-workload/contracts.ts";
 import { LocalRepositoryWorkloadOwnership } from "./persona-workload/local-ownership.ts";
+import { repositoryNodeRuntime, type RepositoryNodeRuntime } from "./persona-workload/node-runtime.ts";
 import { workflowLog } from "./log.ts";
 import { getWorkflowPolicy } from "./config.ts";
 
@@ -37,10 +38,43 @@ function untilAbort<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
   });
 }
 
-async function binary(id: "node" | "git" | "claude" | "codex") {
+async function binary(id: "git" | "claude" | "codex") {
   const resolved = await locateExecutable(id);
   if (!resolved) throw new Error(`Repository reviewer requires ${id}`);
   return resolved.path;
+}
+
+export interface LocalRepositoryExecutorDependencies {
+  nodeRuntime: () => Promise<RepositoryNodeRuntime>;
+  binary: (id: "git" | "claude" | "codex") => Promise<string>;
+  providerEnvironment: typeof repositoryProviderEnvironment;
+}
+
+const LOCAL_EXECUTOR_DEPENDENCIES: LocalRepositoryExecutorDependencies = {
+  nodeRuntime: () => repositoryNodeRuntime(), binary, providerEnvironment: repositoryProviderEnvironment,
+};
+
+/**
+ * The local executor runs its worker and repository MCP on Mission Control's own runtime. It
+ * never asks the executable locator for `node`: an installed Node.js, its version and any
+ * version-manager shim stay out of the review path.
+ */
+export async function localRepositoryExecutor(
+  service: WorkflowRepositoryArtifactService,
+  local: Pick<LocalRepositoryWorkloadOwnership, "runProvider" | "recordHome">,
+  overrides: Partial<LocalRepositoryExecutorDependencies> = {},
+) {
+  const deps = { ...LOCAL_EXECUTOR_DEPENDENCIES, ...overrides };
+  const [node, git] = await Promise.all([deps.nodeRuntime(), deps.binary("git")]);
+  const worker = join(dirname(repositoryMcpServerPath()), "provider.mjs");
+  const runProvider: import("./persona-workload/providers.ts").RepositoryProvider = launch => local.runProvider(launch, node, worker);
+  return new LocalPersonaWorkloadExecutor({
+    materializer: service, repositoryMcpBundle: repositoryMcpServerPath(),
+    nodeBinary: node.command, nodeEnvironment: node.env, gitBinary: git, providerBinary: deps.binary,
+    providers: { claude: runProvider, codex: runProvider },
+    ownWorkspace: (id, path) => local.recordHome(id, path),
+    providerEnvironment: deps.providerEnvironment,
+  });
 }
 
 type ReviewInput = Pick<PersonaWorkloadRequest, "attemptId" | "submissionId" | "accounting" | "prompt" | "citationCorrectionOffset" | "images" | "deadline" | "execution">
@@ -136,17 +170,8 @@ export class RepositoryReview {
     });
   }
 
-  private async localExecutor(service: WorkflowRepositoryArtifactService) {
-    const [node, git] = await Promise.all([binary("node"), binary("git")]);
-    const worker = join(dirname(repositoryMcpServerPath()), "provider.mjs");
-    const runProvider: import("./persona-workload/providers.ts").RepositoryProvider = launch => this.local.runProvider(launch, node, worker);
-    return new LocalPersonaWorkloadExecutor({
-      materializer: service, repositoryMcpBundle: repositoryMcpServerPath(),
-      nodeBinary: node, gitBinary: git, providerBinary: binary,
-      providers: { claude: runProvider, codex: runProvider },
-      ownWorkspace: (id, path) => this.local.recordHome(id, path),
-      providerEnvironment: repositoryProviderEnvironment,
-    });
+  private localExecutor(service: WorkflowRepositoryArtifactService) {
+    return localRepositoryExecutor(service, this.local);
   }
 
   async run(input: ReviewInput, shutdown: AbortSignal): Promise<string> {
@@ -167,7 +192,10 @@ export class RepositoryReview {
       ...workload, version: 1, workloadId: id, idempotencyKey: id,
       requiredCapability: REPOSITORY_EVIDENCE_CAPABILITY, cancellationGeneration: 0,
       artifact: { locator: snapshot.locator, digest: snapshot.digest },
-      policy: { version: 1, operations: REPOSITORY_OPERATION_IDS }, budgets: REPOSITORY_DEFAULT_BUDGETS,
+      policy: { version: 1, operations: REPOSITORY_OPERATION_IDS },
+      budgets: input.accounting.purpose === "inspector_review"
+        ? { ...REPOSITORY_DEFAULT_BUDGETS, attemptMs: Math.max(1, input.deadline - Date.now()) }
+        : REPOSITORY_DEFAULT_BUDGETS,
     });
     service.setActiveRequestLookup(key => this.current(key) ?? null);
     const executor = this.injected ?? await this.localExecutor(service);
@@ -240,13 +268,18 @@ export class RepositoryReview {
         this.store.recordRepositoryEvent(request, event, eventHash(event), () => Boolean(this.current(id)));
         recorded = cursor.fork();
         if (event.type === "persona_returned") returnRecorded = true;
-        if (event.type === "repository_query" && ["unavailable","audit_unavailable","budget_exhausted","timeout","cancelled"].includes(event.audit.code ?? ""))
-          throw new Error(`Repository query failed: ${event.audit.code}`);
-        if (event.type === "repository_query" && event.audit.status === "ok" && event.audit.items > 0) {
+        if (event.type === "repository_query") {
+          const { audit } = event;
+          // The provider can issue a replacement on the same reader. Keep the
+          // cancelled audit, but require usable proof from successful queries.
+          if (request.accounting.purpose === "inspector_review" && audit.cancellationScope === "call") continue;
+          if (["unavailable", "audit_unavailable", "budget_exhausted", "timeout", "cancelled"].includes(audit.code ?? ""))
+            throw new Error(`Repository query failed: ${audit.code}`);
+          if (audit.status !== "ok" || audit.items === 0) continue;
           queriedRepository = true;
-          if (offDiffFindings?.size && event.audit.operation === "read" && event.audit.readLayer === "worktree") {
-            for (const handle of event.audit.handles) inspectedPaths.add(handle.path);
-            if (event.audit.absentWorktreePath) inspectedPaths.add(event.audit.absentWorktreePath);
+          if (offDiffFindings?.size && audit.operation === "read" && audit.readLayer === "worktree") {
+            for (const handle of audit.handles) inspectedPaths.add(handle.path);
+            if (audit.absentWorktreePath) inspectedPaths.add(audit.absentWorktreePath);
           }
         }
         if (event.type === "terminal") terminal = event;

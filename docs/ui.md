@@ -10,6 +10,13 @@ the shortcut. With focus outside the questions, the first question is next. An i
 question never falls through to a different question's enabled action. Covered dialogs
 cannot act on the shortcut.
 
+A text box can own the shortcut for its own button while it has focus: in the attention inbox an
+open report's default is **Mark read**, but **Cmd+Enter** typed in its reply box sends the reply
+(or does nothing while the box is empty) rather than marking the report read. A box names its
+button with `data-dialog-default-button` set to the button's id; that button is not itself a
+`data-dialog-default`. [`src/web/lib/dialog-default.ts`](../src/web/lib/dialog-default.ts) holds
+the rule for which buttons the shortcut can press, shared by the overlay and the split inbox.
+
 # The Line (the pipeline strip above the fleet)
 
 Unless you switch it off, a strip sits above every fleet layout: **intake → backlog →
@@ -371,6 +378,11 @@ exactly as it found it. The chord is rebindable like every other shortcut
 (**Settings → Keyboard**); the search box at the top of the Settings rail opens the same
 palette, and shows the current chord as its hint.
 
+With the `inbox-title-bar` preview on, **Settings → Inbox** lists one checkbox per kind of inbox
+row, each findable here by name and flippable from its row. See
+[Settings: Inbox](skills-and-settings.md#settings) and
+[Inbox categories (preview)](attention-and-alerts.md#inbox-categories-preview).
+
 Results are grouped by what pressing <kbd>Enter</kbd> will *do*, and every row wears a **kind
 chip** and a second line saying what the thing is, or what it is doing right now:
 
@@ -469,6 +481,11 @@ Workflow posture, and MCP tool list. An unknown tour, or an operation a tour did
 is refused before any task is created rather than falling through to general dispatch, and
 cleanup refuses a task whose title, labels, and intent prefix are not the recipe's own.
 
+A **page tour** (`PAGE_TOURS` in `src/web/tour/contracts.ts`) is registered and listed like any
+tour, but it has no stops for the engine to walk. Start opens its page, and the page owns the run
+from there: [voice practice](voice.md#voice-practice) at `#/voice/practice` is the one page tour,
+and its picker row counts steps rather than stops.
+
 Every new dashboard window or reload offers **Explore Mission Control**, a list-and-preview
 picker containing every registered tour. It waits for the daemon's saved preference and for
 other dialogs to close. **Set up this machine** is recommended and initially previewed;
@@ -508,6 +525,13 @@ just before it opens, because preferences do not live-sync between windows and a
 may have announced the tour meanwhile.
 It can only make a tour owed again, never mark one as seen, and a different browser does not
 see it.
+
+A tour whose entry needs a preview is offered only while that preview is on: **Practice voice**
+needs voice (`availableTourEntries` in `src/web/tour/entries.ts`), and the picker, the palette and
+Help & tours all list it from that one rule. Its announcement stays owed while voice is off, so the
+first picker opening with voice on makes it. The automatic opening also waits for the event
+stream's first snapshot, which carries the flags: deciding before it would read such a tour as
+unavailable and settle without announcing it.
 
 **Dismiss**, the close button, Escape, or the backdrop closes the picker for the current
 document. Refocusing, navigating, or reconnecting does not reopen it. **Browse tours** in
@@ -806,7 +830,7 @@ Residents page with Agent Shepherd's read-only profile open:
 
 1. **Agents that stay on the job** is a centered card over that page: what a resident is.
 2. **Agent Shepherd ships ready to launch** spotlights its row under **Built-in** in the rail,
-   with what it does as a definition list.
+   with what it does as a definition list, and names Sidekick, the built-in listed beside it.
 3. **A profile is the resident's role** spotlights the editor's head and lists what a profile
    decides.
 4. **Make Agent Shepherd your own** spotlights **Duplicate to edit**.
@@ -881,6 +905,9 @@ on **Board**; an install that already stored a layout keeps it:
 |--------|-------|----------|
 | **Board** (default) | A column per state; clicking a card - or pressing <kbd>Enter</kbd> on the one the arrow keys are on - drills that column into the console's detail. | Reading the fleet's shape at a glance. "How many need me" is a column's height, not eight badges. |
 | **Console** | A dense rail of every session with one always-open detail pane beside it. | Working *one* session while keeping an eye on the rest - the conversation is permanent, not a click away. |
+
+In both layouts, the session rail shows the title beside the state. Pull request status and
+other marks sit below and wrap when space is tight.
 
 ### Folding the session rail
 
@@ -1471,8 +1498,12 @@ transcript goes; it stops early only if loading older messages fails or stops mo
 With the **Resident names on cards** preview (`resident-card-names`) on, **Settings → Display →
 Board card** offers the **Resident name with call sign** checkboxes. What they do to a resident's
 card is described under [Finding a resident](residents.md#finding-a-resident). The section's
-preview card answers to the call sign "Scout" while the preview is on, so it redraws as you check
-a style; it draws Expanding chip already expanded, because a preview cannot be pointed at.
+preview card follows the same voice rule as the Board: while voice can hear you it answers to the
+call sign "Scout", so it redraws as you check a style, and it draws Expanding chip already
+expanded, because a preview cannot be pointed at. While voice is not listening (off, muted or
+unavailable) the preview keeps its own title and adds no name, as a real resident card does, and
+with a style checked the setting says so. In **Drawer** placement the setting says it applies only
+in Board and Console.
 
 ## Call sign on cards
 
@@ -2079,6 +2110,10 @@ Two details worth knowing:
 - **Disabled controls keep their tooltip**, which is where it matters most - a dead Send
   says "No pane to send to" rather than leaving you to guess. Directly disabled triggers
   get a hover anchor; controls disabled by a fieldset put the hover target on their row.
+  A bubble closes when its control turns disabled. When the control turns enabled under a
+  bubble its disabled hover anchor opened, the bubble moves onto the enabled control and
+  closes on the first pointer move outside it, so it is never stranded on screen. A control
+  that turns enabled and takes focus keeps its own bubble.
 - **Every label is also a real accessible description**, wired to its control with
   `aria-describedby`, so a screen reader reaches the same sentence a pointer does.
 
@@ -2155,6 +2190,7 @@ either platform.
 | <kbd>⌘</kbd><kbd>K</kbd> | Open [the palette](#the-palette-k) over workflows, runs, ensembles, Personas, actions, missions, live residents and settings - it opens where you are and never navigates to open; press again to close | Anywhere |
 | <kbd>⇧</kbd><kbd>F10</kbd> or the Menu key | Open the [context menu](#context-menus) for the focused item or text field | Anywhere |
 | <kbd>e</kbd> | Open the [attention inbox](attention-and-alerts.md) from the Board when **to answer** is shown. From an open conversation, start at its first pending question in the inbox, or open the inbox at the top if that conversation has no question there. When the inbox shortcut is unavailable, the key still reaches the session review queue or a resident in the drawer that needs you. | Board with items to answer, a conversation with inbox items available, or a session or resident waiting for input |
+| <kbd>i</kbd> | Open or close the [Inbox](attention-and-alerts.md#inbox-in-the-title-bar-preview). From a conversation it opens on that session's first pending item, or at the top row if it has none. Does nothing while you type or while another dialog is open. Rebind it in **Settings → Keyboard** | Anywhere, with the `inbox-title-bar` preview on |
 | <kbd>v</kbd> | On the **Board** overview, show the selected card's full workflow or collapse it back to the active-rung preview. This is the keyboard equivalent of **Show full workflow** / **Collapse workflow** and never opens Conversation or another session-detail tab. Unclaimed while **Workflow details** is unchecked, which is how it ships - there is no disclosure to drive | Selected Board card with a workflow, with **Workflow details** on |
 | <kbd>g</kbd> | Show the selected session's conversation. **Console / Board drill-in** reveals the Conversation tab; the **Board** overview opens the drill-in, which starts there | Selected session |
 | <kbd>u</kbd> / <kbd>d</kbd> | Page the open conversation up or down, from either the session rail or the reader. Conversation claims <kbd>d</kbd> before the global Delete action | Console or Board drill-in with Conversation open |

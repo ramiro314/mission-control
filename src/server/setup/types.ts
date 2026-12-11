@@ -45,13 +45,15 @@ export interface SetupSkillsRead {
 export interface SetupDeps {
   /** The host whose remedies and rows are offered. Defaults to `process.platform`. */
   platform?: NodeJS.Platform;
-  mcpTrust?(agent: "claude" | "codex"): SetupStatus;
+  mcpTrust?(agent: "claude" | "codex" | "gemini"): SetupStatus;
   runtime?(): SetupRuntimeView;
   canInstallPiExtension?(): boolean;
   /** One fresh login-shell PATH snapshot for this explicit machine inspection. */
   refreshPath?(): Promise<void>;
   executableDiagnostic?(id: ExecutableId): Promise<{ path: string; source: string } | null>;
   environment: EnvironmentDeps;
+  /** Pi's configured agent directory; omitted fixtures use their isolated environment home. */
+  piAgentDir?: string;
   agentBin(agent: AgentType): string;
   installedBackend(id: TerminalBackendId): Promise<string | null>;
   /** An adapter-level host refusal that must win before installation probing. */
@@ -93,6 +95,7 @@ export interface SetupDeps {
    * `voice-microphone` row, or null when neither has reported. Defaults to the voice state store.
    */
   voiceMicrophone?(): VoiceMicrophoneReading | null;
+  factoryKeyPresent?(): Promise<boolean>;
   terminalTargets(): TerminalTargetView[];
   /** The repository index this daemon walks: how many checkouts it found, and where it looked. */
   repositoryIndex(): Promise<SetupRepositoryIndexRead>;

@@ -77,6 +77,15 @@ export const EXECUTABLE_SPECS: Record<ExecutableId, ExecutableSpec> = {
   }),
   codex: spec("codex", "Codex", "codex", "CODEX_BIN"),
   pi: spec("pi", "Pi", "pi", "PI_BIN"),
+  gemini: spec("gemini", "Gemini CLI", "gemini", "GEMINI_BIN"),
+  // Google's Antigravity CLI. Its installer puts the binary in ~/.local/bin, which a desktop
+  // launch's PATH often lacks.
+  agy: spec("agy", "Antigravity CLI", "agy", "AGY_BIN", {
+    candidates: ({ home }) => [join(home, ".local/bin/agy")],
+  }),
+  droid: spec("droid", "Factory Droid", "droid", "DROID_BIN", {
+    candidates: ({ home }) => [join(home, ".local/bin/droid")],
+  }),
   gh: spec("gh", "GitHub CLI", "gh", "GH_BIN"),
   git: spec("git", "Git", "git", "GIT_BIN"),
   node: spec("node", "Node.js", "node", "NODE_BIN"),

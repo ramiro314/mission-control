@@ -12,6 +12,7 @@ import {
   entriesForTab,
   inboxSplitEntries,
   inboxSplitTabCounts,
+  initialQuestionFocusId,
   initialSplitKey,
   entryHoldsReport,
   nextSplitSelection,
@@ -22,7 +23,7 @@ import {
   type SplitSelection,
 } from "../src/web/lib/inbox-split.ts";
 import { mkReport, mkReportControls } from "./helpers/report-fixture.ts";
-import { mkEnsembleSummary, mkSession } from "./helpers/session-fixture.ts";
+import { mkEnsembleSummary, mkSession, mkTask } from "./helpers/session-fixture.ts";
 
 function review(over: Partial<ReviewItem> & { id: string; sessionId: string }): ReviewItem {
   return {
@@ -94,13 +95,46 @@ test("tabs filter by what is owed, what is to read and what is snoozed, and coun
   assert.equal(entriesForTab(entries, "answer").some((entry) => entry.group === "read"), false);
 });
 
-test("a settled entry hands the selection to the one after it, else the one before, else nothing", () => {
+test("a settled entry hands the selection to the one after it, wraps to the top after the last, else nothing", () => {
   const before = ["a", "b", "c", "d"];
   assert.equal(successorKey(before, "b", ["a", "c", "d"]), "c");
   assert.equal(successorKey(before, "b", ["a", "d"]), "d");
-  assert.equal(successorKey(before, "d", ["a", "b", "c"]), "c");
+  // The last row wraps to the top of the list, not to the row before it.
+  assert.equal(successorKey(before, "d", ["a", "b", "c"]), "a");
+  assert.equal(successorKey(before, "c", ["a", "b"]), "a");
+  // A row that arrived above while the last one was open is the top now.
+  assert.equal(successorKey(before, "d", ["z", "a", "b", "c"]), "z");
   assert.equal(successorKey(before, "a", []), null);
   assert.equal(successorKey(before, "x", ["c"]), "c");
+});
+
+test("a settled row moves on within the tab, wraps to its top, moves to All when the tab empties, and is emptied only with nothing left", () => {
+  const all = inboxSplitEntries(busyFold(), [], null);
+  const keys = (list: readonly { key: string }[]) => list.map((entry) => entry.key);
+  const without = (...gone: string[]) => all.filter((entry) => !gone.includes(entry.key));
+  const state = (selected: string): SplitSelection => ({ selected, seenOpenReportId: null });
+
+  // The next row below, on All.
+  const next = nextSplitSelection(state("review:q-2"), without("review:q-2"), without("review:q-2"), keys(all), null);
+  assert.deepEqual([next?.selection.selected, next?.movedOn, next?.showAll, next?.emptied], ["ensemble-decision:run-decide", true, false, false]);
+  // The last row on All wraps to the top, reports included in what is left.
+  const wrapped = nextSplitSelection(state("report:r-2"), without("report:r-2"), without("report:r-2"), keys(all), null);
+  assert.deepEqual([wrapped?.selection.selected, wrapped?.movedOn, wrapped?.emptied], ["review:q-1", true, false]);
+
+  // On To answer, the last row the tab lists wraps to that tab's top, not to a report.
+  const answer = entriesForTab(all, "answer");
+  const left = without("finalization:run-stuck");
+  const tabWrap = nextSplitSelection(state("finalization:run-stuck"), entriesForTab(left, "answer"), left, keys(answer), null);
+  assert.deepEqual([tabWrap?.selection.selected, tabWrap?.showAll], ["review:q-1", false]);
+
+  // The last thing to answer, with reports left: the inbox moves on to a report on All.
+  const reportsOnly = without("review:q-1", "review:q-2", "ensemble-decision:run-decide", "finalization:run-stuck");
+  const toReport = nextSplitSelection(state("review:q-1"), entriesForTab(reportsOnly, "answer"), reportsOnly, ["review:q-1"], null);
+  assert.deepEqual([toReport?.selection.selected, toReport?.movedOn, toReport?.showAll, toReport?.emptied], ["report:r-1", true, true, false]);
+
+  // Nothing at all left: no selection, and the view may close.
+  const none = nextSplitSelection(state("report:r-2"), [], [], ["report:r-2"], null);
+  assert.deepEqual([none?.selection.selected, none?.movedOn, none?.emptied], [null, false, true]);
 });
 
 test("stepping holds at either end, and the first entry opens when nothing is selected", () => {
@@ -119,6 +153,86 @@ test("the first entry to open is a notification's report, then the focused sessi
   assert.equal(initialSplitKey(entries, "s-ask", "r-3"), "review:q-1");
   const pinned = inboxSplitEntries(busyFold(), [], mkReport({ id: "r-9" }));
   assert.equal(initialSplitKey(pinned, "s-ask", null), "pinned:r-9");
+});
+
+// ---- the `inbox-title-bar` preview's session-targeted open ----
+
+/** A session holding a question and a plan form, another holding only a control request, and a report. */
+function targetedFold(over: { reports?: boolean } = {}) {
+  const asking = mkSession({ id: "s-ask", name: "Asking" });
+  const controller = mkSession({
+    id: "s-ctl",
+    name: "Controller",
+    sessionControlRequest: { id: "ctl-1", reason: "Help another session", requestedAt: 5 },
+  });
+  return foldAttention({
+    sessions: [asking, controller],
+    reviews: [
+      review({ id: "q-1", sessionId: "s-ask", title: "Which linter?" }),
+      review({ id: "f-1", sessionId: "s-ask", kind: "plan-decisions", title: "Approve the plan?", createdAt: 2000 }),
+    ],
+    ensembles: [],
+    ...(over.reports === false ? {} : { reports: [mkReport({ id: "r-1", sessionId: "s-quiet", title: "Audit done" })] }),
+  });
+}
+
+test("a session-targeted open selects the asked-for review's own row, not the session's first question", () => {
+  const entries = inboxSplitEntries(targetedFold(), [], null);
+  assert.deepEqual(entries.map((entry) => entry.key), ["review:q-1", "review:f-1", "control-request:ctl-1", "report:r-1"]);
+  assert.equal(initialSplitKey(entries, "s-ask", null, { focusReviewId: "f-1", sessionTargeted: true }), "review:f-1");
+  // An Answer for a question no longer listed falls back to the session's first pending item.
+  assert.equal(initialSplitKey(entries, "s-ask", null, { focusReviewId: "q-gone", sessionTargeted: true }), "review:q-1");
+});
+
+test("a session-targeted open selects the session's first pending item of any kind, even below another session's row", () => {
+  const entries = inboxSplitEntries(targetedFold(), [], null);
+  // The control request is the session's only ask, listed below the other session's questions.
+  assert.equal(initialSplitKey(entries, "s-ctl", null, { sessionTargeted: true }), "control-request:ctl-1");
+  // Untargeted, the same focus finds no question of the session's and takes the top row.
+  assert.equal(initialSplitKey(entries, "s-ctl", null), "review:q-1");
+});
+
+test("a session-targeted open on a session with nothing pending takes the top row, never the open report", () => {
+  const entries = inboxSplitEntries(targetedFold(), [], null);
+  const targeted = initialSplitKey(entries, "s-quiet", "r-1", { focusReviewId: "q-answered", sessionTargeted: true });
+  assert.equal(targeted, "review:q-1");
+  // The same entries opened untargeted keep today's order: the open report's row before the top.
+  assert.equal(initialSplitKey(entries, "s-quiet", "r-1"), "report:r-1");
+  assert.equal(initialSplitKey(entries, null, "r-1"), "report:r-1");
+});
+
+test("a session-targeted open selects the open report when it is the only row, through the top-row rung", () => {
+  const onlyReport = foldAttention({
+    sessions: [mkSession({ id: "s-quiet" })],
+    reviews: [],
+    ensembles: [],
+    reports: [mkReport({ id: "r-1", sessionId: "s-quiet" })],
+  });
+  const entries = inboxSplitEntries(onlyReport, [], null);
+  assert.deepEqual(entries.map((entry) => entry.key), ["report:r-1"]);
+  assert.equal(initialSplitKey(entries, "s-quiet", "r-1", { focusReviewId: "q-answered", sessionTargeted: true }), "report:r-1");
+  // Nothing listed at all selects nothing.
+  assert.equal(initialSplitKey([], "s-quiet", null, { sessionTargeted: true }), null);
+});
+
+test("a report-driven or untargeted open keeps today's order: the pinned report, then the open report, then the top", () => {
+  const pinned = inboxSplitEntries(targetedFold(), [], mkReport({ id: "r-9" }));
+  assert.equal(initialSplitKey(pinned, null, "r-1"), "pinned:r-9");
+  const entries = inboxSplitEntries(targetedFold(), [], null);
+  assert.equal(initialSplitKey(entries, null, "r-1"), "report:r-1");
+  assert.equal(initialSplitKey(entries, null, null), "review:q-1");
+  // `e` passes its session: that session's first question still leads the open report.
+  assert.equal(initialSplitKey(entries, "s-ask", "r-1"), "review:q-1");
+});
+
+test("no question heading takes focus on open under the preview; with it off, the focused session's first question does", () => {
+  const fold = targetedFold();
+  for (const focus of ["s-ask", "s-ctl", "s-quiet", null]) {
+    assert.equal(initialQuestionFocusId(fold, focus, true), undefined, `heading focused for ${focus}`);
+  }
+  assert.equal(initialQuestionFocusId(fold, "s-ask", false), "q-1");
+  assert.equal(initialQuestionFocusId(fold, "s-ctl", false), undefined);
+  assert.equal(initialQuestionFocusId(fold, null, false), undefined);
 });
 
 test("the inbox draws the tabs, the list and the selected entry's own card", async () => {
@@ -390,4 +504,30 @@ test("opened with an earlier version of a listed report, the inbox starts on the
   const entries = inboxSplitEntries(busyFold(), [], mkReport({ id: "r-2", rootId: "r-2", title: "Flake rate up" }));
   assert.equal(initialSplitKey(entries, null, "r-2"), "report:r-2");
   assert.equal(initialSplitKey(entries, null, "r-3"), "report:r-2");
+});
+
+test("a Did not start row is listed under All only, titled by its reason, and an entry point can open on it", () => {
+  const failed = mkTask({
+    id: "t-failed", kind: "chat", title: "Plan the skins work", status: "failed", sessionId: null,
+    error: "git fetch origin failed",
+    launchFailure: { at: 4_000, phase: "prepare", dismissedAt: null, reportTaskId: null, residentProfileId: null, sessionKept: false },
+  });
+  const fold = foldAttention({
+    sessions: [mkSession({ id: "s-ask", name: "Asking" })],
+    reviews: [review({ id: "q-1", sessionId: "s-ask" })],
+    ensembles: [],
+    tasks: [failed],
+    launchFailures: true,
+  });
+  const entries = inboxSplitEntries(fold, [], null);
+  const row = entries.find((entry) => entry.type === "item" && entry.item.kind === "launch_failure")!;
+  assert.equal(row.group, "notice");
+  assert.equal(row.title, "git fetch origin failed");
+  assert.equal(row.at, 4_000);
+  // Owed no answer, so the To answer tab and its count agree with "Nothing to answer".
+  assert.deepEqual(inboxSplitTabCounts(entries), { all: 2, answer: 1, read: 0, snoozed: 0 });
+  assert.deepEqual(entriesForTab(entries, "answer").map((entry) => entry.key), ["review:q-1"]);
+  assert.equal(initialSplitKey(entries, null, null), "review:q-1", "untargeted, the top row");
+  assert.equal(initialSplitKey(entries, null, null, { focusEntryKey: row.key }), row.key);
+  assert.equal(initialSplitKey(entries, null, null, { focusEntryKey: "launch-failure:gone" }), "review:q-1", "a key no longer listed falls back");
 });

@@ -1,3 +1,4 @@
+import type { TranscriptSource } from "../util/file-tail.ts";
 import type { NamedAgentEnvironment } from "../executables/named-variable.ts";
 import type { HookIngest } from "@shared/protocol.ts";
 import type { HookSubagentSignal } from "./hook-subagents.ts";
@@ -332,9 +333,9 @@ export interface TranscriptMessages {
   /**
    * The opening `headTurns` (so the goal the user set is always present) plus the most
    * recent `tailTurns`. A small file comes back whole; a large one comes back head+tail
-   * with the middle elided (`truncated`).
+   * with the middle elided (`truncated`). An optional byte offset fixes the end of both reads.
    */
-  window(path: string, headTurns?: number, tailTurns?: number): TranscriptWindow;
+  window(path: TranscriptSource, headTurns?: number, tailTurns?: number, through?: number): TranscriptWindow;
   /** Turns appended after a byte offset - how the work queue scopes a window to one item. */
   since(path: string, offset: number, maxBytes?: number): TranscriptSince;
   /**
@@ -362,7 +363,7 @@ export interface TranscriptMessages {
    *
    * Returns an empty page with `atStart` when `before` is already the top of the file.
    */
-  before(path: string, before: number, wantTurns?: number): TranscriptPage;
+  before(path: TranscriptSource, before: number, wantTurns?: number): TranscriptPage;
   /**
    * The turns immediately AFTER a byte offset - `before` run the other way, and the only
    * bounded read that can reach EVERY turn past an anchor.
@@ -381,7 +382,7 @@ export interface TranscriptMessages {
    * an I/O failure then throws, including on an empty file. The cooperative mode also
    * returns a continuation when locating the end of one record would exceed the page budget.
    */
-  after(path: string, after: number, wantTurns?: number, requireReadable?: boolean | "cooperative"): TranscriptForwardPage;
+  after(path: TranscriptSource, after: number, wantTurns?: number, requireReadable?: boolean | "cooperative"): TranscriptForwardPage;
   /** Ordered evidence after the delivery boundary. oversizedThrough resumes an unfinished
    * oversized line from a verified partial EOF in the same file. */
   replyEvidenceAfter?(path: string, after: number, wantRecords: number, oversizedThrough?: number): ReplyEvidencePage;
@@ -542,6 +543,15 @@ export interface HookSpec {
    * name it does not own.
    */
   submittedPromptText(evt: HookIngest): string | null;
+  /**
+   * Whether this event submits a non-empty prompt that is entirely the harness's own
+   * scaffolding, such as a lone Claude `<task-notification>`, so no person typed any of it.
+   *
+   * Not `promptText` returning null: that also drops text a person typed but that states no
+   * goal, and only a prompt nobody typed may skip the new-work rules after a merge. A harness
+   * with no such scaffolding answers false everywhere.
+   */
+  isScaffoldingOnlyPrompt(evt: HookIngest): boolean;
   /**
    * What this event says about a TERMINAL session's background sub-agents, in the neutral
    * signals `hook-subagents.ts` reduces - or `[]` for the many events that say nothing.
@@ -749,6 +759,8 @@ export type ControlSpec =
  * pane-backed whatever this slot says. See `docs/plans/agent-sdk-sessions/plan.md`.
  */
 export interface SdkSpec {
+  /** The session runtime lives entirely in its owning daemon and cannot survive that process. */
+  runsInDaemon?: true;
   /** The SDK accepts a caller-supplied identifier on the native user message. */
   clientMessageIds?: true;
   /**
@@ -909,6 +921,22 @@ export interface ResidentMcpLaunch {
   privateDir: string;
 }
 
+/** Identifies every child authorized by one supervisor launch, including replacements. */
+export interface SdkChildOwner {
+  driverInstance: string;
+  record(pid: number): () => void;
+}
+
+/**
+ * A scripted player started in place of the harness binary: the voice practice agent. The
+ * driver hands `script` to the SDK as the CLI path and starts it on `runtime`, the binary this
+ * daemon runs on, rather than a `node` found on PATH.
+ */
+export interface ScriptedAgentLaunch {
+  script: string;
+  runtime: { command: string; env: Record<string, string | undefined> };
+}
+
 export interface SdkLaunchOptions {
   /**
    * The dashboard session id this launch is for. A driver names the session scope its agent
@@ -916,6 +944,9 @@ export interface SdkLaunchOptions {
    * session a scope belongs to.
    */
   sessionId: string;
+  childOwner?: SdkChildOwner;
+  /** Run this scripted player instead of the harness binary. Only a voice practice task sets it. */
+  scriptedAgent?: ScriptedAgentLaunch;
   /** Launch-only. Never persist or project the resolved values. */
   namedEnvironment?: NamedAgentEnvironment;
   /** Profile-owned state, shared across runs and recreated on SDK restore. */
@@ -1049,6 +1080,8 @@ export interface SdkSessionHandle {
    * Missing/null is unknown, never absence. This is not a signal or eviction target.
    */
   readonly recoveryProcessId?: number | null;
+  /** Positive termination of the owned runtime. An ended event stream alone cannot supply this proof. */
+  readonly runtimeClosed?: Promise<void>;
   /** Structured lifecycle. The supervisor pumps this until it ends. */
   events: AsyncIterable<SdkEvent>;
   /**
@@ -1612,6 +1645,14 @@ export type Harness = HarnessCapabilities & HarnessDaemonSlots;
 interface HarnessDaemonSlots {
   /** Launch-scoped registration for a managed resume, separate from native resume grammar. */
   resumeTools: (context: import("./resume-tools.ts").ResumeToolsContext) => Promise<import("./resume-tools.ts").ResumeToolsRender>;
+  /**
+   * A resume that carries no Mission tools but has a stored out-of-band standing-instructions
+   * snapshot to put back, for a harness whose channel for it is launch-scoped (Gemini CLI's
+   * private home). Absent: such a resume carries nothing, as before.
+   */
+  resumeStandingInstructions?: (
+    context: Pick<import("./resume-tools.ts").ResumeToolsContext, "stateHome" | "cwd" | "standingInstructions">,
+  ) => Promise<import("./resume-tools.ts").ResumeToolsRender>;
   /** Matches this harness's key in `HARNESSES`. */
   id: AgentType;
   /** How this harness records a session on disk, or null when it records nothing. */

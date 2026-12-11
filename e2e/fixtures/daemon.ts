@@ -6,6 +6,7 @@ import {
   copyFileSync,
   existsSync,
   mkdirSync,
+  readFileSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -40,6 +41,7 @@ import {
   type FakeConductor,
 } from "./conductor.ts";
 import { tempDir } from "../../test/temp-root.mjs";
+import { removeDaemonHome } from "./remove-home.ts";
 
 /**
  * A real Mission Control daemon, isolated from the operator's machine, for a browser to drive.
@@ -124,8 +126,11 @@ export interface DaemonHandle {
   removeFakeGh(): void;
   /** Make the next daemon-side fetch from demo-repo's origin report Git's stale-ref race. */
   failNextGitFetchWithRefRace(): void;
-  /** Whether that armed race is still waiting for a fetch, so a spec can prove one met it. */
-  gitFetchRefRacePending(): boolean;
+  /**
+   * Every call to demo-repo's origin since the daemon started, in order: whether it met the
+   * armed race, and the command line of the `git` that made it.
+   */
+  gitFetchRefRaceCalls(): { consumed: boolean; caller: string }[];
   /** Start the real standalone Foreman worker against this isolated daemon and fake agents. */
   startForeman(): Promise<void>;
   /**
@@ -306,9 +311,9 @@ export async function startDaemon(extraEnv: Record<string, string> = {}): Promis
   const versionManagerRuntimeBin = join(home, "version-manager-runtime-bin");
   const daemonPathBin = join(home, "daemon-path-bin");
   const gitFetchRefRaceMarker = join(home, "git-fetch-ref-race");
+  const gitFetchRefRaceCallsLog = join(home, "git-fetch-ref-race-calls.jsonl");
+  // The fetch ref race is not here: it is injected through demo-repo's upload-pack below.
   if (gitCheckHandBackTimeout) {
-    // Only the CodeRabbit hand-back probe needs a PATH fake. The fetch ref race is injected at
-    // origin's upload-pack below, so ordinary git calls do not pay for a fake in front of them.
     const fakeGit = join(home, "bin", "git");
     mkdirSync(dirname(fakeGit), { recursive: true });
     writeFileSync(
@@ -373,16 +378,29 @@ export async function startDaemon(extraEnv: Record<string, string> = {}): Promis
     // PATH. A PATH fake sits in front of every git call the daemon makes, which slows a seed
     // `rev-parse` on a loaded runner and makes the spec about the fake instead of the race.
     // Git runs `remote.origin.uploadpack` only for a fetch or `ls-remote` against
-    // demo-repo's origin, and its stderr reaches the fetch's own.
+    // demo-repo's origin, and its stderr reaches the fetch's own. Upload-pack is started the
+    // same way for both, so each call logs the `git` above it: only that shows whether the
+    // dispatch's fetch, rather than an earlier `ls-remote`, met the race.
     const uploadPack = join(home, "ref-race-upload-pack");
     writeFileSync(
       uploadPack,
       [
         "#!/usr/bin/env node",
-        "const { existsSync, unlinkSync } = require('node:fs');",
+        "const { appendFileSync, existsSync, unlinkSync } = require('node:fs');",
         "const { spawnSync } = require('node:child_process');",
         `const marker = ${JSON.stringify(gitFetchRefRaceMarker)};`,
-        "if (existsSync(marker)) {",
+        `const calls = ${JSON.stringify(gitFetchRefRaceCallsLog)};`,
+        "let caller = 'unknown';",
+        "for (let pid = process.ppid, depth = 0; pid > 1 && depth < 4; depth += 1) {",
+        "  const row = spawnSync('ps', ['-ww', '-o', 'ppid=', '-o', 'args=', '-p', String(pid)], { encoding: 'utf8' }).stdout ?? '';",
+        "  const parsed = /^\\s*(\\d+)\\s+(.*)$/s.exec(row.trim());",
+        "  if (!parsed) break;",
+        "  if (/\\bgit\\b.*\\s(fetch|ls-remote)\\b/.test(parsed[2])) { caller = parsed[2]; break; }",
+        "  pid = Number(parsed[1]);",
+        "}",
+        "const consumed = existsSync(marker);",
+        "appendFileSync(calls, JSON.stringify({ consumed, caller }) + '\\n');",
+        "if (consumed) {",
         "  unlinkSync(marker);",
         "  process.stderr.write(\"error: cannot lock ref 'refs/remotes/origin/main': is at \" + '1'.repeat(40) + \" but expected \" + '2'.repeat(40) + \"\\n\");",
         "  process.exit(1);",
@@ -457,7 +475,13 @@ export async function startDaemon(extraEnv: Record<string, string> = {}): Promis
     writeFileSync(gitFetchRefRaceMarker, "fail once\n");
   };
 
-  const gitFetchRefRacePending = (): boolean => existsSync(gitFetchRefRaceMarker);
+  const gitFetchRefRaceCalls = (): { consumed: boolean; caller: string }[] =>
+    existsSync(gitFetchRefRaceCallsLog)
+      ? readFileSync(gitFetchRefRaceCallsLog, "utf8")
+          .split("\n")
+          .filter(Boolean)
+          .map((line) => JSON.parse(line) as { consumed: boolean; caller: string })
+      : [];
 
   const isolatedEnv: NodeJS.ProcessEnv = {
     ...process.env,
@@ -469,6 +493,10 @@ export async function startDaemon(extraEnv: Record<string, string> = {}): Promis
     // Keep Claude's global MCP catalog at the fixture's ~/.claude.json. An explicit
     // config directory relocates that file too, so clear any inherited override.
     CLAUDE_CONFIG_DIR: undefined,
+    // The daemon reads its token from these before the state directory, so a developer or agent session
+    // that exports them would point the fixture at another Mission Control's token.
+    MISSION_API_TOKEN: undefined,
+    MISSION_API_TOKEN_FILE: undefined,
     CLAUDE_SETTINGS_PATH: join(home, ".claude", "settings.json"),
     MISSION_HOME: home,
     MISSION_PORT: String(port),
@@ -491,6 +519,13 @@ export async function startDaemon(extraEnv: Record<string, string> = {}): Promis
     MISSION_CLAUDE_BIN: bins.claude,
     MISSION_CODEX_BIN: codexOnDaemonPathOnly ? "codex" : bins.codex,
     MISSION_PI_BIN: bins.pi,
+    MISSION_GEMINI_BIN: bins.gemini,
+    // Setup reads the Antigravity CLI while `gemini-integration` is on. A missing override reads
+    // as "not installed" with no PATH fallback, so a developer's real, signed-in `agy` is never
+    // run. The Setup spec points it at `fake-agy-status.mjs` through `daemonEnv`.
+    MISSION_AGY_BIN: join(home, "missing-agy"),
+    // Keep Gemini CLI config/transcript reads inside the disposable home, never host ~/.gemini.
+    GEMINI_CLI_HOME: join(home, "gemini-home"),
     // Catalog-only fake has no installed extension unless a spec explicitly supplies one.
     MISSION_PI_EXTENSION: join(home, "missing-pi-extension.js"),
     // Pi's MANAGED runtime has no subprocess - its SDK is imported into the daemon - so the
@@ -706,6 +741,7 @@ export async function startDaemon(extraEnv: Record<string, string> = {}): Promis
   const daemonBundle = extraEnv.MC_E2E_TERMINAL_BOUNDARY === "1"
     ? await (await import("./terminal-boundary-build.ts")).buildTerminalBoundaryDaemon(
         REPO_ROOT, `${process.pid}-${Date.now()}`, extraEnv.MC_E2E_WEZTERM_BOUNDARY === "1",
+        extraEnv.MC_E2E_MIXED_EPISODE === "1",
       )
     : extraEnv.MC_E2E_FEATURE_FLAGS_BUNDLE ?? join(REPO_ROOT, "dist/server/index.mjs");
 
@@ -804,19 +840,9 @@ export async function startDaemon(extraEnv: Record<string, string> = {}): Promis
     if (weztermSocket?.listening) {
       await new Promise<void>((resolve) => weztermSocket.close(() => resolve()));
     }
-    /*
-     * Retried, because the daemon is not the only writer under `home`.
-     *
-     * A dispatch leaves `git` processes of its own working inside the leased pool, and they do
-     * not die with the daemon that spawned them: SIGKILL above returns as soon as the daemon is
-     * gone, so a recursive delete can walk a directory a grandchild is still creating files in
-     * and fail the TEST with `ENOTEMPTY` after its every assertion passed. Observed once in a
-     * full-suite run on `multi-repo-dispatch`, which is the spec that spawns the most of them.
-     * `maxRetries` is exactly what Node documents this for - it backs off on `ENOTEMPTY`,
-     * `EBUSY` and `EPERM` - and a teardown that cannot clean up after five attempts over ~1.5s
-     * is a real leak worth failing on rather than a race.
-     */
-    rmSync(home, { force: true, recursive: true, maxRetries: 5, retryDelay: 300 });
+    // Retried past late `git` writers, and through directories the daemon left without a search
+    // bit, such as a repository snapshot's removal-slot guard in transit. See `removeDaemonHome`.
+    removeDaemonHome(home);
   };
 
   const awaitBoot = async (): Promise<void> => {
@@ -928,7 +954,7 @@ export async function startDaemon(extraEnv: Record<string, string> = {}): Promis
     installFakeGh,
     removeFakeGh,
     failNextGitFetchWithRefRace,
-    gitFetchRefRacePending,
+    gitFetchRefRaceCalls,
     readLog: () => log,
     startForeman,
     crash,

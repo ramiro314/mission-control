@@ -12,7 +12,7 @@ export interface CommandRunner {
   run(
     bin: ExecutableId,
     args: string[],
-    opts: { timeoutMs: number; maxBuffer?: number },
+    opts: { timeoutMs: number; maxBuffer?: number; env?: Record<string, string> },
   ): Promise<RunResult>;
   /** stdout of a synchronous read, or null when the command is missing or fails. */
   runSync(bin: ExecutableId, args: string[], opts: { timeoutMs: number; maxBuffer: number }): string | null;
@@ -35,7 +35,8 @@ function commandEnv(): NodeJS.ProcessEnv {
 }
 
 export const defaultCommandRunner: CommandRunner = {
-  run: (bin, args, opts) => run(bin, args, { ...opts, env: commandEnv() }),
+  // `opts.env` names variables laid over the command env, never a replacement for it.
+  run: (bin, args, opts) => run(bin, args, { ...opts, env: { ...commandEnv(), ...opts.env } }),
   runSync(bin, args, opts) {
     try {
       const executable = locateExecutableSync(bin);
@@ -122,8 +123,10 @@ export function createPosixProcessInspector(runner: CommandRunner = defaultComma
      */
     async listProcesses(options) {
       const timeoutMs = PS_TIMEOUT_MS * (options?.timeoutScale ?? 1);
+      // Under `utcStart` the identity pass prints its starts in UTC, in the C locale as always.
+      const identity = options?.utcStart ? { timeoutMs, env: { TZ: "UTC0", ...POSIX_COMMAND_LOCALE } } : { timeoutMs };
       const [a, b] = await Promise.all([
-        runner.run("ps", ["-Ao", "uid=,pid=,ppid=,state=,tty=,lstart="], { timeoutMs }),
+        runner.run("ps", ["-Ao", "uid=,pid=,ppid=,state=,tty=,lstart="], identity),
         runner.run("ps", ["-ww", "-A", "-o", "pid=,command="], { timeoutMs }),
       ]);
 
@@ -135,10 +138,14 @@ export function createPosixProcessInspector(runner: CommandRunner = defaultComma
       }
 
       const rows: ProcessRow[] = [];
+      let incompleteRows = false;
       for (const line of a.stdout.split("\n")) {
         // uid pid ppid state tty <lstart: Www Mmm DD HH:MM:SS YYYY>
         const m = line.match(/^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s+(.*)$/);
-        if (!m) continue;
+        if (!m) {
+          if (line.trim()) incompleteRows = true;
+          continue;
+        }
         const pid = Number(m[2]);
         rows.push({
           uid: Number(m[1]),
@@ -155,6 +162,7 @@ export function createPosixProcessInspector(runner: CommandRunner = defaultComma
       ) ?? null;
       return {
         rows,
+        incompleteRows,
         failure,
         overflowed: a.overflowed === true || b.overflowed === true,
         collectorPids: [a.childPid, b.childPid].filter(

@@ -353,6 +353,7 @@ async function checkBaseFor(id: string, baseBranch: string | null, bindingRepoRo
         checksEnabled: true,
         checkTestLease: false,
         checkTestConcurrency: null,
+        autoTrustRepos: false,
         skipPassedJudges: true,
       }),
       workflowCommand: (slot: WorkflowCheckSlot) => ({

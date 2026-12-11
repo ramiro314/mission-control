@@ -111,6 +111,7 @@ export interface ClaudeSdkQuery extends AsyncIterable<ClaudeSdkMessage> {
    * Absent on non-process test transports, and null when the child was not stopped that way.
    */
   exitCause?(): Promise<import("../types.ts").SdkExitCause | null>;
+  readonly runtimeClosed?: Promise<void>;
   /** Close the streaming query and wait for its subprocess-backed transport to drain. */
   return(value: void | PromiseLike<void>): Promise<IteratorResult<ClaudeSdkMessage, void>>;
   interrupt(): Promise<ClaudeSdkInterruptReceipt | undefined>;
@@ -272,7 +273,12 @@ export interface ClaudeSdkOneShotQueryOptions {
  * can load the 4MB vendor bundle lazily; nothing about the protocol needs it.
  */
 export interface ClaudeSdkDeps {
+  /** A failed constructor reports outstanding child lifetimes separately from its rejection. */
   query(params: {
+    childOwner?: import("../types.ts").SdkChildOwner;
+    /** Start the CLI path as a script on this runtime: the voice practice agent. */
+    scriptedRuntime?: import("../types.ts").ScriptedAgentLaunch["runtime"];
+    onFailedStartClosure?: (closed: Promise<void>) => void;
     prompt: AsyncIterable<ClaudeSdkUserMessage>;
     options: ClaudeSdkQueryOptions;
     /** The dashboard session id, which names the session scope the CLI runs in. */

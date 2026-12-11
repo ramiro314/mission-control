@@ -10,6 +10,7 @@
 import { SpeechVoiceSchema, SpeechHelloSchema, SpeakDirectiveSchema, type VoiceSpeechState } from "./voice-speech.ts";
 import { z } from "zod";
 import type { SpokenName } from "./voice-names.ts";
+import type { HeardCaptureMode } from "./voice-heard-log.ts";
 import { boundedRecord } from "./zod-shapes.ts";
 import { SeparatorWordSchema, VOICE_SEPARATOR_DEFAULT } from "./voice-separator.ts";
 
@@ -57,6 +58,8 @@ export type VoiceBackend = (typeof VOICE_BACKENDS)[number];
 export const VOICE_BACKEND_CHOICES = ["auto", ...VOICE_BACKENDS] as const;
 export type VoiceBackendChoice = (typeof VOICE_BACKEND_CHOICES)[number];
 
+export const VOICE_CAPTURE_SECONDS = [60, 120, 300] as const;
+const CaptureSecondsSchema = z.literal(VOICE_CAPTURE_SECONDS);
 export const VOICE_END_OF_SPEECH_MS = [500, 800, 1000, 1500, 2000, 3000, 5000] as const;
 const EndOfSpeechMsSchema = z.literal(VOICE_END_OF_SPEECH_MS);
 
@@ -101,6 +104,8 @@ const spokenReplyFields = {
   inboxQuestions: z.boolean(),
   reports: z.boolean(),
   privateAnnouncements: z.boolean(),
+  /** Start every line a session or resident speaks with its call sign (`withCallSign`). */
+  sayCallSign: z.boolean(),
 };
 const SpokenRepliesSchema = z.object(spokenReplyFields).extend({
   workStarted: spokenReplyFields.workStarted.default(false),
@@ -111,6 +116,7 @@ const SpokenRepliesSchema = z.object(spokenReplyFields).extend({
   inboxQuestions: spokenReplyFields.inboxQuestions.default(true),
   reports: spokenReplyFields.reports.default(true),
   privateAnnouncements: spokenReplyFields.privateAnnouncements.default(false),
+  sayCallSign: spokenReplyFields.sayCallSign.default(false),
 }).prefault({});
 
 const TranscriptStyle = z.enum(["card", "capsule"]);
@@ -150,6 +156,7 @@ export const VoiceConfigSchema = z.object({
   transcriptCorner: TranscriptCorner.default("bottom-right"),
   /** How long a routed message waits for "cancel" before it is delivered. */
   cancelWindow: CancelWindowSchema,
+  captureSeconds: CaptureSecondsSchema.default(300),
   endOfSpeechMs: EndOfSpeechMsSchema.default(2000),
   /** The standalone word that splits one Always-on capture into separate messages. */
   separatorWord: SeparatorWordSchema.default(VOICE_SEPARATOR_DEFAULT).catch(VOICE_SEPARATOR_DEFAULT),
@@ -166,6 +173,18 @@ export const VoiceConfigSchema = z.object({
   whenUnsure: z.enum(VOICE_WHEN_UNSURE).default("show"),
   /** Whether speech may fill a plan-decision form. Voice stays on elsewhere when this is off. */
   planFormsByVoice: z.boolean().default(true),
+  /**
+   * "Bring Mission Control forward": a voice focus may take focus from another app. Off, the
+   * conversation is prepared behind it and a notice says to switch (plan D6).
+   */
+  focusBringsForward: z.boolean().default(false),
+  /** "Say who you focused": a voice focus speaks one short line in Mission Control's voice (D11). */
+  focusSpoken: z.boolean().default(true),
+  /**
+   * Whether the text of what voice heard is kept on this machine for seven days (the heard log,
+   * `src/server/voice/heard-log.ts`). Never audio. On by default: the operator asked for it.
+   */
+  heardLog: z.boolean().default(true),
   /** `built-in`, `system-default`, or a device id from a listener's hello. */
   inputDevice: z.string().trim().min(1).max(VOICE_LIMITS.deviceIdChars).default(VOICE_INPUT_DEVICE_BUILT_IN),
   /** Null means automatic: the first key present, in the order contract E fixes. */
@@ -189,6 +208,7 @@ export const VoiceConfigPatchSchema = z.object({
   transcriptWords: TranscriptWords,
   transcriptStyle: TranscriptStyle,
   transcriptCorner: TranscriptCorner,
+  captureSeconds: CaptureSecondsSchema,
   endOfSpeechMs: EndOfSpeechMsSchema,
   separatorWord: SeparatorWordSchema,
   cancelWindow: z.object({
@@ -199,6 +219,9 @@ export const VoiceConfigPatchSchema = z.object({
   spokenReplies: z.strictObject(spokenReplyFields).partial(),
   whenUnsure: z.enum(VOICE_WHEN_UNSURE),
   planFormsByVoice: z.boolean(),
+  focusBringsForward: z.boolean(),
+  focusSpoken: z.boolean(),
+  heardLog: z.boolean(),
   inputDevice: z.string().trim().min(1).max(VOICE_LIMITS.deviceIdChars),
   decisionProvider: z.enum(VOICE_DECISION_PROVIDERS).nullable(),
   backend: z.enum(VOICE_BACKEND_CHOICES),
@@ -285,6 +308,25 @@ export const VoiceUiConfigPatchSchema = z.object({
 export const VOICE_MODES = ["off", "unavailable", "listening", "muted", "auto-muted", "push-to-talk", "waiting-for-key"] as const;
 export type VoiceMode = (typeof VOICE_MODES)[number];
 
+/**
+ * How speech heard in each voice mode was captured, as the heard log records it: null where voice
+ * does not capture. Keyed by every mode, so a new mode is a type error here until it is mapped.
+ */
+const HEARD_CAPTURE_MODE_BY_VOICE_MODE: Record<VoiceMode, HeardCaptureMode | null> = {
+  off: null,
+  unavailable: null,
+  listening: "always-on",
+  muted: null,
+  "auto-muted": "push-to-talk",
+  "push-to-talk": "push-to-talk",
+  "waiting-for-key": "push-to-talk",
+};
+
+/** The capture mode of speech heard in `mode`. A capture held on the key is Push-to-talk in any mode. */
+export function heardCaptureMode(mode: VoiceMode, held = false): HeardCaptureMode | null {
+  return held ? "push-to-talk" : HEARD_CAPTURE_MODE_BY_VOICE_MODE[mode];
+}
+
 export function awaitingVoiceHold(mode: VoiceMode): boolean {
   return mode === "auto-muted" || mode === "waiting-for-key";
 }
@@ -321,12 +363,15 @@ export function voiceCardsShowCallSigns(state: Pick<VoiceState, "mode" | "pushTo
   return state?.mode === "listening" || (state?.mode === "push-to-talk" && !!state.pushToTalkSession);
 }
 
+export const VoiceHoldLimitMsSchema = z.int32().positive();
+
 export const VoiceListenerDirectiveSchema = z.object({
-  localHold: z.object({ session: z.uuid(), grant: z.uuid() }).optional(),
+  localHold: z.object({ session: z.uuid(), grant: z.uuid(), holdLimitMs: VoiceHoldLimitMsSchema.optional() }).optional(),
   speak: SpeakDirectiveSchema.nullable().default(null),
   capture: z.boolean(),
   roster: z.array(z.string()),
   inputDevice: z.string(),
+  captureSeconds: CaptureSecondsSchema.optional(),
   endOfSpeechMs: EndOfSpeechMsSchema.optional(),
   /**
    * The Always-on separator word, present only for automatic capture. The daemon splits at it;
@@ -441,6 +486,7 @@ export interface VoiceHotkeyError {
 export interface VoiceState {
   transcript?: { style: VoiceConfig["transcriptStyle"]; corner: VoiceConfig["transcriptCorner"];
     phase: TranscriptSample["phase"]; text: string };
+  holdLimitMs?: number;
   localHoldPolicy?: { autoMuteDuringCalls: boolean };
   /** Present only in dedicated push-to-talk. The desktop echoes this generation on each edge. */
   pushToTalkSession?: string;
@@ -491,8 +537,9 @@ export const VOICE_HELLO_LAPSE_MS = 30_000;
 export const VOICE_HELLO_INTERVAL_MS = 10_000;
 /** A shell report older than this no longer counts: its capabilities are absent again. */
 export const VOICE_SHELL_REPORT_LAPSE_MS = 15_000;
-/** Bound a missing physical key-up to the native listener’s two-minute audio buffer. */
-export const VOICE_MAX_HOLD_MS = 120_000;
+/** Bound a missing physical key-up to the native listener’s five-minute capture plus key-down and release margin. */
+export const VOICE_MAX_HOLD_MS = 330_000;
+export const VOICE_LEGACY_HOLD_MS = 120_000;
 
 /** What `voiceMode` decides from. */
 export interface VoiceModeInputs {
@@ -583,6 +630,7 @@ export function canonicalVoiceState(state: VoiceState): string {
     state.modeVersion?.revision,
     state.muted ?? false,
     state.localHoldPolicy?.autoMuteDuringCalls,
+    state.holdLimitMs,
     state.pushToTalkSession,
     state.planFormsByVoice ?? true,
     state.reasons,
@@ -650,6 +698,15 @@ export const VOICE_SPEECH_START_HEADER = "x-voice-speech-start-host-us";
 export const VOICE_FOCUS_UNCONFIRMED_HEADER = "x-voice-focus-unconfirmed";
 export const VOICE_HELD_REVISION_HEADER = "x-voice-held-revision";
 export const VOICE_DRAINING_REVISIONS_HEADER = "x-voice-draining-revisions";
+/** Directive request header: how many captures still hold dictation the daemon has not received. */
+export const VOICE_DICTATION_OPEN_HEADER = "x-voice-dictation-open";
+/** Directive request header: the sequence of that observation, so an older one never replaces a newer. */
+export const VOICE_DICTATION_SEQ_HEADER = "x-voice-dictation-seq";
+/**
+ * The longest a spoken reply waits, past the hold limit, for open dictation to be posted. A
+ * listener that stops reporting cannot hold speech back for longer.
+ */
+export const VOICE_DICTATION_HANDOFF_GRACE_MS = 30_000;
 export const VoiceListenerIdSchema = z.uuid();
 
 /** The values macOS reports for a media permission, which a Linux listener can also name. */
@@ -675,6 +732,7 @@ export const VoiceListenerHelloSchema = z.object({
   devices: z.array(VoiceInputDeviceSchema).max(VOICE_LIMITS.devices),
   modelLoaded: z.boolean(),
   primingAvailable: z.boolean().optional(),
+  configurableCapture: z.literal(true).optional(),
   reportsSpeechOnset: z.literal(true).optional(),
   reconcilesDirectOnsets: z.literal(true).optional(),
   microphone: z.enum(VOICE_MICROPHONE_PERMISSIONS),

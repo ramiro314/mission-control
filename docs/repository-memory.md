@@ -159,6 +159,15 @@ only that task with `Retro complete: no memory changes approved`. It creates no 
 request, does not satisfy dependency edges, and never changes the already-complete source task.
 Repeating the exact call is a no-op.
 
+Every retro, in a session or as a follow-up, ends by reporting its result to the
+[outcome ledger](outcome-ledger.md#retro-reports) with the `report_retro_outcome` MCP tool:
+`committed` with the review and the memory commit shas, `none-approved`, `dismissed`, or
+`nothing-to-propose`. The daemon checks that the review is the session's own and was resolved by
+the human, reads what the commits changed under `.agents/memory/` itself, and settles the task's
+ledger row. A post-merge follow-up reports before it calls `complete_retro_no_change`. A refusal
+does not affect the commit or the pull request. With the `outcome-ledger` preview off, the tool
+answers quietly that the ledger is off, and the retro mentions nothing.
+
 The delivered packet carries the receiving session's own id, which is how the skill knows
 which transcript to read - the action's prompt is frozen bytes and cannot carry a per-delivery
 fact.
@@ -261,5 +270,8 @@ a row, because it would be a conversation entry for a conversation nothing can r
 durable row is indistinguishable from an ordinary answer for ever after. The delivery that did
 happen is still reported to the caller and logged; only the record is refused. That makes the
 exclusion a property of the table, so it holds on a later daemon exactly as it does on this
-one. Nothing about retro worthiness is persisted; the
-review history already is.
+one. The review history is already persisted. The one other durable worthiness record is the
+[outcome ledger](outcome-ledger.md)'s `session_retro_corrections` row: while the `outcome-ledger`
+preview is on, the first time a session's transcript half flips it is also written there, so a
+task that completes after a restart, or after its session has gone, is still classified as
+steered. The offer itself never reads it back.
