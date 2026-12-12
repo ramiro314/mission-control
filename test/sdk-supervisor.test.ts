@@ -286,6 +286,92 @@ test("a taskless SDK session persists and replays additional checkout grants", a
   assert.deepEqual(fake.calls[1]?.extraDirs, extraDirs);
 });
 
+test("an SDK session's skill folder is keyed by its id at start and rebuilt under the same id on restore", async (t) => {
+  const { applyFeatureFlagIntent } = await import("../src/server/feature-flags/index.ts");
+  const { SESSION_SCOPED_SKILLS_FLAG_ID } = await import("../src/shared/feature-flag-registry.ts");
+  const { readFileSync, realpathSync } = await import("node:fs");
+  const { dirname } = await import("node:path");
+  const setFlag = (enabled: boolean) =>
+    assert.equal(applyFeatureFlagIntent({ kind: "flag", id: SESSION_SCOPED_SKILLS_FLAG_ID, enabled }).ok, true);
+  const savedSkills = process.env.CLAUDE_SKILLS_DIR;
+  process.env.CLAUDE_SKILLS_DIR = tempDir("sdk-sup-claude-skills-");
+  t.after(() => {
+    setFlag(false);
+    if (savedSkills === undefined) delete process.env.CLAUDE_SKILLS_DIR; else process.env.CLAUDE_SKILLS_DIR = savedSkills;
+  });
+
+  // Flag off: the driver is handed no folder.
+  setFlag(false);
+  const offHandle = fakeHandle();
+  const offFake = withFakeDriver(async () => offHandle);
+  const off = new SdkSupervisor(new Registry(), MISSION_TEST_MCP_DEPS);
+  try {
+    await off.start({ ...START, taskId: null });
+    assert.equal(offFake.calls[0]?.sessionSkillsDir ?? null, null);
+  } finally { await off.stopAll(); offFake.restore(); }
+
+  setFlag(true);
+  const handles = [fakeHandle(), fakeHandle()];
+  const first = handles[0]!;
+  const fake = withFakeDriver(async () => handles.shift()!);
+  t.after(fake.restore);
+  const original = new SdkSupervisor(new Registry(), MISSION_TEST_MCP_DEPS);
+  t.after(() => original.stopAll());
+  const session = await original.start({ ...START, taskId: null });
+  first.push({ kind: "bound", agentSessionId: "skills-thread", transcriptPath: null, modelId: null, pid: null });
+  await drain();
+  const started = fake.calls[0]?.sessionSkillsDir;
+  assert.ok(started, "the started driver gets a skill folder");
+  assert.equal(started, realpathSync(started));
+  const owner = (dir: string) => JSON.parse(readFileSync(join(dirname(dir), "manifest.json"), "utf8")).owner;
+  assert.deepEqual(owner(started), { kind: "session", sessionId: session.id });
+  await original.stopAll();
+
+  const restored = new SdkSupervisor(new Registry(), MISSION_TEST_MCP_DEPS);
+  t.after(() => restored.stopAll());
+  await restored.restore();
+  assert.equal(fake.calls[1]?.resume, "skills-thread");
+  assert.equal(fake.calls[1]?.sessionSkillsDir, started, "restore rebuilds the same session's folder");
+  assert.deepEqual(owner(started), { kind: "session", sessionId: session.id });
+});
+
+test("an SDK start that requires a skill its folder could not deliver is refused before the driver starts", async (t) => {
+  const { applyFeatureFlagIntent } = await import("../src/server/feature-flags/index.ts");
+  const { SESSION_SCOPED_SKILLS_FLAG_ID } = await import("../src/shared/feature-flag-registry.ts");
+  const { sessionSkillsRoot } = await import("../src/server/skills/session-bundle.ts");
+  const { mkdirSync: mkdir } = await import("node:fs");
+  const setFlag = (enabled: boolean) =>
+    assert.equal(applyFeatureFlagIntent({ kind: "flag", id: SESSION_SCOPED_SKILLS_FLAG_ID, enabled }).ok, true);
+  const savedSkills = process.env.CLAUDE_SKILLS_DIR;
+  // No global links at all, so nothing but the session folder could deliver a skill.
+  process.env.CLAUDE_SKILLS_DIR = tempDir("sdk-sup-no-links-");
+  // A file where the folder root belongs: every session folder fails to materialize.
+  const root = sessionSkillsRoot();
+  rmSync(root, { recursive: true, force: true });
+  mkdir(join(root, ".."), { recursive: true });
+  writeFileSync(root, "not a folder");
+  t.after(() => {
+    rmSync(root, { force: true });
+    setFlag(false);
+    if (savedSkills === undefined) delete process.env.CLAUDE_SKILLS_DIR; else process.env.CLAUDE_SKILLS_DIR = savedSkills;
+  });
+  t.mock.method(console, "error", () => {});
+  setFlag(true);
+  const fake = withFakeDriver(async () => fakeHandle());
+  t.after(fake.restore);
+  const supervisor = new SdkSupervisor(new Registry(), MISSION_TEST_MCP_DEPS);
+  t.after(() => supervisor.stopAll());
+
+  await assert.rejects(supervisor.start({ ...START, taskId: null, requiredSkills: ["pull-request"] }),
+    /requires the pull-request skill, but its session skill folder could not be delivered .* and no global link provides it/);
+  assert.equal(fake.calls.length, 0, "no driver starts for turn one that names a skill it cannot load");
+
+  // A launch that requires nothing still fails open and starts without a folder.
+  await supervisor.start({ ...START, taskId: null });
+  assert.equal(fake.calls.length, 1);
+  assert.equal(fake.calls[0]?.sessionSkillsDir ?? null, null);
+});
+
 test("restore defers an unreadable persisted SDK checkout grant", async (t) => {
   const id = "sdk:unreadable-restore-grant";
   upsertSdkSession({
@@ -305,6 +391,55 @@ test("restore defers an unreadable persisted SDK checkout grant", async (t) => {
   assert.equal(getSdkSession(id)?.extraDirs, null);
   assert.deepEqual({ ...openDb().prepare("SELECT resume_deferrals, extra_dirs_json FROM sdk_sessions WHERE id = ?").get(id) },
     { resume_deferrals: 1, extra_dirs_json: "{" });
+});
+
+test("a system resident launches and resumes with no built-in tools; other tasks keep the default set", async t => {
+  const { seedResidentRun } = await import("./helpers/system-resident-run.ts");
+  seedResidentRun("copilot-builtins-task");
+  const first = fakeHandle();
+  const handles = [first, fakeHandle(), fakeHandle()];
+  const fake = withFakeDriver(async () => handles.shift()!);
+  t.after(fake.restore);
+  const registry = new Registry();
+  registry.upsertTask(mkTask({ id: "copilot-builtins-task", kind: "resident", status: "running", agent: "claude" }));
+  const original = new SdkSupervisor(registry, MISSION_TEST_MCP_DEPS);
+  const { MISSION_MCP_ALLOWED_CALLS_ENV } = await import("../src/shared/mission-mcp-calls.ts");
+  const { COPILOT_MISSION_MCP_TOOLS, copilotRequirementTools } = await import("../src/server/mission-mcp.ts");
+  const descriptor = { serverName: "mission-control", command: "node", args: [], env: {} };
+  const session = await original.start({ ...START, mcp: descriptor, taskId: "copilot-builtins-task" });
+  first.push({ kind: "bound", agentSessionId: "copilot-thread", transcriptPath: null, modelId: null, pid: null });
+  await drain();
+  assert.deepEqual(fake.calls[0]?.builtinTools, []);
+  // Its Mission MCP server is held to Copilot's calls, so it fails closed without its credential.
+  assert.equal(fake.calls[0]?.mcp?.env[MISSION_MCP_ALLOWED_CALLS_ENV], COPILOT_MISSION_MCP_TOOLS.join(","));
+  // Its own Mission tools are pre-approved, so none waits on a permission answer when automatic
+  // dispatch permissions are off (START carries no permission mode).
+  assert.deepEqual(fake.calls[0]?.preapprovedMissionTools, copilotRequirementTools());
+  await original.stopAll();
+  // A restore re-derives the list from the run, so a resumed Copilot is no less limited.
+  const verified: string[][] = [];
+  const restored = new SdkSupervisor(new Registry(), {
+    ...MISSION_TEST_MCP_DEPS,
+    verifyMissionMcpTools: async (tools: readonly string[]) => { verified.push([...tools]); return { ok: true as const }; },
+  });
+  t.after(() => restored.stopAll());
+  await restored.restore();
+  const resumed = fake.calls.find((call) => call.resume === "copilot-thread");
+  assert.ok(resumed, `expected ${session.id} to resume`);
+  assert.deepEqual(resumed.builtinTools, []);
+  assert.equal(resumed.mcp?.env[MISSION_MCP_ALLOWED_CALLS_ENV], COPILOT_MISSION_MCP_TOOLS.join(","));
+  assert.deepEqual(resumed.preapprovedMissionTools, copilotRequirementTools());
+  // Its resume checks the bundle publishes Copilot's own tools too, not only the input tools.
+  assert.ok(verified.some((tools) => copilotRequirementTools().every((tool) => tools.includes(tool))), JSON.stringify(verified));
+  await restored.stopAll();
+
+  const before = fake.calls.length;
+  const plain = new SdkSupervisor(new Registry(), MISSION_TEST_MCP_DEPS);
+  t.after(() => plain.stopAll());
+  await plain.start({ ...START, mcp: descriptor, taskId: null });
+  assert.equal("builtinTools" in fake.calls[before]!, false);
+  assert.equal(MISSION_MCP_ALLOWED_CALLS_ENV in (fake.calls[before]!.mcp?.env ?? {}), false);
+  assert.equal("preapprovedMissionTools" in fake.calls[before]!, false);
 });
 
 test("a resident's measured native limit is persisted and replayed by a fresh supervisor", async t => {

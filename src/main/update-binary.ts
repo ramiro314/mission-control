@@ -92,7 +92,7 @@ export async function stageBinaryUpdate(request: BinaryStageRequest, options: {
   atomicMigrationJson(join(directory, "owner.json"), {protocol: 1, path: directory,
     parent, worker: null});
   const child = fork(options.worker, [], {...processLifetime.treeRootOptions, execPath: process.execPath, execArgv: [], env, stdio: ["ignore", "ignore", "pipe", "ipc"]});
-  const killGroup = () => processLifetime.killTree(child);
+  const killGroup = () => { try { if (child.pid) processLifetime.signalTree(child.pid, "SIGKILL"); } catch { /* Already settled. */ } };
   let killTimer: ReturnType<typeof setTimeout> | undefined;
   const cancel = () => {
     if (child.connected) child.send({kind: "cancel"}, () => {});

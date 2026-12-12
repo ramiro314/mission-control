@@ -900,8 +900,8 @@ export interface StackPromptFacts {
 export function buildStackPrompt(kind: StackPromptKind | StackPromptActionKind, f: StackPromptFacts): string {
   const parent = f.parentNumber === null ? f.parentUrl : `#${f.parentNumber} (${f.parentUrl})`;
   const base = f.defaultBranch || "the default branch";
-  // Opened with the fork's REST create, which names origin's repository; `gh pr create` reads
-  // the parent's, which an SSO-protected parent refuses (see `openPullRequestCommand`).
+  // Opened with the REST create, which names origin's repository; `gh pr create` reads the
+  // parent's, which an SSO-protected parent refuses (see `openPullRequestCommand`).
   const open = (onto: string | null): string => `\`${openPullRequestCommand(onto || "<default-branch>")}\``;
   const branch = f.headRefName ? `\`${f.headRefName}\`` : "its branch";
   const noForce = "Do NOT force-push and do NOT rebase: merge, so the branch only moves forward.";
@@ -943,7 +943,7 @@ export function buildStackPrompt(kind: StackPromptKind | StackPromptActionKind, 
         `Fetch, then create a new branch from \`origin/${base}\`.`,
         `Bring over every change PR #${f.prNumber} introduced with \`gh pr diff ${f.prUrl} | git apply --3way\`, then commit. That is the pull request's whole diff, whatever merge method GitHub used: for a merge or squash commit it is the diff between merge commit ${merge} and its first parent, and for a rebase merge it spans every rebased commit, where the first-parent diff of ${merge} would hold only the last one. If the diff names binary files git cannot apply, apply the rest with \`--exclude=<path>\` and copy those files from ${branch} with \`git checkout ${f.headRefName ?? "<child branch>"} -- <path>\`.`,
         `Resolve any conflicts with ${base} and run focused checks for what you touched.`,
-        `Push the new branch and open a new pull request with ${open(base)}, saying it recovers PR #${f.prNumber}. This task completes when that pull request merges into ${base}.`,
+        `Push the new branch and open a new pull request with ${open(f.defaultBranch)}, saying it recovers PR #${f.prNumber}. This task completes when that pull request merges into ${base}.`,
         `Do NOT force-push, rebase, reset or otherwise rewrite ${merged}: they have already merged.`,
       ]);
     }

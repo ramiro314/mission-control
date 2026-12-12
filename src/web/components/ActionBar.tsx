@@ -2,7 +2,8 @@ import { AnswerAloud, useAnswerAvailability } from "./AnswerAloud.tsx";
 import { sessionEndActions } from "../lib/session-end-actions.ts";
 import { useFeatureFlag } from "../useFeatureFlag.ts";
 import { VoiceIndicator, useVoiceComposerHint } from "./VoiceIndicators.tsx";
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type RefObject } from "react";
+import { createPortal } from "react-dom";
 import type { Session } from "@shared/types.ts";
 import { PendingMessageDelivery } from "./MessageDelivery.tsx";
 import type { WorkflowRunSummary } from "@shared/workflow.ts";
@@ -23,6 +24,7 @@ import { formatChord, useKeybindings } from "../lib/keybindings.ts";
 import { clearInterrupting, interruptReport, markInterrupting } from "../lib/interrupting.ts";
 import { sdkDeliveryConfirmation } from "../lib/sdk-delivery.ts";
 import { revealPaneDialog } from "../lib/pane-dialog-anchor.ts";
+import { isDragSelection, isSurfaceClick } from "../lib/pointer.ts";
 import {
   latestEditablePendingTurn,
   PENDING_TURN_HELD_REASON,
@@ -104,9 +106,11 @@ export function ActionBar({
   onComplete,
   onKill,
   onRequeue,
+  feedbackTarget,
   workflowRun = null,
 }: {
   session: Session;
+  feedbackTarget?: RefObject<HTMLDivElement | null>;
   /**
    * The workflow run bound to this session, when the caller already holds it.
    *
@@ -650,7 +654,6 @@ export function ActionBar({
               </button>
             </Tooltip>
           )}
-          {session.managedEpisode?.refusal && <span>{session.managedEpisode.refusal}</span>}
           {onComplete && showComplete && (
             <Tooltip label={completeLabel}>
               <button
@@ -671,10 +674,23 @@ export function ActionBar({
           )}
         </>
       )}
-      {flash && (
-        <span className={`action-flash${flash.ok ? " is-ok" : ""}`} role="status">
-          {flash.text}
-        </span>
+      {flash && feedbackTarget?.current && createPortal(
+        // oxlint-disable-next-line jsx-a11y/no-noninteractive-element-interactions, jsx-a11y/click-events-have-key-events -- Dismiss provides the keyboard path.
+        <div
+          className={`detail-action-notice action-flash${flash.ok ? " is-ok" : ""}`}
+          role="status"
+          onClick={event => {
+            if (isSurfaceClick(event.target as Element) && !isDragSelection(event.currentTarget.ownerDocument.getSelection())) {
+              setFlash(null);
+            }
+          }}
+        >
+          <span>{flash.text}</span>
+          <Tooltip label="Dismiss this action feedback">
+            <button type="button" className="btn btn-ghost" onClick={() => setFlash(null)}>Dismiss</button>
+          </Tooltip>
+        </div>,
+        feedbackTarget.current,
       )}
     </div>
   );

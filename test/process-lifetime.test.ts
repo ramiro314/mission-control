@@ -104,7 +104,7 @@ test("POSIX killTree never throws, even when the group and the child both refuse
   assert.doesNotThrow(() => createPosixProcessLifetime(deps).killTree(child));
 });
 
-test("nothing is registered for win32 on main: every platform resolves to POSIX", () => {
+test("no platform registers an implementation, so every platform resolves to POSIX", () => {
   assert.equal(processLifetimeFor("win32"), processLifetimeFor("darwin"));
   assert.equal(processLifetimeFor("linux"), processLifetimeFor("darwin"));
 });

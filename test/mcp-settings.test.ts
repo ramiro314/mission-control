@@ -16,6 +16,7 @@ import { settingsFailure } from "../src/shared/settings-mcp.ts";
 import { SHAPING_LIMIT_RANGES } from "../src/shared/shaping.ts";
 import { missionSkillDirName } from "../src/shared/skills.ts";
 import { SKINS } from "../src/shared/skins.ts";
+import { VOICE_CONFIG_DEFAULTS } from "../src/shared/voice.ts";
 import { JiraConfigSchema, TaskSourcesConfigSchema } from "../src/shared/task-source.ts";
 import {
   TRANSCRIPT_WORD_LIMIT, VOICE_INPUT_DEVICE_BUILT_IN, VOICE_LISTENER_ID_HEADER, VOICE_LISTENER_PROTOCOL_VERSION, type VoiceConfig,
@@ -298,7 +299,10 @@ test("registered SDK and terminal callers use one real stdio tool and lose live 
   assert.ok(piTool);
 
   const definitions = (await claude.listTools()).tools;
-  assert.deepEqual(definitions.map(tool => tool.name).sort(), [...MISSION_MCP_TOOLS].sort());
+  // An ordinary session's server lists every declared tool but Copilot's restricted-only ones.
+  const { MISSION_MCP_RESTRICTED_ONLY_TOOLS } = await import("../src/shared/mission-mcp-calls.ts");
+  assert.deepEqual(definitions.map(tool => tool.name).sort(),
+    MISSION_MCP_TOOLS.filter(tool => !(MISSION_MCP_RESTRICTED_ONLY_TOOLS as readonly string[]).includes(tool)).sort());
   const definition = definitions.find(tool => tool.name === "mission_settings")!;
   assert.deepEqual(definition.inputSchema, piTool.parameters);
   assert.deepEqual(Object.keys(definition.inputSchema.properties ?? {}).sort(),
@@ -343,9 +347,9 @@ test("registered SDK and terminal callers use one real stdio tool and lose live 
       // Fork: the fork's own tools are left out of the upstream-pinned hash, which names only
       // the tools upstream shipped; the count below still includes them.
       const forkTools = new Set(["complete_shape_tickets", "list_backlog_tasks", "propose_command_document", "push_task", "set_affected_tests_command"]);
-      // Changes only when a tool is added to or removed from the stdio surface (last: report_retro_outcome).
+      // Changes only when a tool is added to or removed from the stdio surface (last: copilot_show).
       assert.equal(createHash("sha256").update(existing.filter(name => !forkTools.has(name)).join("\n")).digest("hex"),
-        "02143328b7d2836cb6544051c898588adadb93635aa4f2b4aa0b07c8c8ea35a7");
+        "21aee260e2d5501ad5e115781fb0c3a39f0164e29d4a32f7874775216ee46afb");
       assert.equal(names.length, existing.length + 2);
       assert.deepEqual(await call(claude, { operation: "find", query: "synthetic preference" }), {
         ok: true, operation: "find", matches: [{ key: "fixture.synthetic", access: "read-write", label: "Synthetic preference" }],
@@ -478,8 +482,32 @@ test("registered SDK and terminal callers use one real stdio tool and lose live 
     await call(claude, { ...get, key: "pipelines.launchRuntime" }, "unknown_key");
   });
 
+  await t.test("the Replies settings are offered with their preview; sessions can find and read them but never write them", async () => {
+    const keys = ["voice.spokenReplies.replyFiling", "voice.spokenReplies.replyScope", "voice.spokenReplies.replyRetentionDays"] as const;
+    const writes = { "voice.spokenReplies.replyFiling": "always", "voice.spokenReplies.replyScope": "all", "voice.spokenReplies.replyRetentionDays": 30 } as const;
+    applyFeatureFlagIntent({ kind: "flag", id: "voice-spoken-replies", enabled: true });
+    applyFeatureFlagIntent({ kind: "flag", id: "voice-inbox-replies", enabled: false });
+    try {
+      for (const key of keys) await call(claude, { ...get, key }, "unknown_key");
+      applyFeatureFlagIntent({ kind: "flag", id: "voice-inbox-replies", enabled: true });
+      const found = await call(claude, { operation: "find", query: "replies in the inbox" }) as { matches: Array<{ key: string }> };
+      for (const key of keys) assert.ok(found.matches.some(match => match.key === key), key);
+      const before = getVoiceConfig().spokenReplies;
+      for (const key of keys) {
+        const read = await call(claude, { ...get, key }) as { value: unknown };
+        assert.equal(read.value, before[key.slice("voice.spokenReplies.".length) as keyof typeof before], key);
+        // What reply text is stored, and for how long, is the operator's: refused and nothing written.
+        await call(claude, { ...set, key, value: writes[key] }, "protected", "Manage this setting in Settings > Voice.");
+      }
+      assert.deepEqual(getVoiceConfig().spokenReplies, before);
+    } finally {
+      applyFeatureFlagIntent({ kind: "flag", id: "voice-inbox-replies", enabled: false });
+      applyFeatureFlagIntent({ kind: "flag", id: "voice-spoken-replies", enabled: false });
+    }
+  });
+
   await t.test("spoken inbox switches are offered with their preview, and only the operator can make titles audible again", async () => {
-    const keys = ["voice.spokenReplies.workStarted", "voice.spokenReplies.completionAcknowledgment", "voice.spokenReplies.directAnswers", "voice.spokenReplies.scope", "voice.spokenReplies.intent", "voice.spokenReplies.inboxQuestions", "voice.spokenReplies.reports", "voice.spokenReplies.privateAnnouncements", "voice.spokenReplies.sayCallSign"];
+    const keys = ["voice.spokenReplies.workStarted", "voice.spokenReplies.completionAcknowledgment", "voice.spokenReplies.directAnswers", "voice.spokenReplies.scope", "voice.spokenReplies.intent", "voice.spokenReplies.inboxQuestions", "voice.spokenReplies.reports", "voice.spokenReplies.privateAnnouncements", "voice.spokenReplies.sayCallSign", "voice.spokenReplies.holdDuringCalls"];
     applyFeatureFlagIntent({ kind: "flag", id: "voice-spoken-replies", enabled: false });
     for (const key of keys) await call(claude, { ...get, key }, "unknown_key");
     applyFeatureFlagIntent({ kind: "flag", id: "voice-spoken-replies", enabled: true });
@@ -497,6 +525,13 @@ test("registered SDK and terminal callers use one real stdio tool and lose live 
       await call(claude, { ...set, key: "voice.spokenReplies.sayCallSign", value: true });
       assert.equal(getVoiceConfig().spokenReplies.sayCallSign, true);
       await call(claude, { ...set, key: "voice.spokenReplies.sayCallSign", value: false });
+      // Holding lines during calls stores their words: a session may turn it off, never back on.
+      await call(claude, { ...set, key: "voice.spokenReplies.holdDuringCalls", value: false });
+      assert.equal(getVoiceConfig().spokenReplies.holdDuringCalls, false);
+      await call(claude, { ...set, key: "voice.spokenReplies.holdDuringCalls", value: true }, "protected",
+        "Manage this setting in Settings > Voice.");
+      assert.equal(getVoiceConfig().spokenReplies.holdDuringCalls, false, "the refused write changed nothing");
+      setVoiceConfig({ spokenReplies: { holdDuringCalls: true } });
       // The operator's own write (the dashboard's config owner) can.
       setVoiceConfig({ spokenReplies: { privateAnnouncements: false } });
       await setPreference("voice.spokenReplies.reports", true);
@@ -519,6 +554,35 @@ test("registered SDK and terminal callers use one real stdio tool and lose live 
       assert.deepEqual(getVoiceConfig(), { ...before, heardLog: false });
     } finally {
       setVoiceConfig({ heardLog: true });
+    }
+  });
+
+  await t.test("custom words are offered with their preview as one versioned list replacement", async () => {
+    const key = "voice.customWords";
+    applyFeatureFlagIntent({ kind: "flag", id: "voice-custom-words", enabled: false });
+    await call(claude, { ...get, key }, "unknown_key");
+    applyFeatureFlagIntent({ kind: "flag", id: "voice-custom-words", enabled: true });
+    try {
+      const found = await call(claude, { operation: "find", query: "custom words" }) as { matches: Array<{ key: string }> };
+      assert.ok(found.matches.some(match => match.key === key));
+      const read = await call(claude, { ...get, key });
+      assert.ok(read.ok && read.operation === "get" && read.version);
+      assert.deepEqual(read.value, []);
+      const next = [{ word: "MySQL", heardAs: ["my sequel"], boost: "strong" }];
+      await call(claude, { ...set, key, expectedVersion: read.version, value: [{ word: "Kansas", heardAs: ["cancel"], boost: "normal" }] },
+        "invalid_value");
+      assert.deepEqual(await call(claude, { ...set, key, expectedVersion: read.version, value: next }), { ok: true, operation: "set", key, value: next });
+      assert.deepEqual(getVoiceConfig().customWords, next);
+      // A dashboard edit to another voice setting moves the revision: a version read just before
+      // it, and current until then, is refused afterwards.
+      const fresh = await call(claude, { ...get, key });
+      assert.ok(fresh.ok && fresh.operation === "get" && fresh.version);
+      setVoiceConfig({ endOfSpeechMs: 1000 });
+      await call(claude, { ...set, key, expectedVersion: fresh.version, value: [] }, "stale_version");
+      assert.deepEqual(getVoiceConfig().customWords, next);
+    } finally {
+      setVoiceConfig({ customWords: [], endOfSpeechMs: VOICE_CONFIG_DEFAULTS.endOfSpeechMs });
+      applyFeatureFlagIntent({ kind: "flag", id: "voice-custom-words", enabled: false });
     }
   });
 
@@ -1180,11 +1244,32 @@ test("registered SDK and terminal callers use one real stdio tool and lose live 
     assert.deepEqual(await call(claude, { ...set, key, value: "merge" }), { ok: true, operation: "set", key, value: "merge" });
   });
 
+  await t.test("the global skills switch is offered with the session-scoped-skills preview and only the operator changes it", async () => {
+    const key = "skills.globalInstall";
+    applyFeatureFlagIntent({ kind: "flag", id: "session-scoped-skills", enabled: false });
+    try {
+      await call(claude, { ...get, key }, "unknown_key");
+    } finally {
+      applyFeatureFlagIntent({ kind: "flag", id: "session-scoped-skills", enabled: true });
+    }
+    const found = await call(claude, { operation: "find", query: "Also install for sessions Mission Control didn't start" }) as {
+      matches: Array<{ key: string; access: string }>;
+    };
+    assert.ok(found.matches.some(match => match.key === key && match.access === "protected"), "find lists the switch as protected");
+    await call(claude, { ...get, key }, "protected", "Manage this setting in Settings > Skills.");
+    await call(claude, { ...set, key, value: true }, "protected", "Manage this setting in Settings > Skills.");
+    assert.equal(getSkillsConfig().globalInstall, false);
+  });
+
   await t.test("Skills enablement and catalog choices reconcile links and retain other preferences", async t => {
     const catalog = join(home, "fixture-skills-catalog");
     const previousCatalog = process.env.MISSION_SKILLS_DIR;
     process.env.MISSION_SKILLS_DIR = catalog;
+    // The machine-wide links this asserts are written only while the session-scoped-skills
+    // preview is off (or its global switch is on); `skills-global-cleanup.test.ts` covers it on.
+    applyFeatureFlagIntent({ kind: "flag", id: "session-scoped-skills", enabled: false });
     t.after(() => {
+      applyFeatureFlagIntent({ kind: "flag", id: "session-scoped-skills", enabled: true });
       if (previousCatalog === undefined) delete process.env.MISSION_SKILLS_DIR;
       else process.env.MISSION_SKILLS_DIR = previousCatalog;
     });

@@ -92,6 +92,7 @@ const SHAPE_SKILL_IDS: string[] = Object.values(PLANNING_SKILLS.shape);
 const config: SkillsConfig = {
   enabled: true,
   defaultSkillEnabled: false,
+  globalInstall: false,
   skills: Object.fromEntries(SHAPE_SKILL_IDS.map((id) => [id, true])),
   generation: 3,
   generationAt: 100,

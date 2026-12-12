@@ -65,6 +65,12 @@ login-shell read that, when `SHELL` is unset (as under systemd or a desktop laun
 passwd entry's login shell, then `/bin/sh`, where macOS falls back to `/bin/zsh`. No other
 platform registers a row yet.
 
+The platform's locations in steps 2, 4 and 6, and the command that reads the login-shell PATH,
+come from one per-platform table in
+[`src/server/platform/executable-environment.ts`](../src/server/platform/executable-environment.ts).
+No platform registers a row of its own yet, so every platform uses the POSIX row: the locations
+above, and an interactive login shell taken from `SHELL`, falling back to `/bin/zsh`.
+
 The browser-safe capability registry lives in
 [`src/shared/harness-capabilities.ts`](../src/shared/harness-capabilities.ts). The daemon's
 [harness registry](../src/server/harness/index.ts) adds process, filesystem, transcript,
@@ -726,6 +732,21 @@ The per-harness **Default model** and **Default effort** on this page are the bo
 dispatch ladder rather than the whole of it: a task kind can name its own harness, model and
 effort, and those sit one tier above these. See [Which model
 wins](dispatch-and-backlog.md#default-model).
+
+## Session skill delivery
+
+`HARNESS_CAPABILITIES.sessionSkills` says how a harness receives a private per-session skill
+folder behind the `session-scoped-skills` preview flag (see
+[Session-scoped skills](skills-and-settings.md#session-scoped-skills-preview)). It is declared
+only when every runtime the harness has is covered, and launchers read it rather than naming
+an agent.
+
+| Harness | Terminal | Agent SDK | Reads global links of | Measured |
+| --- | --- | --- | --- | --- |
+| Claude | `--add-dir <folder>/claude` on launch and resume, plus a one-time folder-trust record for the folder root | `additionalDirectories` on launch, relaunch and restore | Claude (`~/.claude/skills`) | 2.1.341: skills load under their own names; additions and removals are picked up live and by `/reload-skills` |
+| Codex | A private `CODEX_HOME` on launch and resume: the bundle's `codex` folder, linking every entry of the operator's Codex home unchanged, with a real `skills` folder of links to the operator's own skills plus the copies | `skills/extraRoots/set` with `<folder>/codex/skills`, after `initialize` and before `thread/start` or `thread/resume` | Codex (`~/.agents/skills`) | 0.172.0 and 0.174.0: both list the skills under their frontmatter names, and Codex's watcher carries toggles, so neither needs a reload command. The extra root reports additions and removals; the private home's `skills` reports additions, while a removal was not reported within four seconds (a re-scan drops it) |
+| Pi | `--skill <folder>/pi` on launch and resume; no trust record | `additionalSkillPaths` on launch, relaunch, clear and restore; read at launch (no reload) | Pi (`~/.pi/agent/skills`), Codex (`~/.agents/skills`) | 0.85.1 terminal: a `--skill` folder's skills are listed as `/skill:<name>` (RPC `get_commands`); SDK 1.8.0: `additionalSkillPaths` is merged on every loader load |
+| Gemini CLI | The launch's private `GEMINI_CLI_HOME`, whose `.gemini/skills` links your own skills and the folder's copies; refreshed on every Skills change, re-read by `/skills reload` | The same home on launch, relaunch and restore; read at launch (ACP has no reload) | Gemini CLI (`~/.gemini/skills`), Codex (`~/.agents/skills`) | 0.72.1: `gemini skills list` under the home lists both your skill and the folder's |
 
 ## Resident skill isolation
 

@@ -55,8 +55,8 @@ import {
 import { installDirectoryProblem, userAppsDir } from "../scripts/install-destination.mjs";
 import { CANONICAL_REPO } from "../src/shared/install-receipt-schema.mjs";
 import { stagedBundleRevision } from "../src/shared/staged-bundle.mjs";
-import { GRAPHQL_SSO_STDERR, REST_SSO_STDERR, SSO_AUTHORIZE_URL } from "./helpers/github-sso-stderr.ts";
 import { tempDirAsync } from "./temp-root.mjs";
+import { GRAPHQL_SSO_STDERR, REST_SSO_STDERR, SSO_AUTHORIZE_URL } from "./helpers/github-sso-stderr.ts";
 
 const FORK = "someone-else/ai-harness";
 

@@ -1,5 +1,7 @@
 import { invalidateSettingsConfig } from "./lib/settings-config-refresh.ts";
+import { dispatchCopilotSession } from "./copilot/store.ts";
 import type { ReportItem, ReportMute } from "@shared/reports.ts";
+import type { ReplyMute, VoiceReplyItem } from "@shared/voice-replies.ts";
 import { withReportUpserted } from "./lib/report-state.ts";
 import { FEATURE_FLAGS_DEFAULTS, resolveFeatureFlag, type FeatureFlagsConfig } from "@shared/feature-flags.ts";
 import { ACHIEVEMENTS_FLAG_ID } from "@shared/feature-flag-registry.ts";
@@ -108,6 +110,13 @@ export interface MissionState {
    * a muted author's reports; the fold leaves them out, so Unmute brings them straight back.
    */
   reportMutes: ReportMute[];
+  /**
+   * Filed voice Replies not yet handled (`voice-inbox-replies`): the snapshot's, kept current by
+   * `voice_reply_upsert` and `voice_reply_remove`. Empty while the feature is off.
+   */
+  voiceReplies: VoiceReplyItem[];
+  /** Speakers whose Replies are muted: the snapshot's, replaced whole by `reply_mutes`. */
+  replyMutes: ReplyMute[];
   tasks: Task[];
   personas: PersonaView[];
   /** The SessionAction catalog, archived rows included so a node can always name its source. */
@@ -349,6 +358,8 @@ export function useEventStream(): MissionState {
   const [reviews, setReviews] = useState<Map<string, ReviewItem>>(new Map());
   const [reports, setReports] = useState<ReadonlyMap<string, ReportItem>>(new Map());
   const [reportMutes, setReportMutes] = useState<ReportMute[]>([]);
+  const [voiceReplies, setVoiceReplies] = useState<ReadonlyMap<string, VoiceReplyItem>>(new Map());
+  const [replyMutes, setReplyMutes] = useState<ReplyMute[]>([]);
   const [tasks, setTasks] = useState<Map<string, Task>>(new Map());
   const [personas, setPersonas] = useState<Map<string, PersonaView>>(new Map());
   const [sessionActions, setSessionActions] = useState<Map<string, SessionAction>>(new Map());
@@ -549,6 +560,8 @@ export function useEventStream(): MissionState {
       setArchivesRevision((n) => n + 1);
       // And for Session History: sessions start and grow while the channel is down too.
       setHistoryRevision((n) => n + 1);
+      // Copilot's tip rides no snapshot either: a `copilot_tip` sent during the gap is re-read.
+      dispatchCopilotSession({ type: "learner-stale" });
     };
     es.onerror = () => {
       if (esRef.current !== es) return;
@@ -615,6 +628,9 @@ export function useEventStream(): MissionState {
           // Absent from a daemon that predates reports, which is no reports at all.
           setReports(new Map((msg.reports ?? []).map((report) => [report.id, report])));
           setReportMutes(msg.reportMutes ?? []);
+          // Absent from a daemon that predates Replies, which is none at all.
+          setVoiceReplies(new Map((msg.voiceReplies ?? []).map((reply) => [reply.id, reply])));
+          setReplyMutes(msg.replyMutes ?? []);
           setTasks(new Map(msg.tasks.map((t) => [t.id, t])));
           setPersonas(new Map(msg.personas.map((persona) => [persona.id, persona])));
           setSessionActions(new Map(msg.sessionActions.map((action) => [action.id, action])));
@@ -780,6 +796,20 @@ export function useEventStream(): MissionState {
           break;
         case "report_mutes":
           setReportMutes(msg.mutes);
+          break;
+        case "voice_reply_upsert":
+          setVoiceReplies((prev) => new Map(prev).set(msg.reply.id, msg.reply));
+          break;
+        case "voice_reply_remove":
+          setVoiceReplies((prev) => {
+            if (!prev.has(msg.id)) return prev;
+            const next = new Map(prev);
+            next.delete(msg.id);
+            return next;
+          });
+          break;
+        case "reply_mutes":
+          setReplyMutes(msg.mutes);
           break;
         case "task_upsert":
           setTasks((prev) => new Map(prev).set(msg.task.id, msg.task));
@@ -1002,6 +1032,14 @@ export function useEventStream(): MissionState {
         case "voice_focus_session":
           if (msg.windowId === windowId) window.dispatchEvent(new CustomEvent("voice-focus-session", { detail: msg }));
           break;
+        case "copilot_show":
+          // Every dashboard window shows it; the console (`src/web/copilot/`) owns what happens.
+          window.dispatchEvent(new CustomEvent("copilot-show", { detail: msg }));
+          break;
+        case "copilot_tip":
+          // The console's tip card and the tab's dot read the pending tip from its store.
+          dispatchCopilotSession({ type: "tip-event", tip: msg.tip });
+          break;
         case "voice_answer": {
           const answer = msg.answer;
           const sample = answer && sampleCardClock(msg, true);
@@ -1155,6 +1193,7 @@ export function useEventStream(): MissionState {
   );
   const reviewsList = useMemo(() => [...reviews.values()], [reviews]);
   const reportsList = useMemo(() => [...reports.values()], [reports]);
+  const voiceRepliesList = useMemo(() => [...voiceReplies.values()], [voiceReplies]);
   const tasksList = useMemo(() => [...tasks.values()], [tasks]);
   const personasList = useMemo(() => [...personas.values()], [personas]);
   const sessionActionsList = useMemo(() => [...sessionActions.values()], [sessionActions]);
@@ -1201,6 +1240,8 @@ export function useEventStream(): MissionState {
     reviews: reviewsList,
     reports: reportsList,
     reportMutes,
+    voiceReplies: voiceRepliesList,
+    replyMutes,
     tasks: tasksList,
     personas: personasList,
     sessionActions: sessionActionsList,

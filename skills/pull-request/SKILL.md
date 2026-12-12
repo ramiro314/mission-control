@@ -56,8 +56,9 @@ with `<base>`, `<title>` and `<body-file>` filled in:
 repo=$(git remote get-url origin | sed -E 's#^.*github\.com[:/]##; s#\.git$##') && gh api "repos/$repo/pulls" -f head="$(git branch --show-current)" -f base=<base> -f title="<title>" -F body=@<body-file> --jq .html_url
 ```
 
-`<base>` is the task's base branch when it has one, and otherwise the repository's default branch,
-which `gh api "repos/$repo" --jq .default_branch` prints. Unlike gh's own creation subcommand, this
+`<base>` is the base your task's instructions name, such as a stacked pull request's parent
+branch, and otherwise the repository's default branch, which
+`gh api "repos/$repo" --jq .default_branch` prints. Unlike gh's own creation subcommand, this
 command has no default: name it, and check it for each repository a task attached, since each keeps
 its own.
 

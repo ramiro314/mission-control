@@ -10,8 +10,8 @@ import {
   type GitHubRepositoryIdentity,
   type PrRefs,
 } from "../inspector/github.ts";
-import { freshRemoteBranchSha, type RemoteProbe } from "../git/remote-default.ts";
 import { checkoutGitHubRemote, configuredGitHubRepositories } from "../github/repository.ts";
+import { freshRemoteBranchSha, type RemoteProbe } from "../git/remote-default.ts";
 import { run } from "../util/exec.ts";
 
 /**

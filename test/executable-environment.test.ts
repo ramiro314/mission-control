@@ -175,7 +175,7 @@ test("the login-shell probe spawns the table's command with the table's argument
   chmodSync(shell, 0o755);
   try {
     for (const platform of POSIX_PLATFORMS) {
-      assert.deepEqual(await probeLoginShellPath({ SHELL: shell }, 10_000, platform), {
+      assert.deepEqual(await probeLoginShellPath({ SHELL: shell }, 10_000, [], platform), {
         path: "/probed/bin",
         problem: null,
       });

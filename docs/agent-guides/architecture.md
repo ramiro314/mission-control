@@ -18,8 +18,10 @@ This guide expands the architecture rules referenced by the root `AGENTS.md`. Re
 | Resident loop store | `src/server/residents/loop-store.ts` | Durable loop transitions, wake claims and pacing transactions |
 | SDK supervisor | `src/server/sdk/supervisor.ts` | Daemon-owned embedded sessions |
 | Terminal registry | `src/server/terminal/registry.ts` | Multiplexer and emulator mechanisms |
-| Executable environment | `src/server/executables/`, `src/server/platform/executable-environment.ts` | Daemon-owned executable specifications, absolute resolution, provenance, refresh, and child PATH. The ladder's platform locations and the login-shell PATH read come from the per-platform table; `main` registers the POSIX row and a Linux row built on it |
-| Process inspection | `src/server/process-inspection/` | The only place under `src/` that runs `ps` or `lsof`: process listing, cwd, open files, start identity, port listener; one implementation per platform. The POSIX row runs every command with `LC_ALL=C`. An `lsof` cwd record that is not an absolute path, or carries `(readlink:`, is never a cwd: a permission refusal reports the pid as unreadable, which worktree occupancy treats as outside the boundary it can observe, like another user's process; any other such record is an omission, which occupancy rechecks and otherwise refuses. Standalone scripts (`scripts/update-lock.mjs`, `scripts/recover-database.mjs`) still call `/bin/ps` directly |
+| Executable environment | `src/server/executables/`, `src/server/platform/executable-environment.ts` | Daemon-owned executable specifications, absolute resolution, provenance, refresh, and child PATH. The ladder's platform locations and the login-shell PATH read come from a per-platform table; Linux registers a row built on the POSIX row, and every other platform resolves to the POSIX row |
+| Process inspection | `src/server/process-inspection/` | The `ps` and `lsof` reads of process discovery, cwd resolution, Codex rollouts, check start identity, the Pi generation lease and a file's holders, behind one per-platform inspector; every platform resolves to the POSIX one, which issues the same commands those sites did, each with `LC_ALL=C`. An `lsof` cwd record that is not an absolute path, or carries `(readlink:`, is never a cwd: a permission refusal reports the pid as unreadable, which worktree occupancy treats as outside the boundary it can observe, like another user's process; any other such record is an omission, which occupancy rechecks and otherwise refuses. The terminal resume guard and standalone scripts (`scripts/update-lock.mjs`, `scripts/recover-database.mjs`) still call `ps` directly |
+| Process lifetime | `src/server/platform/process-lifetime.ts` | Starting a child as the root of its own process tree (`treeRootOptions`) and signalling or killing that tree (`signalTree`, `killTree`); callers keep their own `spawn` call. A leaf (Node builtins only), because the Electron main process imports it too |
+| Native addon sources | `scripts/native-addon-sources.mjs` | Each listed addon's sources per platform; its `binding.gyp` reads `<@(addon_sources)`. A platform without sources gets none: the required state lock refuses it, the optional Keep Awake skips it |
 | Hook bridges | `hooks/` | Small Node processes that post hook events to the daemon |
 
 The live browser channel is SSE only. Do not add browser polling.
@@ -31,6 +33,17 @@ while daemons using independent homes may run concurrently. The kernel releases 
 process exit, including crashes; orderly shutdown closes SQLite before releasing it. The lock
 file and its metadata remain at the same path across restarts and upgrades and are not a state
 or database migration.
+
+The daemon's commits do not wait on the disk. `src/server/wal-checkpointer.ts` runs the writer at
+`synchronous=NORMAL`, so a commit only appends to the write-ahead log. A worker thread
+(`wal-checkpoint-worker.mjs`) makes PASSIVE checkpoint passes on its own connection and does the
+syncing. The writer's inline auto-checkpoint stays on only to bound the log's size. It is set to 64,000
+pages instead of 1,000, so an ordinary write burst ends long before it. It copies committed pages and writes
+no rows, so the daemon is still the only SQLite writer. A crash or kill of the process loses no
+commit. An OS crash or power loss can roll back commits since the last pass, which follows new
+writes within a second. If the worker cannot start or dies, the writer returns to SQLite's
+defaults and logs `[sqlite] checkpoint worker failed`. Orderly shutdown closes the worker's
+connection before the writer's.
 
 Electron requests shutdown over each owned utility's private message port and holds the shell
 open while Foreman and the daemon drain, bounded by the shared quit deadline. A utility timeout

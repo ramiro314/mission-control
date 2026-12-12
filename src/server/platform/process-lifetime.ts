@@ -68,7 +68,7 @@ export function createPosixProcessLifetime(deps: ProcessLifetimeDeps = nodeDeps)
 const posix = createPosixProcessLifetime();
 
 /**
- * The platform-selection point. No platform registers an override on `main`; every platform
+ * The platform-selection point. No platform registers an override yet, so every platform
  * resolves to the POSIX implementation.
  */
 const byPlatform: Partial<Record<NodeJS.Platform, ProcessLifetime>> = {};

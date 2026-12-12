@@ -151,8 +151,8 @@ function parseLoginShellVariables(stdout: string, names: readonly string[]): Rec
 export async function probeLoginShellPath(
   env: NodeJS.ProcessEnv = process.env,
   timeoutMs = LOGIN_SHELL_TIMEOUT_MS,
-  platform: NodeJS.Platform = process.platform,
   variables: readonly string[] = [],
+  platform: NodeJS.Platform = process.platform,
 ): Promise<LoginShellResult> {
   const { command: shell, args } = executableEnvironmentFor(platform).loginShellPathRead(
     env,
@@ -174,7 +174,7 @@ export async function probeLoginShellPath(
         shell,
         args,
         {
-          ...processLifetime.treeRootOptions,
+          ...(process.platform !== "win32" ? processLifetime.treeRootOptions : {}),
           env,
           // Login startup files may emit substantial diagnostics. The probe does not
           // consume them, so discard stderr instead of allowing pipe backpressure to
@@ -183,7 +183,18 @@ export async function probeLoginShellPath(
         },
       );
       let stdout = "";
-      const terminate = (): void => processLifetime.killTree(child);
+      const terminate = (): void => {
+        try {
+          if (child.pid && process.platform !== "win32") processLifetime.signalTree(child.pid, "SIGKILL");
+          else child.kill("SIGKILL");
+        } catch {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // The group already exited between observation and signalling.
+          }
+        }
+      };
       child.stdout.setEncoding("utf8");
       child.stdout.on("data", (chunk: string) => {
         stdout += chunk;
@@ -265,7 +276,7 @@ export class ExecutableLocator {
     this.now = deps.now ?? Date.now;
     this.probe = deps.probeLoginShell ??
       ((env, variables) =>
-        probeLoginShellPath(env, LOGIN_SHELL_TIMEOUT_MS, this.platform, variables));
+        probeLoginShellPath(env, LOGIN_SHELL_TIMEOUT_MS, variables, this.platform));
     this.isExecutable = deps.executable ?? executableFile;
   }
 
@@ -608,7 +619,9 @@ export class ExecutableLocator {
         detail: platform.loginShellPathRead(this.env).command,
       },
       {
-        values: platform.osDefaultDirectories,
+        values: this.platform === "win32"
+          ? []
+          : platform.osDefaultDirectories,
         source: "os-default",
         detail: `${this.platform} supported defaults`,
       },
