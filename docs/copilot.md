@@ -68,9 +68,11 @@ generator fails.
 
 ### The cap
 
-The digest may be at most **45,000 estimated tokens**. The generator warns above 40,000 and fails
-above 45,000, and it fails any section over its own budget, so one growing doc cannot crowd out the
-others. The estimate is `ceil(bytes / 3)`, chosen so the cap holds in real tokens: a docs fixture
+The digest may be at most **46,000 estimated tokens**. The generator warns above 40,000 and fails
+above 46,000, and it fails any section over its own budget, so one growing doc cannot crowd out the
+others. Upstream's cap is 45,000; the fork raised it, with the `tasks` and `troubleshooting` budgets
+in `copilot/manifest.json`, because its docs for shape tasks, per-task base branches and Linux
+troubleshooting sit in those sections. The estimate is `ceil(bytes / 3)`, chosen so the cap holds in real tokens: a docs fixture
 measured once with Claude's tokenizer came to 2,761 tokens, about 3.02 bytes a token, and three
 bytes a token estimates it at 2,779. The test pins the divisor against that one measurement and
 fails if the estimate would undercount it. It cannot notice the tokenizer changing, so measure

@@ -65,12 +65,6 @@ login-shell read that, when `SHELL` is unset (as under systemd or a desktop laun
 passwd entry's login shell, then `/bin/sh`, where macOS falls back to `/bin/zsh`. No other
 platform registers a row yet.
 
-The platform's locations in steps 2, 4 and 6, and the command that reads the login-shell PATH,
-come from one per-platform table in
-[`src/server/platform/executable-environment.ts`](../src/server/platform/executable-environment.ts).
-No platform registers a row of its own yet, so every platform uses the POSIX row: the locations
-above, and an interactive login shell taken from `SHELL`, falling back to `/bin/zsh`.
-
 The browser-safe capability registry lives in
 [`src/shared/harness-capabilities.ts`](../src/shared/harness-capabilities.ts). The daemon's
 [harness registry](../src/server/harness/index.ts) adds process, filesystem, transcript,
