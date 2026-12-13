@@ -89,7 +89,7 @@ test("a message that fails to send comes back to its box with a notice, and the 
   await expect(console.getByText(COPILOT_GREETING, { exact: true })).toBeVisible();
 
   // The palette's Ask Copilot says so as well, quoting the question back.
-  await page.keyboard.press("Meta+k");
+  await page.keyboard.press("ControlOrMeta+k");
   await page.getByRole("combobox", { name: "Search everything" }).fill("what is a workflow");
   await page.getByRole("option", { name: /Ask Copilot: what is a workflow/ }).click();
   await expect(console.getByRole("status").filter({ hasText: "Copilot couldn't take \"what is a workflow\"" })).toBeVisible();

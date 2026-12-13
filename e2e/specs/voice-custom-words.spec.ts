@@ -44,7 +44,7 @@ test("the Custom words group is hidden until its preview is on", async ({ dashbo
 test("custom words are added, warned about, edited, tried, imported, exported and removed", async ({ dashboard: page, daemon }) => {
   await enableCustomWords(daemon);
   await page.goto(daemon.baseURL + "/#/fleet");
-  await page.keyboard.press("Meta+k");
+  await page.keyboard.press("ControlOrMeta+k");
   await page.getByRole("combobox", { name: "Search everything" }).fill("custom words");
   await page.getByRole("option", { name: /Custom words, setting/ }).click();
   const group = page.getByRole("group", { name: "Custom words" });

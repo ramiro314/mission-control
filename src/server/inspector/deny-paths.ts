@@ -114,6 +114,8 @@ export const STATE_DENY_DIRS = [
   "workflow-repositories",
   // Expiring diffs of ended checkouts' unfinished work, other tasks' content.
   "recovery-diffs",
+  // Session skill bundles: per-session copies of the operator's catalog skills, other sessions' content.
+  "session-skills",
 ] as const;
 
 /** Dispatched worktrees live in the state dir, and the Inspector reviews one of them. */

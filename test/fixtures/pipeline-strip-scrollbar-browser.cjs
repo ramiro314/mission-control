@@ -37,7 +37,10 @@ app.whenReady().then(async () => {
       <div class="wf-pipeline-strip probe" id="strip">${cards}</div>
       <div class="probe-plain probe" id="plain">${cards}</div>
       <div class="wf-pipeline-strip probe" id="fits">${oneCard}</div>`;
-    await window.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
+    // The stylesheet is over 1.4 MB, and URL-encoded it passes Chromium's 2 MiB URL limit
+    // (ERR_INVALID_URL), so the page is written into an empty document instead.
+    await window.loadURL("data:text/html;charset=utf-8,");
+    await window.webContents.executeJavaScript(`document.open(); document.write(${JSON.stringify(html)}); document.close();`);
     const measured = await window.webContents.executeJavaScript(`(() => {
       const read = (id) => {
         const el = document.getElementById(id);

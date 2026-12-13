@@ -47,7 +47,7 @@ test("voice and the palette reach Copilot's console", async ({ dashboard: page, 
 
     await test.step("the palette's Ask Copilot opens the console with the query sent", async () => {
       await waitForCopilotIdle(daemon, live.sessionId);
-      await page.keyboard.press("Meta+k");
+      await page.keyboard.press("ControlOrMeta+k");
       const field = page.getByRole("combobox", { name: "Search everything" });
       await field.fill("what is a workflow");
       const row = page.getByRole("option", { name: /Ask Copilot: what is a workflow/ });

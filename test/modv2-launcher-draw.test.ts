@@ -47,7 +47,7 @@ test("the menu numbers its rows from 1, marks the highlight, and sets Just chat 
   const tree = drawMenu(UI, rows, 1, () => undefined);
   const buttons = walk(tree).filter((el) => el.type === "Button");
   assert.deepEqual(buttons.map((b) => b.props.hotkey), rows.map((_, i) => String(i + 1)));
-  assert.deepEqual(buttons.map((b) => b.props.key), ["launcher:kind:ship", "launcher:kind:bugfix", "launcher:kind:plan", "launcher:kind:scout", "launcher:kind:document", "launcher:chat"]);
+  assert.deepEqual(buttons.map((b) => b.props.key), ["launcher:kind:ship", "launcher:kind:bugfix", "launcher:kind:plan", "launcher:kind:scout", "launcher:kind:document", "launcher:kind:shape", "launcher:chat"]);
   assert.ok(texts(tree).includes(MENU_TITLE));
   assert.equal(texts(buttons[1]).at(0), "› ", "the highlighted row carries the marker");
   assert.equal(texts(buttons[0]).at(0), "  ");

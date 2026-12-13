@@ -62,7 +62,7 @@ test("a replace opens one intent card that holds the workflow, and Accept writes
   await expect(detail.getByRole("region", { name: "Intent" }).locator(".intent-doc-body")).toContainText(OBJECTIVE);
 
   // Submitting the bound workflow is refused while the card is open, and the refusal opens it.
-  await dashboard.keyboard.press("Meta+k");
+  await dashboard.keyboard.press("ControlOrMeta+k");
   await dashboard.getByRole("combobox", { name: "Search everything" }).fill("bind a workflow");
   await dashboard.getByRole("option", { name: /Bind a workflow to a session…, command/ }).click();
   const bind = dashboard.getByRole("dialog", { name: "Bind workflow" });

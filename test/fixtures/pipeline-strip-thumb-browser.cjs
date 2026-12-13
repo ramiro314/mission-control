@@ -45,7 +45,10 @@ app.whenReady().then(async () => {
       <div class="wf-pipeline-strip probe" id="strip">${card.repeat(6)}</div>
       <div class="swatch" id="swatch-rest"></div>
       <div class="swatch" id="swatch-hover"></div><div id="paint-marker"></div>`;
-    await window.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
+    // The stylesheet is over 1.4 MB, and URL-encoded it passes Chromium's 2 MiB URL limit
+    // (ERR_INVALID_URL), so the page is written into an empty document instead.
+    await window.loadURL("data:text/html;charset=utf-8,");
+    await window.webContents.executeJavaScript(`document.open(); document.write(${JSON.stringify(html)}); document.close();`);
 
     // Resolve each rule's own declared value through the engine, and paint the two swatches
     // with it so a captured frame can be compared against them.

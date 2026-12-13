@@ -18,7 +18,10 @@ app.whenReady().then(async () => {
           </div>
         </div>
       </div>`;
-    await window.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
+    // The stylesheet is over 1.4 MB, and URL-encoded it passes Chromium's 2 MiB URL limit
+    // (ERR_INVALID_URL), so the page is written into an empty document instead.
+    await window.loadURL("data:text/html;charset=utf-8,");
+    await window.webContents.executeJavaScript(`document.open(); document.write(${JSON.stringify(html)}); document.close();`);
     const geometry = await window.webContents.executeJavaScript(`(() => {
       const rect = (element) => {
         const { top, right, bottom, left, width, height } = element.getBoundingClientRect();

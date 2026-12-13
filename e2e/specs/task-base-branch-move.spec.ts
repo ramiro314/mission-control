@@ -73,7 +73,8 @@ test("a running task's base moves to where its base branch merged, from the sess
   const card = dashboard.locator(".console-detail");
   const move = card.getByRole("button", { name: "move base" });
   await expect(move).toBeVisible();
-  const flash = card.locator(".action-flash");
+  // The notice's own text; upstream's status notices also carry a Dismiss button.
+  const flash = card.locator(".action-flash > span");
 
   // Before the base branch's pull request merges, the daemon has nowhere to move it.
   await move.click();
@@ -129,7 +130,7 @@ test("a base moved onto a non-default branch keeps the control, naming the new b
   const move = card.getByRole("button", { name: "move base" });
   await expect(move).toHaveAccessibleDescription(/^Move this task's base from feat\/base /);
   await move.click();
-  await expect(card.locator(".action-flash")).toHaveText("base moved from feat/base to feat/mid");
+  await expect(card.locator(".action-flash > span")).toHaveText("base moved from feat/base to feat/mid");
   await expect(move).toBeVisible();
   await expect(move).toHaveAccessibleDescription(/^Move this task's base from feat\/mid /);
   await shoot(dashboard, "03-moved-onto-mid", card);

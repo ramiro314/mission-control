@@ -45,7 +45,8 @@ before(async () => {
   assert.ok(address && typeof address !== "string");
   // Where the child reads its credential (`sessionScoutCredentialPath`), for this port and locator.
   const directory = join(childTmp, "mission-control-agent-capabilities", `scouts-${address.port}`);
-  mkdirSync(directory, { recursive: true });
+  // Fork (linux-support): the capabilities root must be private before a child will read it.
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
   credentialPath = join(directory, createHash("sha256").update(`session:${locator}`).digest("hex"));
   await client.connect(new StdioClientTransport({
     command: process.execPath,
@@ -53,6 +54,9 @@ before(async () => {
     env: {
       ...process.env,
       TMPDIR: childTmp,
+      // Fork (linux-support): on Linux the runtime base is `$XDG_RUNTIME_DIR/mission-control`, so pin
+      // it to the temp dir this test writes the credential under.
+      MISSION_AGENT_RUNTIME_DIR: childTmp,
       MISSION_HOME: home,
       HARNESS_HOME: home,
       MISSION_API_TOKEN: "stub-token",
