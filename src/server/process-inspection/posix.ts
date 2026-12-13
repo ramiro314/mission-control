@@ -234,15 +234,6 @@ export function createPosixProcessInspector(runner: CommandRunner = defaultComma
       return runner.runSync("ps", ["-o", "lstart=", "-p", String(pid)], { timeoutMs: 1000, maxBuffer: 4096 });
     },
 
-    /** `lsof -t` prints bare pids, one per line, for the sockets in LISTEN on that port. */
-    async findListeningPid(port) {
-      const result = await runner.run("lsof", ["-nP", `-iTCP:${port}`, "-sTCP:LISTEN", "-t"], {
-        timeoutMs: 4000,
-      });
-      const pid = Number(result.stdout.split("\n")[0]?.trim());
-      return Number.isSafeInteger(pid) && pid > 0 ? pid : null;
-    },
-
     /**
      * `lsof -t` prints bare pids, one per line. It exits 1 with no output when nothing holds
      * the file, which is the one non-zero exit that is an answer; `-w` keeps its warnings

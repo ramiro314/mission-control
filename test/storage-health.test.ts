@@ -529,6 +529,8 @@ function leasedSlot(overrides: Partial<WorktreeSlotRow> = {}): WorktreeSlotRow {
     depsRequireSelectiveReset: false,
     returnedInstallProof: null,
     setupStale: false,
+    preparedLayer: null,
+    heldReason: null,
     depsLogPath: null,
     createdAt: 0,
     updatedAt: 0,

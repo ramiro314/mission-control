@@ -399,9 +399,12 @@ async function preflight(cfg: GithubIssuesConfig, ctx: SweepContext): Promise<st
   }
   const target = await sourceRepository(cfg, ctx.repoRoot);
   if (!target.ok) return target.error;
-  // Ask for one issue: this proves the repo resolves and is readable under that auth
-  // without spending a page of results, and it exercises the same filters the sweep will.
-  const { res: probe } = await runGhJson((fields) => ghIssueListArgs({ ...cfg, limit: 1 }, target.repo, fields), ctx.repoRoot);
+  // Ask for one issue: this proves the repo is readable under that auth without spending
+  // a page of results, and it exercises the same filters the sweep will.
+  const { res: probe } = await runGhJson(
+    (fields) => ghIssueListArgs({ ...cfg, limit: 1 }, target.repo, fields),
+    ctx.repoRoot,
+  );
   if (probe.code !== 0) {
     const why = ssoRefusal(probe, target) ?? (probe.stderr || probe.stdout).trim().split("\n")[0] ?? "";
     return `gh cannot list issues here${why ? ` - ${why}` : ""}`;

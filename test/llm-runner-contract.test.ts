@@ -1141,6 +1141,8 @@ test("the Inspector's deny rules render exactly, per platform", () => {
       "voice", "workflow-repositories",
       // Upstream's recovery diffs (2026-12-10 sync).
       "recovery-diffs",
+      // Upstream's session skill bundles (2026-12-12 sync).
+      "session-skills",
     ].flatMap((entry) => [`${state}/${entry}`, `${state}/${entry}/**`]),
   ]);
   for (const rendered of [darwin, linux]) {

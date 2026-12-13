@@ -154,7 +154,7 @@ test("issue-create outcome classification preserves refusal and uncertainty", ()
 test("a create URL on any repository but the targeted one is not a created issue", () => {
   const onParent = "https://github.com/teamupstart/mission-control/issues/7\n";
   assert.deepEqual(
-    githubIssueCreateOutcome(stubRun({ stdout: onParent, stderr: "", code: 0 }), "ramiro314/mission-control"),
+    githubIssueCreateOutcome(stubRun({ stdout: onParent, stderr: "", code: 0 }), "octo-fork/mission-control"),
     { kind: "unknown", reason: "missing-url" },
   );
   for (const blank of ["", "/", "acme/"]) {

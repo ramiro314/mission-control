@@ -2,8 +2,50 @@ import { atom, read, update } from "claude-code";
 import type { EngineInterface, On, PluginOptions } from "claude-code";
 import { fetchInbox, registerSession } from "../../mod/client.ts";
 import { MOD_VERSION } from "../../mod/constants.ts";
-import { bannerModel, bannerTree } from "./banner.ts";
+import { bannerModel, bannerTree, type PaneToggle } from "./banner.ts";
 import { createDaemonFetcher } from "./daemon.ts";
+import type { InboxElements } from "./inbox-draw.ts";
+import {
+  INBOX_PANE_ID,
+  closeInbox,
+  focusInbox,
+  followInboxFocused,
+  inboxAvailable,
+  inboxJump,
+  inboxToList,
+  refreshInboxChords,
+  renderInbox,
+  setInboxShortcuts,
+  toggleInboxSheet,
+  startInbox,
+  stopInbox,
+  syncInbox,
+  type InboxSession,
+} from "./inbox-pane.ts";
+import { dispatchIntentFor } from "@shared/home-dispatch.ts";
+import { intentNudge } from "../../mod/flows/tool.ts";
+import { HEADLESS_SHORTCUTS, type ShortcutTarget } from "@shared/headless-shortcuts.ts";
+import { CONTROL_DISPATCH_COMMAND, LAUNCHER_COMMAND, parseLauncherCommand, registrationFailedLine } from "./launcher-command.ts";
+import type { LauncherElements } from "./launcher-draw.ts";
+import { isPersonReply } from "./launcher-tool.ts";
+import {
+  LAUNCHER_TOOL_ID,
+  PICKER_PANE_ID,
+  launcherKey,
+  launcherPickerClosed,
+  launcherPromptSubmitted,
+  launcherRegistered,
+  launcherSubmit,
+  launcherTool,
+  launcherToolReady,
+  renderLauncherBand,
+  renderLauncherPicker,
+  startLauncher,
+  stopLauncher,
+  headlessRefusal,
+  summonLauncher,
+  toggleLauncher,
+} from "./launcher.ts";
 import { noticeText, type Notice } from "./notices.ts";
 import { trustToasts } from "./trust-notice.ts";
 import { createPoller, type Poller } from "./poller.ts";
@@ -12,6 +54,8 @@ import { guardRegistration } from "./version.ts";
 import {
   ALL_COMMAND,
   COMPONENTS,
+  COMPONENT_NAMES,
+  FOCUS_COMMAND,
   OVERRIDES_STORE_KEY,
   defaultsFromOptions,
   overridesForAll,
@@ -24,11 +68,10 @@ import {
 } from "./visibility.ts";
 
 /**
- * Wiring only: engine events in, the poller and the banner out. What to fetch lives in `poller.ts`,
- * what to draw in `banner.ts`, what is shown in `visibility.ts`.
- *
- * This is the foundation: the banner, the poller and the notices. The inbox pane, the launcher and
- * the keyboard shortcuts register here in later changes, each beside its own module.
+ * Wiring only: engine events in, the poller, the banner and the inbox pane out. What to fetch lives
+ * in `poller.ts`, what to draw in `banner.ts`, what is shown in `visibility.ts`; the inbox pane's own
+ * wiring is `inbox-pane.ts`. The launcher and the keyboard shortcuts each register here beside their own module
+ * (`launcher.ts`, `shortcuts.ts`).
  *
  * Everything that is handed `$` is a function declared at the top of the module: the engine follows
  * `$` through the source statically and refuses a closure it cannot see into.
@@ -37,7 +80,7 @@ import {
 // Bump a `shape` tag when that value's shape changes, so a hot reload never reads an old shape.
 const statusAtom = atom({ plugin: "mission-controller", key: "status" } as const, INITIAL_STATUS, { shape: "status-8" });
 /** `null` until `session.start` has read the person's overrides, so nothing is drawn before then. */
-const visibilityAtom = atom({ plugin: "mission-controller", key: "visibility" } as const, null, { shape: "visibility-4" });
+const visibilityAtom = atom({ plugin: "mission-controller", key: "visibility" } as const, null, { shape: "visibility-5" });
 
 /** A task waiting on the person stays up longer than the engine's default four seconds. */
 const NEEDS_YOU_TOAST_MS = 8000;
@@ -47,6 +90,8 @@ const VERSION_TOAST_MS = 8000;
 /** The session's own wiring. Module variables start over on a hot reload, and `session.start` runs again. */
 let defaults: Visibility = defaultsFromOptions({});
 let poller: Poller | null = null;
+/** Set by `session.start` for a brand-new process and read once by the launcher: only then may the first menu show. */
+let freshStart = false;
 
 /** What the process was started with, kept so a conversation swap can start the wiring again. */
 interface ProcessInfo {
@@ -54,6 +99,8 @@ interface ProcessInfo {
   isInteractive: boolean;
 }
 let launch: ProcessInfo | null = null;
+/** Registers this session with the daemon, shared by the poller, the inbox and the launcher; a shortcut reads the flag through it. */
+let registerNow: InboxSession["register"] | null = null;
 
 /** The `session.end` reasons that swap the conversation while the process goes on. */
 const SWAPS_CONVERSATION: ReadonlySet<string> = new Set(["clear", "resume"]);
@@ -61,14 +108,16 @@ const SWAPS_CONVERSATION: ReadonlySet<string> = new Set(["clear", "resume"]);
 function stopWiring(): void {
   poller?.stop();
   poller = null;
+  stopInbox();
 }
 
 /**
- * (Re)starts the banner's poller for the session bound now, dropping any earlier one, then applies
- * the stored overrides, which is also what draws the banner again after a `/clear`.
+ * (Re)starts the banner's poller and the inbox for the session bound now, dropping any earlier ones,
+ * then applies the stored overrides, which is also what draws them again after a `/clear`.
  */
 async function startWiring($: EngineInterface, info: ProcessInfo): Promise<void> {
   stopWiring();
+  await stopLauncher($);
   // A `-p` run or the SDK draws nothing, so it never polls.
   if (info.isInteractive) await startPolling($, info.cwd, info.isInteractive);
   // Enabling the poller (when anything is visible) runs its first fetch.
@@ -87,8 +136,20 @@ async function applyOverrides($: EngineInterface, overrides: VisibilityOverrides
   }
   const visibility = resolveVisibility(defaults, overrides);
   await update($, visibilityAtom, () => visibility);
+  // The poller feeds the banner alone; the inbox pane polls for itself while it is shown.
   poller?.setEnabled(visibility.banner);
+  await syncInbox($, visibility.inbox);
   return visibility;
+}
+
+/**
+ * The person closed the inbox pane themselves: remember it hidden, as `/mission-control-inbox` would,
+ * so the command and the pane agree. The pane is already closing, so nothing is closed again.
+ */
+async function rememberInboxClosed($: EngineInterface): Promise<void> {
+  const overrides: VisibilityOverrides = { ...(await readOverrides($)), inbox: false };
+  await $.store.set(OVERRIDES_STORE_KEY, overrides);
+  await update($, visibilityAtom, () => resolveVisibility(defaults, overrides));
 }
 
 async function currentVisibility($: EngineInterface): Promise<Visibility> {
@@ -96,8 +157,8 @@ async function currentVisibility($: EngineInterface): Promise<Visibility> {
 }
 
 /**
- * Starts the banner's poller. It registers this session with the daemon, because the daemon answers
- * dispatch routes only for a registered session.
+ * Starts the banner's poller and the inbox pane's controller. Both register this session the same
+ * way, through one fetcher, because the daemon answers dispatch routes only for a registered session.
  */
 async function startPolling($: EngineInterface, cwd: string, interactive: boolean): Promise<void> {
   const fetcher = await createDaemonFetcher($);
@@ -117,22 +178,29 @@ async function startPolling($: EngineInterface, cwd: string, interactive: boolea
     entrypoint: entrypoint ?? null,
     interactive,
     beforeFirstPrompt: turns === 0,
-    // The launcher menu registers in a later change; until then the daemon is told this mod draws none.
-    launcherDisabled: true,
+    // modv2 draws its own launcher, which the daemon offers only with its flag on.
+    launcherDisabled: false,
+    launcherMenu: true,
   });
   // A version disagreement is toasted once; a daemon that needs a newer mod is not called again.
   const registerOnce = guardRegistration(registerWithDaemon, (text) => toastVersion($, text));
-  // Concurrent calls share one request.
+  // The poller and the inbox both register; concurrent calls share one request.
   let inFlight: ReturnType<typeof registerOnce> | null = null;
   const register = () => {
-    inFlight ??= registerOnce().then((answer) => {
+    inFlight ??= registerOnce().then(async (answer) => {
       if (answer.kind === "ok") announceTrust($, answer.value);
+      if (answer.kind === "ok") setInboxShortcuts(answer.value.keyboardShortcuts === true);
+      if (answer.kind === "ok") await launcherRegistered($, answer.value);
       return answer;
     }).finally(() => {
       inFlight = null;
     });
     return inFlight;
   };
+  registerNow = register;
+  await startLauncher($, { fetcher, session: { sessionId, cwd }, register }, freshStart && turns === 0);
+  freshStart = false;
+  startInbox($, { fetcher, sessionId, cwd, register });
   poller = createPoller({
     daemonUrl: fetcher.baseUrl,
     register,
@@ -141,6 +209,7 @@ async function startPolling($: EngineInterface, cwd: string, interactive: boolea
       await update($, statusAtom, () => status);
     },
     notify: (notices) => toastNotices($, notices),
+    newAsks: () => void openInboxForAsk($).catch((error: unknown) => $.ui.log(`mission-controller inbox: opening for a new ask failed: ${error instanceof Error ? error.message : String(error)}`, { to: "debug" })),
     after: (ms, fn) => $.clock.after(ms, fn),
     now: () => $.clock.now(),
     log: (line) => $.ui.log(line, { to: "debug" }),
@@ -152,11 +221,107 @@ async function startPolling($: EngineInterface, cwd: string, interactive: boolea
   void register();
 }
 
+/** Shows the inbox pane, remembering it shown, and puts the keyboard on it. */
+async function openInboxFocused($: EngineInterface): Promise<void> {
+  if (!(await currentVisibility($)).inbox) {
+    const overrides: VisibilityOverrides = { ...(await readOverrides($)), inbox: true };
+    await applyOverrides($, overrides, true);
+  }
+  await focusInbox($);
+}
+
+/**
+ * Something newly needs the person: show the pane for this session, without focusing it and without
+ * storing it shown, so the keyboard stays at the prompt and the `inbox` setting stands. The poller
+ * calls this once per ask (`freshAsks`), so a pane the person closed stays closed for that ask.
+ */
+async function openInboxForAsk($: EngineInterface): Promise<void> {
+  if (!inboxAvailable() || (await currentVisibility($)).inbox) return;
+  await update($, visibilityAtom, (visibility) => (visibility ? { ...visibility, inbox: true } : visibility));
+  await syncInbox($, true);
+}
+
+/** The banner's toggle: opens or closes the pane, as `/mission-control-inbox` does. */
+function inboxToggle($: EngineInterface, open: boolean): PaneToggle | undefined {
+  if (!inboxAvailable()) return undefined;
+  return { open, onToggle: () => void toggleComponent($, "inbox") };
+}
+
 /** Shows or hides one component for this and every later session, as its own command does. */
 async function toggleComponent($: EngineInterface, name: Component): Promise<{ text: string; exitCode?: number }> {
+  if (name === "inbox" && !inboxAvailable()) return { text: "The Mission Control inbox needs an interactive session.", exitCode: 1 };
   const shown = (await currentVisibility($))[name];
   const overrides: VisibilityOverrides = { ...(await readOverrides($)), [name]: !shown };
   return saved(applyOverrides($, overrides, true), `Mission Control ${name} ${shown ? "hidden" : "shown"}.`);
+}
+
+/** Puts the keyboard on the inbox pane, opening it first when it is hidden. */
+async function focusInboxCommand($: EngineInterface): Promise<{ text: string; exitCode?: number }> {
+  if (!inboxAvailable()) return { text: "The Mission Control inbox needs an interactive session.", exitCode: 1 };
+  return saved(openInboxFocused($), "Mission Control inbox focused. Esc returns to the prompt.");
+}
+
+/** The flag is off: said plainly, never bypassed, with where to turn it on. */
+const SHORTCUTS_FLAG_OFF = "Mission Control keyboard shortcuts are a preview that is turned off. Turn on Claude Code keyboard shortcuts in Mission Control under Settings > Feature flags, or run `mctl setup`.";
+const SHORTCUTS_UNAVAILABLE = "Mission Control keyboard shortcuts need an interactive session.";
+
+/**
+ * The shortcut commands this mod registers, the pane's included: hidden from the typeahead, because
+ * a chord runs them, and immediate, so a chord works while Claude is mid-turn and writes nothing into
+ * the conversation.
+ */
+const SHORTCUT_COMMANDS = HEADLESS_SHORTCUTS;
+
+/**
+ * One shortcut, run from its chord. The flag is read fresh from a registration, because flags apply
+ * live. A shortcut that cannot go anywhere says why in a toast, which a chord pressed with the pane
+ * hidden can still be seen by, and changes nothing.
+ */
+async function runShortcut($: EngineInterface, target: ShortcutTarget): Promise<{ text?: string; exitCode?: number }> {
+  const register = registerNow;
+  if (!register || !inboxAvailable()) return { text: SHORTCUTS_UNAVAILABLE, exitCode: 1 };
+  const answer = await register();
+  if (answer.kind !== "ok") return toastRefusal($, registrationFailedLine(answer));
+  if (answer.value.keyboardShortcuts !== true) return toastRefusal($, SHORTCUTS_FLAG_OFF);
+  switch (target.kind) {
+    case "pane": {
+      // A conversation or the sheet steps back to the list first; only the list closes. The banner's
+      // toggle and `/mission-control-inbox` stay a plain show-and-hide, as their labels say.
+      if (await inboxToList($)) return {};
+      const toggled = await toggleComponent($, "inbox");
+      return toggled.exitCode ? toastRefusal($, toggled.text) : {};
+    }
+    case "dispatch": {
+      const refused = await toggleLauncher($);
+      return refused === null ? {} : toastRefusal($, refused);
+    }
+    case "sheet": {
+      await refreshInboxChords($);
+      if (toggleInboxSheet()) await openInboxFocused($);
+      return {};
+    }
+    case "session":
+    case "resident":
+    case "step": {
+      const outcome = await inboxJump(target);
+      if (!outcome) return { text: SHORTCUTS_UNAVAILABLE, exitCode: 1 };
+      if (outcome.kind === "refused") return toastRefusal($, outcome.text);
+      await showInbox($);
+      await followInboxFocused($, outcome.target);
+      return {};
+    }
+  }
+}
+
+function toastRefusal($: EngineInterface, text: string): Record<string, never> {
+  $.ui.toast(text);
+  return {};
+}
+
+/** Shows the inbox pane and remembers it shown, as `/mission-control-inbox` would, without moving the keyboard. */
+async function showInbox($: EngineInterface): Promise<void> {
+  if ((await currentVisibility($)).inbox) return;
+  await applyOverrides($, { ...(await readOverrides($)), inbox: true }, true);
 }
 
 /** Whether this session already said Live delivery is off; every registration reports the same switch. */
@@ -200,13 +365,38 @@ async function saved(write: Promise<unknown>, text: string): Promise<{ text: str
   }
 }
 
+/** `/mission-dispatch`: the launcher at any point in the session (`launcher-command.ts`). */
+async function dispatchCommand($: EngineInterface, args: string, requireLauncherFlag = true): Promise<{ text?: string; exitCode?: number }> {
+  const command = parseLauncherCommand(args);
+  if (!requireLauncherFlag && command.type !== "launcher") {
+    // Behind Headless mode alone: `inbox` and `pane` check it live too. The launcher arguments register
+    // inside `summonLauncher`, so they are not asked twice.
+    const refused = await headlessRefusal();
+    if (refused !== null) return { text: refused, exitCode: 1 };
+  }
+  if (command.type === "inbox") return focusInboxCommand($);
+  if (command.type === "pane") return toggleComponent($, "inbox");
+  const refused = await summonLauncher($, command, { requireLauncherFlag });
+  // An opened launcher answers nothing: the menu or the chip above the prompt is the answer.
+  return refused === null ? {} : { text: refused, exitCode: 1 };
+}
+
 export function register(on: On, options: PluginOptions): void {
   defaults = defaultsFromOptions(options);
 
   on("session.start", async ($, e, next) => {
     await Promise.all(
-      [ALL_COMMAND, { name: COMPONENTS.banner.command, description: COMPONENTS.banner.description }].map((command) => $.command.register(command)),
+      [
+        ALL_COMMAND,
+        FOCUS_COMMAND,
+        ...COMPONENT_NAMES.map((name) => ({ name: COMPONENTS[name].command, description: COMPONENTS[name].description })),
+        ...SHORTCUT_COMMANDS.map((shortcut) => ({ name: shortcut.command, description: shortcut.description, isHidden: true as const, immediate: true as const, isTerminalOnly: true as const })),
+      ].map((command) => $.command.register(command)),
     );
+    await $.command.register(LAUNCHER_COMMAND);
+    await $.command.register(CONTROL_DISPATCH_COMMAND);
+    // A brand-new process: the launcher's first menu may show once, read by `startPolling`.
+    freshStart = true;
     launch = { cwd: e.cwd, isInteractive: e.isInteractive };
     await startWiring($, launch);
     return next(e);
@@ -215,8 +405,9 @@ export function register(on: On, options: PluginOptions): void {
   // A `/clear` or a resume ends the conversation but not the process, and raises no `session.start`
   // after it. Tearing down here would leave the banner dead for the rest of the process, so those
   // leave the wiring up and `session.load` below re-binds it to the new id.
-  on("session.end", async (_$, e, next) => {
+  on("session.end", async ($, e, next) => {
     if (!SWAPS_CONVERSATION.has(e.reason)) stopWiring();
+    if (!SWAPS_CONVERSATION.has(e.reason)) await stopLauncher($);
     return next(e);
   });
 
@@ -236,8 +427,40 @@ export function register(on: On, options: PluginOptions): void {
   // The prompt waits on this hook, so nothing slow is awaited: a clock that fails must not hold it.
   on("prompt.submit", async ($, e, next) => {
     $.clock.now().then((at) => poller?.noteActivity(at), () => undefined);
+    // The person's own message after Claude proposed a task is their reply, which its confirm needs.
+    launcherPromptSubmitted(e);
+    // A task chip from the menu takes the prompt as the task's description; a slash command never is one.
+    // Only the person's own message can become a task's description: a prompt from a notification, a
+    // peer or a plugin is not them describing the task.
+    const taken = isPersonReply(e) ? await launcherSubmit($, e.text) : null;
+    if (taken) return taken;
+    // Words that ask for Mission Control nudge Claude to its tool, once it is registered.
+    const intent = dispatchIntentFor(e.text);
+    if (intent && launcherToolReady()) return next({ ...e, context: [...(e.context ?? []), intentNudge(intent)] });
     return next(e);
   });
+
+  // Arrows and Enter on the empty prompt move through the menu; Tab and Esc work the task chip.
+  on("ui.key", { component: "Prompt" }, async ($, e, next) => {
+    const taken = await launcherKey($, e);
+    return taken ? {} : next(e);
+  });
+
+  on("ui.render", { component: "Pane", requestId: PICKER_PANE_ID }, async ($, e, next) => {
+    const drawn = await renderLauncherPicker($, $.ui.resolve(e) as unknown as LauncherElements);
+    return drawn ?? next(e);
+  });
+
+  on("ui.close", { id: PICKER_PANE_ID }, async ($, e, next) => {
+    await launcherPickerClosed($);
+    return next(e);
+  });
+
+  // The run comes after the person's permission: a first call proposes, a confirm files.
+  on("tool.run", { tool: LAUNCHER_TOOL_ID }, async ($, e) => ({ result: await launcherTool($, e as unknown as Record<string, unknown>) }));
+
+  on("command.run", { command: LAUNCHER_COMMAND.name }, async ($, e) => dispatchCommand($, typeof e.args === "string" ? e.args : ""));
+  on("command.run", { command: CONTROL_DISPATCH_COMMAND.name }, async ($, e) => dispatchCommand($, typeof e.args === "string" ? e.args : "", false));
 
   on("turn.complete", async ($, e, next) => {
     poller?.noteActivity(await $.clock.now());
@@ -257,22 +480,46 @@ export function register(on: On, options: PluginOptions): void {
     }
   });
 
-  on("command.run", { command: COMPONENTS.banner.command }, async ($) => toggleComponent($, "banner"));
+  // Puts the keyboard on the inbox pane, opening it first when it is hidden. Bind it to a key with
+  // Claude Code's own keybindings; the mod engine delivers no chords to a mod.
+  on("command.run", { command: FOCUS_COMMAND.name }, async ($) => focusInboxCommand($));
+
+  for (const name of COMPONENT_NAMES) {
+    on("command.run", { command: COMPONENTS[name].command }, async ($) => toggleComponent($, name));
+  }
+
+  for (const shortcut of SHORTCUT_COMMANDS) {
+    on("command.run", { command: shortcut.command }, async ($) => runShortcut($, shortcut.target));
+  }
 
   on("ui.render", { component: "AbovePrompt" }, async ($, e, next) => {
     if (e.props.hasSurvey) return next(e);
     const [visibility, status] = await Promise.all([read($, visibilityAtom), read($, statusAtom)]);
-    if (!visibility?.banner) return next(e);
-    const model = bannerModel(status, e.props.bodyColumns, e.props.maxRows);
-    if (!model) return next(e);
     const els = $.ui.resolve(e);
-    return bannerTree(model, {
+    const launcher = await renderLauncherBand($, els as unknown as LauncherElements);
+    const model = visibility?.banner ? bannerModel(status, e.props.bodyColumns, e.props.maxRows) : null;
+    const banner = model && bannerTree(model, {
       Box: els.Box,
       Text: els.Text,
       Link: "Link" in els ? els.Link : undefined,
       Client: "Client" in els ? els.Client : undefined,
       Button: "Button" in els ? els.Button : undefined,
       opensLinks: e.surface === "terminal",
-    });
+    }, inboxToggle($, visibility?.inbox ?? false));
+    if (!banner) return launcher ?? next(e);
+    if (!launcher) return banner;
+    return els.Box({ key: "mission-control", flexDirection: "column", children: [banner, launcher] });
+  });
+
+  on("ui.render", { component: "Pane", requestId: INBOX_PANE_ID }, async ($, e, next) => {
+    const drawn = renderInbox($, $.ui.resolve(e) as unknown as InboxElements, e.props.bodyColumns);
+    return drawn ?? next(e);
+  });
+
+  // Esc while following a session goes back to the list and keeps the pane; any other close stands.
+  on("ui.close", { id: INBOX_PANE_ID }, async ($, e, next) => {
+    if (closeInbox($, e.origin.kind) === "back") return { value: undefined };
+    if (e.origin.kind === "person") await rememberInboxClosed($).catch(() => undefined);
+    return next(e);
   });
 }

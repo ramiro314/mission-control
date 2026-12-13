@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 
 /**
- * The source files each native addon compiles, per platform. This table is the only place
- * that says so: each `binding.gyp` lists its sources as `<@(addon_sources)`, and the builder
- * fills that variable from here through `gypSourcesArgs`.
+ * The source files each listed native addon compiles, per platform. For those addons this table
+ * is the only place that says so: each `binding.gyp` lists its sources as `<@(addon_sources)`,
+ * and the builder fills that variable from here through `gypSourcesArgs`.
  *
  * A platform missing from an addon's entry has no sources, never a fallback to another
  * platform's. Whether that platform is then refused or skipped is the builder's decision: the

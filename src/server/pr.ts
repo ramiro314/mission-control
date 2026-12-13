@@ -9,12 +9,12 @@ import type { ConflictObservation, PrConflictTracker } from "./pr-conflicts.ts";
 import { unref } from "./util/timers.ts";
 import { recordTelemetryPrMerges, telemetryPrPollTargets } from "./telemetry/index.ts";
 import { run } from "./util/exec.ts";
-import { checkoutGitHubRepository } from "./github/repository.ts";
 import { activeStackGitHub } from "./stacking/github.ts";
 import { StackMergeWatch } from "./stacking/merges.ts";
 import { checkDetails } from "./github/check-details.ts";
 import { CHECK_CONTEXTS, rollUpChecks } from "./github/check-rollup.ts";
 import { noteAchievementSignal } from "./achievements/signals.ts";
+import { checkoutGitHubRepository } from "./github/repository.ts";
 
 // Keeps each session's PR chip honest by asking `gh` for the pull request on the
 // session's current branch. It is the source of truth behind the chip: it
@@ -61,6 +61,8 @@ type EpisodeSearch = { from: number; until: number | null; headSha: string | nul
 type PrStateMatch = {
   state: PrState;
   mergedAt: number | null;
+  /** The merge commit `gh` reported for a merged pull request, else null or absent. */
+  mergeCommitSha?: string | null;
   /** Null when GitHub answered `UNKNOWN`, or when an injected lookup did not ask. */
   mergeable?: PrMergeable | null;
   baseRef?: string | null;
@@ -133,7 +135,7 @@ export function prListArgs(branch: string, repo: string, search?: string): strin
     "all",
     ...(search === undefined ? [] : ["--search", search]),
     "--json",
-    "url,number,state,statusCheckRollup,createdAt,mergedAt,headRefOid,mergeable,baseRefName",
+    "url,number,state,statusCheckRollup,createdAt,mergedAt,mergeCommit,headRefOid,mergeable,baseRefName",
     "--limit",
     // An episode search filters at GitHub, so it can afford a wider page than a branch read.
     search === undefined ? "20" : "100",
@@ -203,7 +205,19 @@ export async function queryPr(cwd: string, branch: string, episode?: EpisodeSear
   }
 }
 
-function parsePrCandidate(value: unknown, worktreeHeadSha: string | null, observedAt: number): PrCandidate | null {
+/**
+ * A merged pull request's merge commit, from `gh`'s `mergeCommit: { oid }`, or null when `gh`
+ * did not report one (an open or closed pull request, or an older `gh`). The outcome ledger reads
+ * a lesson's file at this sha to publish it, which is what makes squash and rebase merges work.
+ */
+export function mergeCommitShaOf(value: unknown): string | null {
+  const commit = (value as { mergeCommit?: unknown } | null)?.mergeCommit;
+  const oid = commit && typeof commit === "object" ? (commit as { oid?: unknown }).oid : null;
+  return typeof oid === "string" && /^[0-9a-f]{40}$/i.test(oid) ? oid.toLowerCase() : null;
+}
+
+/** One row of `gh pr list --json`, or null when it is not a pull request this poller can use. */
+export function parsePrCandidate(value: unknown, worktreeHeadSha: string | null, observedAt: number): PrCandidate | null {
   if (!value || typeof value !== "object") return null;
   const { url, number, createdAt, mergedAt, headRefOid, mergeable, baseRefName } = value as Record<string, unknown>;
   const state = prStateOf(value);
@@ -214,6 +228,7 @@ function parsePrCandidate(value: unknown, worktreeHeadSha: string | null, observ
   return { url, number: typeof number === "number" ? number : null, state, checks: checksOf(value),
     checkDetails: checkDetails((value as Record<string, unknown>).statusCheckRollup),
     createdAt: createdAtMs, mergedAt: state === "merged" ? mergedAtMs : null,
+    mergeCommitSha: state === "merged" ? mergeCommitShaOf(value) : null,
     headSha: headRefOid, worktreeHeadSha, mergeable: prMergeableFromGitHub(mergeable),
     baseRef: typeof baseRefName === "string" ? baseRefName : null, observedAt };
 }
@@ -241,12 +256,17 @@ async function queryHead(dir: string, branch?: string): Promise<string | null> {
 async function queryPrUrl(url: string): Promise<PrStateLookup> {
   const res = await run(
     ghBin(),
-    ["pr", "view", url, "--json", "state,mergedAt,mergeable,baseRefName,headRefOid"],
+    ["pr", "view", url, "--json", "state,mergedAt,mergeCommit,mergeable,baseRefName,headRefOid"],
     { timeoutMs: 8000 },
   );
   if (res.code !== 0) return "error";
+  return parsePrView(res.stdout);
+}
+
+/** `gh pr view --json state,mergedAt,mergeCommit,mergeable,baseRefName,headRefOid`, read as the by-URL poller's state. */
+export function parsePrView(stdout: string): PrStateLookup {
   try {
-    const parsed = JSON.parse(res.stdout) as {
+    const parsed = JSON.parse(stdout) as {
       state?: unknown;
       mergedAt?: unknown;
       mergeable?: unknown;
@@ -262,7 +282,7 @@ async function queryPrUrl(url: string): Promise<PrStateLookup> {
     if (state === null) return "error";
     if (state === "open" || state === "closed") return { state, mergedAt: null, ...facts };
     const mergedAt = typeof parsed.mergedAt === "string" ? Date.parse(parsed.mergedAt) : Number.NaN;
-    return Number.isFinite(mergedAt) ? { state, mergedAt, ...facts } : "error";
+    return Number.isFinite(mergedAt) ? { state, mergedAt, mergeCommitSha: mergeCommitShaOf(parsed), ...facts } : "error";
   } catch {
     return "error";
   }
@@ -560,6 +580,8 @@ export async function pollAndReconcilePrs(
     });
   }
   const mergedUrls = new Map<string, number>();
+  /** The merge commit of each merged URL `gh` reported one for, stored beside its merge stamp. */
+  const mergeCommits = new Map<string, string>();
   // The branch each of those merged into, which decides whether a task with a base branch landed.
   const mergedBases = new Map<string, string | null>();
   /** Merged, but held by the stacked-merge gate: nothing records them as a merge. */
@@ -573,6 +595,7 @@ export async function pollAndReconcilePrs(
         mergedUrls.set(url, match.mergedAt);
         mergedBases.set(url, match.baseRef ?? null);
       }
+      if (match.mergeCommitSha) mergeCommits.set(url, match.mergeCommitSha);
     } else {
       if (operationalUrls.has(url)) recordManagedPrObservation(url, match.state);
       if (match.state === "closed") closedUrls.add(url);
@@ -655,7 +678,7 @@ export async function pollAndReconcilePrs(
   const operationalMerges = new Map(
     [...mergedUrls].filter(([url]) => operationalUrls.has(url) && !heldUrls.has(url)),
   );
-  registry.reconcilePrMerges(operationalMerges, mergedBases);
+  registry.reconcilePrMerges(operationalMerges, mergedBases, mergeCommits);
   for (const url of mergedUrls.keys()) {
     if (!heldUrls.has(url)) noteAchievementSignal({ type: "pr-merged", url });
   }

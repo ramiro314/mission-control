@@ -82,7 +82,7 @@ import {
   useKeybindingHints,
   useKeybindings,
 } from "../lib/keybindings.ts";
-import { workspaceAssetPath } from "../lib/workspaceLinks.ts";
+import { checkoutFragmentPath, workspaceAssetPath } from "../lib/workspaceLinks.ts";
 // The sandboxed HTML preview boundary is SHARED with Scouts and lives in one module, so
 // neither surface can quietly weaken the CSP or the sandbox for its own documents.
 import {
@@ -662,7 +662,8 @@ function FileWorkspaceBody({
         ".file-content .html-preview",
       );
       if (!frame || event.source !== frame.contentWindow) return;
-      const path = workspaceAssetPath(data.href, previewPath);
+      // A `#checkout:` link names a checkout path outright; anything else is relative to the page.
+      const path = checkoutFragmentPath(data.href)?.path ?? workspaceAssetPath(data.href, previewPath);
       if (!path) return;
       void probe(session.id, path).then((exists) => {
         if (exists) select(session.id, path);

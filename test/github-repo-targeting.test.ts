@@ -6,7 +6,7 @@ import ts from "typescript";
 
 import { originRepositoryShell } from "../src/shared/pr-command.mjs";
 
-// The regression guard for the SAML refusal (docs/plans/saml-safe-github-calls, section 7).
+// The regression guard for the SAML refusal.
 //
 // A `gh` call that names no repository is resolved through gh's base-repository choice, which
 // outside a terminal prefers a remote called `upstream`. On a fork of an organization that
@@ -105,7 +105,7 @@ const GH_CALLS: Readonly<Record<string, readonly GhCall[]>> = {
   "src/server/pr.ts": [
     { fn: "queryPr", argv: "prListArgs(branch, repo.repo, search)", how: "resolver", why: "the episode search; `--repo` from `checkoutGitHubRepository`, no gh call when it fails" },
     { fn: "queryPr", argv: "prListArgs(branch, repo.repo)", how: "resolver", why: "`--repo` from `checkoutGitHubRepository`; no gh call when it fails" },
-    { fn: "queryPrUrl", argv: '["pr", "view", url, "--json", "state,mergedAt,mergeable,baseRefName,headRefOid"]', how: "url", why: "the adopted PR's URL" },
+    { fn: "queryPrUrl", argv: '["pr", "view", url, "--json", "state,mergedAt,mergeCommit,mergeable,baseRefName,headRefOid"]', how: "url", why: "the adopted PR's URL" },
     { fn: "queryHeadChecks", argv: '["api", "graphql", "-f", `query=${HEAD_CHECKS_QUERY}`, "-F", `owner=${parts[1]}`, "-F", `name=${parts[2]}`, "-F", `number=${parts[3]}`]', how: "explicit", why: "owner and name parsed from the PR URL" },
   ],
   "src/server/product-issues.ts": [
@@ -121,8 +121,12 @@ const GH_CALLS: Readonly<Record<string, readonly GhCall[]>> = {
     { fn: "ghAuthStatus", argv: '["auth", "status", "--hostname", "github.com"]', how: "none", why: "authentication probe" },
   ],
   "src/server/task-sources/github-issues.ts": [
-    { fn: "runGhJson", argv: "argsFor(JSON_FIELDS)", how: ["resolver", "url"], why: "the sweep and preflight pass `ghIssueListArgs(..., target.repo, fields)` (`sourceRepository`: Repository, else `checkoutGitHubRepository`); `read` passes `ghLinkedIssueArgs`, `issue view <url>` for the item's own issue URL" },
-    { fn: "runGhJson", argv: "argsFor(BASE_JSON_FIELDS)", how: ["resolver", "url"], why: "the same callers, retried with the base fields on a `gh` older than 2.101" },
+    // Every `argsFor` names its repository: the sweep and preflight pass
+    // `ghIssueListArgs(cfg, target.repo, fields)` from `sourceRepository` (Repository, else
+    // `checkoutGitHubRepository`), and the linked read passes `ghLinkedIssueArgs`, whose
+    // `issue view <url>` throws for anything but the item's own issue URL.
+    { fn: "runGhJson", argv: "argsFor(JSON_FIELDS)", how: ["resolver", "url"], why: "each caller's `argsFor` names the repository, as above" },
+    { fn: "runGhJson", argv: "argsFor(BASE_JSON_FIELDS)", how: ["resolver", "url"], why: "the older-gh retry of the same read" },
     { fn: "preflight", argv: '["auth", "status"]', how: "none", why: "authentication probe" },
     { fn: "push", argv: "ghIssueCreateArgs(cfg, draft, target.repo)", how: "resolver", why: "`sourceRepository`, and the created URL is checked against it" },
     { fn: "annotate", argv: "ghIssueCommentArgs(ready.cfg, notice)", how: ["explicit", "url", "resolver"], why: "`issueTargetFor`: the item's `owner/repo#n` id, else its URL, else the resolved Repository (`writebackConfig`)" },

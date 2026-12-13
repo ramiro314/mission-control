@@ -391,8 +391,8 @@ test("the real login-shell probe prints each variable between its own markers", 
         BLANK_TOKEN: "",
       },
       10_000,
-      "darwin",
       ["DELTA_TOKEN__B", "DELTA_TOKEN", "BLANK_TOKEN", "UNSET_TOKEN"],
+      "darwin",
     );
     assert.equal(result.path, "/usr/bin:/bin");
     assert.deepEqual(result.variables, {
@@ -401,7 +401,7 @@ test("the real login-shell probe prints each variable between its own markers", 
     });
     assert.match(readFileSync(join(root, "script"), "utf8"), /"\$DELTA_TOKEN"/);
     // Without names the read is exactly the PATH read it always was.
-    assert.deepEqual(await probeLoginShellPath({ SHELL: shell, PATH: "/usr/bin" }, 10_000, "darwin"), {
+    assert.deepEqual(await probeLoginShellPath({ SHELL: shell, PATH: "/usr/bin" }, 10_000, [], "darwin"), {
       path: "/usr/bin",
       problem: null,
     });

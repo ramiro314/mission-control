@@ -20,7 +20,12 @@ import { scanWrittenReplies } from "./voice/direct-answer-records.ts";
 import { admitWrittenAnswer } from "./voice/direct-answer-playback.ts";
 import { unseenReportsNote } from "@shared/reports.ts";
 import { featureEnabled, onFeatureFlagsChanged } from "./feature-flags/index.ts";
-import { BUG_FIX_INSPECTOR_FLAG_ID, GEMINI_INTEGRATION_FLAG_ID, INBOX_TITLE_BAR_FLAG_ID, OUTCOME_LEDGER_FLAG_ID } from "@shared/feature-flag-registry.ts";
+import { BUG_FIX_INSPECTOR_FLAG_ID, COPILOT_FLAG_ID, GEMINI_INTEGRATION_FLAG_ID, INBOX_TITLE_BAR_FLAG_ID, OUTCOME_LEDGER_FLAG_ID, SESSION_SCOPED_SKILLS_FLAG_ID } from "@shared/feature-flag-registry.ts";
+import { CopilotSupervisor } from "./copilot/supervisor.ts";
+import { CopilotMemory } from "./copilot/memory.ts";
+import { readCopilotMemorySettings } from "./copilot/settings.ts";
+import { copilotDailyWakeAt } from "@shared/copilot.ts";
+import { isSystemResident } from "@shared/residents.ts";
 import { announceShaperFolder } from "./shaping/discovery.ts";
 import { wireShapingConfigEvents } from "./shaping/events.ts";
 import { startShaperSignIns } from "./shaping/sign-in/index.ts";
@@ -36,6 +41,7 @@ import { VOICE_FLAG } from "@shared/voice.ts";
 import { onUiSkinChanged, onVoiceIndicatorsChanged, seedInboxCategories, storedSkin, syncWindowBackground } from "./ui-config.ts";
 import { renderDashboardDocument } from "./dashboard-document.ts";
 import { ResidentLoop } from "./residents/loop.ts";
+import { ResidentFallback } from "./residents/fallback.ts";
 import { SessionTransferCoordinator } from "./session-transfers/coordinator.ts";
 import { maintainScoutSessionCredentials } from "./scouts/session-credentials.ts";
 import { getRequestListener, serve } from "@hono/node-server";
@@ -61,6 +67,7 @@ import {
   taskNameRetirement,
   openDb,
   setAppConfig,
+  walCheckpointMode,
 } from "./db.ts";
 import { PauseManager } from "./pause/manager.ts";
 import { processFreezer } from "./pause/freezer.ts";
@@ -109,6 +116,7 @@ import { createDaemonRetentionObserver, subscribeNativeLeaseReturns } from "./ta
 import { SdkSupervisor } from "./sdk/supervisor.ts";
 import { startDiscoveryAfterSdkRestore } from "./sdk/startup.ts";
 import { PendingTurnManager } from "./pending-turns.ts";
+import { bindIntentNoticeOutbox } from "./intent/notice.ts";
 import { AfterWorkSkills, wireAfterWorkSkills } from "./shaping/after-work.ts";
 import { runtimePromptInjector } from "./sdk/deliver.ts";
 import { startAgentsShadow } from "./discovery/agents-shadow.ts";
@@ -123,10 +131,12 @@ import { refreshRuntimeMeta, startRuntimeMetaPoller } from "./runtime-meta.ts";
 import { startRetroWorthinessPoller } from "./retro-worthiness.ts";
 import { setLiveRetroCorrections } from "./outcome-ledger/evidence.ts";
 import { pruneSessionRetroCorrections } from "./outcome-ledger/store.ts";
+import { startLessonPublication } from "./outcome-ledger/publish.ts";
 import { startUsagePoller } from "./usage.ts";
 import { setLlmSpendSink } from "./llm/spend.ts";
 import { recordSpendReport } from "./spend-ledger.ts";
 import { startGoalRefiner } from "./goal/refiner.ts";
+import { refinerIntentHooks } from "./intent/proposals.ts";
 import { startAwayWatcher } from "./away/watcher.ts";
 import { startAchievementTracker } from "./achievements/tracker.ts";
 import { achievementAwayAlerts } from "./achievements/digest.ts";
@@ -143,10 +153,17 @@ import { keepAwakePreferenceStore } from "./keep-awake-preference.ts";
 import { getCostConfig, reconcileCostTelemetry, warnIfSessionAttributionDisabled } from "./cost.ts";
 import { refreshManagedMetricsPolicy } from "./environment/claude-managed.ts";
 import { reconcilePiExtension } from "./extensions/config.ts";
-import { reconcileSkills } from "./skills/config.ts";
+import { globalSkillRetirementWaitsOnSessions, reconcileSkills } from "./skills/config.ts";
+import { setGlobalSkillCleanupNoticeSink } from "./skills/cleanup-notice.ts";
 import { setPreviewHarnessGate } from "./skills/reconcile.ts";
 import { pendingPlanWriteWarnings } from "./plans/store.ts";
 import { startSkillsReloader } from "./skills/reload.ts";
+import {
+  releaseSessionBundles,
+  setSessionBundleLiveness,
+  setSessionBundleSessions,
+  sweepSessionBundles,
+} from "./skills/session-bundle.ts";
 import { startTaskSourceSweeper } from "./task-sources/sweeper.ts";
 import {
   makeWritebackEnqueuer,
@@ -156,6 +173,8 @@ import { restorePipelineProjection, startPipelineWatcher } from "./pipelines/ind
 import { publishSettingsStatus } from "./settings-status.ts";
 import { ScheduleManager } from "./schedules/manager.ts";
 import { ResidentManager } from "./residents/manager.ts";
+import { ResidentRecovery } from "./residents/recovery.ts";
+import { transferForSource } from "./session-transfers/store.ts";
 import { BUILTIN_RESIDENTS } from "./residents/builtin-residents.ts";
 import { listLiveResidentProfiles, reconcileBuiltinResidentProfiles } from "./residents/store.ts";
 import { ResidentMcpCatalogCache, readGlobalMcp } from "./residents/mcp-catalog.ts";
@@ -184,6 +203,7 @@ import { codexProviderModelIds, configureDaemonModelCatalogs, ensureProviderMode
 import type { LlmRunnerId } from "@shared/llm.ts";
 import { sessionScope } from "./platform/session-scope.ts";
 import { ReportManager } from "./reports.ts";
+import { ReplyManager } from "./voice-replies.ts";
 import { FileCommentManager } from "./file-comments.ts";
 import { adoptQueuedOnFirstSweep, createFileCommentWalkthrough } from "./file-comment-walkthrough-port.ts";
 import {
@@ -243,6 +263,8 @@ try {
 // Only the owner may rotate daemon.log: before this, another launcher may hold it open.
 daemonLog?.allowRotation();
 const database = openDb();
+// A failure is logged where it happens, and the writer falls back to inline checkpoints.
+void walCheckpointMode().then(mode => { if (mode === "worker") console.log("[sqlite] checkpoint worker ready"); });
 confirmPreviousDaemonRuntimeClosures(undefined, stateOwnership);
 // The desktop window's launch colour follows the stored skin, whoever stored it.
 syncWindowBackground();
@@ -271,6 +293,9 @@ sweepUploads();
 // refused to start because of it would be worse than one running without a skill.
 // The reconciler leaves a preview harness's skills directory alone until it is told the flag.
 setPreviewHarnessGate(() => featureEnabled(GEMINI_INTEGRATION_FLAG_ID));
+// Terminal sessions outlive a restart, and none is known until discovery's first pass: until
+// then the global skill cleanup removes no folder's links (see `setSessionBundleSessions` below).
+setSessionBundleSessions(null);
 try {
   reconcileSkills();
 } catch (err) {
@@ -337,9 +362,15 @@ if (featureEnabled(OUTCOME_LEDGER_FLAG_ID)) {
     console.error("[outcome-ledger] could not prune retro corrections:", error);
   }
 }
+// Lessons reach `published` when the pull request carrying them merges: on each merge stamp, and
+// in a sweep now and every ten minutes, which also publishes merges recorded while the daemon was
+// down. Each evaluation checks the flag itself.
+const stopLessonPublication = startLessonPublication();
 // One bridge for every writer, including settings restore and daemon listeners.
 let inspectorAvailable = featureEnabled(BUG_FIX_INSPECTOR_FLAG_ID);
+let copilotAvailable = featureEnabled(COPILOT_FLAG_ID);
 let geminiAvailable = featureEnabled(GEMINI_INTEGRATION_FLAG_ID);
+let sessionScopedSkills = featureEnabled(SESSION_SCOPED_SKILLS_FLAG_ID);
 // The Inbox's Reports category takes the old reports-in-inbox switch's value the first time the
 // `inbox-title-bar` preview is on, here or on the change below, so every window reads one answer.
 const seedInbox = () => {
@@ -352,20 +383,27 @@ const seedInbox = () => {
 const stopFeatureFlags = onFeatureFlagsChanged((config) => {
   registry.emitFeatureFlags(config);
   seedInbox();
+  // A flag that gates a built-in resident profile adds or removes it from the catalog.
   const available = featureEnabled(BUG_FIX_INSPECTOR_FLAG_ID);
-  if (available !== inspectorAvailable) {
+  const copilot = featureEnabled(COPILOT_FLAG_ID);
+  if (available !== inspectorAvailable || copilot !== copilotAvailable) {
     inspectorAvailable = available;
+    copilotAvailable = copilot;
     registry.replaceResidentProfiles(listLiveResidentProfiles());
   }
   // A preview harness's skills directory joins the reconcile when its flag turns on and
-  // has our links taken back when it turns off.
+  // has our links taken back when it turns off. The session-scoped-skills preview moves which
+  // global folders get our links at all: on, a harness with per-session delivery has them
+  // removed (unless the global switch is on); off, they are written back.
   const gemini = featureEnabled(GEMINI_INTEGRATION_FLAG_ID);
-  if (gemini !== geminiAvailable) {
+  const scoped = featureEnabled(SESSION_SCOPED_SKILLS_FLAG_ID);
+  if (gemini !== geminiAvailable || scoped !== sessionScopedSkills) {
     geminiAvailable = gemini;
+    sessionScopedSkills = scoped;
     try {
       reconcileSkills();
     } catch (err) {
-      console.error("[skills] could not reconcile after the Gemini preview flag changed:", err);
+      console.error("[skills] could not reconcile after a skills preview flag changed:", err);
     }
   }
 });
@@ -504,9 +542,18 @@ const inboxAnnouncer = new InboxAnnouncer({
   registry, speakers: speakerStore, claims: announcementClaims, speech: () => voiceStateStore.speech,
   enabled: featureEnabled, config: getVoiceConfig, now: Date.now,
 });
+// Voice replies in the inbox, behind their preview: the one owner of `voice_replies` and
+// `reply_mutes`. Constructed before the scan that confirms finals, because it files them. Its
+// constructor files any reply a previous daemon left waiting for its line's outcome, then deletes
+// what passed the retention cap, before anything can read either table.
+const replies = new ReplyManager(registry, {
+  speech: () => voiceStateStore.speech,
+  speakerUnavailable: voiceId => voiceStateStore.replyPlayUnavailable(voiceId),
+  speechParts: () => voiceStateStore.speechParts(),
+});
 const directAnswerScan = setInterval(() => {
   try {
-    scanWrittenReplies(registry, (sessionId, requestId, evidence, final) => admitWrittenAnswer(registry, sessionId, requestId, evidence, final));
+    scanWrittenReplies(registry, (sessionId, requestId, evidence, final) => admitWrittenAnswer(registry, sessionId, requestId, evidence, final, replies));
   } catch (error) {
     console.warn("[spoken-replies] Could not check pending written finals", error instanceof Error ? error.name : "error");
   }
@@ -540,7 +587,11 @@ pauses.start();
 const sdkSessions: SdkSupervisor = new SdkSupervisor(registry, { pause: pauses });
 const pendingTurns = new PendingTurnManager(registry, sdkSessions, {
   unseenReports: session => unseenReportsNote(reports.openReportsBy(reports.authorFor(session).key)),
+  // Bound lazily: the resident loop is built below, and no turn is claimed before startup ends.
+  prefaceTurn: (session, turnId) => residentLoop.prefaceHumanTurn(session, turnId),
 });
+// Intent notices queue through this outbox, behind a busy session's current turn.
+bindIntentNoticeOutbox(pendingTurns);
 // The portable archive library and its disposable index. CONSTRUCTED here, above `TaskManager`,
 // and that ordering is load-bearing rather than tidy: the TaskManager constructor's startup
 // reconciliation reclaims the worktree of every task whose agent did not survive the restart,
@@ -831,7 +882,61 @@ const residents = new ResidentManager({
   // The real harness configuration, read only - never written.
   mcpCatalog: new ResidentMcpCatalogCache(readGlobalMcp),
 });
-const residentLoop = new ResidentLoop({ registry, sdk: sdkSessions, refreshSession: (session) => refreshRuntimeMeta(registry, session) });
+// A resident whose session went away unexpectedly is reopened in place, or relaunched when it
+// cannot be. Started with the resident manager, after the port is won: it writes rows.
+const residentRecovery = new ResidentRecovery({
+  task: (id) => registry.getTask(id) ?? getDurableTask(id),
+  sessionActive: (id) => !!registry.getSession(id) || !!sdkSessions.handleFor(id) || sdkSessions.reopening(id) || !!transferForSource(id),
+  endedUnexpectedly: (id) => sdkSessions.endedUnexpectedly(id),
+  settleUnexpectedEnd: (id) => sdkSessions.settleUnexpectedEnd(id),
+  departureBlocker: (episode) => tasks.managedRuntimeDepartureBlocker(episode, "Original runtime departure is unconfirmed"),
+  reopen: (id) => sdkSessions.reopenAfterExit(id),
+  afterReopen: (runId) => residents.rewatchGrantForReopen(runId),
+  complete: (id, expected) => tasks.completeManagedEpisode(id, expected, workflows.cancel.bind(workflows)),
+  launch: (profileId, input) => residents.launch(profileId, { ...input, answerWhen: "accepted" }),
+});
+const residentLoop = new ResidentLoop({
+  registry,
+  sdk: sdkSessions,
+  refreshSession: (session) => refreshRuntimeMeta(registry, session),
+  // Copilot's daily wake fires at its `dailyWake.time` when one is set (`docs/copilot.md#the-daily-wake`).
+  wakeAt: (run, dueAt, now) => {
+    if (!isSystemResident(run)) return undefined;
+    const time = readCopilotMemorySettings(run.profileId).settings.dailyWake.time;
+    return time ? copilotDailyWakeAt(time, run.settings.schedule.timeZone, dueAt, now) : undefined;
+  },
+  returnToPrimary: (run, stillIdle): Promise<boolean> => residentFallback.returnAtWake(run, stillIdle),
+});
+// Keeps Copilot, the one system resident, running while its preview flag is on. It writes rows,
+// so it starts after the port is won and the resident loop has started, below.
+const copilot = new CopilotSupervisor({
+  registry,
+  residents,
+  loop: residentLoop,
+  completeTask: (taskId, outcome) => tasks.complete(taskId, outcome),
+  enabled: () => featureEnabled(COPILOT_FLAG_ID),
+  onFlagsChanged: (listener) => onFeatureFlagsChanged(() => listener()),
+  // Copilot always runs on the SDK runtime; a state reset stops the ended run's session first.
+  stopSession: async (sessionId) => { if (registry.getSession(sessionId)?.runtime === "sdk") await sdkSessions.stop(sessionId); },
+});
+// Copilot's memory: the learner record's one daemon writer, the feature-use counters and the tip
+// engine. Never calls a model. Starts with the supervisor, below.
+const copilotMemory = new CopilotMemory({
+  registry,
+  enabled: () => featureEnabled(COPILOT_FLAG_ID),
+  read: () => readCopilotMemorySettings(),
+  flagEnabled: (id) => featureEnabled(id),
+});
+// A resident's model fallback: it moves a run to its fallback when its provider runs out of
+// usage, and back at a later wake. Every move goes through `residents.launch`.
+const residentFallback: ResidentFallback = new ResidentFallback({
+  registry,
+  residents,
+  pause: (runId, reason) => residentLoop.pause(runId, reason),
+  resume: (runId) => residentLoop.resume(runId),
+  submit: (sessionId: string, text: string) => pendingTurns.submit(sessionId, text),
+  completeTask: (taskId: string, outcome: string): Promise<unknown> => tasks.complete(taskId, outcome),
+});
 tasks.registerResidentLaunch(
   (task, repository, runtime) => residents.composeLaunch(task, repository, runtime),
   (task) => residents.mcpLaunchForTask(task),
@@ -1029,7 +1134,8 @@ const stopRuntimeMeta = startRuntimeMetaPoller(registry);
 // never looked at again. See `retro-worthiness.ts` for why the steady-state cost is a stat.
 const stopRetroWorthiness = startRetroWorthinessPoller(registry);
 const stopUsage = startUsagePoller(registry);
-const stopGoalRefiner = startGoalRefiner(registry);
+// The refiner files intent cards for judged sessions while `editable-intent` is on.
+const stopGoalRefiner = startGoalRefiner(registry, { intent: refinerIntentHooks(registry, reviews) });
 // The repeat-offender derivation is detail-only (it walks a run's submissions and attempts),
 // so it reaches the alert engine on its own channel rather than by widening the SSE summary.
 const away = startAwayWatcher(registry, undefined, {
@@ -1071,6 +1177,46 @@ worktrees.startMaintenance(
 );
 leaseActivity.start();
 const stopSkillsReloader = startSkillsReloader(registry);
+// Session skill folders (`skills/session-bundle.ts`): an embedded session's folder lives while
+// the registry holds it, and goes when it leaves - through `session_remove`, never a second
+// eviction path. Folders whose owner is gone, from a crash or an earlier daemon, are swept once
+// the first discovery pass has said which sessions exist.
+setSessionBundleLiveness((id) => registry.getSession(id) !== undefined);
+// The global skill cleanup keeps a folder's links while a session Mission Control started reads
+// them with no folder of its own; once such a session leaves, the cleanup is tried again. The
+// session list is handed over only after discovery's first pass (below), so a startup pass can't
+// remove links a surviving session still reads.
+const stopSessionBundleRelease = registry.subscribe((event) => {
+  if (event.type !== "session_remove") return;
+  try {
+    releaseSessionBundles(event.id);
+  } catch (err) {
+    console.error("[skills] could not release a session skill folder:", err);
+  }
+  if (!globalSkillRetirementWaitsOnSessions()) return;
+  try {
+    reconcileSkills();
+  } catch (err) {
+    console.error("[skills] could not retry the global skill cleanup after a session left:", err);
+  }
+});
+let sessionBundleSessionsKnown = false;
+registry.onSessionsObserved(() => {
+  try {
+    sweepSessionBundles();
+  } catch (err) {
+    console.error("[skills] could not sweep session skill folders:", err);
+  }
+  if (sessionBundleSessionsKnown) return;
+  sessionBundleSessionsKnown = true;
+  setSessionBundleSessions(() => registry.sessionList());
+  if (!globalSkillRetirementWaitsOnSessions()) return;
+  try {
+    reconcileSkills();
+  } catch (err) {
+    console.error("[skills] could not run the global skill cleanup after discovery's first pass:", err);
+  }
+});
 // Pulls work INTO the backlog from systems that already hold it. In the daemon because
 // ingest writes to the DB and the daemon is the only writer; needs none of the reload
 // loop's pane gate because it never types (see src/shared/task-source.ts).
@@ -1183,7 +1329,13 @@ fileComments.onQueued((sessionId) => fileCommentWalkthrough.onQueued(sessionId))
 // Agent reports. The one owner of the `reports` table; it hands every report still waiting to be
 // read to the registry now, so the first snapshot after a restart carries them. It reads session
 // events only to stamp how a new report is announced; a session leaving never clears a report.
-const reports = new ReportManager(registry, { announcements: inboxAnnouncer });
+const reports = new ReportManager(registry, { announcements: inboxAnnouncer, replies });
+// The one-time "skills are no longer installed globally" notice (session-scoped-skills) is a
+// report Mission Control posts itself. A cleanup at startup, before this point, is raised now.
+setGlobalSkillCleanupNoticeSink((notice) => {
+  reports.postNotice(notice);
+  return true;
+});
 onArchivesPruned = (keys) => {
   void reports.reconcilePublishedArchives((key) => archives.archivePresent(key), keys).catch((error: unknown) => {
     console.warn("[mission-control] could not reconcile reports for pruned archives:", error);
@@ -1229,6 +1381,8 @@ const app = buildApp({
   schedules,
   residents,
   residentLoop,
+  copilot,
+  copilotMemory,
   ensembles,
   sdkSessions,
   sessionActions,
@@ -1247,6 +1401,7 @@ const app = buildApp({
   fileComments,
   fileCommentWalkthrough,
   reports,
+  replies,
   settingsBackups,
   databaseBackups,
   storageHealth,
@@ -1350,6 +1505,11 @@ const server = serve({ fetch: app.fetch, hostname: HOST, port: PORT }, (info) =>
     () => {
       // Every native session must be restored before claim reconciliation reads its transcript.
       residentLoop.start();
+      residentFallback.start();
+      if (!shutdownStarted) {
+        copilot.start();
+        copilotMemory.start();
+      }
       return startPoller(registry);
     },
     () => shutdownStarted,
@@ -1409,6 +1569,12 @@ const server = serve({ fetch: app.fetch, hostname: HOST, port: PORT }, (info) =>
   // Settle resident runs a previous process left pending, from session-start evidence, then
   // follow run ends. After the port for the reason the schedules above are: it writes rows.
   residents.start();
+  // After the first observation, which follows SDK restore: what restore could not resume is
+  // known by then. Afterwards, each session that leaves may be one that went away by itself.
+  registry.onSessionsObserved(() => {
+    void residentRecovery.recover();
+    registry.subscribe((event) => { if (event.type === "session_remove") void residentRecovery.recover(); });
+  });
   // Put the Mac back in the state the operator chose before this daemon (or the one an
   // upgrade replaced) went away. The assertion died with that process; the choice did not.
   // After the port, like every other writer, because it takes a process-owned OS assertion.
@@ -1570,6 +1736,7 @@ async function shutdown(): Promise<void> {
   const stoppingLoopWatchdog = loopWatchdog?.stop();
   const stoppingHandoffs = stopTerminalEnvironmentHandoffs();
   stopFeatureFlags();
+  stopLessonPublication();
   stopAutomatedDeliveries();
   stopPersonDeliveries();
   stopShapingConfig();
@@ -1619,15 +1786,22 @@ async function shutdown(): Promise<void> {
   // Ask every embedded session's driver to close before we go. An SDK subprocess is OUR
   // child, unlike an agent in a tmux pane that outlives us, so this is the difference
   // between a harness closing its session file cleanly and it being killed mid-turn.
+  copilotMemory.stop();
+  const stoppingCopilot = copilot.stop();
+  const stoppingResidentFallback = residentFallback.stop();
   const stoppingResidentLoop = residentLoop.stop();
   await sessionTransfers.stop();
   afterWorkSkills.stop();
   pendingTurns.stop();
   fileCommentWalkthrough.stop();
   reports.stop();
+  replies.stop();
   // Before the drivers drain: a stopped SDK child cannot answer the interrupt its driver's
   // stop opens with. Pane agents stay frozen - they outlive us, and quitting is not resuming.
   await pauses.stop();
+  // Before the drivers drain, and awaited: a recovery scan already under way must not reopen or
+  // relaunch a resident after `stopAll` has closed every session.
+  await residentRecovery.stop();
   await sdkSessions.stopAll();
   // `workflows.stop()` cancels any live check process group and then waits for its attempt to
   // release its provider-authoritative worktree before native maintenance stops.
@@ -1649,6 +1823,7 @@ async function shutdown(): Promise<void> {
   await tasks.stop();
   await worktrees.stop();
   stopSkillsReloader();
+  stopSessionBundleRelease();
   stopTaskSources();
   // Awaited, unlike its siblings: an in-flight tick may be mid-`gh` on a row it has
   // not settled yet, and exiting there would deliver that row again on the next boot.
@@ -1657,6 +1832,8 @@ async function shutdown(): Promise<void> {
   stopSchedules();
   stopSnoozeClock();
   await stoppingResidentLoop;
+  await stoppingResidentFallback;
+  await stoppingCopilot;
   await residents.stop();
   // Closes the library watcher and cancels the cadence. A pass already in flight is left to
   // finish or be abandoned with the process: every write it makes is an idempotent replace of

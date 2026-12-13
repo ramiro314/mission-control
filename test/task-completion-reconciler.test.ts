@@ -20,6 +20,15 @@ const { pollAndReconcilePrs } = await import("../src/server/pr.ts");
 const { setShippingConfig } = await import("../src/server/shipping/config.ts");
 const { openDb, replaceSessionWorkEpisode, historicalTaskWorkEpisodeBindingsForTask, taskWorkEpisodeForTask } = await import("../src/server/db.ts");
 
+/** A checkout whose origin is on GitHub: `queryPr` asks gh about it with `--repo`, never without. */
+function githubCheckout(name: string): string {
+  const repo = join(home, `checkout-${name}`);
+  mkdirSync(repo, { recursive: true });
+  execFileSync("git", ["-C", repo, "init", "-q"]);
+  execFileSync("git", ["-C", repo, "remote", "add", "origin", "https://github.com/example/repo.git"]);
+  return repo;
+}
+
 /** The pull request a task or session edge recorded; the other edge kinds carry none. */
 function prUrlOf(edge: TaskDependency | undefined): string | null {
   assert.ok(edge && isWorkDependency(edge), "expected a task or session edge");
@@ -34,15 +43,6 @@ afterEach(async () => {
   }
 });
 after(() => rmSync(home, { recursive: true, force: true }));
-
-/** A checkout whose origin is on GitHub: `queryPr` asks gh about it with `--repo`, never without. */
-function githubCheckout(name: string): string {
-  const repo = join(home, `checkout-${name}`);
-  mkdirSync(repo, { recursive: true });
-  execFileSync("git", ["-C", repo, "init", "-q"]);
-  execFileSync("git", ["-C", repo, "remote", "add", "origin", "https://github.com/example/repo.git"]);
-  return repo;
-}
 
 // The real poller gives gh eight seconds, including process startup. Use only shell builtins
 // so a loaded worker can answer without starting another Node runtime.

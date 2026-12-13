@@ -90,6 +90,13 @@ After the work pull request merges, a separate linked task gets fresh branches a
 own pull request for approved changes. The first retro in a repository also creates
 `.agents/memory/` and adds the reference line to the root doc, once and idempotently.
 
+The [**setup** skill](skills-and-settings.md#skills-every-session-mixed-reload-behavior)
+(`skills/setup/SKILL.md`) can create the same layout earlier, empty: a `MEMORY.md` holding
+only `# Memory index`, and the reference line in `AGENTS.md`, and in `CLAUDE.md` where that
+is a separate file. It looks for the same marker, `.agents/memory/MEMORY.md`, so a later
+retro finds the line and leaves it alone. Setup never writes a memory, and an index that
+already exists is checked and left as it is.
+
 A session working on some unrelated feature never touches any of this: the reference line
 would be an unrelated edit in its diff, and a repo without the line is not broken, it is a
 repo with no memories yet.
@@ -164,7 +171,19 @@ Every retro, in a session or as a follow-up, ends by reporting its result to the
 `committed` with the review and the memory commit shas, `none-approved`, `dismissed`, or
 `nothing-to-propose`. The daemon checks that the review is the session's own and was resolved by
 the human, reads what the commits changed under `.agents/memory/` itself, and settles the task's
-ledger row. A post-merge follow-up reports before it calls `complete_retro_no_change`. A refusal
+ledger row.
+
+Each memory's decision in the retro's `request_plan_decisions` form has the memory's slug as its
+id (`grep-wrapper-lies` for `.agents/memory/grep-wrapper-lies.md`), and every memory decision,
+deletions and promotions included, offers exactly the option ids `add` (make this change) and
+`skip` (do not), labelled for what each does. Each committed memory's front matter carries
+`approval: <review id>`, the id of the review that approved the file; a confirmation that raises
+`times-confirmed` replaces it with the new review's id. Together they are the lesson's
+[receipt](outcome-ledger.md#the-receipt): the ledger refuses a report that commits a memory the
+human did not approve, holds a lesson whose key is missing or names another review at `approved`,
+and marks a lesson `published` only when the pull request carrying it merges.
+
+A post-merge follow-up reports before it calls `complete_retro_no_change`. A refusal
 does not affect the commit or the pull request. With the `outcome-ledger` preview off, the tool
 answers quietly that the ledger is off, and the retro mentions nothing.
 

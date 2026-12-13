@@ -17,7 +17,7 @@ export function cleanupWithSyscallFaults() {
   copyFileSync(join(native, "state_lock.cc"), join(dir, "production_state_lock.cc"));
   copyFileSync(new URL("../fixtures/repository-cleanup-syscalls.cc", import.meta.url), join(dir, "state_lock.cc"));
   const require = createRequire(import.meta.url);
-  // Fork: each `binding.gyp` reads its sources from `addon_sources`, filled from the fork's table.
+  // Each `binding.gyp` reads its sources from `addon_sources`, filled from the platform table.
   const sources = gypSourcesArgs(nativeAddonSources("state-lock", process.platform));
   execFileSync(process.execPath, [require.resolve("node-gyp/bin/node-gyp.js"), "rebuild", "--directory", dir, ...sources], { stdio: "pipe" });
   fixture = require(join(dir, "build/Release/state_lock.node")) as ReturnType<typeof cleanupBinding>;

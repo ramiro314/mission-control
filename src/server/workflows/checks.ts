@@ -15,6 +15,7 @@ import {
   formatCheckCommand,
   resolveWorkflowCommand,
   type WorkflowAffectedTestsReport,
+  type WorkflowCheckHandBack,
   type WorkflowCheckOutcome,
   type WorkflowCheckSlot,
   type WorkflowCommandResolution,
@@ -144,6 +145,12 @@ export type CheckExecutionResult =
     waitedMs?: number;
     artifacts?: WorkflowCommandArtifactDescriptor[];
     review?: CodeRabbitReviewSummary;
+    /**
+     * Present when the run was proved but its pooled worktree could not be handed back
+     * (Lease-owned slot state). The result stands; the worktree is cleaned up in the
+     * background, and nothing waits on it.
+     */
+    handBack?: WorkflowCheckHandBack;
   }
   /**
    * An executor that interprets its command's results itself - the `affected-tests` slot,
@@ -605,6 +612,7 @@ export async function runCheck(
   // instead of reporting the last truncation as if it were the only one.
   const truncatedBytes = result.truncatedBytes + bounded.droppedBytes;
   const waited = result.waitedMs === undefined ? "" : ` ${leaseWaitNote(result.waitedMs)}`;
+  const handBack = result.handBack ? { handBack: result.handBack } : {};
   return result.exitCode === 0
     ? outcome(slot, "passed", checkOutcomeNote(command, ` passed.${waited}`), {
         command,
@@ -614,6 +622,7 @@ export async function runCheck(
         truncatedBytes,
         artifacts: result.artifacts ?? [],
         timeoutMs: effectiveWorkflowCommandTimeoutMs(input.command!),
+        ...handBack,
       })
     : outcome(slot, "failed", checkOutcomeNote(command, ` exited ${result.exitCode}.${waited}`), {
         command,
@@ -625,6 +634,7 @@ export async function runCheck(
         truncatedBytes,
         artifacts: result.artifacts ?? [],
         timeoutMs: effectiveWorkflowCommandTimeoutMs(input.command!),
+        ...handBack,
       });
 }
 

@@ -49,7 +49,6 @@ test("the POSIX inspector issues exactly the commands its call sites issued befo
   await inspector.readOpenFiles([21, 22]);
   inspector.readStartAndCommandSync(31);
   inspector.readStartTimeSync(41);
-  await inspector.findListeningPid(4317);
 
   assert.deepEqual(calls, [
     // discovery/processes.ts: two system-wide passes, joined on pid.
@@ -63,8 +62,6 @@ test("the POSIX inspector issues exactly the commands its call sites issued befo
     { sync: true, bin: "ps", args: ["-ww", "-o", "lstart=,command=", "-p", "31"], opts: { timeoutMs: 5_000, maxBuffer: 1024 * 1024 } },
     // pi/generation-lease.ts
     { sync: true, bin: "ps", args: ["-o", "lstart=", "-p", "41"], opts: { timeoutMs: 1000, maxBuffer: 4096 } },
-    // New with the seam: no call site read a port's listener before.
-    { sync: false, bin: "lsof", args: ["-nP", "-iTCP:4317", "-sTCP:LISTEN", "-t"], opts: { timeoutMs: 4000 } },
   ]);
 });
 
@@ -131,15 +128,6 @@ test("a start-and-command read splits the five lstart tokens from a flattened co
   assert.equal(inspector.readStartAndCommandSync(7), null, "an unreadable pid has no identity");
 });
 
-test("the listening pid is the first pid lsof prints, and nothing listening is null", async () => {
-  const { runner } = recordingRunner({
-    "lsof -nP -iTCP:80 -sTCP:LISTEN -t": stubRun({ stdout: "4242\n4243\n", stderr: "", code: 0 }),
-  });
-  const inspector = createPosixProcessInspector(runner);
-  assert.equal(await inspector.findListeningPid(80), 4242);
-  assert.equal(await inspector.findListeningPid(81), null);
-});
-
 test("a file's holders are lsof's pids, nothing open is a positive empty answer, and a failed read is null", async () => {
   const { runner, calls } = recordingRunner({
     "lsof -w -t -- /held/index.lock": stubRun({ stdout: "4242\n4243\n", stderr: "", code: 0 }),
@@ -157,7 +145,7 @@ test("a file's holders are lsof's pids, nothing open is a positive empty answer,
   assert.deepEqual(calls[0], { sync: false, bin: "lsof", args: ["-w", "-t", "--", "/held/index.lock"], opts: { timeoutMs: 10_000 } });
 });
 
-test("no platform is registered on main, so every platform, win32 included, gets the POSIX inspector", () => {
+test("no platform registers an inspector, so every platform, win32 included, gets the POSIX one", () => {
   for (const platform of ["darwin", "linux", "win32"] as const) {
     assert.equal(processInspectorFor(platform), posixProcessInspector, platform);
   }

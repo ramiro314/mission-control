@@ -120,6 +120,9 @@ const OTHER_QUARANTINE_REASONS = new Set([
   // its detached target, which proves nothing about the work and is never cleared unattended.
   "interrupted return is attached to a branch",
   "interrupted return is dirty",
+  // Upstream's lease-owned slot state (#2121): the prepared-layer record failed to write, a
+  // database transition like the dependency claim's, which proves nothing about the slot.
+  "prepared layer state could not be recorded",
 ]);
 
 test("Forget's write-ahead is a reason no pass may clear or repair", () => {

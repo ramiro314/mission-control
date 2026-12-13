@@ -10,7 +10,7 @@ import { startAtLogin } from "./login-item.ts";
 
 import { join } from "node:path";
 import { hotkeySpeechJob } from "./voice-hotkey-tap.ts";
-import { voiceTray, type TrayVoiceState } from "./voice-tray.ts";
+import { heldTray, voiceTray, type HeldTray, type TrayVoiceState } from "./voice-tray.ts";
 import { startTrayCounts, type TrayCounts } from "./tray-counts.ts";
 import { applyDesktopCounts, clearDesktopCounts, countsChanged, type DesktopCountsSurfaces } from "./desktop-counts.ts";
 
@@ -25,6 +25,7 @@ export interface TrayHandlers {
 }
 
 let presentation: ReturnType<typeof voiceTray> = null;
+let held: HeldTray | null = null;
 let menu: Menu | null = null;
 let muteConfirmation: NodeJS.Timeout | undefined;
 let muteError = "";
@@ -53,7 +54,10 @@ export function setTrayVoice(state: TrayVoiceState): void {
     stopErrorJob = undefined;
   }
   if (presentation?.image !== next?.image) updateImage?.(next?.image);
-  if (!stopExpired && presentation?.status === next?.status && presentation?.action === next?.action) return;
+  const nextHeld = next ? heldTray(state.callHold) : null;
+  const heldChanged = nextHeld?.title !== held?.title || nextHeld?.menu !== held?.menu;
+  held = nextHeld;
+  if (!stopExpired && !heldChanged && presentation?.status === next?.status && presentation?.action === next?.action) return;
   presentation = next;
   refreshMenu?.();
 }
@@ -142,7 +146,7 @@ function countSurfaces(target: Tray): DesktopCountsSurfaces {
 function render(handlers: TrayHandlers): void {
   if (!tray) return;
   // The title beside the icon is macOS-only, so elsewhere the icon itself swaps to a badged image.
-  const { summary } = applyDesktopCounts(last, countSurfaces(tray));
+  const { summary } = applyDesktopCounts(last, countSurfaces(tray), held);
   showIcon();
 
   const login = loginItem();
@@ -182,6 +186,8 @@ function render(handlers: TrayHandlers): void {
       ...(muteError ? [{ label: muteError, enabled: false }] : []),
       ...(action ? [{ label: action, enabled: !muteConfirmation, click: () => void requestMute(handlers, nextMuted) }] : []),
       { label: "Recently Heard", click: handlers.onRecentlyHeard },
+      // Held replies open in the same popover, above Recently heard.
+      ...(held ? [{ label: held.menu, click: handlers.onRecentlyHeard }] : []),
       { type: "separator" },
     );
   }
@@ -240,6 +246,7 @@ export function destroyTray(): void {
   muteError = "";
   stopErrorJob = undefined;
   presentation = null;
+  held = null;
   updateImage = refreshMenu = null;
   voiceImage = undefined;
   tray?.destroy();

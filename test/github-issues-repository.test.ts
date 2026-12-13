@@ -55,7 +55,7 @@ if (argv[0] === "issue" && argv[1] === "create") {
   );
   process.env.MISSION_GH_BIN = gh;
   checkout(fork, {
-    origin: "git@github.com:ramiro314/mission-control.git",
+    origin: "git@github.com:octo-fork/mission-control.git",
     upstream: "https://github.com/teamupstart/mission-control.git",
   });
   checkout(gitlab, { origin: "git@gitlab.com:acme/widgets.git" });
@@ -90,7 +90,7 @@ test("a blank Repository sweeps and preflights origin, never gh's upstream choic
   assert.equal(await githubIssues.preflight(cfg(), sweepCtx(fork)), null);
   const lists = takeCalls().filter((argv) => argv[0] === "issue" && argv[1] === "list");
   assert.equal(lists.length, 2, "one list from the sweep and one from the preflight");
-  for (const argv of lists) assert.equal(repoOf(argv), "ramiro314/mission-control");
+  for (const argv of lists) assert.equal(repoOf(argv), "octo-fork/mission-control");
 });
 
 test("a configured Repository is named as written", async () => {
@@ -103,8 +103,8 @@ test("Create GitHub issue files on the resolved repository and reads back that U
   takeCalls();
   const result = await githubIssues.push!(cfg(), { title: "t", intent: "i" }, sweepCtx(fork));
   assert.equal(result.error, null);
-  assert.equal(result.ref?.externalId, "ramiro314/mission-control#5");
-  assert.deepEqual(takeCalls().map(repoOf), ["ramiro314/mission-control"]);
+  assert.equal(result.ref?.externalId, "octo-fork/mission-control#5");
+  assert.deepEqual(takeCalls().map(repoOf), ["octo-fork/mission-control"]);
 });
 
 // A checkout with no GitHub remote has nothing to resolve, and leaving the choice to gh is
@@ -142,13 +142,13 @@ const notice = (over: Partial<WritebackNotice> = {}): WritebackNotice => ({
 
 test("the write-back's last fallback resolves a blank Repository through the checkout", async () => {
   const ready = await writebackConfig(cfg(), notice(), fork);
-  assert.deepEqual(ready.ok && ready.cfg.repo, "ramiro314/mission-control");
+  assert.deepEqual(ready.ok && ready.cfg.repo, "octo-fork/mission-control");
 
   takeCalls();
   const result = await githubIssues.annotate!(cfg(), notice(), { ...sweepCtx(fork) });
   assert.equal(result.error, null);
   const [comment] = takeCalls();
-  assert.deepEqual(comment!.slice(0, 5), ["issue", "comment", "7", "--repo", "ramiro314/mission-control"]);
+  assert.deepEqual(comment!.slice(0, 5), ["issue", "comment", "7", "--repo", "octo-fork/mission-control"]);
 });
 
 test("a write-back whose item names its repository never needs the resolver", async () => {
@@ -182,7 +182,7 @@ test("the editor's hint resolves blank Repositories and skips configured ones", 
     { ...base, id: "jira", kind: "jira", repoRoot: fork, config: {} },
   ]);
   assert.deepEqual(hints.map((h) => h.sourceId), ["blank", "broken"]);
-  assert.deepEqual(hints[0]!.resolution, { ok: true, repo: "ramiro314/mission-control", source: "origin" });
+  assert.deepEqual(hints[0]!.resolution, { ok: true, repo: "octo-fork/mission-control", source: "origin" });
   assert.equal(hints[1]!.resolution.ok, false);
 
   // A pin on another remote is the operator's choice, and the hint says so.
@@ -231,7 +231,7 @@ function assertClassified(message: string | null | undefined, target: string, re
 test("sweep, preflight, create and the write-back fallback classify the refusal", async () => {
   const pinnedNote = "teamupstart/mission-control (this checkout's gh default pin, not origin)";
   for (const [pin, target] of [
-    [null, "ramiro314/mission-control"],
+    [null, "octo-fork/mission-control"],
     ["upstream", pinnedNote],
   ] as const) {
     if (pin) execFileSync("git", ["-C", fork, "config", `remote.${pin}.gh-resolved`, "base"]);
@@ -276,7 +276,7 @@ test("an item's own repository is named as written, with only authorizing offere
   await refusedBySso(REST_SSO_STDERR, async () => {
     // A configured Repository and a pin elsewhere change nothing: the item's id wins.
     const comment = await githubIssues.annotate!(
-      cfg({ repo: "ramiro314/mission-control" }),
+      cfg({ repo: "octo-fork/mission-control" }),
       notice({ externalId: "teamupstart/mission-control#7" }),
       sweepCtx(fork),
     );

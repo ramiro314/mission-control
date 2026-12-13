@@ -11,6 +11,7 @@ import {
   BacklogPlanSchema,
   CostConfigSchema,
   ForemanConfigSchema,
+  GlobalSkillCleanupNoticeSchema,
   HarnessesConfigSchema,
   ReportsSettingsSchema,
   InspectorConfigSchema,
@@ -182,6 +183,7 @@ const skillsFields = {
   grillFirstKinds: "setting",
   enabled: "setting",
   defaultSkillEnabled: "setting",
+  globalInstall: "setting",
   skills: "setting",
   generation: "derived",
   generationAt: "derived",
@@ -339,6 +341,7 @@ const uiFields = {
   achievementsEnabled: "operational",
   achievementsChime: "operational",
   voice: "setting",
+  copilot: "setting",
 } satisfies Record<keyof UiConfig, AppConfigValueClass>;
 
 /**
@@ -368,6 +371,7 @@ const voiceFields = {
   inputDevice: "setting",
   decisionProvider: "setting",
   backend: "setting",
+  customWords: "setting",
 } satisfies Record<keyof VoiceConfig, AppConfigValueClass>;
 
 const repoIndexFields = {
@@ -498,6 +502,12 @@ export const APP_CONFIG_ENTRIES = {
   // This records what one operator has already seen about this machine. Restoring it from
   // another installation could suppress a new break or resurrect a reminder already handled.
   setupBanner: wholeEntry("setup.banner", SetupBannerDismissalSchema, "operational", null),
+  /**
+   * Whether the one-time "global skill links removed" notice was raised (`skills/cleanup-notice.ts`).
+   * `operational` with no backup domain: it records what happened to this machine's home folders,
+   * and a restore from another installation must neither repeat nor suppress it.
+   */
+  skillsGlobalCleanupNotice: wholeEntry("skills.globalCleanupNotice", GlobalSkillCleanupNoticeSchema, "operational", null),
   /**
    * Headless mode's `dispatch.launcher.prompt` (spec 7.4): whether a new Claude session is offered
    * the launcher. Absent means on. `operational` with no backup domain, so the settings backup

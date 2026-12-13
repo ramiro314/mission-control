@@ -7,7 +7,7 @@ const path = process.env.DRAFT_PR_FIXTURE_STORE;
 assert.ok(path, "an isolated PR store is required");
 const prs = existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : [];
 const args = process.argv.slice(2);
-// Fork: PRs open through the REST create (`gh api repos/<o>/<r>/pulls ... --jq .html_url`), whose
+// PRs open through the REST create (`gh api repos/<o>/<r>/pulls ... --jq .html_url`), whose
 // draft flag is `-F draft=true` and whose title and body are `-f title=...` and `-f body=...`.
 // `gh pr create` is still understood, for a script that spells creation that way.
 const restCreate = args[0] === "api" && /^repos\/[^/]+\/[^/]+\/pulls$/.test(args[1] ?? "");

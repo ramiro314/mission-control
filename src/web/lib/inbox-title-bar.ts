@@ -177,6 +177,7 @@ function claimedSessions(item: AttentionItem): readonly string[] {
     case "command_document_proposal":
     case "parked_finalization":
     case "launch_failure":
+    case "voice_replies":
     case "agent_reports":
       return [];
   }
@@ -226,7 +227,7 @@ export function needYouGaps(
 }
 
 /** What a session whose only row is in a category does, as "1 is …" reads it. */
-const CATEGORY_GAP_PHRASE: Record<Exclude<InboxCategory, "reports">, string> = {
+const CATEGORY_GAP_PHRASE: Record<Exclude<InboxCategory, "reports" | "replies">, string> = {
   sessionControl: "asking to control your other sessions",
   parkedMenus: "parked on a menu",
   ensembleGates: "waiting on an ensemble gate",
@@ -261,7 +262,8 @@ export function needYouTooltip({
     sentences.push(NEED_YOU_HELD_SENTENCE);
   } else {
     for (const [category, n] of gaps.categories) {
-      if (category === "reports") continue;
+      // Reports and Replies claim no session, so neither explains a Needs you session.
+      if (category === "reports" || category === "replies") continue;
       sentences.push(`${n} ${n === 1 ? "is" : "are"} ${CATEGORY_GAP_PHRASE[category]}, which your Inbox categories leave out`);
     }
     if (gaps.snoozed > 0) sentences.push(`${gaps.snoozed} ${gaps.snoozed === 1 ? "has" : "have"} only a snoozed item`);

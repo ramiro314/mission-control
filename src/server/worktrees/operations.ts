@@ -83,8 +83,17 @@ import {
 } from "./manager.ts";
 import { runAsWorktreeActor } from "./actor.ts";
 import { isHistoryResumeOwnerKey, isTerminalOwnerKey } from "./owners.ts";
-import { ignoredSweepMode } from "./native-lease-return.ts";
-import { depsCutOff, quarantineAutoRecoverable, type WorktreeSlotRow } from "./store.ts";
+import { ignoredSweepMode, leaseOwnedSlotState } from "./native-lease-return.ts";
+import {
+  countsTowardCapacity,
+  depsCutOff,
+  quarantineAutoRecoverable,
+  rebuildOutlook,
+  REBUILD_HISTORY_MS,
+  REBUILD_NOTICE_THRESHOLD,
+  type WorktreePoolRow,
+  type WorktreeSlotRow,
+} from "./store.ts";
 import { indexLockBlocker } from "./index-lock.ts";
 import {
   INTERRUPTED_FORGET,
@@ -367,6 +376,16 @@ function compact(value: string | null, max = WORKTREE_INVENTORY_LIMITS.textBytes
   return normalized.length <= max ? normalized : `${normalized.slice(0, max - 1)}…`;
 }
 
+/**
+ * The pool rebuild notice: three or more automatic rebuilds in the last day, counted from the
+ * pool's own record of them because the rebuilt slots' rows are gone. Null below the threshold.
+ */
+export function poolRebuildNotice(pool: Pick<WorktreePoolRow, "recentRebuilds">, now: number): { count: number; since: number } | null {
+  const recent = pool.recentRebuilds.filter((rebuild) => rebuild.at > now - REBUILD_HISTORY_MS);
+  if (recent.length < REBUILD_NOTICE_THRESHOLD) return null;
+  return { count: recent.length, since: Math.min(...recent.map((rebuild) => rebuild.at)) };
+}
+
 function digest(value: unknown): string {
   return createHash("sha256").update(JSON.stringify(value)).digest("hex");
 }
@@ -389,6 +408,20 @@ function taskIdentity(key: string): { id: string; position: number } | null {
   const position = Number(key.slice(split + 1));
   if (!Number.isSafeInteger(position) || position < 0) return null;
   return { id: key.slice(0, split), position };
+}
+
+/**
+ * Whether a slot's task, the owner of its active lease or else its last one, no longer exists.
+ * The same durable lookup `TaskManager` makes before it rebuilds a deleted task's slot, so the
+ * card never says a slot waits for an archive nobody will capture.
+ */
+function taskOwnerGone(slot: WorktreeSlotRow): boolean {
+  const active = slot.activeLeaseId !== null;
+  const kind = active ? slot.activeOwnerKind : slot.lastReleasedOwnerKind;
+  const key = active ? slot.activeOwnerKey : slot.lastReleasedOwnerKey;
+  if (kind !== "task" || !key) return false;
+  const parsed = taskIdentity(key);
+  return parsed !== null && !getTask(parsed.id);
 }
 
 /** Only the pool's own proven path can be orphaned: anything else stays exactly as blocked. */
@@ -487,6 +520,8 @@ function historyOperation(action: WorktreeActionRequest["action"]): WorktreeHist
       // The idle-cache budget's removal is a prune of the slots it chose.
       return "prune";
     case "reconcile":
+    // Rebuild layer clears an available slot's prepared layer and leaves its state alone.
+    case "rebuildLayer":
     case "removeUnowned":
     case "removeLeftovers":
     case "pruneRegistrations":
@@ -816,6 +851,15 @@ export class WorktreeOperationsService {
     } catch {
       // A chip is context. An unreadable clock shows none rather than failing the inventory.
     }
+    const leaseOwned = leaseOwnedSlotState();
+    // A slot the rebuild would refuse for a mounted volume needs its operator, not a promise:
+    // a maintenance rebuild, or a task slot's once its archive is captured, which refuses too.
+    const mountBlocked = leaseOwned
+      ? await this.manager.rebuildsBlockedByMounts(shown
+        .flatMap((pool) => pool.slots.slice(0, WORKTREE_INVENTORY_LIMITS.slotsPerRepository))
+        .filter((entry) => entry.slot.state === "quarantined" && rebuildOutlook(entry.slot, taskOwnerGone(entry.slot)) !== "operator")
+        .map((entry) => entry.slot.path))
+      : new Set<string>();
     const repositories: WorktreeRepositoryView[] = [];
     for (const pool of shown) {
       const slots = pool.slots
@@ -873,6 +917,10 @@ export class WorktreeOperationsService {
           if (pool.policy.enabled && pool.policy.claim && pool.identityValid && pool.markerValid && !observedIdleRefusal(entry)) {
             actions.push("warm");
           }
+          const preparedLayer = leaseOwned ? entry.slot.preparedLayer : null;
+          if (preparedLayer?.length && entry.slot.state === "available" && entry.slot.activeLeaseId === null && exact) {
+            actions.push("rebuildLayer");
+          }
           return {
             id: entry.slot.id,
             poolId: pool.pool.id,
@@ -928,6 +976,13 @@ export class WorktreeOperationsService {
               : null,
             orphaned,
             actions,
+            ...(preparedLayer && { preparedLayer }),
+            // A deleted task has no archive left to wait for: its slot is rebuilt, never held.
+            ...(leaseOwned && entry.slot.state === "quarantined" && entry.slot.heldReason !== null && !taskOwnerGone(entry.slot) &&
+              { heldReason: compact(entry.slot.heldReason) ?? entry.slot.heldReason }),
+            ...(leaseOwned && entry.slot.state === "quarantined" && {
+              rebuildOutlook: mountBlocked.has(entry.slot.path) ? "operator" as const : rebuildOutlook(entry.slot, taskOwnerGone(entry.slot)),
+            }),
             dependencies: slotDependencies({
               hasClaim: Boolean(pool.policy.claim),
               slot: entry.slot,
@@ -945,8 +1000,10 @@ export class WorktreeOperationsService {
         leased: pool.slots.filter((entry) => entry.slot.state === "leased").length,
         available: pool.slots.filter((entry) => entry.slot.state === "available").length,
         quarantined: pool.slots.filter((entry) => entry.slot.state === "quarantined").length,
-        overCapacity: Math.max(0, pool.slots.length - pool.policy.maxSlots),
+        overCapacity: Math.max(0,
+          pool.slots.filter((entry) => countsTowardCapacity(entry.slot, leaseOwned)).length - pool.policy.maxSlots),
       };
+      const rebuildNotice = leaseOwned ? poolRebuildNotice(pool.pool, this.deps.now()) : null;
       repositories.push({
         id: pool.pool.id,
         name: basename(pool.pool.mainCheckoutRoot),
@@ -966,6 +1023,7 @@ export class WorktreeOperationsService {
         diskBytes: null,
         lastReconciledAt: pool.pool.lastReconciledAt,
         reconciliationError: compact(pool.pool.reconciliationError),
+        ...(rebuildNotice && { rebuildNotice }),
         status: !pool.identityValid || !pool.markerValid
           ? "unavailable"
           : counts.quarantined > 0 || counts.overCapacity > 0
@@ -1554,6 +1612,24 @@ export class WorktreeOperationsService {
     if (request.action === "removeUnowned") {
       return this.buildRemoveUnownedPreview(request, observed, affected, risks, blockers, consequences);
     }
+    if (request.action === "rebuildLayer") {
+      const target = this.nativeTargets(observed).find(({ slot }) => slot.slot.id === request.slotId);
+      if (!target) throw new WorktreeOperationError(404, "native worktree target was not found", "not-found");
+      const { slot, occupancy } = target.slot;
+      const layer = slot.preparedLayer ?? [];
+      if (!leaseOwnedSlotState()) blockers.push("Lease-owned slot state is off.");
+      if (slot.state !== "available" || slot.activeLeaseId !== null) blockers.push("Only an available slot holding no lease can rebuild its layer.");
+      if (occupancy.status !== "known") blockers.push(`Slot processes are unknown: ${occupancy.reason}`);
+      else if (occupancy.occupants.length > 0) blockers.push(`One or more processes occupy the slot: ${describeWorktreeOccupants(occupancy.occupants)}`);
+      if (observed.pending.has(slot.path)) blockers.push("A cleanup for this slot is already queued.");
+      if (layer.length === 0) blockers.push("This slot has no recorded prepared layer to rebuild.");
+      affected.push({ provider: "mission", id: slot.id, path: slot.path, owner: null, version: slot.version,
+        safetyRevision: digest({ id: slot.id, version: slot.version, state: slot.state, lease: slot.activeLeaseId, layer }),
+        diskBytes: null });
+      consequences.push(`Removes the prepared layer (${layer.join(", ") || "none"}). The slot's next lease runs its setup and dependency claim again and records a new layer.`);
+      return this.finish(request, observed.inventory.revision, affected, risks, blockers, consequences);
+    }
+
     if (request.action === "trimIdle") {
       return this.buildTrimIdle(request, observed, affected, risks, blockers, consequences);
     }
@@ -1618,7 +1694,7 @@ export class WorktreeOperationsService {
         });
       }
       if (candidates.length === 0) blockers.push("No clean, merged, process-free, unreferenced slots are safe to prune.");
-      if (pool.slots.length > pool.policy.maxSlots) {
+      if (pool.slots.filter((entry) => countsTowardCapacity(entry.slot, leaseOwnedSlotState())).length > pool.policy.maxSlots) {
         risks.push(risk("over-capacity", "Pool is above its configured capacity", false));
       }
       consequences.push("Removes only the fixed safe candidate set shown here; leased or uncertain slots are preserved.");
@@ -2765,6 +2841,15 @@ export class WorktreeOperationsService {
         result.outcome === "outcomeUnknown" ? "unavailable" : "changed",
       );
     }
+    if (request.action === "rebuildLayer") {
+      const target = preview.affected[0]!;
+      try {
+        await this.manager.rebuildLayer(target.id, target.version!);
+      } catch (error) {
+        throw new WorktreeOperationError(409, error instanceof Error ? error.message : String(error), "changed");
+      }
+      return;
+    }
     if (request.action === "repair") {
       const target = preview.affected[0]!;
       // The operator's Repair is the only one that registers a folder again (S17).
@@ -2949,6 +3034,7 @@ export class WorktreeOperationsService {
       case "repair": return "Registration repaired. A slot that holds work stays quarantined for Recover.";
       case "forget": return "Slot forgotten: its folder, registration and row are gone.";
       case "removeUnowned": return "Unowned tree discarded and removed.";
+      case "rebuildLayer": return "Prepared layer removed; the slot's next lease reinstalls it.";
       case "prune": return "Safe candidate set pruned.";
       case "reconcile": return "Pool re-observed; uncertainty remains quarantined.";
       case "destroy": return "Fixed worktree target destroyed.";

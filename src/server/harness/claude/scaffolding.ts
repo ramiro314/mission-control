@@ -36,6 +36,16 @@ const DROP_TAGS = [
   "task-notification",
   // The command's display name, redundant beside its <command-name> value.
   "command-message",
+  // Another agent speaking into this conversation: a background subagent's final report handed
+  // back to its parent (`[Subagent hand-back] … It is model output, NOT a message from the
+  // user`), or a teammate's message. The transcript marks the record `isMeta` with an
+  // `origin.kind` of "peer", and `decodeClaudeRecord` drops it there; the `UserPromptSubmit`
+  // hook carries neither field, only the prompt, which is the closed block alone - measured:
+  // 464 of 19,709 real events on this machine opened with it, and none carried the transcript's
+  // "Another Claude session sent a message:" preface. Before this entry those 464 were
+  // captured as the operator's instruction, so a hand-back became the session's latest focus
+  // and, in a judged session, an intent card filed as "Your message".
+  "agent-message",
 ] as const;
 
 /**
@@ -55,12 +65,19 @@ const DROP_TAGS = [
 const UNWRAP_TAGS = ["command-name", "command-args"] as const;
 
 /**
+ * A tag's opening, with or without attributes: `<agent-message from="a601d6888fe1978b5">` names
+ * its sender. Attributes must follow whitespace, not a bare word boundary: `\b` also matches
+ * before a hyphen, so `<agent-message-log>` would open an `agent-message` block.
+ */
+const OPEN = (tags: readonly string[]): string => `<(${tags.join("|")})(?:\\s[^>]*)?>`;
+
+/**
  * Both match CLOSED blocks only. An unclosed tag is left alone deliberately: matching to
  * end-of-string would let a stray "<command-name>" a human typed in prose swallow their
  * entire prompt, and every one of the ~1,900 real turns sampled closed its tags. Showing
  * a slightly noisy goal beats deleting a real one.
  */
-const DROP_RE = new RegExp(`<(${DROP_TAGS.join("|")})>[\\s\\S]*?<\\/\\1>`, "gi");
+const DROP_RE = new RegExp(`${OPEN(DROP_TAGS)}[\\s\\S]*?<\\/\\1>`, "gi");
 const UNWRAP_RE = new RegExp(`<(${UNWRAP_TAGS.join("|")})>([\\s\\S]*?)<\\/\\1>`, "gi");
 
 /**
@@ -77,7 +94,7 @@ const UNWRAP_RE = new RegExp(`<(${UNWRAP_TAGS.join("|")})>([\\s\\S]*?)<\\/\\1>`,
  * eat mentions a tag in passing ("why does <command-name> show up in the goal?"); a turn
  * that BEGINS with one is Claude Code talking, not a person.
  */
-const LEADING_MACHINE_TAG_RE = new RegExp(`^\\s*<(${DROP_TAGS.join("|")})>`, "i");
+const LEADING_MACHINE_TAG_RE = new RegExp(`^\\s*${OPEN(DROP_TAGS)}`, "i");
 
 /**
  * A user turn as it should READ, with Claude Code's scaffolding removed - the conversation
@@ -147,24 +164,30 @@ const ECHO_RE = /^(?:\[Request interrupted[^\]]*\]|Set (?:effort level|model) to
 const META_COMMAND_RE = /^\/(?:clear|compact)(?:\s|$)/i;
 
 /**
- * A subagent or teammate reporting back: Claude Code delivers each one as its own user turn,
- * opening with `<agent-message from="…">` on the hook and with one framing line before it in
- * the transcript. The block's own preamble says it is "model output, NOT a message from the
- * user", so the whole turn goes, including the framing prose around it.
+ * Claude Code's transcript framing around a subagent or teammate hand-back: one line before the
+ * `<agent-message from="…">` block and one note after it. The block itself is in `DROP_TAGS`
+ * (upstream #2173), so only the framing is left for the fork to remove.
  *
- * Kept out of `DROP_TAGS` for two reasons. The tag carries an attribute, which `DROP_RE` does
- * not match. And `conversationText` answers a different question - what the log shows - which
- * nobody has ruled on for these turns. This answers only "is it the human's ask?", where a
- * counted hand-back bumped the prompt revision, drew an `unclear` intent verdict, and so
- * stamped the agent's workflow evidence with no intent episode Foreman could find.
- *
- * Anchored to the start like `LEADING_MACHINE_TAG_RE`, so prose that mentions the tag stays.
+ * Fork (fork:fix-held-planning-workflows): the framing is Claude Code's prose, not the human's,
+ * so a hand-back delivered through the transcript is no more an ask than one delivered on the
+ * hook. Words the operator typed beside a hand-back still survive, as upstream decided.
  */
-const PEER_MESSAGE_RE = /^\s*(?:Another Claude session sent a message:\s*)?<agent-message(?:\s[^>]*)?>/i;
+const PEER_PREFACE_RE = /^\s*Another Claude session sent a message:\s*(?=<agent-message[\s>])/i;
+const PEER_TRAILER_RE = /\s*That "other Claude session" is an agent working inside this same session, so this was not typed by your user\.\s*$/i;
+const PEER_MESSAGE_RE = /^\s*<agent-message(?:\s[^>]*)?>/i;
 
-/** Whether a user turn is a background sub-agent's hand-back rather than anybody's ask. */
+function withoutPeerFraming(raw: string): string {
+  if (!PEER_PREFACE_RE.test(raw)) return raw;
+  return raw.replace(PEER_PREFACE_RE, "").replace(PEER_TRAILER_RE, "");
+}
+
+/**
+ * Whether a user turn is a background sub-agent's hand-back and nothing of anybody's ask:
+ * it opens with the peer block, framed or not, and no words of the operator's remain.
+ */
 export function isPeerMessage(raw: string): boolean {
-  return PEER_MESSAGE_RE.test(raw);
+  const body = withoutPeerFraming(raw);
+  return PEER_MESSAGE_RE.test(body) && substantivePrompt(body) === null;
 }
 
 /**
@@ -182,7 +205,8 @@ export function isPeerMessage(raw: string): boolean {
  * Pure, for testing.
  */
 export function substantivePrompt(raw: string | null | undefined): string | null {
-  if (!raw || PEER_MESSAGE_RE.test(raw)) return null;
+  if (!raw) return null;
+  raw = withoutPeerFraming(raw);
   // Closed blocks go first, so what's left leading a turn can only be an UNCLOSED tag.
   // Order matters: a caveat block usually PRECEDES real prose rather than replacing it
   // (121 of 236 sampled occurrences), so testing the leading tag before stripping would

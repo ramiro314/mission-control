@@ -47,21 +47,21 @@ test.beforeEach(async ({ daemon }) => {
   await api(daemon, "/api/inspector/config", { enabled: false }, "PUT");
 });
 
-async function shoot(target: Page | Locator, name: string): Promise<void> {
-  if (!process.env.MC_E2E_EVIDENCE) return;
-  mkdirSync(EVIDENCE, { recursive: true });
-  await target.screenshot({ path: join(EVIDENCE, `${name}.png`) });
-  console.log(`CAPTURED e2e/.artifacts/shipping-stacking/${name}.png`);
-}
-
 /**
  * Add the GitHub remote stacking reads its primary repository from, pinned as gh's default.
- * Fork: the primary repository comes from the checkout resolver (the gh pin, else a GitHub
+ * The primary repository comes from the checkout resolver (the gh pin, else a GitHub
  * `origin`), so a remote beside `origin` counts only once `gh repo set-default` names it.
  */
 function pinGitHubRemote(daemon: DaemonHandle): void {
   execFileSync("git", ["-C", daemon.repo, "remote", "add", "github", "https://github.com/acme/mission-e2e.git"]);
   execFileSync("git", ["-C", daemon.repo, "config", "remote.github.gh-resolved", "base"]);
+}
+
+async function shoot(target: Page | Locator, name: string): Promise<void> {
+  if (!process.env.MC_E2E_EVIDENCE) return;
+  mkdirSync(EVIDENCE, { recursive: true });
+  await target.screenshot({ path: join(EVIDENCE, `${name}.png`) });
+  console.log(`CAPTURED e2e/.artifacts/shipping-stacking/${name}.png`);
 }
 
 function backlogTask(daemon: DaemonHandle, title: string, extra: object = {}): Promise<Task> {
@@ -336,9 +336,9 @@ test("an explicit After merge choice overrides a Stack Shipping default, and sur
 test("a finished prerequisite with an open pull request releases a stacked dependent that starts on its head", async ({ dashboard, daemon }) => {
   test.setTimeout(180_000);
   await api(daemon, "/api/shipping/config", { stacking: "stack" }, "PUT");
-  // The fixture's origin is a local bare repository. A GitHub remote beside it, pinned as gh's
-  // default the way `gh repo set-default` records it, is what lets the daemon place the
-  // prerequisite's pull request in its PRIMARY repository; it is config only.
+  // A GitHub remote beside the fixture's origin, pinned as gh's default the way
+  // `gh repo set-default` records it, is what lets the daemon place the prerequisite's pull
+  // request in its PRIMARY repository; it is config only.
   pinGitHubRemote(daemon);
 
   const parent = await api<Task>(daemon, "/api/tasks", {
@@ -911,7 +911,7 @@ test("a child merged into its finished parent's branch reads Stack broken, keeps
       && m.text.includes("create a new branch from `origin/main`")
       && m.text.includes(`gh pr diff ${childPr.url} | git apply --3way`)
       && m.text.includes(`merge commit \`${STRAY}\``)
-      // The fork opens pull requests through REST on origin (fork:sso-free-github-calls).
+      // The pull request opens through REST on origin's repository, never `gh pr create`.
       && m.text.includes('gh api "repos/$repo/pulls"') && m.text.includes("-f base=main ")
       && !m.text.includes("gh pr create")
       && m.text.includes("Do NOT force-push, rebase, reset or otherwise rewrite `feat/stack-child` or `feat/stack-parent`"));

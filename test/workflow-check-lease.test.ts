@@ -637,6 +637,8 @@ test("a refused native release stores the processes occupying the slot in the ch
     lookupLease: () => ({ state: "active" as const, lease }),
     release: async () => next,
     settleDomainLease: () => {},
+    // Lease-owned slot state is off here, so no refused hand-back is the pool's to rebuild.
+    quarantinedLease: () => false,
   } as unknown as import("../src/server/worktrees/manager.ts").WorktreeManager;
   const manager = new CheckLeaseManager(db, {
     verifyBase: async (_r, sha) => sha,

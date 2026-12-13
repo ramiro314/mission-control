@@ -87,6 +87,12 @@ test("the pooled ignored-file sweep requires explicit opt-in even under Enable a
   assert.equal(resolveFeatureFlag(id, { enableAll: true, overrides: {} }), false);
   assert.equal(resolveFeatureFlag(id, { enableAll: true, overrides: { [id]: true } }), true);
 });
+test("lease-owned slot state requires explicit opt-in even under Enable all", () => {
+  const id = registry.LEASE_OWNED_SLOT_STATE_FLAG_ID;
+  assert.equal(resolveFeatureFlag(id, FEATURE_FLAGS_DEFAULTS), false);
+  assert.equal(resolveFeatureFlag(id, { enableAll: true, overrides: {} }), false);
+  assert.equal(resolveFeatureFlag(id, { enableAll: true, overrides: { [id]: true } }), true);
+});
 test("the title-bar Inbox is an ordinary preview: Enable all, and so Alpha updates, turns it on", () => {
   const id = registry.INBOX_TITLE_BAR_FLAG_ID;
   const flag = registry.FEATURE_FLAGS.find((entry) => entry.id === id) as FeatureFlagDefinition | undefined;
@@ -186,7 +192,7 @@ test("schemas bound keys and entries while accepting future ids", () => {
 });
 test("shipped registry is data-only, well formed, and disjoint from append-only tombstones", () => {
   assert.deepEqual(Object.keys(registry).sort(), [
-    "ACHIEVEMENTS_FLAG_ID", "BUG_FIX_INSPECTOR_FLAG_ID", "FACTORY_DROID_PREVIEW_FLAG_ID", "FEATURE_FLAGS", "GEMINI_INTEGRATION_FLAG_ID", "HEADLESS_MODE_FLAG_ID", "INBOX_LAUNCH_FAILURES_FLAG_ID", "INBOX_TITLE_BAR_FLAG_ID", "INSPECTOR_REVIEW_RECOVERY_FLAG_ID", "LEFTOVER_CHECKOUTS_FLAG_ID", "LOCAL_INSPECTOR_FLAG_ID", "MODV2_KEYS_FLAG_ID", "MODV2_LAUNCHER_FLAG_ID", "OUTCOME_LEDGER_FLAG_ID", "PERSONA_REPOSITORY_ACCESS_FLAG_ID", "POOLED_SWEEP_FLAG_ID", "RELAYED_GOAL_FLAG", "RESIDENT_CARD_NAMES_FLAG_ID", "RETIRED_FEATURE_FLAG_IDS", "SHAPER_SIGN_IN_FLAG_ID", "WORKFLOW_DECISION_RECORDING_FLAG", "WORKFLOW_HISTORY_RETENTION_FLAG",
+    "ACHIEVEMENTS_FLAG_ID", "BUG_FIX_INSPECTOR_FLAG_ID", "COPILOT_FLAG_ID", "EDITABLE_INTENT_FLAG_ID", "FACTORY_DROID_PREVIEW_FLAG_ID", "FEATURE_FLAGS", "GEMINI_INTEGRATION_FLAG_ID", "HEADLESS_MODE_FLAG_ID", "INBOX_LAUNCH_FAILURES_FLAG_ID", "INBOX_TITLE_BAR_FLAG_ID", "INSPECTOR_REVIEW_RECOVERY_FLAG_ID", "LEASE_OWNED_SLOT_STATE_FLAG_ID", "LEFTOVER_CHECKOUTS_FLAG_ID", "LOCAL_INSPECTOR_FLAG_ID", "MODV2_KEYS_FLAG_ID", "MODV2_LAUNCHER_FLAG_ID", "OUTCOME_LEDGER_FLAG_ID", "PERSONA_REPOSITORY_ACCESS_FLAG_ID", "POOLED_SWEEP_FLAG_ID", "RELAYED_GOAL_FLAG", "RESIDENT_CARD_NAMES_FLAG_ID", "RESIDENT_MODEL_FALLBACK_FLAG_ID", "RETIRED_FEATURE_FLAG_IDS", "SESSION_SCOPED_SKILLS_FLAG_ID", "SHAPER_SIGN_IN_FLAG_ID", "WORKFLOW_DECISION_RECORDING_FLAG", "WORKFLOW_HISTORY_RETENTION_FLAG",
   ]);
   assert.equal(registry.FEATURE_FLAGS.find((flag) => flag.id === registry.BUG_FIX_INSPECTOR_FLAG_ID)?.stage, "preview");
   assert.equal(registry.FEATURE_FLAGS.find((flag) => flag.id === registry.LOCAL_INSPECTOR_FLAG_ID)?.stage, "preview");
