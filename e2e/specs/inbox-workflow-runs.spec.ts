@@ -1,6 +1,7 @@
 import type { AttentionRequest, RecoveryChoices, WorkflowAttentionMove } from "../../src/shared/workflow-recovery-moves.ts";
 import type { Session } from "../../src/shared/types.ts";
 import { connect } from "../fixtures/session-control.ts";
+import { platformKeycapPattern } from "../fixtures/keycaps.ts";
 import type { HomeDispatchInbox } from "../../src/shared/home-dispatch.ts";
 import type { WorkflowRunDetail } from "../../src/shared/workflow.ts";
 import { WORKFLOW_INSPECTOR_ENTRY_PHASE } from "../../src/shared/workflow-lifecycle.ts";
@@ -888,7 +889,8 @@ for (const width of [1152, 390]) {
     await expect(progress).toContainText("Changes requested");
     const start = card(page).getByRole("button", { name: "Start next round", exact: true });
     const open = card(page).getByRole("button", { name: "Open run", exact: true });
-    await expect(start).toHaveText(/^Start next round\s*⌘↵$/);
+    // Fork (Linux support): the keycap is drawn for this platform, Ctrl+↵ off macOS.
+    await expect(start).toHaveText(new RegExp(`^Start next round\\s*${platformKeycapPattern("⌘↵")}$`));
     await expect(start).toHaveAccessibleDescription("Submit the current checkout for the next review round");
     await expect(start).toHaveAttribute("aria-keyshortcuts", "Meta+Enter Control+Enter");
     await expect(card(page).locator(".btn-primary")).toHaveCount(1);

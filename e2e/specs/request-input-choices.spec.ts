@@ -129,7 +129,9 @@ test("Chat about it is laid out with the options, above the text box and aligned
 
   const lastOption = await box(group.locator("label.decision-option").filter({ hasText: "eslint" }));
   const chatRow = await box(group.locator("label.decision-chat"));
-  const textBox = await box(group.getByPlaceholder("Type your own answer directly, or pick an option above…"));
+  // Fork (decision-forms): the recommended option opens preselected, so the box carries the
+  // context placeholder; the layout is the same either way.
+  const textBox = await box(group.getByRole("textbox"));
 
   // Directly after the last option, and the text box only after that.
   expect(chatRow.y).toBeGreaterThan(lastOption.y);

@@ -238,6 +238,9 @@ test("every individual plan decision allows direct multiline free-form answers, 
 
   // Decision 1: type direct answer -> pick recommended option -> Clear choice preserves text -> re-pick option.
   const d1 = inbox.getByRole("group", { name: "How should legacy tokens be migrated?" });
+  // Fork (decision-forms): the recommended option opens preselected, so clear it to start the
+  // walkthrough from no pick, as upstream's form opens.
+  await d1.getByRole("button", { name: /^Clear choice/ }).click();
   const d1Box = d1.getByRole("textbox", { name: "Your answer: How should legacy tokens be migrated?" });
   await d1Box.fill("Log a metric on every upgraded token\nso we can drop the old table safely.");
   await expect(d1.getByText("Answers directly", { exact: true })).toBeVisible();
@@ -510,6 +513,9 @@ test("live voice transcription remains visible above the Inbox in center capsule
     ).toEqual({ clearance: "", rootClearance: "", maxHeight: "" });
 
     const inbox = await openInbox(dashboard);
+    // Fork (decision-forms): the recommended option opens preselected; clear it so the form has
+    // upstream's direct-answer layout this test measures.
+    await inbox.getByRole("button", { name: /^Clear choice/ }).click();
     const answerBox = inbox.getByRole("textbox", { name: `Your answer: ${question}` });
     await answerBox.fill("Use SQLite behind a SessionStore interface so Redis can drop in later.");
 
@@ -534,6 +540,10 @@ test("live voice transcription remains visible above the Inbox in center capsule
       )
       .toEqual({ clearanceSet: true, rootClearance: "", modalClearsTranscript: true });
 
+    // Fork (pr-merge-conflict-reactions, commands-bulk-config): the Inbox header also names blocked
+    // PRs and proposed Commands, which wraps it onto a second line and moves Submit just below the
+    // fold at this viewport. Scroll it into view inside the modal, which does not move the modal.
+    await inbox.locator("button.btn-approve").scrollIntoViewIfNeeded();
     // Confirm transcript stays centered in the bottom gutter and does not overlap the Inbox modal or controls.
     const layout = await dashboard.evaluate(() => {
       const aside = document.querySelector<HTMLElement>('aside[aria-label="Live voice transcript"]')!;
