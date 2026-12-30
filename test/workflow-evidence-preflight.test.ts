@@ -2698,8 +2698,14 @@ test("implementation evidence reaches review before PR writing and survives a Pe
   assert.equal(h.injected.some(packet => packet.includes("# Evidence preflight needs repair")), false);
 });
 
+// Fork (fix-evidence-reregistration, #104): only a path's latest registration is reserved, so
+// registering corrected bytes at a failed path supersedes the stale row and the per-id accounting
+// these upstream cases (#2320) pin cannot arise. Kept, skipped, so each sync sees them
+// (2026-12-29 sync, operator decision pending).
+const FORK_104_OMITTED = "Fork #104 reserves only a path's latest registration; upstream #2320's shared-failed-path accounting does not apply";
+
 for (const first of ["replacement", "corrected-handoff"]) {
-  test(`shared failed path needs separate proof for both ids across restart, staging ${first} first`, async t => {
+  test(`shared failed path needs separate proof for both ids across restart, staging ${first} first`, { skip: FORK_104_OMITTED }, async t => {
     const id = "capture-shared-" + first;
     const h = await captureFailureHarness(t, id, { sharedPath: "failed" });
     await waitFor(() => h.store.listDeliveries(h.run.id).some(d => d.state === "delivered"), "missing packet");
@@ -2922,7 +2928,7 @@ for (const change of ["removed", "rewritten", "restaged"]) {
   });
 
   if (change === "restaged") continue;
-  test(`a restaged sibling ${change} from the tray cannot silently satisfy its parent reservation`, async t => {
+  test(`a restaged sibling ${change} from the tray cannot silently satisfy its parent reservation`, { skip: FORK_104_OMITTED }, async t => {
     const id = "capture-restaged-" + change;
     const h = await captureFailureHarness(t, id, { sharedPath: "failed" });
     await waitFor(() => h.store.listDeliveries(h.run.id).some(d => d.state === "delivered"), "missing packet");
