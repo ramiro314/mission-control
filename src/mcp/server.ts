@@ -1757,8 +1757,7 @@ server.registerTool(
       "end your turn; Mission Control wakes you with it. Pass `meanwhile` to tell the operator " +
       "what you will do while the question is open. " +
       "The operator can always type an answer. With `options`, they can also " +
-      "pick choices; a typed answer comes back as Other, instead of a single choice or alongside " +
-      "multiSelect picks. They may choose to chat about it, in which case the result tells you " +
+      "pick choices and add typed context. They may choose to chat about it, in which case the result tells you " +
       "how to proceed. Do not decide or re-ask that question yourself. They may also choose Remind me later. " +
       "the tool then returns at once WITHOUT an answer, saying how to carry on meanwhile (your " +
       "best judgment, a provisional option, or holding the dependent work). Follow it, do not " +

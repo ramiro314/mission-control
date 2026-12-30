@@ -224,6 +224,11 @@ function AnsweredDecision({
   // block, so the reader is never shown a question with no visible outcome.
   const movedToChat = answer?.chat === true;
   const nothingPicked = chosen.size === 0 && !other && !movedToChat;
+  // Fork: Foreman's accepted draft is marked on the line that carries its words, as in
+  // `formatResponse`: the Other or Context text alone, or the note beside a pick.
+  const draftAccepted = answer?.foremanDraftAccepted
+    ? <span className="review-answer-foreman-draft">{FOREMAN_DRAFT_ACCEPTED}</span>
+    : null;
   return (
     <div className="review-answer-decision">
       {!labelledBy && (
@@ -254,21 +259,24 @@ function AnsweredDecision({
           );
         })}
       </ul>
+      {movedToChat && <MovedToChat />}
       {other && (
         <p className="review-answer-other">
-          <span className="review-answer-other-tag">Other</span>
+          {/* Named as the agent read it (`formatResponse`): beside a pick or a move to chat
+              the text was context for it, and only on its own was it an Other answer. */}
+          <span className="review-answer-other-tag">
+            {chosen.size > 0 || movedToChat ? "Context" : "Other"}
+          </span>
           {other}
-          {answer?.foremanDraftAccepted && (
-            <span className="review-answer-foreman-draft">{FOREMAN_DRAFT_ACCEPTED}</span>
-          )}
+          {!note && draftAccepted}
         </p>
       )}
-      {movedToChat && <MovedToChat />}
       {nothingPicked && <p className="review-answer-none">No option chosen.</p>}
       {note && (
         <p className="review-answer-other review-answer-note">
           <span className="review-answer-other-tag">Note</span>
           {note}
+          {draftAccepted}
         </p>
       )}
     </div>

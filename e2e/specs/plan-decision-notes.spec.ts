@@ -133,11 +133,13 @@ test("a note typed beside a plan decision reaches the agent and stays in the con
   const form = await openReview(dashboard);
 
   // Every decision offers the unified direct-answer / context box, including ones with allowOther unset.
-  const storeNote = form.getByRole("textbox", { name: "Your answer: Where should the cache live?" });
+  // Fork: decision forms open on the recommendation (fork:decision-forms), so "store" starts
+  // with a pick and its box is context for it.
+  const storeNote = form.getByRole("textbox", { name: "Optional context: Where should the cache live?" });
   const evictNote = form.getByRole("textbox", { name: "Your answer: How should entries be evicted?" });
   await expect(storeNote).toBeVisible();
   await expect(evictNote).toBeVisible();
-  await expect(form.getByPlaceholder("Other…")).toHaveCount(0);
+  await expect(form.getByPlaceholder("Other answer, or add context…")).toHaveCount(0);
 
   // Answering only the first decision still leaves Submit disabled until every decision is answered.
   await storeNote.fill("cap it at 200 turns\nand drop it when the session exits");

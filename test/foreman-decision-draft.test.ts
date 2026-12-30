@@ -180,17 +180,30 @@ test("a pending plan-decisions review routes to the full reviewer as a draft-onl
 
 // ---- provenance in the answer ----
 
-test("accepted Foreman Other text is marked in the response the agent reads", () => {
-  const text = formatResponse(
+test("accepted Foreman draft text is marked in the response the agent reads", () => {
+  const answer = (providers: PlanDecisionAnswer) => formatResponse(
     decisions,
     [
       { decisionId: "store", selected: ["pg"], other: null },
-      { decisionId: "providers", selected: ["google"], other: "Okta via SAML", foremanDraftAccepted: true },
+      providers,
       { decisionId: "rollout", selected: ["flag"], other: null },
     ],
     "Plan decisions submitted:",
   );
-  assert.match(text, /Other: Okta via SAML \(Foreman draft, accepted\)/);
+  // Beside a pick the drafted words are context; on their own they are the answer.
+  assert.match(
+    answer({ decisionId: "providers", selected: ["google"], other: "Okta via SAML", foremanDraftAccepted: true }),
+    /Context: Okta via SAML \(Foreman draft, accepted\)/,
+  );
+  assert.match(
+    answer({ decisionId: "providers", selected: [], other: "Okta via SAML", foremanDraftAccepted: true }),
+    /Other: Okta via SAML \(Foreman draft, accepted\)/,
+  );
+  // Beside a pick on a plan-decisions form they travel as the note, and the mark follows them.
+  assert.match(
+    answer({ decisionId: "providers", selected: ["google"], other: null, note: "Okta via SAML", foremanDraftAccepted: true }),
+    /→ Google\n {2}Note: Okta via SAML \(Foreman draft, accepted\)$/m,
+  );
 });
 
 // ---- the form ----
@@ -200,8 +213,8 @@ const DRAFT = [{ decisionId: "providers", selected: ["github"], other: "Okta via
 test("the form opens on Foreman's draft, names it, and offers the revert", () => {
   const answers = draftedAnswers(decisions, DRAFT);
   // The drafted decision changes; the others keep the agent's recommendation.
-  assert.deepEqual(answers.providers, { selected: ["github"], other: "Okta via SAML", otherChosen: false });
-  assert.deepEqual(answers.store, { selected: ["pg"], other: "", otherChosen: false });
+  assert.deepEqual(answers.providers, { selected: ["github"], other: "Okta via SAML" });
+  assert.deepEqual(answers.store, { selected: ["pg"], other: "" });
 
   const html = renderToStaticMarkup(
     createElement(DecisionForm, { decisions, busy: false, onSubmit: () => {}, foremanDraft: DRAFT }),
@@ -249,7 +262,7 @@ async function ask(sessionId: string, cwd: string): Promise<string> {
       decisions,
     }),
   });
-  assert.equal(res.status, 200, await res.clone().text());
+  assert.equal(res.status, 200);
   return ((await res.json()) as { id: string }).id;
 }
 
@@ -261,10 +274,13 @@ async function putNote(sessionId: string, body: unknown): Promise<Response> {
   });
 }
 
-async function resolve(id: string, body: unknown): Promise<Response> {
+/** A human answer comes from the dashboard (no token); a `by: "foreman"` one carries the token. */
+const DASHBOARD = { ...LOOPBACK, "content-type": "application/json", "sec-fetch-site": "same-origin" };
+
+async function resolve(id: string, body: Record<string, unknown>): Promise<Response> {
   return app.request(`/api/reviews/${id}/resolve`, {
     method: "POST",
-    headers: authed,
+    headers: body.by === "foreman" ? authed : DASHBOARD,
     body: JSON.stringify(body),
   });
 }
@@ -312,7 +328,7 @@ test("a draft is shown only in an invited session, and your answer retires it", 
     response: formatResponse(decisions, selections, "Plan decisions submitted:"),
     selections,
   });
-  assert.equal(res.status, 200);
+  assert.equal(res.status, 200, await res.clone().text());
   const settled = registry.getReview(reviewId);
   assert.equal(settled?.selections?.[1]?.foremanDraftAccepted, true);
   assert.match(settled?.response ?? "", /\(Foreman draft, accepted\)/);
@@ -361,6 +377,11 @@ test("provenance is decided from the held draft, not from the caller's flag", ()
   // Unclaimed but word for word Foreman's: the mark is added.
   const unclaimed = [{ decisionId: "providers", selected: ["github"], other: " Okta via SAML " }];
   assert.equal(verifyDraftProvenance(unclaimed, draft)[0]?.foremanDraftAccepted, true);
+  // Beside a pick the drafted words travel as the note, read as the form does.
+  const asNote = [{ decisionId: "providers", selected: ["github"], other: null, note: "Okta via SAML" }];
+  assert.equal(verifyDraftProvenance(asNote, draft)[0]?.foremanDraftAccepted, true);
+  const noteEdited = [{ ...asNote[0]!, note: "Okta via OIDC" }];
+  assert.equal(verifyDraftProvenance(noteEdited, draft), noteEdited);
 });
 
 test("the resolve route strips a forged mark and adds a missing one", async () => {
@@ -382,7 +403,7 @@ test("the resolve route strips a forged mark and adds a missing one", async () =
   const settledForged = registry.getReview(forgedId);
   assert.equal(settledForged?.selections?.[1]?.foremanDraftAccepted, undefined);
   assert.doesNotMatch(settledForged?.response ?? "", /Foreman draft, accepted/);
-  assert.match(settledForged?.response ?? "", /Other: Okta via SAML$/m);
+  assert.match(settledForged?.response ?? "", /Context: Okta via SAML$/m);
 
   // A live draft whose text the caller submitted unmarked: the daemon marks it.
   const draftedId = await ask(id, "/repo/provenance");
@@ -390,14 +411,16 @@ test("the resolve route strips a forged mark and adds a missing one", async () =
     (await putNote(id, { disposition: "pending", handledMarker: `review:${draftedId}`, draft: DRAFT })).status,
     200,
   );
-  const unmarked: PlanDecisionAnswer[] = forged.map(({ foremanDraftAccepted: _f, ...a }) => a);
+  // Sent as the form sends text beside a pick on a plan-decisions form: as the note.
+  const unmarked: PlanDecisionAnswer[] = forged.map(({ foremanDraftAccepted: _f, ...a }) =>
+    a.other ? { ...a, other: null, note: a.other } : a);
   assert.equal(
     (await resolve(draftedId, { action: "answer", response: formatResponse(decisions, unmarked, lead), selections: unmarked })).status,
     200,
   );
   const settled = registry.getReview(draftedId);
   assert.equal(settled?.selections?.[1]?.foremanDraftAccepted, true);
-  assert.match(settled?.response ?? "", /Other: Okta via SAML \(Foreman draft, accepted\)/);
+  assert.match(settled?.response ?? "", /Note: Okta via SAML \(Foreman draft, accepted\)/);
 });
 
 // ---- one explicit draft state on the open form ----

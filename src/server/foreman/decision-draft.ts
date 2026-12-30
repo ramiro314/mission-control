@@ -1,4 +1,5 @@
 import type { PlanDecision, PlanDecisionAnswer, ReviewItem } from "@shared/types.ts";
+import { mergeDecisionText } from "@shared/request-input.ts";
 
 // Foreman's draft on a `plan-decisions` form: what the reviewer is asked, and how its verdict
 // becomes the draft the form shows. Pure and free of I/O so both halves are unit tested.
@@ -112,10 +113,12 @@ export function draftFromVerdict(
  * Decide the "Foreman draft, accepted" mark from the draft the daemon actually holds.
  *
  * The browser proposes the mark, but the record and the agent's answer are provenance, so
- * the daemon is the authority: an Other text is marked exactly when it equals, word for word
- * after trimming, the Other text of the live draft for that decision. A claim with no matching
- * draft is dropped, and a matching text the caller left unmarked gains the mark. Returns the
- * original array when nothing changes, so a caller can tell whether its response still holds.
+ * the daemon is the authority: an answer is marked exactly when the text it sends equals, word
+ * for word after trimming, the Other text of the live draft for that decision. The sent text is
+ * read through `mergeDecisionText`, as the form does, because drafted words beside a pick
+ * travel as `note` rather than `other`. A claim with no matching draft is dropped, and a
+ * matching text the caller left unmarked gains the mark. Returns the original array when
+ * nothing changes, so a caller can tell whether its response still holds.
  */
 export function verifyDraftProvenance(
   selections: PlanDecisionAnswer[],
@@ -126,8 +129,8 @@ export function verifyDraftProvenance(
   );
   let changed = false;
   const verified = selections.map((a) => {
-    const other = a.other?.trim() ?? "";
-    const accepted = other !== "" && drafted.get(a.decisionId) === other;
+    const sent = mergeDecisionText({ other: a.other ?? "", note: a.note ?? "" }).trim();
+    const accepted = sent !== "" && drafted.get(a.decisionId) === sent;
     if (accepted === Boolean(a.foremanDraftAccepted)) return a;
     changed = true;
     const { foremanDraftAccepted: _claimed, ...rest } = a;

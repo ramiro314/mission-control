@@ -68,10 +68,8 @@ export async function receiveInboxEvent(event: VoiceInboxEvent, clock: VoiceCard
           // Preserve the manual edit when the clocks cannot establish which came first.
           if (!edited || !(event.capturedAtMonotonicMs > edited.latest)) continue;
         }
-        // A spoken listed option deselects the single-choice Other radio, as a click on it does.
         decisions[selection.decisionId] = { ...answer, note: answer?.note ?? "",
-          other: answer?.other ?? "", selected: selection.selected, voice: true, chat: false,
-          ...(selection.selected.length > 0 && { otherChosen: false }) };
+          other: answer?.other ?? "", selected: selection.selected, voice: true, chat: false };
       }
       return { ...draft, decisions };
     });

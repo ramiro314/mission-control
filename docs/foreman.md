@@ -185,23 +185,24 @@ the queue depth.
 A `request_plan_decisions` form is the one review Foreman may help fill in. In a session it
 is [invited into](#which-sessions-foreman-may-act-in), Foreman's full reviewer reads the plan
 and its decisions and may write a **draft** onto the form: it can change the preselected
-option(s), put its own suggestion in **Other** where the decision accepts one, or both. A
-decision it leaves alone keeps the agent's recommendation.
+option(s), write its own words in the decision's text box where the decision accepts them, or
+both. Beside a pick those words are context for it; on a single-choice question they replace
+the pick and answer on their own. A decision it leaves alone keeps the agent's recommendation.
 
-- The form opens on the draft, under a **◆ Foreman's draft** banner, and Foreman's Other text
+- The form opens on the draft, under a **◆ Foreman's draft** banner, and Foreman's text
   carries its own **◆ Foreman's draft** tag. If the draft lands while the form is already open,
   it is applied only when you have not touched the form yet.
 - **Revert to recommendation** puts back the agent's recommended options and clears Foreman's
-  Other text in one click, on the questions Foreman drafted. An answer you gave to any other
+  text in one click, on the questions Foreman drafted. An answer you gave to any other
   question is left as you set it.
 - Foreman **never submits** these forms, in any mode: dry-run, semi-auto and live all draft,
   and the allowlist does not change that. The daemon refuses a Foreman-marked resolve of a
   plan-decisions review outright. The one exception is
   [re-approving a shape plan](#re-approving-a-shape-plan), which the daemon settles itself.
-- When you submit with Foreman's Other text still in place, word for word, the answer the
-  agent receives reads `Other: … (Foreman draft, accepted)`, and the conversation's record of
-  your answer carries the same **Foreman draft, accepted** mark. Edit the text at all and it
-  is your answer, sent unmarked. The daemon decides the mark from the draft it holds, not from
+- When you submit with Foreman's text still in place, word for word, the line of the answer
+  that carries it ends with `(Foreman draft, accepted)`: `Other:` for words sent on their own,
+  `Note:` for words beside a pick. The conversation's record of your answer carries the same
+  **Foreman draft, accepted** mark. Edit the text at all and it is your answer, sent unmarked. The daemon decides the mark from the draft it holds, not from
   what the submitting client claims: a claim with no matching live draft is dropped, and the
   answer the agent reads is re-derived to match.
 - The draft is shown only while Foreman is invited. Withdrawing the invite takes it off the
