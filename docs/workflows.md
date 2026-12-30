@@ -2482,11 +2482,7 @@ by the previous submission and offers no fresh-image composer; the confirmation 
 exact count. Choose the fresh resubmission path when the next review needs new or replacement
 screenshots, even when the repository HEAD has not changed.
 
-Submission creation reserves the applicable staged generation. A checkout path is a live
-source, so only its most recent registration is reserved: when an agent reruns a command into
-the same gitignored log and registers it again under a new client id, the older row whose digest
-the file no longer has is skipped rather than refused at capture. An older row with the same
-digest is kept, since it still captures and a coverage claim may cite either id. A multi-repository completion
+Submission creation reserves the applicable staged generation. A multi-repository completion
 copies `all` evidence into every sibling submission and keeps slot-scoped evidence in that
 repository's run. Inside the existing conversation capture lock, each reserved source is
 opened without following symlinks and re-hashed before context compaction or Persona spend.
@@ -2876,11 +2872,10 @@ Session actions, scoped stage exceptions, external submissions and the readiness
 checkpointed mappings and repair operations keep their own recovery paths.
 
 Capture integrity compares each file with its registered byte count and SHA-256 before copying
-it into immutable evidence storage. Only the latest registration of a checkout path is reserved,
-as submission creation above describes: an earlier id at the same path whose digest the file no
-longer has is skipped at reservation rather than refused at capture, and an earlier id with the
-same digest is kept. A reserved registration whose file changes afterwards is still refused. This
-checks evidence identity, not whether the proof is sufficient or the implementation is correct.
+it into immutable evidence storage. A new registration id does not replace an earlier id at the
+same path. If the file changed, capture must refuse the stale registration even when another id
+correctly describes the current bytes. This checks evidence identity, not whether the proof is
+sufficient or the implementation is correct.
 
 New agent-file capture failures on active, live bindings with automatic resumption now send an
 `evidence_capture_repair` packet to the bound session. It names the failure and reserved sources,

@@ -1788,9 +1788,6 @@ async function captureFailureHarness(t: TestContext, id: string, options: Parame
     case "missing": rmSync(path); break;
     case "invalid_utf8": writeFileSync(path, Buffer.from([0xff, 0xfe])); break;
     case "changed":
-      // Fork: registering the corrected bytes here would supersede the stale row before
-      // submission (fork #104 reserves only a path's latest registration), so no capture
-      // failure would occur. The correction is registered by each test's repair step instead.
       writeFileSync(path, "Corrected handoff with focused rollback evidence\n");
       if (sharedPath === "failed") await register("corrected-handoff");
       break;
@@ -2107,11 +2104,7 @@ test("capture repair is bounded and cancellation cannot revive it", async (t) =>
     await waitFor(() => h.store.listDeliveries(h.run.id).filter((d) => d.state === "delivered").length === attempt, "missing repair packet");
     await h.register(`still-changing-${attempt}`);
     writeFileSync(h.path, `The file moved again ${attempt}\n`);
-    // Fork: settle by backdating activity, not by sweeping at a future clock. A future sweep
-    // stamps its reservation ahead of the next registration, and fork #104 would then read the
-    // reserved row as the path's latest and skip the fresh one.
-    h.registry.getSession(id)!.lastActivity = Date.now() - 120_000;
-    await h.manager.sweepResumptions(Date.now());
+    await h.manager.sweepResumptions(Date.now() + 120_000);
   }
   const failure = h.store.getRun(h.run.id)!;
   assert.match(JSON.stringify(failure.gateState), /"state":"exhausted"/);
@@ -2698,14 +2691,8 @@ test("implementation evidence reaches review before PR writing and survives a Pe
   assert.equal(h.injected.some(packet => packet.includes("# Evidence preflight needs repair")), false);
 });
 
-// Fork (fix-evidence-reregistration, #104): only a path's latest registration is reserved, so
-// registering corrected bytes at a failed path supersedes the stale row and the per-id accounting
-// these upstream cases (#2320) pin cannot arise. Kept, skipped, so each sync sees them
-// (2026-12-29 sync, operator decision pending).
-const FORK_104_OMITTED = "Fork #104 reserves only a path's latest registration; upstream #2320's shared-failed-path accounting does not apply";
-
 for (const first of ["replacement", "corrected-handoff"]) {
-  test(`shared failed path needs separate proof for both ids across restart, staging ${first} first`, { skip: FORK_104_OMITTED }, async t => {
+  test(`shared failed path needs separate proof for both ids across restart, staging ${first} first`, async t => {
     const id = "capture-shared-" + first;
     const h = await captureFailureHarness(t, id, { sharedPath: "failed" });
     await waitFor(() => h.store.listDeliveries(h.run.id).some(d => d.state === "delivered"), "missing packet");
@@ -2928,7 +2915,7 @@ for (const change of ["removed", "rewritten", "restaged"]) {
   });
 
   if (change === "restaged") continue;
-  test(`a restaged sibling ${change} from the tray cannot silently satisfy its parent reservation`, { skip: FORK_104_OMITTED }, async t => {
+  test(`a restaged sibling ${change} from the tray cannot silently satisfy its parent reservation`, async t => {
     const id = "capture-restaged-" + change;
     const h = await captureFailureHarness(t, id, { sharedPath: "failed" });
     await waitFor(() => h.store.listDeliveries(h.run.id).some(d => d.state === "delivered"), "missing packet");
