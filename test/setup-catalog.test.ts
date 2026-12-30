@@ -96,7 +96,6 @@ test("macOS keeps its Homebrew remedies, unchanged", () => {
     "acli-cli": "brew install atlassian/acli/acli",
     "acli-auth": "acli jira auth login --web",
     "coderabbit-auth": "coderabbit auth login",
-    "gemini-cli": "npm install -g @google/gemini-cli",
     "agy-auth": "agy acp --login",
   });
 });

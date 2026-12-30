@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import type { WorktreeActionRequest, WorktreeOperationView, WorktreeRiskKey } from "@shared/worktrees.ts";
+import { worktreeOperationPending } from "@shared/worktrees.ts";
 import { changeSelection } from "./lib/worktree-selection.ts";
 import type { WorktreesState } from "./useWorktrees.ts";
 
@@ -47,7 +48,9 @@ export function useWorktreeActions(state: WorktreesState): WorktreeActions {
   const pendingBySlot = useMemo(() => {
     const pending = new Map<string, WorktreeOperationView>();
     for (const operation of operations) {
-      if (operation.state === "failed") continue;
+      // Fork: only a queued or running operation holds its slots, so a finished Warm, which
+      // stays listed until dismissed, does not keep blocking them.
+      if (!worktreeOperationPending(operation)) continue;
       for (const target of operation.targets) if (target.provider === "mission") pending.set(target.id, operation);
     }
     return pending;

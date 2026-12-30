@@ -278,7 +278,7 @@ test("Every Resident saves resident-only instructions and a restart adopts the s
   await expect(save).toBeDisabled();
   await expect(editor.getByText("Task sessions never receive this text.")).toBeVisible();
   const instructionsUrl = `${daemon.baseURL}/api/instructions`;
-  const baseline = await (await page.request.get(instructionsUrl)).json();
+  const baseline = await (await daemonGet(page, daemon, "/api/instructions")).json();
   const defaultSave = await page.request.put(instructionsUrl, {
     data: { expectedEtag: baseline.etag, default: DEFAULT_RULE },
   });
@@ -294,7 +294,7 @@ test("Every Resident saves resident-only instructions and a restart adopts the s
   await save.click();
   await expect(editor.getByRole("status")).toContainText("Saved");
   await shoot(page, "every-resident-saved");
-  const saved = await (await page.request.get(instructionsUrl)).json();
+  const saved = await (await daemonGet(page, daemon, "/api/instructions")).json();
   expect(saved).toMatchObject({ default: DEFAULT_RULE, residents: rule });
 
   const task = await page.request.post(`${daemon.baseURL}/api/tasks`, {
@@ -322,7 +322,7 @@ test("Every Resident saves resident-only instructions and a restart adopts the s
   if (original.state !== "launched") throw new Error(`Expected the resident to launch, got ${original.state}`);
   async function sessionForTask(taskId: string): Promise<string> {
     const sessionId = async () => {
-      const response = await page.request.get(`${daemon.baseURL}/api/tasks`);
+      const response = await daemonGet(page, daemon, "/api/tasks");
       return ((await response.json()) as Task[]).find(task => task.id === taskId)?.sessionId ?? null;
     };
     await expect.poll(sessionId).not.toBeNull();
@@ -377,7 +377,7 @@ test("Every Resident conflicts can be resolved with the preview disabled", async
   await defaultBox.fill(DEFAULT_RULE);
 
   const url = `${daemon.baseURL}/api/instructions`;
-  const baseline = await (await page.request.get(url)).json();
+  const baseline = await (await daemonGet(page, daemon, "/api/instructions")).json();
   const otherEdit = "Resident instructions saved in another window";
   const saved = await page.request.put(url, { data: { expectedEtag: baseline.etag, residents: otherEdit } });
   expect(saved.ok(), await saved.text()).toBeTruthy();
@@ -388,8 +388,8 @@ test("Every Resident conflicts can be resolved with the preview disabled", async
 
   await expect(defaultBox).toHaveValue(DEFAULT_RULE);
   await page.locator(".si-default").getByRole("button", { name: "Save", exact: true }).click();
-  await expect.poll(async () => (await (await page.request.get(url)).json()).default).toBe(DEFAULT_RULE);
-  expect((await (await page.request.get(url)).json()).residents).toBe(otherEdit);
+  await expect.poll(async () => (await (await daemonGet(page, daemon, "/api/instructions")).json()).default).toBe(DEFAULT_RULE);
+  expect((await (await daemonGet(page, daemon, "/api/instructions")).json()).residents).toBe(otherEdit);
 });
 
 test.describe("resident instructions announcement", () => {

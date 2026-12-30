@@ -123,6 +123,12 @@ const OTHER_QUARANTINE_REASONS = new Set([
   // Upstream's lease-owned slot state (#2121): the prepared-layer record failed to write, a
   // database transition like the dependency claim's, which proves nothing about the slot.
   "prepared layer state could not be recorded",
+  // Upstream's lease-owned path (#2330) dropped the helper that wrote this reason as a failed
+  // read when the inspection itself failed, so it is now always a `transition` quarantine of a
+  // slot whose materialization was not proven.
+  "materialized slot verification failed",
+  // Upstream's orphaned slot Destroy (#1517) found its path was not the exact physical directory.
+  "orphaned slot path is not its exact physical directory",
 ]);
 
 test("Forget's write-ahead is a reason no pass may clear or repair", () => {
@@ -143,6 +149,15 @@ test("no quarantine reason in the manager escapes classification", () => {
     ...source.matchAll(/\b(?:reject|refuse|failPool)\(\s*(?:"(?:state|observation|transition)",\s*)?"(?!(?:state|observation|transition)")([^"]+)"/g),
     // Upstream's quarantine category comes before the reason (#1475).
     ...source.matchAll(/this\.quarantine\(\s*\w+,\s*"(?:state|observation|transition)",\s*"([^"]+)"/g),
+    // A reason the manager names through one of its own string constants (upstream moved
+    // "startup found an interrupted provisioning intent" into one).
+    ...[
+      ...source.matchAll(/\b(?:reject|refuse|failPool)\(\s*(?:"(?:state|observation|transition)",\s*)?([A-Z][A-Z0-9_]*)\)/g),
+      ...source.matchAll(/this\.quarantine\(\s*\w+,\s*"(?:state|observation|transition)",\s*([A-Z][A-Z0-9_]*)\)/g),
+    ].flatMap((match) => {
+      const declared = new RegExp(`^const ${match[1]} = "([^"]+)";$`, "m").exec(source);
+      return declared ? [declared] : [];
+    }),
   ].map((match) => match[1]!);
   assert.ok(written.length >= OTHER_QUARANTINE_REASONS.size, "the patterns still find the writers");
   // A registration, identity or unfinished-removal reason goes through the constants, so a

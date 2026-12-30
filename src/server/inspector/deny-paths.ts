@@ -76,6 +76,8 @@ export const STATE_DENY_FILES = [
   "enterprise-packages.json",
   // The Factory Droid API key file Setup checks for.
   "FACTORY_API_KEY",
+  // The clone journal, which lists the operator's repositories and where they were cloned.
+  "repo-clone-journal.json",
 ] as const;
 
 export const STATE_DENY_DIRS = [
@@ -116,6 +118,18 @@ export const STATE_DENY_DIRS = [
   "recovery-diffs",
   // Session skill bundles: per-session copies of the operator's catalog skills, other sessions' content.
   "session-skills",
+  // Live agent runtime state (`runtime/{agent-state,agent-capabilities,resumes}`): other sessions'
+  // private homes and their signed Mission tool capabilities.
+  "runtime",
+  // Repo-less remediation chat workspaces, other sessions' content.
+  "remediation",
+  // Factory Droid model-discovery homes.
+  "factory-catalog-*",
+  // Repository arrival records, which name the operator's repositories.
+  "repo-arrivals",
+  // Removed worktrees held for undo, and ignored files kept as evidence: other tasks' content.
+  "worktree-holding",
+  "worktree-ignored-evidence",
 ] as const;
 
 /** Dispatched worktrees live in the state dir, and the Inspector reviews one of them. */

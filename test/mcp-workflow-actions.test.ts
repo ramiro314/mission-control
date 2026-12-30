@@ -1219,6 +1219,11 @@ test("MCP controllers can inspect, prioritize and disable pending Commands witho
   const scheduler = createCheckScheduler(1);
   const hold = deferred();
   const occupant = scheduler(() => hold.promise);
+  // Fork (flake-aware-testing): the machine-wide check test lease, on by default, holds a
+  // second `test`-slot check behind the first before it reaches the check queue. This test is
+  // about the check queue, so it runs with the lease off.
+  setWorkflowPolicy({ checkTestLease: false });
+  t.after(() => { setWorkflowPolicy({}); });
   const f = await runtimeFixture(t, false, { checkScheduler: scheduler });
   overrideFeatureFlag(t, WORKFLOW_INBOX_CARDS_FLAG_ID, true);
   assert.ok(applyFeatureFlagIntent({ kind: "flag", id: "workflow-inbox-stage-ledger", enabled: true }).ok);

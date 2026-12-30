@@ -49,21 +49,25 @@ const ALL_CI_POLICY = [
   "Repair actionable CI failures within the authorized scope. Run tests specific to the failure; when they pass, commit and push the repair. Do not rerun the full local test suite before each repair commit.",
   "After every repair push, verify checks for the newly pushed head. Do not rely on an earlier green result. Continue until CI passes or a concrete external blocker prevents authorized progress; distinguish absent or unavailable checks from passing CI and report the blocker rather than retrying indefinitely.",
   "Report the PR, checked head, final CI outcome, and any blocker. Register useful new verification evidence when this workflow supports it, then end the turn so Mission Control can continue the workflow.",
-  "This policy does not authorize merge, CI infrastructure changes, bypassing checks, or broader repository scope. Inspector review comments remain with the existing review workflow and Foreman review-comment policy. The workflow still validates published content against its reviewed snapshot.",
+  "This policy does not authorize merge, CI infrastructure changes, bypassing checks, or broader repository scope. Inspector review comments remain with the existing review workflow and Foreman review-comment policy. The workflow still verifies the published Git tree and authorized repairs.",
 ].join("\n");
 
 test("All checks keeps the CI policy's text byte for byte", () => {
   assert.equal(workflowPullRequestCiContract(), ALL_CI_POLICY);
   assert.equal(workflowPullRequestCiContract("all"), ALL_CI_POLICY);
-  const omitted = renderSessionAction({ ...packet, pullRequestCi: true });
-  const all = renderSessionAction({ ...packet, pullRequestCi: true, pullRequestCiStrictness: "all" });
+  const omitted = renderSessionAction({ ...packet, completionKind: "pull_request", pullRequestCi: true });
+  const all = renderSessionAction({
+    ...packet, completionKind: "pull_request", pullRequestCi: true, pullRequestCiStrictness: "all",
+  });
   assert.ok(omitted.ok && all.ok);
   assert.equal(all.payload, omitted.payload);
   assert.ok(all.payload.includes(`\n${ALL_CI_POLICY}\n`));
 });
 
 test("Required checks points the CI policy at the checks GitHub marks required", () => {
-  const result = renderSessionAction({ ...packet, pullRequestCi: true, pullRequestCiStrictness: "required" });
+  const result = renderSessionAction({
+    ...packet, completionKind: "pull_request", pullRequestCi: true, pullRequestCiStrictness: "required",
+  });
   assert.equal(result.ok, true);
   if (!result.ok) return;
   assert.ok(result.payload.endsWith(legacyPrompt));

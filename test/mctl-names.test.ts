@@ -200,8 +200,11 @@ test("a unique prefix of a valid slug is refused with a did-you-mean naming the 
 
 test("a miss lists the valid choices, or the mctl get command when there are many", async () => {
   const { io } = harness(registries());
-  const few = refused(await resolveKind(io, "wibble"));
-  assert.match(few, /^unknown kind wibble\. Valid kinds: ship, bugfix, plan, scout, document, chat$/);
+  // Fork: the fork's shape kind makes seven kinds, one past the spelled-out limit, so kinds now
+  // takes the list-command branch and providers stand in for the few-choices branch.
+  assert.match(refused(await resolveKind(io, "wibble")), /^unknown kind wibble\. Run `mctl get kinds` to list them\.$/);
+  const few = refused(await resolveProvider(io, "wibble"));
+  assert.match(few, /^unknown provider wibble\. Valid providers: claude, codex, pi, gemini, factory$/);
   const many = refused(await resolveModel(io, "wibble", "claude"));
   assert.match(many, /unknown model wibble for Claude Code\./);
   assert.match(many, /Run `mctl get models` to list them\./);

@@ -1170,6 +1170,8 @@ test("the Inspector's deny rules render exactly, per platform", () => {
       "desktop-voice-*.json*",
       // Upstream's enterprise package config and Factory key (2026-12-10 sync).
       "enterprise-packages.json*", "FACTORY_API_KEY*",
+      // Upstream's repository clone journal (2026-12-29 sync).
+      "repo-clone-journal.json*",
       "backups", "archives", "uploads", "workflow-evidence", "scouts",
       "scout-submission-credentials", "ask-channel", "installers", "bin",
       "check-worktrees", "pi-extension.lock.d", "integrations", "app-src",
@@ -1181,6 +1183,9 @@ test("the Inspector's deny rules render exactly, per platform", () => {
       "recovery-diffs",
       // Upstream's session skill bundles (2026-12-12 sync).
       "session-skills",
+      // Upstream's agent runtime root, remediation workspaces, Factory discovery homes, repository
+      // arrivals and worktree holding areas (2026-12-29 sync).
+      "runtime", "remediation", "factory-catalog-*", "repo-arrivals", "worktree-holding", "worktree-ignored-evidence",
     ].flatMap((entry) => [`${state}/${entry}`, `${state}/${entry}/**`]),
   ]);
   for (const rendered of [darwin, linux]) {

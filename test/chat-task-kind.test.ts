@@ -147,7 +147,7 @@ test("a chat task with a workflow bound gets only the plain task authorization",
       workflowEvidence: false,
       workflowContinuation: false,
       pullRequestGrant: false,
-    })}`,
+    })}\n\n${INTENT_PROPOSAL_GUIDANCE}`,
   );
 });
 

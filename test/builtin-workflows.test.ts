@@ -247,6 +247,8 @@ test("ids are prefixed, versions ascend, and the definition names the newest", (
     );
     const expectedRoundLimits: Record<string, { maxRepairRounds: number; judgeRepairPolicy: { maxRounds: number; exhaustion: "skip" } }> = {
       "no-mistakes-review": { maxRepairRounds: 15, judgeRepairPolicy: { maxRounds: 5, exhaustion: "skip" } },
+      // Fork: fork:flake-aware-testing ships this No-Mistakes Review variant, a code review.
+      "no-mistakes-review-affected-tests": { maxRepairRounds: 15, judgeRepairPolicy: { maxRounds: 5, exhaustion: "skip" } },
       "general-review": { maxRepairRounds: 15, judgeRepairPolicy: { maxRounds: 5, exhaustion: "skip" } },
       "bug-fix-review": { maxRepairRounds: 15, judgeRepairPolicy: { maxRounds: 5, exhaustion: "skip" } },
       "plan-validation": { maxRepairRounds: 10, judgeRepairPolicy: { maxRounds: 3, exhaustion: "skip" } },

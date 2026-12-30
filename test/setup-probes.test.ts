@@ -24,6 +24,7 @@ import { VOICE_MICROPHONE_NOT_CHECKED, type VoiceMicrophoneReading } from "../sr
 import type { SetupDeps } from "../src/server/setup/types.ts";
 import { binUnsupportedReason } from "../src/server/terminal/bin.ts";
 import { terminalBackendBin } from "../src/server/terminal/registry.ts";
+import { setTerminalPreviewFlagReader } from "../src/server/terminal/previews.ts";
 import { installedPluginsRead } from "../src/server/plugins/installed-plugins.ts";
 import { stubRun } from "../src/server/util/exec.ts";
 import { ACLI_TIMEOUT_MS } from "../src/server/task-sources/jira-acli.ts";
@@ -495,12 +496,20 @@ test("Linux lists lsof as a required runtime row that reads satisfied once it re
 });
 
 test("macOS keeps every row and its Homebrew remedies", async () => {
-  const view = await setupChecksView(deps({
-    platform: "darwin",
-    backendUnsupported: (id) => binUnsupportedReason(terminalBackendBin(id), "darwin"),
-    installedBackend: async () => null,
-    resolveBinPath: async () => null,
-  }));
+  // Every flag is on in `deps()`, so the terminal previews (Herdr Desktop) read as on too: the
+  // daemon installs one flag reader for both, and only a host fact may leave a row out.
+  setTerminalPreviewFlagReader(() => true);
+  let view: Awaited<ReturnType<typeof setupChecksView>>;
+  try {
+    view = await setupChecksView(deps({
+      platform: "darwin",
+      backendUnsupported: (id) => binUnsupportedReason(terminalBackendBin(id), "darwin"),
+      installedBackend: async () => null,
+      resolveBinPath: async () => null,
+    }));
+  } finally {
+    setTerminalPreviewFlagReader(() => false);
+  }
   for (const id of ACTIVE_SETUP_DEPENDENCY_IDS) {
     if (id === "lsof") assert.equal(dependencyRow(view, id), undefined, "macOS ships lsof, so Setup does not list it");
     else assert.ok(dependencyRow(view, id), id);

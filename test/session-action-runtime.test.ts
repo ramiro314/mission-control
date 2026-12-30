@@ -3116,8 +3116,14 @@ test("disabling Wait for CI passes it without reading CI", async () => {
 test("before the Inspector has polled, Wait for CI watches the head the continuation captured", async () => {
   const h = await harness("ci-unobserved", { pullRequest: true, waitForCiMinutes: 45 });
   try {
-    // Adopted from the creation hook, with no provider head yet: the action completes on
-    // adoption alone and records no expected head.
+    // Adopted from the creation hook, with no provider head yet. Publication readback then
+    // proves the reviewed tree on GitHub and reads the pull request's head there (what the real
+    // `readback` does with no observed head); the harness default models only an observed head.
+    h.manager.pullRequestWriting.readback = async (_binding, _submission, _scope, _url, head, reviewedTree) =>
+      head || reviewedTree
+        ? { kind: "verified", headOid: head ?? h.full(h.head.sha), ...(reviewedTree ? { headTreeOid: reviewedTree } : {}), state: "OPEN", observedAt: Date.now() }
+        : { kind: "unavailable", detail: "Missing head" };
+    // Wait for CI still takes its head from the continuation's capture, never the adapter.
     const runId = await runToCiWait(h, { observedHeadOid: null, observedState: null });
     await waitFor(
       () => (ciAttempts(h, runId)[0]!.output as { expectedHeadOid: string | null }).expectedHeadOid === h.full("head-2"),

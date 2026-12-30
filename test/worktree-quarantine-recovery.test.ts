@@ -1462,17 +1462,24 @@ test("terminal task quarantine removes a clean checkout with an initialized subm
 
 // Fork (slot resilience, decided in the 2026-12-02 sync): upstream's terminal cleanup discards
 // local work, so it leaves a quarantine that maintenance can restore by itself to maintenance.
+// Upstream now also holds a slot whose local work is unsaved, so both slots save theirs first and
+// the fork's skip is the only thing that can keep the restorable one.
 test("terminal task quarantine leaves a quarantine maintenance can restore, and still frees any other", async () => {
   const restorable = await quarantinedTaskLease("observation-failure", "done", Date.now(), {}, 2, undefined,
     "slot occupancy is unknown", "observation");
   assert.equal(automaticallyRestorableQuarantine(restorable.manager.store.slot(restorable.lease.slotId)!), true);
+  saveLocalWork(restorable.lease.path);
   await restorable.tasks.destroyTerminalQuarantines();
   assert.equal(restorable.manager.store.slot(restorable.lease.slotId)?.state, "quarantined",
     "an observation failure is left for maintenance to disprove");
-  assert.equal(readFileSync(join(restorable.lease.path, "local.txt"), "utf8"), "uncommitted");
+  await restorable.manager.rebuildQuarantined();
+  assert.equal(restorable.manager.store.slot(restorable.lease.slotId)?.state, "quarantined",
+    "maintenance's rebuild leaves it for recovery too");
+  assert.equal(existsSync(restorable.lease.path), true);
 
   const other = await quarantinedTaskLease("state-quarantine", "done", Date.now());
   assert.equal(automaticallyRestorableQuarantine(other.manager.store.slot(other.lease.slotId)!), false);
+  saveLocalWork(other.lease.path);
   await other.tasks.destroyTerminalQuarantines();
   assert.equal(other.manager.store.slot(other.lease.slotId), null, "any other reason is still freed");
   assert.equal(existsSync(other.lease.path), false);

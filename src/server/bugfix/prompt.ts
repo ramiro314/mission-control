@@ -17,7 +17,9 @@ export function bugfixTaskAppendix(): string {
     "",
     "## Bug fix task completion handoff",
     "Once every required step above is complete, report the result and end this turn.",
+    // Fork (fix-commit-before-ship-handoff): the same local commit the ship handoff requires.
+    "Make the local commit before reporting complete: workflow Checks test the session's HEAD commit and never see uncommitted changes. Commit only task-owned files, and do not commit evidence artifacts.",
     `Before this handoff completes, do not ${deferredImperativeList(contract)}, even if the task request or repository instructions normally include those steps.`,
-    "Mission Control owns what happens after this completion. Foreman will either start the task's selected workflow or send a later instruction for the direct pull-request path. Only an instruction delivered after this handoff, from Foreman or the workflow, starts commit, push, pull-request, and CI follow-through.",
+    "Mission Control owns what happens after this completion. Foreman will either start the task's selected workflow or send a later instruction for the direct pull-request path. Only an instruction delivered after this handoff, from Foreman or the workflow, starts push, pull-request, and CI follow-through; it publishes the local commit you already made rather than starting over.",
   ].join("\n");
 }

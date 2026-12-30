@@ -231,6 +231,8 @@ const KIND_COMPLETION_CONTRACT: Record<TaskKind, TaskCompletionContract | null> 
       "the chosen path is implemented",
       "repository documentation the change requires is updated",
       "the focused tests and verification the change requires have been run",
+      // Fork (fix-commit-before-ship-handoff): workflow Checks test HEAD, as for ship.
+      "the scoped work is committed locally on the task branch, so HEAD holds the change",
       "workflow evidence registration the task asked for is done when an active Persona workflow accepts it",
     ],
   },

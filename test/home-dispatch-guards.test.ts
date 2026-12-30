@@ -332,7 +332,8 @@ test("guard 2: the regenerated oracle adds /dispatch entries and changes no othe
   // disk reclaim and the rest), so the count and digest are the fork's, re-pinned each sync.
   // The 2026-12-10 sync's digest includes the fork's `xdg-terminal` backend in the enum errors
   // of POST /api/managed-episodes/:id/resume and POST /api/setup/install.
-  // The 2026-12-29 sync re-pins both on upstream's 663 and digest below.
+  // The 2026-12-29 sync re-pins both on upstream's 663: every fork difference from upstream's
+  // oracle is one of those 30 routes or a fork field or enum value inserted into an upstream entry.
   assert.equal(others.length, 693);
   // `mctl open` adds POST /api/open-ack, the desktop window's acknowledgement of a followed link; it
   // answers 404 with headless mode off.
@@ -408,7 +409,7 @@ test("guard 2: the regenerated oracle adds /dispatch entries and changes no othe
   // Raising the default workflow stall threshold from 15 to 30 minutes updates
   // `inbox.workflowRuns.stallMinutes` to 30 and adds `workflowStallDefaultApplied: true` in GET /api/ui/config.
   assert.equal(createHash("sha256").update(JSON.stringify(others)).digest("hex"),
-    "c72766fb325756ecb622a8536e7d8f6e67b5e70ffbf0709297d3b742e93c65d9");
+    "debe2df6bdc03ca8a8672bd0822e947559c2499b035a0d942efda6d6a9124d05");
 });
 
 function sourceFiles(dir: string): string[] {

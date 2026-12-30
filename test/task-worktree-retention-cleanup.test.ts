@@ -1600,7 +1600,7 @@ function writeIn(root: string, file: string, body = "kept\n"): void {
 }
 
 /** A task holding a real native slot, as a restart finds it once its agent is gone. */
-async function settledPoolSlot(id: string, git?: WorktreeGit) {
+async function settledPoolSlot(id: string, git?: WorktreeGit, preservePaths?: readonly string[]) {
   const { root, origin, clone } = mkOriginAndClone(`mission-settled-slot-${id}-`);
   after(() => rmSync(root, { recursive: true, force: true }));
   writeIn(origin, ".gitignore", SLOT_IGNORE);
@@ -1611,7 +1611,7 @@ async function settledPoolSlot(id: string, git?: WorktreeGit) {
   const sha = gitIn(clone, "rev-parse", "HEAD");
   const worktrees = new WorktreeManager(openDb(), {
     occupancy: unoccupied,
-    resolvePolicy: () => ({ enabled: true, maxSlots: 4, setupArgv: null }),
+    resolvePolicy: () => ({ enabled: true, maxSlots: 4, setupArgv: null, ...(preservePaths ? { preservePaths } : {}) }),
     ...(git ? { git } : {}),
   });
   const acquired = await worktrees.acquire({
@@ -1660,18 +1660,24 @@ async function eventually(predicate: () => boolean, message: string): Promise<vo
 const keptTree = (manager: InstanceType<typeof TaskManager>, id: string) =>
   (manager.dirtySettledTreeProblems().firstSeen ?? []).find((each) => each.subject === `dirty-settled-tree:${id}`);
 
-test("a settled task's pool slot holding only ignored files is reclaimed at once, and keeps them", async () => {
+// Fork: upstream's lease-owned slot state is always on now, so a leased return deletes every
+// ignored entry outside the slot's prepared layer and its saved Preserved dependency paths. The
+// fork's reset rule still finds no work here, so the slot is reclaimed at once and not listed;
+// what the reset keeps is the saved paths, and the rest goes as lease output.
+test("a settled task's pool slot holding only ignored files is reclaimed at once, keeping its saved paths", async () => {
   const id = uid("settled-ignored");
-  const slot = await settledPoolSlot(id);
-  const ignored = [".yarn/install-state.gz", "node_modules/pkg/index.js", ".idea/workspace.xml", ".env", ".evidence/report.md"];
-  for (const file of ignored) writeIn(slot.path, file);
-  const inodes = ignored.map((file) => statSync(join(slot.path, file)).ino);
+  const slot = await settledPoolSlot(id, undefined, ["node_modules", ".yarn"]);
+  const preserved = [".yarn/install-state.gz", "node_modules/pkg/index.js"];
+  const leaseOutput = [".idea/workspace.xml", ".env", ".evidence/report.md"];
+  for (const file of [...preserved, ...leaseOutput]) writeIn(slot.path, file);
+  const inodes = preserved.map((file) => statSync(join(slot.path, file)).ino);
 
   const manager = slot.restart();
   await eventually(() => slot.registry.getTask(id)?.worktreePath === null, "the slot was not reclaimed");
   assert.equal(slot.registry.getTask(id)?.status, "failed", "reclaim keeps the settled outcome");
   assert.equal(slot.worktrees.store.slot(slot.slotId)?.state, "available");
-  assert.deepEqual(ignored.map((file) => statSync(join(slot.path, file)).ino), inodes, "the reset keeps every ignored file");
+  assert.deepEqual(preserved.map((file) => statSync(join(slot.path, file)).ino), inodes, "the reset keeps every saved path");
+  assert.deepEqual(leaseOutput.filter((file) => existsSync(join(slot.path, file))), [], "the rest is lease output");
   assert.equal(keptTree(manager, id), undefined);
 });
 

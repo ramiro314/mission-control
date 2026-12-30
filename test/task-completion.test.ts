@@ -456,11 +456,30 @@ test("the ship handoff commits locally before completion and defers only publica
   assert.ok(commit > 0 && noPush > commit, `commit must precede the no-push rule:\n${delivered}`);
   assert.match(delivered, /publishes the local commit you already made/);
   // The dashboard prints the delivered intent into the console card, and e2e specs read the
-  // word "working" there as the agent's busy state (session-interrupt.spec.ts).
-  assert.doesNotMatch(delivered.slice(delivered.indexOf("## Ship task completion handoff")), /working/i);
+  // word "working" there as the agent's busy state (session-interrupt.spec.ts). Upstream's
+  // intent-proposal paragraph that follows the handoff says "working" too, so the spec now reads
+  // the badge; this keeps the handoff's own text free of it.
+  const handoff = delivered.slice(delivered.indexOf("## Ship task completion handoff"));
+  assert.doesNotMatch(handoff.slice(0, handoff.indexOf("\n\n## ")), /working/i);
   const prompt = buildVerifyPrompt(mkVerifyInput({ completionContract: contract }));
   assert.match(prompt, /committed locally on the task branch/);
   assert.doesNotMatch(prompt, /- committing the work/);
+});
+
+test("the bugfix handoff commits locally after its focused tests and defers only publication", () => {
+  // Bugfix has its own completion list and appendix, so the ship handoff's local commit is
+  // restated there: workflow Checks test the bugfix session's HEAD the same way.
+  const contract = taskCompletionContract("bugfix")!;
+  assert.ok(!contract.deferred.some((action) => action.id === "commit"));
+  const testsIdx = contract.complete.findIndex((item) => /focused tests and verification/.test(item));
+  const commitIdx = contract.complete.indexOf("the scoped work is committed locally on the task branch, so HEAD holds the change");
+  assert.ok(testsIdx >= 0 && commitIdx === testsIdx + 1, "the local commit follows the focused tests");
+  const delivered = withTaskKindContract(mkTask({ kind: "bugfix" }), "Fix the retry defect");
+  const handoff = delivered.slice(delivered.indexOf("## Bug fix task completion handoff"));
+  assert.match(handoff, /workflow Checks test the session's HEAD commit and never see uncommitted changes/);
+  assert.match(handoff, /starts push, pull-request, and CI follow-through; it publishes the local commit you already made/);
+  assert.doesNotMatch(handoff, /starts commit/);
+  assert.match(buildVerifyPrompt(mkVerifyInput({ completionContract: contract })), /committed locally on the task branch/);
 });
 
 test("plan completion requires offering phasing in both storage modes", () => {
