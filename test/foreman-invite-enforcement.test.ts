@@ -26,8 +26,9 @@ import { tempDir } from "./temp-root.mjs";
 const home = tempDir("mission-foreman-enforce-");
 process.env.MISSION_HOME = home;
 
-const { openDb } = await import("../src/server/db.ts");
+const { closeDb, openDb } = await import("../src/server/db.ts");
 const { Registry } = await import("../src/server/registry.ts");
+const { ensureToken } = await import("../src/server/auth.ts");
 const { buildApp } = await import("../src/server/routes.ts");
 const { ReviewManager } = await import("../src/server/reviews.ts");
 const { foremanTriageAuthorized } = await import("../src/server/foreman/authorization.ts");
@@ -37,11 +38,18 @@ const { foremanStatus } = await import("../src/server/foreman/config.ts");
 type TaskManager = import("../src/server/tasks.ts").TaskManager;
 type QueueManager = import("../src/server/queue.ts").QueueManager;
 
-after(() => rmSync(home, { recursive: true, force: true }));
+after(() => {
+  closeDb();
+  rmSync(home, { recursive: true, force: true });
+});
 
 openDb();
 
 const HEADERS = { host: "127.0.0.1:7317", "content-type": "application/json" };
+/** The resolve route records `foreman` only with the machine token, which the worker sends there. */
+const FOREMAN_RESOLVE = { ...HEADERS, "x-harness-token": ensureToken(), "x-mission-operation-actor": "foreman" };
+/** ...and `human` only from the operator's dashboard, which the browser marks same-origin. */
+const DASHBOARD = { ...HEADERS, "sec-fetch-site": "same-origin" };
 
 let seq = 0;
 
@@ -81,8 +89,9 @@ async function post(
   app: ReturnType<typeof buildApp>,
   path: string,
   body: unknown,
+  headers: Record<string, string> = HEADERS,
 ): Promise<Response> {
-  return await app.request(path, { method: "POST", headers: HEADERS, body: JSON.stringify(body) });
+  return await app.request(path, { method: "POST", headers, body: JSON.stringify(body) });
 }
 
 // ---- the three typing routes ----
@@ -240,15 +249,16 @@ test("review resolve refuses a foreman verdict on an uninvited session's review"
     action: "answer",
     response: "a",
     by: "foreman",
-  });
+  }, FOREMAN_RESOLVE);
   assert.equal(refused.status, 403);
+  assert.match(((await refused.json()) as { error: string }).error, /not invited/);
   assert.equal(registry.getReview(review.id)?.status, "pending", "the review is untouched");
 
   // A human answering their own session's question is never gated.
   const human = await post(app, `/api/reviews/${review.id}/resolve`, {
     action: "answer",
     response: "a",
-  });
+  }, DASHBOARD);
   assert.equal(human.status, 200);
   assert.equal(registry.getReview(review.id)?.status, "answered");
 });
@@ -262,7 +272,7 @@ test("review resolve allows a foreman verdict once the session is invited", asyn
     action: "answer",
     response: "a",
     by: "foreman",
-  });
+  }, FOREMAN_RESOLVE);
   assert.equal(r.status, 200);
   assert.equal(registry.getReview(review.id)?.status, "answered");
 });
@@ -277,7 +287,7 @@ test("a review whose session is gone still resolves - there is no pane left to p
     action: "answer",
     response: "yes",
     by: "foreman",
-  });
+  }, FOREMAN_RESOLVE);
   assert.equal(r.status, 200);
 });
 

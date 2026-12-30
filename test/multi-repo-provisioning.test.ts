@@ -38,7 +38,7 @@ const {
   Dispatcher,
 } = await import("../src/server/dispatcher.ts");
 const { Registry } = await import("../src/server/registry.ts");
-const { openDb } = await import("../src/server/db.ts");
+const { closeDb, openDb } = await import("../src/server/db.ts");
 const { mkTask } = await import("./helpers/session-fixture.ts");
 const { resolveTaskRepoSet } = await import("../src/server/repos.ts");
 const { DispatchSchema, UpdateTaskSchema, isAnnotationOnlyUpdate } = await import(
@@ -51,6 +51,7 @@ const { DispatchSchema, UpdateTaskSchema, isAnnotationOnlyUpdate } = await impor
 openDb();
 
 after(() => {
+  closeDb();
   rmSync(home, { recursive: true, force: true });
   delete process.env.MISSION_CLAUDE_BIN;
 });

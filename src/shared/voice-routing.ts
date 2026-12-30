@@ -1,7 +1,8 @@
 import { z } from "zod";
 import { VOICE_BACKENDS } from "./voice.ts";
 import { canTakeSpokenMessage, normalizeSpokenName, type SpokenName } from "./voice-names.ts";
-import { heardForm, isPrefixFillerOrOpener, matchHeardName, nearHeardNames, preferRunningName, sameHeardName, VOICE_PREFIX_NOISE_WORDS } from "./voice-heard-words.ts";
+import { exactHeardLength, heardForm, isPrefixFillerOrOpener, matchHeardName, nearHeardNames, preferRunningName, sameHeardName, VOICE_PREFIX_NOISE_WORDS } from "./voice-heard-words.ts";
+import { matchesVoiceInboxCommand } from "./voice-inbox-command.ts";
 import { recognizeResend, type HeardMessage, type ResendOf, type ResendRecipient, type ResentBy, type VoiceCardResend } from "./voice-resend.ts";
 
 
@@ -21,11 +22,35 @@ export const VoiceUtteranceSchema = z.object({
 }).strict();
 export type VoiceUtterance = z.infer<typeof VoiceUtteranceSchema>;
 
+/** A native rewrite that may need reverting against the roster at final submission. */
+export const VoiceListenerUtteranceSchema = VoiceUtteranceSchema.extend({
+  beforeInboxRewrite: VoiceUtteranceSchema.pick({ text: true, words: true }).optional(),
+});
+export type VoiceListenerUtterance = z.infer<typeof VoiceListenerUtteranceSchema>;
+
+/** Detail text emitted when a not-running target's session is gone and cannot be relaunched or followed up. */
+export const VOICE_SESSION_UNAVAILABLE_DETAIL = "The selected session is unavailable.";
+
 export type VoiceDeliveryOutcome = "sent" | "queued" | "held" | "not-running" | "failed";
-export const VoiceCardNoticeSchema = z.object({
-  id: z.string().uuid(), title: z.string().max(256), body: z.string().max(32768),
-  remainingMs: z.number().int().positive(), scope: z.enum(["single", "both", "remaining"]).default("single"),
+export const VoiceCountdownNoticeSchema = z.object({
+  kind: z.literal("countdown").default("countdown"),
+  id: z.string().uuid(),
+  title: z.string().max(256),
+  body: z.string().max(32768),
+  remainingMs: z.number().int().positive(),
+  scope: z.enum(["single", "both", "remaining"]).default("single"),
 }).strict();
+export const VoicePickerNoticeSchema = z.object({
+  kind: z.literal("picker"),
+  id: z.string().uuid(),
+  title: z.string().max(256),
+  body: z.string().max(32768),
+  remainingMs: z.number().int().positive().optional(),
+}).strict();
+export const VoiceCardNoticeSchema = z.union([
+  VoiceCountdownNoticeSchema,
+  VoicePickerNoticeSchema,
+]);
 export type VoiceCardNotice = z.input<typeof VoiceCardNoticeSchema>;
 /** A focus race can be retried on blur. A null result ends the request without an action. */
 export type VoiceCardNoticeResult = "cancel" | "send-now" | "window-focused" | null;
@@ -41,6 +66,8 @@ export interface VoiceCard {
     /** The addressed command executed for this receipt. */
     command?: VoiceAddressedCommand;
     detail?: string;
+    /** True when a not-running target's session is gone (no relaunch or follow-up offer). */
+    unavailable?: boolean;
     /** The exact outbox row to recall, including after a two-part delivery. */
     turnId?: string;
     /** Addressed stops run as soon as routing resolves, even during a split's countdown. */
@@ -97,7 +124,7 @@ export function isTypedCaptureId(id: string): boolean {
   return id.startsWith(TYPED_CAPTURE_PREFIX);
 }
 
-export function voiceCardCanExpire(card: VoiceCard): boolean {
+export function voiceCardCanExpire(card: Pick<VoiceCard, "state" | "parts">): boolean {
   return !["pending", "resolving", "unsure", "held"].includes(card.state)
     && !card.parts.some(part => part.outcome === "held" || (part.immediateStop && !part.outcome));
 }
@@ -257,6 +284,11 @@ function tokensIn(span: string, offset: number): Token[] {
     .filter(({ raw }) => normalized(raw));
 }
 
+function openingTokens(text: string, roster: readonly SpokenName[]): Token[] {
+  const boundary = wrappedAddressBoundary(text, roster);
+  return tokensIn(text.slice(0, boundary), 0).concat(tokensIn(text.slice(boundary), boundary));
+}
+
 const OPENING_QUOTES = new Set([...WRAPPER_PAIRS].map(pair => pair[0]!).filter(mark => /\p{Quotation_Mark}/u.test(mark)));
 
 function messageQuotes(body: string, offset: number) {
@@ -341,6 +373,17 @@ export interface VoiceRouteContext {
   localHold?: boolean;
 }
 
+/** An exact roster address takes precedence over a noise-prefixed Inbox command. */
+export function isUnaddressedInboxCommand(text: string, { roster, prefixRecovery }: Pick<VoiceRouteContext, "roster" | "prefixRecovery">): boolean {
+  if (!matchesVoiceInboxCommand(text)) return false;
+  const [first, second] = openingTokens(text, roster);
+  if (first) {
+    const heard = namesStartingAt(text, first, second);
+    if (roster.some(target => exactHeardLength(heard, normalized(target.name)) !== null)) return false;
+  }
+  return !prefixRecovery || !windowStarts(text, tokensIn(text, 0), roster).some(start => start.exact);
+}
+
 /**
  * The opening-name rule (spike S3), then, with `prefixRecovery`, the address window: the
  * earliest exact call sign in the first five words. Only an exact first word is final. With the
@@ -361,8 +404,7 @@ function routeOpening(utterance: VoiceUtterance, context: VoiceRouteContext): De
   const { text, words } = utterance;
   // Keep offsets into the original capture. Name matching ignores boundary punctuation,
   // while a message made entirely of punctuation still has a body.
-  const boundary = wrappedAddressBoundary(text, context.roster);
-  const tokens = tokensIn(text.slice(0, boundary), 0).concat(tokensIn(text.slice(boundary), boundary));
+  const tokens = openingTokens(text, context.roster);
   const [firstToken, secondToken] = tokens;
   if (!firstToken) return { kind: "ignored", reason: "no-name" };
   const bodyAfter = (token: Token) => messageAfterAddress(text, 0, token.index + token.raw.length);

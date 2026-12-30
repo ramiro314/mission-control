@@ -8,6 +8,7 @@ import { currentMergeability, nextMergeability, prMergeableFromGitHub } from "@s
 import type { ConflictObservation, PrConflictTracker } from "./pr-conflicts.ts";
 import { unref } from "./util/timers.ts";
 import { recordTelemetryPrMerges, telemetryPrPollTargets } from "./telemetry/index.ts";
+import { asGitHubComponent, githubRunner, gitHubQuota } from "./github/quota.ts";
 import { run } from "./util/exec.ts";
 import { activeStackGitHub } from "./stacking/github.ts";
 import { StackMergeWatch } from "./stacking/merges.ts";
@@ -15,6 +16,8 @@ import { checkDetails } from "./github/check-details.ts";
 import { CHECK_CONTEXTS, rollUpChecks } from "./github/check-rollup.ts";
 import { noteAchievementSignal } from "./achievements/signals.ts";
 import { checkoutGitHubRepository } from "./github/repository.ts";
+
+const runGitHub = githubRunner("pr-poll");
 
 // Keeps each session's PR chip honest by asking `gh` for the pull request on the
 // session's current branch. It is the source of truth behind the chip: it
@@ -100,6 +103,14 @@ export class PrUrlPollState {
     );
     this.entries.set(url, { attempts, nextAt: now + delay });
   }
+
+  /** Drop backoff for a pull request URL (matching by canonical key) so the next tick queries it immediately. */
+  clear(url: string): void {
+    const key = pullRequestKey(url);
+    for (const entry of this.entries.keys()) {
+      if (entry === url || pullRequestKey(entry) === key) this.entries.delete(entry);
+    }
+  }
 }
 
 async function forEachConcurrent<T>(
@@ -123,7 +134,7 @@ async function forEachConcurrent<T>(
  * (`owner/name`). `--repo` is never left out: `gh`'s own choice outside a terminal is a remote
  * named `upstream` - on a fork, the parent, which an org enforcing SAML SSO refuses.
  */
-export function prListArgs(branch: string, repo: string, search?: string): string[] {
+export function prListArgs(branch: string, repo: string, search?: string, state: "all" | "open" = "all"): string[] {
   return [
     "pr",
     "list",
@@ -132,14 +143,41 @@ export function prListArgs(branch: string, repo: string, search?: string): strin
     "--head",
     branch,
     "--state",
-    "all",
+    state,
     ...(search === undefined ? [] : ["--search", search]),
     "--json",
-    "url,number,state,statusCheckRollup,createdAt,mergedAt,mergeCommit,headRefOid,mergeable,baseRefName",
+    state === "open" ? "url,state" : "url,number,state,statusCheckRollup,createdAt,mergedAt,mergeCommit,headRefOid,mergeable,baseRefName",
     "--limit",
-    // An episode search filters at GitHub, so it can afford a wider page than a branch read.
-    search === undefined ? "20" : "100",
+    // Two open results are enough to establish ambiguity. Episode searches can afford a wider page.
+    state === "open" ? "2" : search === undefined ? "20" : "100",
   ];
+}
+
+/** Find the sole open candidate on the reviewed base before verifying publication. */
+export async function queryUniqueOpenPrUrl(cwd: string, branch: string, repository: string, baseBranch?: string): Promise<string | null> {
+  const listOpen = async (base?: string): Promise<unknown> => {
+    const args = prListArgs(branch, repository, undefined, "open");
+    if (base) args.push("--base", base);
+    const result = await runGitHub(ghBin(), args, { cwd, timeoutMs: 8000 });
+    return result.code === 0 ? JSON.parse(result.stdout) as unknown : null;
+  };
+  try {
+    let rows = await listOpen(baseBranch);
+    // When the base is the default, first try the cheap branch lookup. Multiple matches
+    // require GitHub's current default and a server-side base filter before the result limit.
+    if (!baseBranch && Array.isArray(rows) && rows.length > 1) {
+      const result = await runGitHub(ghBin(), ["repo", "view", repository, "--json", "defaultBranchRef"], { cwd, timeoutMs: 8000 });
+      if (result.code !== 0) return null;
+      const defaultBranch = (JSON.parse(result.stdout) as { defaultBranchRef?: { name?: unknown } } | null)?.defaultBranchRef?.name;
+      if (typeof defaultBranch !== "string" || !defaultBranch) return null;
+      rows = await listOpen(defaultBranch);
+    }
+    if (!Array.isArray(rows) || rows.length !== 1) return null;
+    const candidate = rows[0] as { url?: unknown } | null;
+    return typeof candidate?.url === "string" && prStateOf(candidate) === "open" ? candidate.url : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -165,7 +203,7 @@ export async function queryPr(cwd: string, branch: string, episode?: EpisodeSear
     if (episode.headSha) searches.push(`${episode.headSha} created:>=${from}`);
     const candidates: PrCandidate[] = [];
     for (const search of searches) {
-      const result = await run(ghBin(), prListArgs(branch, repo.repo, search), { cwd, timeoutMs: 8000 });
+      const result = await runGitHub(ghBin(), prListArgs(branch, repo.repo, search), { cwd, timeoutMs: 8000 });
       if (result.code !== 0) return "error";
       try {
         const observedAt = Date.now();
@@ -182,7 +220,7 @@ export async function queryPr(cwd: string, branch: string, episode?: EpisodeSear
   }
   const [{ res, observedAt }, head] = await Promise.all([
     checkoutGitHubRepository(cwd).then((repo) =>
-      repo.ok ? run(ghBin(), prListArgs(branch, repo.repo), { cwd, timeoutMs: 8000 }) : null,
+      repo.ok ? runGitHub(ghBin(), prListArgs(branch, repo.repo), { cwd, timeoutMs: 8000 }) : null,
     ).then(res => ({ res, observedAt: Date.now() })),
     run("git", ["rev-parse", "HEAD"], { cwd, timeoutMs: 8000 }),
   ]);
@@ -254,7 +292,7 @@ async function queryHead(dir: string, branch?: string): Promise<string | null> {
 }
 
 async function queryPrUrl(url: string): Promise<PrStateLookup> {
-  const res = await run(
+  const res = await runGitHub(
     ghBin(),
     ["pr", "view", url, "--json", "state,mergedAt,mergeCommit,mergeable,baseRefName,headRefOid"],
     { timeoutMs: 8000 },
@@ -386,7 +424,7 @@ const HEAD_CHECKS_QUERY = `query($owner:String!,$name:String!,$number:Int!){
 async function queryHeadChecks(cwd: string, url: string, headSha: string): Promise<unknown[] | null> {
   const parts = /^https?:\/\/[^/]+\/([^/]+)\/([^/]+)\/pull\/(\d+)/.exec(url);
   if (!parts) return null;
-  const res = await run(ghBin(), ["api", "graphql", "-f", `query=${HEAD_CHECKS_QUERY}`,
+  const res = await runGitHub(ghBin(), ["api", "graphql", "-f", `query=${HEAD_CHECKS_QUERY}`,
     "-F", `owner=${parts[1]}`, "-F", `name=${parts[2]}`, "-F", `number=${parts[3]}`], { cwd, timeoutMs: 8000 });
   if (res.code !== 0) return null;
   try {
@@ -431,7 +469,7 @@ export async function pollAndReconcilePrs(
   const stackGitHub = activeStackGitHub();
   /** True when a merge must not complete anything yet: see the header. */
   const holdsMerge = (url: string, cwd: string | null, taskId: string | null): Promise<boolean> =>
-    stackMerges.holds(url, cwd, taskId, registry, stackGitHub);
+    asGitHubComponent("stacking", () => stackMerges.holds(url, cwd, taskId, registry, stackGitHub));
   /** Every merge observed this tick, landed or not: a parent's merge retargets its children. */
   const sawMerged = new Set<string>();
   const targets = registry.prPollTargets();
@@ -618,7 +656,9 @@ export async function pollAndReconcilePrs(
     dueUrls.filter((url) => !observed.has(url)),
     PR_URL_CONCURRENCY,
     async (url) => {
+      if (gitHubQuota.pause(["pr", "view", url])) return;
       const result = await lookupUrl(url);
+      if (result === "error" && gitHubQuota.pause(["pr", "view", url])) return;
       const merged = result !== "error" && result?.state === "merged" && result.mergedAt !== null;
       // A held merge keeps its URL on the ordinary backoff rather than being dropped as landed.
       const held = merged && await holdsMerge(url, null, null);
@@ -731,7 +771,7 @@ export async function pollAndReconcilePrs(
   // children pointed at the default branch now, instead of on the next Inspector tick.
   for (const url of mergedUrls.keys()) sawMerged.add(url);
   for (const match of repoFound.values()) if (match.state === "merged") sawMerged.add(match.url);
-  await stackMerges.retargetChildren(sawMerged, stackGitHub, now);
+  await asGitHubComponent("stacking", () => stackMerges.retargetChildren(sawMerged, stackGitHub, now));
 }
 
 /**
@@ -826,11 +866,20 @@ export function startPrPoller(
   };
 
   const unsubscribe = onFeatureFlagsChanged(() => { void tick(); });
+  // When GitHub Inspector observes a merge (or Shipping merges a PR directly), clear any by-URL
+  // backoff for that PR and run a poll tick immediately so auto-completion does not wait out a
+  // multi-minute backoff window.
+  const unsubscribeInspection = registry.onInspectionUpdated((e) => {
+    if (e.observedState !== "MERGED" && e.ledger.mergedAt === null) return;
+    urlState.clear(e.ledger.url);
+    void tick();
+  });
   void tick();
   return () => {
     stopped = true;
     unsubscribe();
     unsubscribeRunChanges();
+    unsubscribeInspection();
     if (timer) clearTimeout(timer);
   };
 }

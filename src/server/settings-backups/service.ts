@@ -1,9 +1,10 @@
 import { reloadFeatureFlags } from "../feature-flags/index.ts";
 import { reloadShaping } from "../shaping/index.ts";
 import { reloadVoiceConfig } from "../voice/config.ts";
-import { syncWindowBackground } from "../ui-config.ts";
+import { reloadUiConfig } from "../ui-config.ts";
 import { randomBytes } from "node:crypto";
-import type { CostConfig, SkillsConfig } from "@shared/protocol.ts";
+import type { CostConfig } from "@shared/protocol.ts";
+import type { SkillsConfig } from "@shared/skills-config.ts";
 import {
   dailySettingsBackupId,
   preRestoreSettingsBackupId,
@@ -16,6 +17,7 @@ import {
   type SettingsRestorePreviewResult,
   type SettingsRestoreResult,
 } from "@shared/settings-backups.ts";
+import { recountPrLines } from "../cost-dashboard.ts";
 import { getCostConfig, preflightCostReconcile, reconcileCostTelemetry } from "../cost.ts";
 import type { Registry } from "../registry.ts";
 import { publishSettingsStatus } from "../settings-status.ts";
@@ -41,7 +43,7 @@ import {
   restoreResidentProfilesInTransaction,
 } from "../residents/store.ts";
 import { restoreResidentMcpSecretsInTransaction } from "../residents/mcp-store.ts";
-import { APP_CONFIG_ENTRIES } from "@shared/app-config-entries.ts";
+import { APP_CONFIG_ENTRIES, type AppConfigEntry } from "@shared/app-config-entries.ts";
 import { withWorktreeCleanupLock } from "../worktrees/cleanup-lock.ts";
 
 export interface SettingsBackupErrorStatus {
@@ -298,8 +300,8 @@ export class SettingsBackupService {
       });
     }
 
-    const restoredInspector = stage.staged.config.some(item => item.changed && item.entry.key === APP_CONFIG_ENTRIES.inspector.key);
-    const warnings = this.reconcileAfterCommit(restoredInspector);
+    const restored = (entry: AppConfigEntry) => stage.staged.config.some(item => item.changed && item.entry.key === entry.key);
+    const warnings = this.reconcileAfterCommit(restored(APP_CONFIG_ENTRIES.inspector), restored(APP_CONFIG_ENTRIES.costDashboard));
     return SettingsRestoreResultSchema.parse({
       status: "restored",
       snapshotId: stage.staged.snapshot.id,
@@ -310,7 +312,7 @@ export class SettingsBackupService {
     });
   }
 
-  private reconcileAfterCommit(restoredInspector: boolean): string[] {
+  private reconcileAfterCommit(restoredInspector: boolean, restoredCostDashboard: boolean): string[] {
     const warnings: string[] = [];
     const attempt = (label: string, operation: () => unknown): void => {
       try {
@@ -340,12 +342,14 @@ export class SettingsBackupService {
       attempt("Settings status reconciliation failed", () => publishSettingsStatus(registry));
     }
     attempt("Skills reconciliation failed", this.runtime.reconcileSkills ?? (() => reconcileSkills()));
-    // A restored skin decides the desktop window's next launch colour, as a picked one does.
-    attempt("Window background reconciliation failed", () => syncWindowBackground());
+    // A restored skin decides the desktop window's next launch colour, and restored inbox settings
+    // update daemon figures immediately.
+    attempt("UI config reconciliation failed", () => reloadUiConfig());
     attempt(
       "Cost reconciliation failed",
       () => (this.runtime.reconcileCost ?? reconcileCostTelemetry)(getCostConfig()),
     );
+    if (restoredCostDashboard) attempt("Cost dashboard reconciliation failed", recountPrLines);
     return warnings.slice(0, SETTINGS_BACKUP_LIMITS.previewItems);
   }
 }

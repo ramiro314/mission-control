@@ -20,6 +20,7 @@ execFileSync("git", ["add", "README.md"], { cwd: repo });
 execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "fixture"], { cwd: repo });
 
 const {
+  closeDb,
   openDb,
   markWorkCycleActive,
   completeWorkCycle,
@@ -35,7 +36,10 @@ const { WorkflowManager } = await import("../src/server/workflows/manager.ts");
 const { buildApp } = await import("../src/server/routes.ts");
 const { setForemanConfig } = await import("../src/server/foreman/config.ts");
 
-after(() => rmSync(root, { recursive: true, force: true }));
+after(() => {
+  closeDb();
+  rmSync(root, { recursive: true, force: true });
+});
 openDb();
 
 const registry = new Registry();
@@ -570,6 +574,41 @@ test("a blocked session's ship-recovery claim is refused at the route and at the
   assert.equal(accepted.status, 200, await accepted.clone().text());
 });
 
+test("a plan form the operator snoozes after selection has the ship-recovery claim refused at the route and at the registry write", async () => {
+  const { sessionId, noteKey, taskId } = seed("-snoozed-plan");
+  const identity = {
+    taskId, logicalKey: noteKey, generation: 1, decisionGeneration: null, decisionOutcome: null,
+    reason: "idle_empty" as const, attempt: 1,
+  };
+  // The worker selected this recovery on an idle session with nothing outstanding; the claim is
+  // the one it would post. Then the agent's filed plan form is snoozed before delivery.
+  const claim = { ...identity, marker: shipRecoveryMarker(identity), payloadSummary: "Resume the bounded implementation task." };
+  const plan = reviews.create(sessionId, "plan-decisions", "Linter rollout plan", "# Linter rollout", [
+    { id: "q", question: "Which linter?", options: [{ id: "a", label: "biome" }, { id: "b", label: "eslint" }] },
+  ], { waitMode: "message" });
+  reviews.snooze(plan.id, 60 * 60_000, { mode: "hold" });
+  const held = registry.getSession(sessionId)!;
+  assert.equal(held.pendingReviews, 0, "a snoozed plan is not amber");
+  assert.equal(held.snoozedPlanForms, 1);
+
+  const refused = await app.request(`/api/sessions/${sessionId}/queue/ship-recovery/claim`, {
+    method: "POST", headers, body: JSON.stringify(claim),
+  });
+  assert.equal(refused.status, 409);
+  // The write boundary reads the live session, which closes the window in which the plan is
+  // snoozed while the route awaits the checkout diff.
+  assert.equal(registry.claimPromptedRecovery(sessionId, claim), null, "the registry claimed for a session holding a snoozed plan");
+  assert.equal(getQueueRow(noteKey)?.promptedRecovery ?? null, null, "a refused claim spent an attempt");
+
+  // Control: once the agent takes the plan back, the same claim goes through.
+  reviews.withdrawQuestion(sessionId, plan.id, "The scope changed.");
+  assert.equal(registry.getSession(sessionId)?.snoozedPlanForms, 0);
+  const accepted = await app.request(`/api/sessions/${sessionId}/queue/ship-recovery/claim`, {
+    method: "POST", headers, body: JSON.stringify(claim),
+  });
+  assert.equal(accepted.status, 200, await accepted.clone().text());
+});
+
 test("a session awaiting its own background process has its ship-recovery claim refused until the deadline, at the route and at the registry write", async () => {
   const wait = (expectedBy: number) => ({
     what: "CI checks on PR #7", wakeSource: "command" as const, expectedBy, referenceUrl: null, details: null,
@@ -742,5 +781,82 @@ test("a plan binding switched to Manual while the claim reads the diff refuses t
     assert.equal(registry.getQueue(seeded.sessionId)?.promptedRecovery ?? null, null, "no attempt was claimed");
   } finally {
     workflows.planPublicationContext = original;
+  }
+});
+
+test("post-PR holds spend one durable claim per fingerprint and at most three per PR", async () => {
+  const { holdFingerprint } = await import("../src/server/foreman/ship-shepherd.ts");
+  const { sessionId, noteKey, taskId } = seed("-post-pr");
+  const live = () => registry.getSession(sessionId)!;
+  const post = (path: string, body: unknown) => app.request(`/api/sessions/${sessionId}/${path}`, {
+    method: "POST", headers, body: JSON.stringify(body),
+  });
+  const claim = (body: unknown) => post("queue/ship-recovery/claim", body);
+  const hold = (id: string, number = 7) => {
+    const url = `https://github.com/o/r/pull/${number}`;
+    const session = live();
+    Object.assign(session, { prState: "open", prNumber: number, prUrl: url });
+    markWorkCycleActive(noteKey, Date.now());
+    completeWorkCycle(noteKey, Date.now(), Date.now());
+    session.workCycle = workCycleFor(noteKey)!;
+    const generation = session.workCycle.generation;
+    const episodeKey = "intent:1:1";
+    assert.ok(registry.consumePromptedGeneration(sessionId, {
+      logicalKey: noteKey, generation, ask: false, directHandoff: null,
+      expectedIntent: { objective: "Implement the requested fix", objectiveVersion: 1, promptRevision: 1, episodeKey },
+      decision: { outcome: "held", summary: `Review ${generation}`,
+        gaps: [{ id, path: "test/retry.ts", detail: `Fix ${id}`, strikes: generation }] },
+    }));
+    const decision = queues.get(sessionId)!.promptedDecision!;
+    assert.equal(decision.heldPrUrl, url);
+    const identity = {
+      taskId, logicalKey: noteKey, generation, episodeKey, decisionGeneration: generation,
+      decisionOutcome: "held" as const, reason: "held_gaps" as const, attempt: 1,
+      postPr: { url, fingerprint: holdFingerprint(decision) },
+    };
+    return { ...identity, marker: shipRecoveryMarker(identity), deliveryRoute: "immediate-held" as const, payloadSummary: "Fix tests" };
+  };
+  const first = hold("retry");
+  assert.equal((await claim({ ...first, deliveryRoute: "shepherd" })).status, 409);
+  const accepted = await claim(first);
+  assert.equal(accepted.status, 200, await accepted.clone().text());
+  assert.equal(queues.get(sessionId)?.promptedRecovery?.nextEligibleAt, null);
+  assert.equal((await claim(first)).status, 409, "unknown delivery stays spent");
+  const inject = () => post("inject", { origin: "foreman", text: "Fix tests", postPrHoldMarker: first.marker });
+  const runs = workflows.runs;
+  workflows.runs = () => [{ noteKey, sessionId, status: "running" } as ReturnType<typeof runs>[number]];
+  try {
+    assert.match(await (await inject()).text(), /active workflow/);
+  } finally {
+    workflows.runs = runs;
+  }
+  live().state = "working";
+  assert.match(await (await inject()).text(), /no longer idle/);
+  live().state = "idle";
+  live().prState = "closed";
+  assert.match(await (await inject()).text(), /closed/);
+  live().prState = "open";
+  assert.equal((await post("queue/ship-recovery/delivery", { ...first, delivery: "delivered" })).status, 200);
+  assert.equal((await inject()).status, 409, "a resolved claim cannot type again");
+  assert.equal((await claim(hold("flaky"))).status, 200);
+  const duplicate = await claim(hold("retry"));
+  assert.equal(duplicate.status, 409);
+  assert.match(await duplicate.text(), /duplicate held gaps/);
+  assert.equal((await claim(hold("coverage"))).status, 200);
+  const capped = await claim(hold("lint"));
+  assert.equal(capped.status, 409);
+  assert.match(await capped.text(), /limit reached/);
+  const next = hold("retry", 8);
+  assert.equal((await claim(next)).status, 200, "a different PR has its own budget");
+  assert.equal((await post("queue/ship-recovery/delivery", { ...next, delivery: "confirmed_undelivered" })).status, 200);
+  assert.equal(queues.get(sessionId)?.promptedRecovery?.nextEligibleAt, null);
+  assert.equal((await claim(next)).status, 409, "confirmed non-delivery cannot rearm a post-PR hold");
+  const { prHoldRefusal } = await import("../src/server/db.ts");
+  const { DatabaseSync } = await import("node:sqlite");
+  const reader = new DatabaseSync(join(home, "harness.db"), { readOnly: true });
+  try {
+    assert.match(prHoldRefusal(first, reader) ?? "", /duplicate/, "a separate connection sees the durable claim");
+  } finally {
+    reader.close();
   }
 });

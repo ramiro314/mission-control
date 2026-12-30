@@ -7,10 +7,6 @@ import { tempDir } from "./temp-root.mjs";
 
 const home = tempDir("mission-local-inspector-credential-retry-");
 process.env.MISSION_HOME = home;
-after(async () => {
-  await settleRepositoryArtifacts();
-  rmSync(home, { recursive: true, force: true });
-});
 
 const { settleRepositoryArtifacts } = await import("./helpers/repository-artifacts.ts");
 const { DEFAULT_WORKFLOW_POLICY } = await import("../src/shared/workflow.ts");
@@ -22,7 +18,7 @@ const { claudeProviderFailure } = await import("../src/server/llm/provider-failu
 const { applyFeatureFlagIntent } = await import("../src/server/feature-flags/index.ts");
 const { getInspectorConfig, setInspectorConfig } = await import("../src/server/inspector/config.ts");
 const { InspectorConfigPatchSchema } = await import("../src/shared/protocol.ts");
-const { seed, repository, capture, audit, clean, usage } = await import("./helpers/local-inspector-accounting-fixture.ts");
+const { seed, repository, capture, audit, clean, usage, DEFAULT_GIT_BINARY } = await import("./helpers/local-inspector-accounting-fixture.ts");
 type ProviderLaunch = import("./helpers/local-inspector-accounting-fixture.ts").ProviderLaunch;
 
 const prior = InspectorConfigPatchSchema.parse(getInspectorConfig());
@@ -31,6 +27,12 @@ setInspectorConfig({ enabled: true, localReview: true, runner: "claude", model: 
 after(() => {
   setInspectorConfig(prior);
   applyFeatureFlagIntent({ kind: "flag", id: "local-inspector-opt-in", enabled: false });
+});
+const { closeDb } = await import("../src/server/db.ts");
+after(async () => {
+  await settleRepositoryArtifacts();
+  closeDb();
+  rmSync(home, { recursive: true, force: true });
 });
 
 const FIRST = "fixture-access-token-first-0001";
@@ -59,7 +61,7 @@ type Engine = InstanceType<typeof WorkflowEngine>;
 /** Each read of the login returns the next scripted value; the last one repeats. */
 async function harness(t: TestContext, id: string, logins: Login[], rejected: (token: string) => boolean,
   /** Runs as the engine records the refused first call, just before it decides whether to retry. */
-  atFirstRefusal?: (engine: Engine) => void) {
+  atFirstRefusal?: (engine: Engine) => void, refresh?: () => Promise<void>) {
   const source = repository();
   t.after(() => rmSync(source.repo, { recursive: true, force: true }));
   const store = seed(id, source.repo, graph as never);
@@ -84,7 +86,7 @@ async function harness(t: TestContext, id: string, logins: Login[], rejected: (t
   };
   const executor = new LocalPersonaWorkloadExecutor({
     materializer: WorkflowRepositoryArtifactService.forRoot(store),
-    repositoryMcpBundle: "/fixture/repository-mcp.mjs", nodeBinary: process.execPath, gitBinary: "/usr/bin/git",
+    repositoryMcpBundle: "/fixture/repository-mcp.mjs", nodeBinary: process.execPath, gitBinary: DEFAULT_GIT_BINARY,
     providerBinary: async () => "/fixture/claude",
     providerEnvironment: (provider, privateHome, review) => repositoryProviderEnvironment(provider, privateHome, review, {
       env: {}, readClaudeLogin, readCodexLogin: async () => assert.fail("Codex login read"),
@@ -92,6 +94,7 @@ async function harness(t: TestContext, id: string, logins: Login[], rejected: (t
     providers: { claude, codex: async () => assert.fail("Codex launched") },
   });
   const engine = new WorkflowEngine(store, undefined, {
+    claudeLogin: refresh && { readClaudeLogin, refresh },
     workflowPolicy: () => ({ ...DEFAULT_WORKFLOW_POLICY, checksEnabled: true, repoAllowlist: [source.repo] }),
     repositoryExecutor: executor,
   });
@@ -120,7 +123,11 @@ async function harness(t: TestContext, id: string, logins: Login[], rejected: (t
   const reviewCalls = () => (store.runDetail(runId)?.llmCalls ?? []).filter(call => call.purpose === "inspector_review");
   for (;;) {
     const latest = store.latestAttemptForNode(submissionId, "inspect");
-    if (latest && (latest.state === "completed" || latest.state === "error")) break;
+    if (latest?.state === "error" && latest.retryAt && refresh && !engine.hasInFlightWork()) {
+      assert.match(latest.error!, /waiting for Claude Code/);
+      assert.equal(store.getRun(runId)?.status, "blocked");
+      await engine.reconcileInspectorWaits(latest.retryAt);
+    } else if (latest?.state === "completed" || (latest?.state === "error" && !latest.retryAt)) break;
     if (atFirstRefusal && refused && reviewCalls().every(call => call.state !== "running")) {
       await new Promise(resolve => setTimeout(resolve, 300));
       if (reviewCalls().every(call => call.state !== "running")) break;
@@ -136,6 +143,19 @@ async function harness(t: TestContext, id: string, logins: Login[], rejected: (t
   // The Command allowance: spent only once a provider returns, so a refused launch spends nothing.
   return { reads, tokens, deadlines, calls, latest, detail, logged, spent: store.checkRunsSpent(runId, "inspector", null) };
 }
+
+test("the original Inspector resumes on a new login without logging CLI errors or private data", async t => {
+  let refreshes = 0;
+  const stale = { token: FIRST, expiresAt: 1 };
+  const h = await harness(t, "lapsed-then-renewed", [stale, stale, { token: SECOND }], () => false,
+    undefined, async () => { refreshes++; throw Error("private CLI failure"); });
+  assert.equal(refreshes, 1);
+  assert.equal(h.latest.state, "completed");
+  assert.equal(h.spent, 1);
+  assert.equal(h.tokens.length, 1);
+  assert.deepEqual(h.calls.map(c => [c.attempt, c.state]), [[1, "failed"], [2, "succeeded"]]);
+  assert.doesNotMatch(JSON.stringify([h.detail, h.logged]), /private CLI failure/);
+});
 
 test("a revoked copy is retried once with a fresh read of the login, and the review completes", async t => {
   const h = await harness(t, "revoked-then-good", [{ token: FIRST }, { token: SECOND }], token => token === FIRST);

@@ -1,3 +1,5 @@
+import type { WhatsNewCard } from "./whats-new.ts";
+import type { RepoSetupChangedEvent } from "./repo-setup.ts";
 import type { FeatureFlagsConfig } from "./feature-flags.ts";
 import type { ShapingConfigView, ShapingSignInView } from "./shaping.ts";
 import type { ManagedPlanPolicy, TaskPlanInput, PlanIdentity } from "./managed-plans.ts";
@@ -28,6 +30,7 @@ import type {
 } from "./file-comments.ts";
 import type { InspectorPosture, ResolvedInspectorModel } from "./inspector.ts";
 import type { LlmJobId, ResolvedLlmJobModel } from "./llm-jobs.ts";
+import type { ProviderModelCatalogIds } from "./model.ts";
 import type { AutomationRoleCost } from "./llm-spend.ts";
 import type { LineSummary } from "./line.ts";
 import type { ClaudeTransport, CodexTransport, GeminiTransport, LlmRunnerId, ResolvedLlmRunner } from "./llm.ts";
@@ -46,7 +49,7 @@ import type {
 import type { ForemanInstructionsSource, HtmlBlockPathStep } from "./protocol.ts";
 import type { SkillEnforcement } from "./skills.ts";
 import type { GrillFirstTaskKind } from "./task.ts";
-import type { TaskSourceRef } from "./task-source.ts";
+import type { TaskSourceCloseSummary, TaskSourceRef } from "./task-source.ts";
 import type { TelemetrySettingsSummary } from "./telemetry.ts";
 import type { TerminalBackendId, TerminalHandle } from "./terminal.ts";
 import type {
@@ -72,7 +75,7 @@ import type {
  * VALUES (a `z.enum`, a `<select>`), and a union alone cannot produce them - which
  * is how three hand-kept copies of two strings came to exist.
  */
-export const AGENT_TYPES = ["claude", "codex", "pi", "gemini"] as const;
+export const AGENT_TYPES = ["claude", "codex", "pi", "gemini", "factory"] as const;
 
 export type AgentType = (typeof AGENT_TYPES)[number];
 
@@ -340,7 +343,7 @@ export interface SessionMeta {
 }
 
 /** Which estimator produced the API-equivalent dollar figure. */
-export type CostBasis = "reported" | "api-equivalent" | "unpriced";
+export type CostBasis = "reported" | "api-equivalent" | "quota-only" | "unpriced";
 
 /**
  * One session's estimated API-equivalent cost, summed out of the `usage_ledger`.
@@ -374,11 +377,11 @@ export interface SessionCost {
 }
 
 /** One subscription rate-limit window, normalized from a harness's live usage source. */
-export interface RateLimitWindow {
+export interface AccountRateLimitWindow {
   /** 0-100. The harness's own number; we never derive it. */
   usedPercentage: number;
-  /** When the window rolls over, in epoch SECONDS. */
-  resetsAt: number;
+  /** Epoch seconds. An unused bucket can have no reset scheduled yet. */
+  resetsAt: number | null;
   id?: string;
   label?: string;
   durationMinutes?: number;
@@ -386,9 +389,13 @@ export interface RateLimitWindow {
   recordedAt?: number;
 }
 
+export interface RateLimitWindow extends AccountRateLimitWindow {
+  resetsAt: number;
+}
+
 export interface RateLimitSource {
   source: AgentType;
-  windows: RateLimitWindow[];
+  windows: AccountRateLimitWindow[];
   updatedAt: number;
 }
 
@@ -408,6 +415,15 @@ export interface RateLimits {
   sevenDay: RateLimitWindow | null;
   /** Epoch ms when either saved window last changed. */
   updatedAt: number;
+}
+
+/** What the pull requests merged in the last 7 days cost on average, whenever it was spent. */
+export interface MergedPrCost {
+  /** Null when none merged, or when no charge behind them has a known price. */
+  usd: number | null;
+  merged: number;
+  /** Charges with no known price, which `usd` therefore leaves out. */
+  unpriced: number;
 }
 
 /** Fleet-wide estimated usage cost for the topbar strip. */
@@ -434,6 +450,12 @@ export interface FleetCost {
    * the Inspector being enabled, so this counts on every install.
    */
   prsToday: number;
+  /**
+   * The cost dashboard's cost per merged pull request over the last 7 days, which the per-PR
+   * surfaces show in place of today's average. Absent while the dashboard is switched off, and
+   * null while it is on and the figure is not known yet. Read it with `perPrFigure`.
+   */
+  perMergedPr?: MergedPrCost | null;
   rateLimits: RateLimits | null;
   /** Saved Claude windows, including expired readings. Never treat these as current quota. */
   lastKnownRateLimits?: RateLimits | null;
@@ -572,6 +594,21 @@ export interface RestoringSession {
 export const SESSION_BLOCKER_KINDS = ["question", "dependency", "service", "other"] as const;
 export type SessionBlockerKind = (typeof SESSION_BLOCKER_KINDS)[number];
 
+/**
+ * A context-window notice on a session.
+ *
+ * - `connectors_dropped` (`Session.connectorsNotice`): a system resident started with Mission
+ *   Control's tools only, because its connectors would not fit. Lasts as long as that start,
+ *   whatever its turns do.
+ * - `turn_overflow` (`Session.contextNotice`): the provider refused the last turn as too long for
+ *   the model's window. Replaced on every refused turn and cleared by the next turn that fits.
+ */
+export interface SessionContextNotice {
+  kind: "connectors_dropped" | "turn_overflow";
+  message: string;
+  at: number;
+}
+
 /** Field limits a blocker is validated against, shared by the MCP tool and the daemon. */
 export const SESSION_BLOCKER_LIMITS = {
   reason: 200,
@@ -700,6 +737,11 @@ export interface ManagedEpisodeView {
   deliveryOutcome: string | null;
   observedPrState: PrState | "observed" | null;
   checkouts: string[];
+  /**
+   * A resident's episode, which the daemon recovers or ends by itself (`ResidentRecovery`): never
+   * offered to a person to resume or complete. Present only on session history reads.
+   */
+  resident?: true;
   /** Per owned checkout recovery-diff state. Present only on session history reads. */
   recovery?: RecoveryCheckoutView[];
 }
@@ -884,6 +926,27 @@ export interface Session {
    * reports a known built-in mode.
    */
   permissionMode: PermissionMode | null;
+  /** Why the driver kept a stricter mode when it opened the conversation. */
+  permissionModeNotice?: string;
+  /**
+   * Why its last turn did not fit its model's context window, in plain words (`turn_overflow`).
+   * Set by every turn the provider refused as too long and cleared by the next turn that fits.
+   * See `docs/residents.md#when-a-launch-would-not-fit`.
+   */
+  contextNotice?: SessionContextNotice;
+  /**
+   * Why this start runs without its connectors (`connectors_dropped`): the start preflight found
+   * they would not fit and started a system resident with Mission Control's tools only. Set once
+   * per start, by the driver or the supervisor, and never changed by a turn, so it stands beside
+   * any refused turn's notice for as long as the start lasts.
+   */
+  connectorsNotice?: SessionContextNotice;
+  /**
+   * Remote Control on an Agent SDK session (`remote-control` preview): off, connecting, on with
+   * its claude.ai link, or the CLI's error. Absent for a session that never had it turned on and
+   * for every terminal session. The link is the operator's alone; see `SessionRemoteControl`.
+   */
+  remoteControl?: import("./remote-control.ts").SessionRemoteControl;
   /**
    * Every terminal pane this session is reachable through, in naming-priority order and at
    * most one per backend. Empty for an unintegrated terminal or an SDK runtime.
@@ -964,6 +1027,13 @@ export interface Session {
    */
   openQuestions: number;
   /**
+   * Count of filed plan forms (`isFiledGate`) the operator snoozed with Remind me later. They are
+   * in neither count above, so the session is not amber, but its agent is still stopped on an
+   * unapproved plan: everything that would hold for an amber session holds for this one too
+   * (`heldBySnoozedPlan`). Absent from an older daemon's snapshot; read it as zero.
+   */
+  snoozedPlanForms?: number;
+  /**
    * The current task projected onto this session's views.
    *
    * Assigned tasks correlate by `Task.sessionId`; dispatched tasks fall back to the
@@ -993,7 +1063,7 @@ export interface Session {
   meta: SessionMeta | null;
   /** SDK launch/accepted model, projected from sdk_sessions.model. Observed turn metadata stays separate. */
   configuredModel?: string | null;
-  /** A passive read has established the effort baseline for this exact live identity. */
+  /** A passive read or the owning SDK driver has established the effort baseline for this live identity. */
   effortBaselineReady: boolean;
   /**
    * An effort the operator chose, the harness ACCEPTED, and the conversation has not run
@@ -1296,6 +1366,8 @@ export interface PaneDialog {
    * folder-trust check. A driver is told which.
    */
   kind?: "permission" | "question" | "plan" | "approval" | "trust";
+  /** Collect a human answer in the attention inbox only, bound to this exact request. */
+  operatorInboxOnly?: true;
   /**
    * The questions of a multi-question form; absent for a pane dialog and for a driver
    * request that asks one thing. See `SessionRequestQuestion`.
@@ -1381,6 +1453,8 @@ export interface ForemanEpisode {
   /** Same key as the note: `agentSessionId` when known, else the synthetic id. */
   noteKey: string;
   sessionId: string;
+  /** Task owning the session when this episode was created, or null if taskless / pre-migration. */
+  taskId?: string | null;
   /** `Pending.marker` - the stable id of this waiting episode. */
   marker: string;
   situation: string;
@@ -1891,6 +1965,12 @@ export interface SessionQueue {
  * - `verification_failed`: verification INFRASTRUCTURE failed repeatedly and hit its cap.
  *   Deliberately not `held`: no model ever judged this work, so a later recovery must not
  *   send a verifier summary back that does not exist.
+ * - `operator_submitted`: the operator's **Submit now** or **Accept intent and start workflow**
+ *   started the bound Foreman Complete workflow that Foreman's own pass had not started
+ *   (`submitUnstartedWorkflow`, origin `operator`).
+ * - `auto_submitted`: reserved for Foreman's own submit of such a workflow at the end of its
+ *   countdown (origin `foreman`), and for nothing else, so a count of it measures only
+ *   unattended submits. No build writes it yet.
  * - `workflow_latched`: historical. The fork's completion latch recorded it, when a bound
  *   Workflow had already completed a run for the intent episode, until the 2026-11-28 sync
  *   adopted upstream's publication comparison. Nothing produces it now; stored rows keep it.
@@ -1904,6 +1984,8 @@ export const PROMPTED_COMPLETION_OUTCOMES = [
   "empty",
   "verification_failed",
   "direct_handoff_undelivered",
+  "operator_submitted",
+  "auto_submitted",
   "workflow_latched",
 ] as const;
 export type PromptedCompletionOutcome = (typeof PROMPTED_COMPLETION_OUTCOMES)[number];
@@ -1944,6 +2026,15 @@ export interface PromptedCompletionDecision {
   gaps: PromptedCompletionGap[];
   /** Consecutive held decisions in this episode, including this one. */
   heldRound?: number;
+  /** PR at hold time. Null means a known but unavailable PR. Absent before publication. */
+  heldPrUrl?: string | null;
+  /**
+   * Set only on a `retired` decision whose session had an active Foreman Complete binding when
+   * the completed diff was found to hold only review artifacts: the retire stopped Foreman's own
+   * claim, and the bound workflow is still waiting to start (`workflowUnstarted` cause
+   * `artifact_only`). Absent on every other decision and on rows written before it existed.
+   */
+  bindingPending?: true;
   decidedAt: number;
 }
 
@@ -1957,6 +2048,9 @@ export const PROMPTED_RECOVERY_REASONS = [
   "idle_ambiguous",
   "direct_handoff_missing_pr",
   "verification_failed",
+  // A bound Foreman Complete workflow that has not started after finished work. Reserved for
+  // the continuation the auto-submit phase sends; no shepherd decision produces it yet.
+  "workflow_unstarted",
 ] as const;
 export type PromptedRecoveryReason = (typeof PROMPTED_RECOVERY_REASONS)[number];
 
@@ -1973,7 +2067,7 @@ export type PromptedRecoveryDeliveryState =
 /**
  * The daemon-owned current recovery projection for one logical session.
  *
- * Attempts 1 through 3 may deliver one instruction. Attempt 4 is the terminal, visible
+ * A post-PR hold gets one claim with no retry. Before a PR, attempts 1 through 3 may deliver one instruction. Attempt 4 is the terminal, visible
  * escalation and never types. A confirmed non-delivery keeps the same attempt number and
  * marker eligible so the worker may safely retry it; an unknown result remains spent.
  */
@@ -1987,12 +2081,14 @@ export interface PromptedRecoveryState {
   decisionGeneration: number | null;
   decisionOutcome: PromptedCompletionOutcome | null;
   reason: PromptedRecoveryReason;
-  /** Deterministic idempotency key derived from task/key/generation/reason/attempt. */
+  /** A one-shot relay on this PR, outside the pre-publication retry budget. */
+  postPr?: { url: string; fingerprint: string };
+  /** Deterministic idempotency key derived from the recovery identity. */
   marker: string;
   /** 1..3 are delivery attempts; 4 is exhaustion escalation. */
   attempt: number;
   claimedAt: number;
-  /** Server-time boundary for the next attempt or escalation; null once escalated. */
+  /** Server-time boundary for the next attempt or escalation, null for one-shot or terminal claims. */
   nextEligibleAt: number | null;
   lastDelivery: PromptedRecoveryDeliveryState;
   /** Bounded one-line description of what was or may have been delivered. */
@@ -2383,6 +2479,10 @@ export interface BlockedPr {
 
 // ---- dispatched tasks (agents) ----
 
+export const SHIP_TASK_KIND = "ship";
+export const BUGFIX_TASK_KIND = "bugfix";
+export const DOCUMENT_TASK_KIND = "document";
+
 /**
  * What a dispatched task is FOR: ship = deliver a change (PR/merge);
  * scout = investigate/audit and report; plan = produce a reviewed plan, which can then
@@ -2402,7 +2502,7 @@ export interface BlockedPr {
  * APPEND, never reorder: `ship` at index 0 is the default every automated writer takes,
  * and the read paths that degrade an unknown persisted kind land on it.
  */
-export const TASK_KINDS = ["ship", "scout", "plan", "pipeline", "chat", "bugfix", "document", "resident", "shape"] as const;
+export const TASK_KINDS = [SHIP_TASK_KIND, "scout", "plan", "pipeline", "chat", BUGFIX_TASK_KIND, DOCUMENT_TASK_KIND, "resident", "shape"] as const;
 
 export type TaskKind = (typeof TASK_KINDS)[number];
 
@@ -2746,7 +2846,7 @@ export type ManualWorktreeRequestView =
 
 export interface Task {
   /** Null or absent on historical tasks means a Git checkout. */
-  workspaceKind?: "resident-workspace" | null;
+  workspaceKind?: "resident-workspace" | "remediation-workspace" | null;
   id: string;
   /**
    * The work unit this task belongs to, `wu_<ULID>` (`isWorkUnitId`, @shared/work-unit.ts), or
@@ -2756,6 +2856,12 @@ export interface Task {
    * changes it. Only `TaskManager` mints or copies it. See `docs/work-units.md`.
    */
   workUnitId: string | null;
+  /**
+   * The work stream this task belongs to, `ws_<ULID>` (`isWorkStreamId`, @shared/work-stream.ts),
+   * or null for the Default stream (D1, D16). Mutable at any status (D8). Absent on legacy rows
+   * or snapshots from older daemons, which reads as Default (`null`).
+   */
+  workStreamId?: string | null;
   /** Short label - source of the terminal home name slug and the card title. */
   title: string;
   /** The full task prompt delivered as the agent's first message. */
@@ -2892,6 +2998,11 @@ export interface Task {
    * refresh, and never read to create a dependency edge.
    */
   sourceParent: TaskSourceRef | null;
+  /**
+   * Active recoverable failure/unknown status from a delete-with-source-close attempt on this
+   * backlog task. Absent when no recovery is pending; never carries free-text reason content.
+   */
+  sourceClose?: TaskSourceCloseSummary | null;
   /**
    * The provider run this pipeline dispatch owns.
    *
@@ -3315,6 +3426,11 @@ export interface TaskSummary {
    */
   workUnitId?: string | null;
   /**
+   * The task's work stream id (`ws_<ULID>`), or null for Default (D1, View 03). Only populated
+   * while the `work-streams` preview flag is enabled; absent reads as Default (`null`).
+   */
+  workStreamId?: string | null;
+  /**
    * `Task.shaping`, carried to the session card only while `currentShaping` shows it. Absent
    * otherwise, so every unshaped card's payload is what it was before shaping existed. Readers
    * still compare its `sessionId` with the session they draw.
@@ -3589,7 +3705,12 @@ export interface ReviewItem {
   sessionId: string;
   kind: ReviewKind;
   title: string;
-  /** Markdown for `plan`/`plan-decisions`, a unified diff for `diff`, a question for `input`. */
+  /**
+   * Markdown for `plan`/`plan-decisions`, a unified diff for `diff`, or the question/context prose
+   * for `input`. When `bodyIsContext` is `true` on a structured `request_input` review, `body`
+   * holds only submitted `context` and `decisions[0].question` holds the authoritative question;
+   * legacy structured rows without `bodyIsContext` may store combined `question` + `context` here.
+   */
   body: string;
   status: ReviewStatus;
   /**
@@ -3625,6 +3746,10 @@ export interface ReviewItem {
   snoozable?: boolean;
   /** Explicit workflow decision provenance. Absent on questions from before it was recorded. */
   workflowDecisionEligible?: boolean;
+  /** True when the desktop verified this review answer as an authoritative workflow decision. */
+  workflowDecisionVerified?: boolean;
+  /** Owning task id captured when this review was created, when the session had one. */
+  taskId?: string | null;
   /** The operator's "Remind me later", while snoozed and after it comes back. Absent if never. */
   snooze?: ReviewSnooze | null;
   /**
@@ -3644,6 +3769,18 @@ export interface ReviewItem {
    */
   meanwhile?: string | null;
   /**
+   * Original unclipped Markdown question filed through `request_input`, preserved independently
+   * of the plain-text preview in `title` and any separately submitted `context` in `body`.
+   * Persisted (`reviews.question`); absent on older rows and non-`request_input` reviews.
+   */
+  question?: string | null;
+  /**
+   * True when a structured `request_input` review (`decisions[0].id === "q"`) stores only its
+   * separately submitted `context` in `body`, distinguishing new context-only rows from legacy
+   * rows whose `body` combined the question and context. Persisted (`reviews.body_is_context`).
+   */
+  bodyIsContext?: boolean;
+  /**
    * Why the daemon closed this question unanswered, when it recorded one. `"merged"`: the task's
    * pull request merged with the question still outstanding, which completes the task and settles
    * the question `orphaned`. Persisted (`reviews.closed_reason`); absent on every other row.
@@ -3657,8 +3794,29 @@ export interface ReviewItem {
    * ever carried from the earlier form.
    */
   revision?: ReviewRevision;
+  /**
+   * How the operator's answer reached Mission Control when it was not the dashboard: from a turn
+   * typed through Remote Control (`remote_inbox_answer`). `resolvedBy` is still `human`, so every
+   * reader that counts the operator's answer counts this one. Persisted (`reviews.via`, JSON);
+   * absent on every other row.
+   */
+  via?: ReviewVia | null;
   createdAt: number; // epoch ms
   resolvedAt: number | null;
+}
+
+/**
+ * The Remote Control turn an answer came from (`ReviewItem.via`). `clientPlatform` is filled in
+ * once the turn's transcript row confirms the device, which is after the answer itself.
+ */
+export interface ReviewVia {
+  channel: "remote-control";
+  /** The session whose Remote Control turn answered: the asker's own, or a resident's. */
+  sessionId: string;
+  commandUuid: string;
+  /** The words the operator typed on the phone for that turn. */
+  promptText: string;
+  clientPlatform: string | null;
 }
 
 /** Where a revised plan form sits in its chain (`ReviewItem.revision`). */
@@ -3696,7 +3854,7 @@ export interface MissionReport {
     /**
      * The Inbox's figures, computed by the daemon with the dashboard's own fold
      * (`src/server/inbox-figures.ts`). Present only on `/api/report/counts` and the counts
-     * stream, and only while the `inbox-title-bar` preview is on; a daemon that understands it
+     * stream, and only while the `inbox-title-bar` flag is on; a daemon that understands it
      * advertises `inbox-figures`. Only Electron main reads it: the dashboard folds for itself.
      */
     inbox?: {
@@ -3741,7 +3899,7 @@ export interface MissionReport {
 export type InspectorMode = "dry-run" | "live";
 
 /** How a PR came to be adopted. Older persisted provenance is normalized to `legacy`. */
-export const INSPECTOR_SOURCES = ["hook", "legacy", "pipeline"] as const;
+export const INSPECTOR_SOURCES = ["hook", "legacy", "pipeline", "workflow"] as const;
 export type InspectorSource = (typeof INSPECTOR_SOURCES)[number];
 
 /** Whether the PR is still worth polling. Merged and closed-unmerged are both "closed". */
@@ -3753,11 +3911,12 @@ export type InspectorPrState = (typeof INSPECTOR_PR_STATES)[number];
  *
  * `push-fixable` is a failure that is a property of the head itself, so pushing is the
  * remedy and the only one - a diff too large to hold in memory is declined until the
- * author shrinks it. `persistent` is everything else: `gh` refused us, the model could
- * not answer in time for a diff nobody has meaningfully changed. Pushing buys nothing
- * there, so those are the failures the push-escape is capped on.
+ * author shrinks it. `empty-response` has a shorter ceiling because a changed prompt
+ * may help. `transient` delays a GitHub retry without incrementing the count.
+ * `persistent` covers other failures, such as denied access or a model timeout.
+ * Only a limited number of pushes can end a persistent wait early.
  */
-export const INSPECTOR_FAIL_KINDS = ["push-fixable", "persistent"] as const;
+export const INSPECTOR_FAIL_KINDS = ["push-fixable", "persistent", "empty-response", "transient"] as const;
 export type InspectorFailKind = (typeof INSPECTOR_FAIL_KINDS)[number];
 
 export const INSPECTOR_SEVERITIES = ["blocker", "major", "minor", "nit"] as const;
@@ -3882,6 +4041,8 @@ export interface InspectorPr {
    * completing on a head nobody observed.
    */
   observedHeadSha: string | null;
+  /** The source repository from the same GitHub observation as the PR head. */
+  observedHeadRepository?: string | null;
   /** What that same poll saw the pull request's state to be, or null when never polled. */
   observedState: InspectorObservedState | null;
   /** When that observation was made, epoch ms, or null when never polled. */
@@ -3911,6 +4072,8 @@ export interface InspectorPr {
   title: string | null;
   /** The branch the pull request targets, as of the last poll. Null until polled. */
   baseRefName?: string | null;
+  /** The target repository's default branch from the same GitHub observation. */
+  observedDefaultBranch?: string | null;
   /**
    * The base the review recorded in `headSha` was made against. A base that changed under
    * an unchanged head is a different diff, so the review no longer counts. Null on rows
@@ -4029,6 +4192,30 @@ export interface InspectorComment {
   postRefusals?: number;
   /** GitHub's reason for the newest counted refusal, scrubbed and clipped. Null when none. */
   lastPostError?: string | null;
+  /**
+   * Monotonic earliest timestamp (epoch ms) when Mission Control first observed GitHub report
+   * this posting resolved or confirmed its own resolution of that posting. Because polling can
+   * observe an external resolution after it occurred, this records first observation or
+   * confirmation rather than the exact external resolution time. Never cleared or pushed forward
+   * by a later reopen or reconciliation. See `docs/inspector-and-shipping.md` (Completion and
+   * status) for post-review attribution limits.
+   */
+  firstResolvedAt?: number | null;
+  /**
+   * Latest timestamp (epoch ms) at which Mission Control observed this exact posting open on
+   * GitHub (during a poll or immediately before Inspector resolved it) while no prior
+   * `firstResolvedAt` was recorded. Because GitHub's review-thread API exposes only current
+   * `isResolved` state without resolve/unresolve event history, this records observed open
+   * snapshots rather than continuous openness between polls. See `docs/inspector-and-shipping.md`
+   * (Completion and status) for post-review attribution limits.
+   */
+  openVerifiedUntil?: number | null;
+  /**
+   * Originating GitHub comment URL that `firstResolvedAt` and `openVerifiedUntil` belong to,
+   * so a recurring fingerprint posted on a new GitHub comment never inherits witnesses from an
+   * earlier posting.
+   */
+  witnessCommentUrl?: string | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -4145,6 +4332,23 @@ export interface InspectionUpdated {
   observedState: "OPEN" | "CLOSED" | "MERGED" | null;
   observedAt: number;
   ledger: InspectorInspection;
+  /** True when the live GitHub read observed CHANGES_REQUESTED, unresolved threads, or incomplete thread pagination. */
+  reviewHold?: boolean;
+}
+
+/**
+ * Read-only Local Inspector readiness projection shared between workflow preflight diagnostics
+ * and Settings status views. Hard prerequisites set `blocksExecution: true`; advisory
+ * per-transport auth failure latches keep `blocksExecution: false` so retries after sign-in or
+ * credential updates can re-verify automatically.
+ */
+export interface LocalReviewCapability {
+  status: "ready" | "warning" | "unavailable";
+  transport: GeminiTransport | null;
+  authState: "verified" | "unverified" | "missing" | "not_applicable";
+  blocksExecution: boolean;
+  message: string | null;
+  detail: string | null;
 }
 
 /**
@@ -4155,6 +4359,7 @@ export interface InspectionUpdated {
  * split, and the same reason, as `ForemanConfig` against `ForemanStatus.models`.
  */
 export interface InspectorStatus {
+  localReviewCapability?: LocalReviewCapability;
   /**
    * Resolved, and carrying the id its provider refused.
    *
@@ -4203,6 +4408,8 @@ export interface LlmStatus {
   runner: ResolvedLlmRunner;
   /** Visible ids from the daemon's successful Codex catalog probe. */
   codexModelIds?: string[];
+  /** Visible ids from each daemon provider catalog whose latest probe succeeded. */
+  providerModelIds?: ProviderModelCatalogIds;
   /** The resolved wire transport for tool-less Claude calls in every process. */
   claudeTransport: ClaudeTransport;
   /** The same, for Codex. `exec` spawns the CLI; `sdk` drives it through the typed SDK. */
@@ -4387,7 +4594,24 @@ export type ServerEvent =
       voiceReplies?: import("./voice-replies.ts").VoiceReplyItem[];
       /** Speakers whose Replies are muted. `voiceReplies` still carries their Replies; the fold leaves them out. */
       replyMutes?: import("./voice-replies.ts").ReplyMute[];
+      /**
+       * Content-free Reply delivery failure notices when saving a confirmed Reply fails
+       * (`MAX_REPLY_DELIVERY_FAILURES` = 32). Never carries written or spoken text; see
+       * `docs/voice.md` for notice triggers.
+       */
+      voiceReplyDeliveryFailures?: import("./voice-replies.ts").VoiceReplyDeliveryFailure[];
+      /**
+       * Bounded in-memory automatic Inbox Reply summaries (`focused-inbox` Phase 5), at most 100
+       * groups / 4 KiB each, plus safe content-free fallback reason codes. Absent when off.
+       */
+      inboxReplySummaries?: import("./inbox/automatic-summaries-types.ts").InboxReplySummarySnapshot;
       tasks: Task[];
+      /**
+       * Bounded Work streams projection at connect time, present only while `work-streams` is
+       * enabled and startup reconciliation has succeeded. See `WorkStreamSnapshot` in
+       * `src/shared/work-stream.ts` and `docs/event-stream.md#work-streams`.
+       */
+      workStreams?: import("./work-stream.ts").WorkStreamSnapshot;
       personas: PersonaView[];
       /**
        * The bounded SessionAction catalog, archived rows included so a draft or version can
@@ -4515,6 +4739,8 @@ export type ServerEvent =
       lineSummary: LineSummary;
       /** Bounded to 512 overrides with ids of at most 64 characters. */
       featureFlags: FeatureFlagsConfig;
+      /** At most the shipped registry (64 KiB budget), filtered to eligible unseen cards. */
+      whatsNew?: WhatsNewCard[];
       /**
        * Task shaping's config view at connect time. Present only while the `task-shaping` flag
        * is on, so a window never holds the shaping config while the feature is off. Bounded by
@@ -4537,6 +4763,7 @@ export type ServerEvent =
       voice?: import("./voice.ts").VoiceState;
       /** Current indicator selection on connect or reconnect, only while voice is enabled. */
       voiceConfirmation?: import("./voice.ts").VoiceConfirmationPlacement;
+      voicePlacements?: import("./voice.ts").VoiceSurfacePlacements;
       voiceIndicators?: string[];
       voiceIndicatorVersion?: import("./voice.ts").VoiceRevision;
       /** Cards still awaiting delivery or a pick when this window connects. */
@@ -4545,6 +4772,8 @@ export type ServerEvent =
       voiceCards?: import("./voice-routing.ts").VoiceCard[];
       /** When this SSE connection reached the daemon, paired with the browser request start. */
       voiceStreamStartedAt?: number;
+      /** Daemon monotonic time when the snapshot was sent, on the speech playback clock. */
+      daemonMonotonicTime?: number;
       /** Daemon wall time at transmission, used to translate cancel windows into local time. */
       voiceServerTime?: number;
       /**
@@ -4572,6 +4801,20 @@ export type ServerEvent =
        * it once; absent from an older daemon, which sends none.
        */
       storageHealth?: import("./storage-health.ts").StorageHealth | null;
+      /**
+       * Worktrees automatic cleanup left for the operator, read live from the daemon's sweep.
+       * The empty state while `automatic-worktree-cleanup` is off. Optional so a snapshot from
+       * an older daemon still parses; absent reads as nothing flagged.
+       */
+      /** Orders cleanup frames across live preview changes. A reconnect starts a new sequence. */
+      worktreeCleanupSequence?: number;
+      worktreeCleanupAttention?: import("./worktree-automatic-cleanup.ts").WorktreeCleanupAttentionState;
+      /**
+       * Open Mission Control system alerts while `system-notifications` is on, bounded by
+       * `MAX_OPEN_SYSTEM_NOTIFICATIONS` (100). Omitted when the preview flag is off or on older
+       * daemons.
+       */
+      systemNotifications?: import("./system-notifications.ts").SystemNotification[];
       /**
        * The latest committed restore marker, or null when this daemon has restored nothing.
        * Bounded to the same three public scalars as the incremental event. A fresh browser
@@ -4605,11 +4848,67 @@ export type ServerEvent =
   /** A voice Reply was filed into the inbox's Replies section (`voice-inbox-replies`). */
   | { type: "voice_reply_upsert"; reply: import("./voice-replies.ts").VoiceReplyItem }
   /** A voice Reply left the inbox: handled, expired, or the feature turned off. */
-  | { type: "voice_reply_remove"; id: string }
+  | { type: "voice_reply_remove"; id: string; reason?: import("./voice-replies.ts").ReplyRemovalReason }
+  /** Content-free Reply delivery failure notice when saving a confirmed Reply fails. */
+  | { type: "voice_reply_delivery_failure_upsert"; failure: import("./voice-replies.ts").VoiceReplyDeliveryFailure }
+  /** A content-free Reply storage failure notice was cleared or dismissed. */
+  | { type: "voice_reply_delivery_failure_remove"; id: string }
   /** The whole list of speakers whose Replies are muted, after a mute or an unmute. */
   | { type: "reply_mutes"; mutes: import("./voice-replies.ts").ReplyMute[] }
+  /** Validated automatic AI summary for one Inbox Reply group (`focused-inbox` Phase 5). */
+  | { type: "inbox_reply_summary_upsert"; summary: import("./inbox/automatic-summaries-types.ts").InboxReplyGroupSummary }
+  /** Invalidate one Inbox Reply group's AI summary and optionally record a safe local reason. */
+  | { type: "inbox_reply_summary_remove"; groupKey: string; generation: number; reason?: import("./inbox/automatic-summaries-types.ts").InboxSummaryFallbackReason }
+  /** Clear all derived Inbox Reply summaries (e.g. opt-out, flag rollback, or generation reset). */
+  | { type: "inbox_reply_summaries_clear"; generation: number }
+  /**
+   * An open Mission Control system alert was raised, updated, or its linked remediation session
+   * changed while `system-notifications` is on. Deliberately absent from `LINE_INPUT_EVENTS`
+   * (the Line folds fleet execution, not daemon health alerts).
+   */
+  | { type: "system_notification_upsert"; notification: import("./system-notifications.ts").SystemNotification }
+  /**
+   * A system alert left the open set (resolved, acknowledged, or `system-notifications` turned
+   * off). Deliberately absent from `LINE_INPUT_EVENTS`.
+   */
+  | { type: "system_notification_remove"; id: string }
   | { type: "task_upsert"; task: Task; source?: "automatic_cleanup_summary" }
   | { type: "task_remove"; id: string }
+  /**
+   * A work stream changed, or Default / off-page counts moved, while `work-streams` is on.
+   * Carries the updated summary when the stream sits in the bounded reconnect window (50 open /
+   * 20 archived), or `affectedId` for an off-page stream change so cached pages invalidate.
+   * `autoReopen` is emitted once on a live automatic reopen transition and never replayed on
+   * snapshot. Deliberately absent from `LINE_INPUT_EVENTS` (the Line reads no stream state).
+   */
+  | {
+      type: "work_stream_upsert";
+      stream?: import("./work-stream.ts").WorkStreamSummary;
+      affectedId?: string | null;
+      defaultCounts: import("./work-stream.ts").WorkStreamDefaultCounts;
+      totals: { open: number; archived: number };
+      openCursor: string | null;
+      archivedCursor: string | null;
+      offPageNeedsYou: number;
+      invalidatePages?: boolean;
+      autoReopen?: import("./work-stream.ts").WorkStreamAutoReopenReason;
+    }
+  /**
+   * A work stream left the bounded window (deleted, evicted past the window cap, moved across
+   * status windows), or `reason: "flag_disabled"` cleared the projection when the flag turned
+   * off. Deliberately absent from `LINE_INPUT_EVENTS`.
+   */
+  | {
+      type: "work_stream_remove";
+      id: string;
+      reason?: "deleted" | "evicted" | "flag_disabled";
+      defaultCounts?: import("./work-stream.ts").WorkStreamDefaultCounts;
+      totals?: { open: number; archived: number };
+      openCursor?: string | null;
+      archivedCursor?: string | null;
+      offPageNeedsYou?: number;
+      invalidatePages?: boolean;
+    }
   | { type: "persona_upsert"; persona: PersonaView }
   | { type: "persona_remove"; id: PersonaId }
   /** Archive emits UPSERT, not remove: the entity stays addressable by every draft naming it. */
@@ -4736,7 +5035,12 @@ export type ServerEvent =
    */
   | { type: "settings_status"; status: SettingsStatus }
   /** Content travels with the event so all windows resolve gates without a second fetch. */
-  | { type: "feature_flags"; config: FeatureFlagsConfig }
+  | {
+      type: "feature_flags"; config: FeatureFlagsConfig; whatsNew?: WhatsNewCard[];
+      /** The alerts already open, sent when `system-notifications` turns on so none reads as new. */
+      systemNotifications?: import("./system-notifications.ts").SystemNotification[];
+    }
+  | { type: "whats_new_seen"; id: string }
   /**
    * Task shaping's config view (`shapingConfigView`), sent only while the `task-shaping` flag is
    * on: after every committed write or settings restore, and when the flag turns on. Turning the
@@ -4767,8 +5071,10 @@ export type ServerEvent =
   | { type: "voice_answer"; reviewId: string; answer: import("./voice-answers.ts").VoiceAnswer | null; voiceServerTime?: number; voiceStreamStartedAt?: number }
   | { type: "voice_open_question"; windowId: string; reviewId: string; sessionId: string }
   | { type: "voice_dictation"; windowId: string; target: string; text: string; capture: string; interim: boolean }
+  | { type: "voice_form_request"; windowId: string; reference: string; channel?: import("./voice-form-targets.ts").FormRequestChannel }
   | { type: "voice_dictation_probe"; windowId: string; sequence: number }
   | { type: "voice_confirm_focus"; windowId: string; sequence: number }
+  | { type: "voice_open_inbox"; windowId: string; dictation?: { target: string; capture: string } }
   /**
    * A voice focus ("focus Steve"): the one dashboard window `windowId` opens the session's
    * conversation and puts the caret at the end of its message box, then claims and completes
@@ -4803,7 +5109,7 @@ export type ServerEvent =
   | { type: "ui_skin_changed" }
   | { type: "settings_config_changed"; domain: import("./session-settings-metadata.ts").SettingsRefreshDomain }
   | { type: "session_settings_access_changed" }
-  | { type: "voice_indicators"; confirmation?: import("./voice.ts").VoiceConfirmationPlacement; indicators: string[]; voiceIndicatorVersion?: import("./voice.ts").VoiceRevision }
+  | { type: "voice_indicators"; confirmation?: import("./voice.ts").VoiceConfirmationPlacement; placements?: import("./voice.ts").VoiceSurfacePlacements; indicators: string[]; voiceIndicatorVersion?: import("./voice.ts").VoiceRevision; writeId?: string }
   /**
    * Who can be addressed changed: a resident profile or run, a task's call sign, or a session
    * started or stopped (contract C of the voice plan). Carries the whole roster, which replaces
@@ -4833,9 +5139,16 @@ export type ServerEvent =
   /**
    * Native policy, bounded native inventory, or legacy drain classification changed.
    * Content-free because the inventory is an expensive bounded HTTP observation and never
-   * belongs in the reconnect snapshot.
+   * belongs in the reconnect snapshot. `source` marks automatic worktree cleanup's own sweep
+   * summary, which the retention nudger ignores so a sweep never schedules the next one.
    */
-  | { type: "worktrees_changed" }
+  | { type: "worktrees_changed"; source?: "automatic_cleanup" }
+  /**
+   * What automatic worktree cleanup has flagged for the operator changed: a sweep finished, a
+   * flagged worktree was resolved elsewhere, or a question about them was asked or answered.
+   * Carries the whole bounded state (at most 128 records), replaced whole by the receiver.
+   */
+  | { type: "worktree_cleanup_changed"; sequence?: number; state: import("./worktree-automatic-cleanup.ts").WorktreeCleanupAttentionState }
   /**
    * The database backup config was saved. Content-free: `GET /api/storage` is the one reader
    * of that config, and `storage_health` cannot stand in, because a save that prunes nothing
@@ -4850,6 +5163,15 @@ export type ServerEvent =
    * offering a repository from a removed directory.
    */
   | { type: "repo_index_changed"; identity: string }
+  /**
+   * A repository clone job (`/api/repos/clones`) started, moved, ended or was swept after a
+   * restart. Content-free: only the job's id, never its repository or path. Every open window
+   * re-reads `GET /api/repos/clones`, so progress is a counted revision and not a stream of rows.
+   * A clone that lands also moves the repository index, announced by `repo_index_changed`.
+   */
+  | { type: "repo_clone_changed"; id: string }
+  /** A repository's agent setup state changed; the shape is the setup contract's (`src/shared/repo-setup.ts`). */
+  | RepoSetupChangedEvent
   /**
    * The operator dismissed attention-inbox rows. An invalidation signal: each open dashboard
    * re-reads `GET /api/attention/dismissals`, so a row dismissed in one window leaves the
@@ -4945,7 +5267,14 @@ export interface ToolCall {
    * Foreman's window never reads it.
    */
   id?: string;
+  /** Native evidence, when this harness reports more than an invocation. */
+  activity?: ToolActivity;
 }
+
+export type ToolActivity = {
+  state: "invoked" | "running" | "progress" | "output" | "result" | "failed" | "not_run" | "unconfirmed";
+  exitCode?: number;
+};
 
 /** One normalized turn from a Claude/Codex transcript, for the session detail. */
 export interface TranscriptMessage {
@@ -4955,6 +5284,13 @@ export interface TranscriptMessage {
   verifiedReplyReceipt?: string;
   /** This native user record received the confirmed delivery bearing this request id. */
   verifiedRequestId?: string;
+  /**
+   * This native user record carries the request line of a delivery Mission Control made to this
+   * session, with this request id, still waiting to be confirmed against the record. The
+   * conversation hides the line from its first draw rather than once it is confirmed. Display only:
+   * nothing is attributed or verified by it.
+   */
+  pendingRequestId?: string;
   /** Receipt-shaped text on older Codex prose; its turn completion must independently confirm it. */
   writtenReplyReceiptCandidate?: string;
   /** Client-supplied user message identity when the runtime stores it separately from its native id. */
@@ -4979,11 +5315,18 @@ export interface TranscriptMessage {
    */
   originSession?: TurnOriginSession;
   /**
+   * The device a Remote Control turn (`origin: "remote"`) was typed on, as Claude Code recorded it
+   * on the turn's row (`clientPlatform`: `android`, `ios`, `web`). Present only beside that origin.
+   */
+  clientPlatform?: string;
+  /**
    * True when this user turn may be a delegated message whose sender could not be established
    * (its words raced another send, or the send boundary was unknown). It carries no `origin`,
    * so it reads unlabelled; readers that count the operator's own words must skip it.
    */
   originUnresolved?: true;
+  /** A harness-generated continuation summary carried on the user channel. */
+  compactionSummary?: true;
   /**
    * True when the agent recorded this user turn as a message it took into a turn already
    * running (Claude Code's `queued_command` attachment), rather than as a turn of its own.
@@ -5080,8 +5423,36 @@ export type TranscriptPresentation =
  * The transcript file records all of them exactly as it records a person's typing, so without this the log credits the human
  * with instructions they never wrote - and hides the machinery doing its job. `intent` is the
  * notice the daemon sends when a session's intent changes (`src/server/intent/notice.ts`).
+ *
+ * `remote` is the one origin that IS the operator: a message typed into a Remote Control session
+ * from the Claude app or claude.ai/code, which Claude Code records on its own row
+ * (`origin.kind: "human"` with a `clientPlatform`). It is labelled so the dashboard can say where
+ * it came from, and counted as the operator's own steering everywhere else (`operatorTurn`).
+ * Appended last: the values are append-only.
  */
-export type TurnOrigin = "foreman" | "harness" | "workflow" | "session" | "resident" | "intent";
+export type TurnOrigin = "foreman" | "harness" | "workflow" | "session" | "resident" | "intent" | "remote";
+
+/** The origins Mission Control itself delivers a turn under; `remote` is typed on another device. */
+export type DeliveredTurnOrigin = Exclude<TurnOrigin, "remote">;
+
+/**
+ * Whether a user turn is the operator's own words: no other sender attributed, or typed by the
+ * operator through Remote Control. The ONE rule every reader that counts the operator's steering
+ * (Goal, Foreman, workflows, retros, the dashboard's "Yours") applies, so a new operator channel
+ * is added here rather than at each reader.
+ */
+export function operatorTurn(message: Pick<TranscriptMessage, "role" | "origin" | "originUnresolved" | "compactionSummary">): boolean {
+  return message.role === "user" && operatorOrigin(message.origin) && !message.originUnresolved && !message.compactionSummary;
+}
+
+/**
+ * Whether a turn's origin is the operator's own: none attributed, or typed through Remote Control.
+ * `operatorTurn` and every reader that looks at an origin alone use it, so a new operator channel
+ * is added here once.
+ */
+export function operatorOrigin(origin: TurnOrigin | undefined): origin is undefined | "remote" {
+  return origin === undefined || origin === "remote";
+}
 
 /** The session that typed a delegated turn: its id, and its name when the turn was sent. */
 export interface TurnOriginSession {
@@ -5142,6 +5513,8 @@ type NativeTranscriptFrame =
 
 export type TranscriptStreamMsg =
   | (NativeTranscriptFrame & {
+      /** Replace the transient assistant turn. Null clears it; omission leaves it unchanged. */
+      live?: TranscriptMessage | null;
       /** Native turns are readable while the dashboard retries their spoken attribution. */
       spokenDeferred?: true;
     })

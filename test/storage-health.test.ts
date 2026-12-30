@@ -11,6 +11,8 @@ import {
   backupFailedProblems,
   storageProblem,
   stuckReturnProblems,
+  StorageHealthSchema,
+  type RemovedWorktrees,
   type StorageHealth,
   type StorageView,
 } from "../src/shared/storage-health.ts";
@@ -27,9 +29,12 @@ import { tempDir } from "./temp-root.mjs";
 const stateHome = tempDir("mission-storage-health-");
 // Set the supported test home before importing any server module that can resolve the DB.
 process.env.MISSION_HOME = stateHome;
-after(() => rmSync(stateHome, { recursive: true, force: true }));
+after(() => {
+  closeDb();
+  rmSync(stateHome, { recursive: true, force: true });
+});
 
-const { openDb, getAppConfig } = await import("../src/server/db.ts");
+const { closeDb, openDb, getAppConfig } = await import("../src/server/db.ts");
 const { APP_CONFIG_ENTRIES } = await import("../src/shared/app-config-entries.ts");
 const { DatabaseBackupService } = await import("../src/server/database-backups/service.ts");
 const { Registry } = await import("../src/server/registry.ts");
@@ -39,6 +44,7 @@ const {
   STORAGE_FIRST_SEEN_GRACE_MS,
   StorageHealthService,
 } = await import("../src/server/storage-health.ts");
+const { RemovedWorktreesStatus } = await import("../src/server/worktrees/removed-worktrees-status.ts");
 
 const { LeaseActivityObserver } = await import("../src/server/worktrees/lease-activity.ts");
 const { WorktreesConfigSchema, WorktreesConfigPatchSchema } = await import("../src/shared/protocol.ts");
@@ -66,6 +72,7 @@ function daemon(options: { failing?: boolean; now?: () => number } = {}) {
   });
   const health = new StorageHealthService({
     backups,
+    now: options.now,
     publish: (value) => published.push(value),
     ...(options.now ? { now: options.now } : {}),
   });
@@ -94,8 +101,8 @@ test("a failed scheduled capture raises backup-failed with an id from failingSin
     kind: "backup-failed",
     // A failed backup has its own surfaces, so it never raises the storage banner.
     bannered: false,
-    message: "Scheduled database backup failed: ENOSPC: no space left on device",
-    link: { target: "backups" },
+    message: "Scheduled backup failed because the disk is full. Free up disk space. Mission Control retries automatically.",
+    link: { target: "backups", kind: "scheduled" },
   }], "the capture's own settle published the problem");
 
   // A second failure later in the same streak keeps the occurrence.
@@ -115,6 +122,52 @@ test("a failed scheduled capture raises backup-failed with an id from failingSin
   const again = daemon({ failing: true, now: () => clock });
   await assert.rejects(again.backups.captureScheduled(), /ENOSPC/);
   assert.deepEqual(problemIds(again.health.current()), [`backup-failed:scheduled:${clock}`]);
+});
+
+test("the last space refusal gives immediate advice even for a recent scheduled success", () => {
+  const failure = (message: string) => backupFailedProblems(databaseBackupStatusFrom({
+    scheduled: { lastSuccessAt: 1, failingSince: 2, lastFailure: { at: 2, kind: "scheduled", message } },
+  }))[0]!.message;
+  const legacy = "Insufficient backup workspace for snapshot: need 104857600 bytes, 67108864 available";
+  assert.match(failure(legacy), /100 MiB.*64 MiB.*Free up disk space/);
+  assert.match(failure(legacy + ". Backup folder holds 52428800 bytes in published copies."), /50 MiB.*Free up disk space/);
+  assert.match(failure("permission denied"), /permission denied/);
+});
+
+test("scheduled health crosses twice the configured interval even without another capture and survives manual success", async t => {
+  const start = Date.UTC(2026, 9, 27, 12);
+  let clock = start;
+  const { backups, health } = daemon({ now: () => clock });
+  await backups.captureScheduled();
+  const key = APP_CONFIG_ENTRIES.backups.key;
+  t.after(() => { openDb().prepare("DELETE FROM app_config WHERE key = ?").run(key); });
+  openDb().prepare("INSERT OR REPLACE INTO app_config(key, value) VALUES (?, ?)").run(key, JSON.stringify({ intervalHours: 3 }));
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  clock += 6 * HOUR;
+  assert.deepEqual(health.recompute().problems, []);
+  clock++;
+  t.mock.timers.tick(1);
+  const warning = health.current().problems[0]!;
+  assert.match(warning.message, /more than 6 hours/);
+  t.mock.timers.reset();
+  await backups.captureManual();
+  assert.deepEqual(health.current().problems, [warning]);
+  assert.deepEqual(daemon({ now: () => clock }).health.recompute().problems, [warning]);
+  await backups.captureScheduled();
+  assert.deepEqual(health.current().problems, []);
+});
+
+test("a schedule with no success gets a durable grace period that manual successes cannot restart", async () => {
+  let clock = Date.UTC(2026, 9, 27, 12);
+  const first = daemon({ now: () => clock });
+  first.backups.startSchedule();
+  assert.deepEqual(first.health.recompute().problems, []);
+  clock += HOUR;
+  await first.backups.captureManual();
+  const restarted = daemon({ now: () => clock });
+  restarted.backups.startSchedule();
+  clock += HOUR + 1;
+  assert.match(restarted.health.recompute().problems[0]!.message, /more than 2 hours/);
 });
 
 test("a Back up now failure raises only backup-failed:manual, and a manual success clears both kinds", async () => {
@@ -525,11 +578,8 @@ function leasedSlot(overrides: Partial<WorktreeSlotRow> = {}): WorktreeSlotRow {
     depsFingerprintSha: null,
     depsClaimedAt: null,
     depsLastError: null,
-    depsInstalledRoots: null,
-    depsRequireSelectiveReset: false,
-    returnedInstallProof: null,
-    setupStale: false,
     preparedLayer: null,
+    leaseEnvCopies: null,
     heldReason: null,
     depsLogPath: null,
     createdAt: 0,
@@ -752,3 +802,47 @@ for (const [divisor, clearanceMs] of [[1, 300_000], [60, 5_000]] as const) {
     assert.notEqual(occurrence(), second);
   });
 }
+
+test("the aggregate carries what automatic cleanup holds, and leaves the field out while it is not shown", () => {
+  let removed: RemovedWorktrees | null = null;
+  const published: StorageHealth[] = [];
+  const health = new StorageHealthService({
+    backups: new DatabaseBackupService(openDb(), { root: backupRoot }),
+    removedWorktrees: () => removed,
+    publish: (value) => published.push(value),
+  });
+  assert.equal("removedWorktrees" in health.recompute(), false);
+  for (const automaticCleanupMode of ["on", "dry-run", "off", "disabled"] as const) {
+    removed = { automaticCleanupMode, holdDays: 3, heldCount: 1, evidenceCount: 53, dueCount: 52, awaitingApprovalCount: 52, nextPurgeAt: null };
+    const value = health.recompute();
+    assert.deepEqual(value.removedWorktrees, removed);
+    assert.deepEqual(published.at(-1)?.removedWorktrees, removed, "a change is published");
+    assert.equal(StorageHealthSchema.safeParse(value).success, true);
+  }
+});
+
+test("the held-worktrees reading coalesces refreshes, keeps the last answer on a failure and hides with its flag", async (t) => {
+  const reading = (heldCount: number): RemovedWorktrees =>
+    ({ automaticCleanupMode: "on", holdDays: 3, heldCount, evidenceCount: 0, dueCount: 0, awaitingApprovalCount: 0, nextPurgeAt: null });
+  let enabled = true;
+  let reads = 0;
+  let changed = 0;
+  let next: () => Promise<RemovedWorktrees | null> = async () => reading(reads);
+  const status = new RemovedWorktreesStatus({ enabled: () => enabled, read: () => { reads++; return next(); }, changed: () => { changed++; } });
+  assert.equal(status.current(), null);
+  await Promise.all([status.refresh(), status.refresh(), status.refresh()]);
+  assert.equal(reads, 2, "refreshes during a read make one more follow it");
+  assert.equal(changed, 2);
+  assert.equal(status.current()?.heldCount, 2);
+
+  t.mock.method(console, "warn", () => {});
+  next = async () => { throw new Error("EACCES"); };
+  await status.refresh();
+  assert.equal(status.current()?.heldCount, 2);
+
+  enabled = false;
+  assert.equal(status.current(), null, "hidden at once, before any read");
+  await status.refresh();
+  enabled = true;
+  assert.equal(status.current(), null, "and not brought back stale");
+});

@@ -1,7 +1,9 @@
-import { mkdirSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import type { Page } from "@playwright/test";
 
 import { withDaemonDb } from "../fixtures/daemon-db.ts";
+import { waitForDashboardReady } from "../fixtures/dashboard-ready.ts";
 import { expect, test } from "../fixtures/test.ts";
 import { artifactsDir } from "../fixtures/artifacts.ts";
 import { displayItemsShowing } from "../fixtures/display-items.ts";
@@ -100,6 +102,11 @@ async function seedActionRun(
   completion: "session_turn" | "pull_request" = "session_turn",
 ): Promise<RunHandle> {
   const sessionId = await dispatch(page, daemon);
+  if (completion === "pull_request") {
+    // An unchanged checkout has no PR to publish or CI to follow.
+    const sessions = await api<Array<{ id: string; cwd: string }>>(daemon, "/api/sessions");
+    writeFileSync(join(sessions.find(s => s.id === sessionId)!.cwd, "scratch.txt"), "fixture change\n");
+  }
   const actionName = `Tidy ${deliveryMode}`;
   const action = await api<{ id: string }>(daemon, "/api/session-actions", {
     name: actionName,
@@ -169,6 +176,7 @@ for (const enabled of [true, false]) {
       trackReviewFeedback: !enabled,
     }, "PUT");
     await dashboard.goto(daemon.baseURL);
+    await waitForDashboardReady(dashboard);
     await dashboard.getByRole("button", { name: /Foreman - the auto-responder/ }).click();
     const popover = dashboard.getByRole("dialog", { name: "Foreman settings" });
     const ci = popover.getByRole("checkbox", { name: "Keep sessions on track with CI" });

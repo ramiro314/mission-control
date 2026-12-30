@@ -7,6 +7,7 @@ import type { Locator, Page } from "@playwright/test";
 import { expect, test } from "../fixtures/test.ts";
 import type { DaemonHandle } from "../fixtures/daemon.ts";
 import { expectContentClearsBorder } from "../fixtures/modal-inset.ts";
+import { DASHBOARD_REQUEST_HEADERS } from "../fixtures/dashboard-request.ts";
 
 /**
  * A half-written review answer outlives the modal it was typed into.
@@ -123,12 +124,9 @@ test("a review answer survives closing the modal and reloading the page", async 
 
   let modal = await openReview(dashboard);
   await expectContentClearsBorder(modal);
-  // Other first: on a single-choice question typing chooses Other, and picking a listed
-  // option afterwards keeps the text in the box without sending it (fork:decision-forms).
-  await modal.getByPlaceholder("Other…").fill("or a sidecar sqlite file");
   await modal.getByRole("radio", { name: /On disk beside the transcript/ }).check();
   await modal
-    .getByRole("textbox", { name: "Note to the agent: Where should the cache live?" })
+    .getByRole("textbox", { name: "Optional context: Where should the cache live?" })
     .fill("cap it at 200 turns");
   await modal.getByPlaceholder("Your answer…").fill("three retries, then give up");
 
@@ -138,9 +136,8 @@ test("a review answer survives closing the modal and reloading the page", async 
 
   modal = await openReview(dashboard);
   await expect(modal.getByRole("radio", { name: /On disk beside the transcript/ })).toBeChecked();
-  await expect(modal.getByPlaceholder("Other…")).toHaveValue("or a sidecar sqlite file");
   await expect(
-    modal.getByRole("textbox", { name: "Note to the agent: Where should the cache live?" }),
+    modal.getByRole("textbox", { name: "Optional context: Where should the cache live?" }),
   ).toHaveValue("cap it at 200 turns");
   await expect(modal.getByPlaceholder("Your answer…")).toHaveValue("three retries, then give up");
 
@@ -151,9 +148,8 @@ test("a review answer survives closing the modal and reloading the page", async 
 
   modal = await openReview(dashboard);
   await expect(modal.getByRole("radio", { name: /On disk beside the transcript/ })).toBeChecked();
-  await expect(modal.getByPlaceholder("Other…")).toHaveValue("or a sidecar sqlite file");
   await expect(
-    modal.getByRole("textbox", { name: "Note to the agent: Where should the cache live?" }),
+    modal.getByRole("textbox", { name: "Optional context: Where should the cache live?" }),
   ).toHaveValue("cap it at 200 turns");
   await expect(modal.getByPlaceholder("Your answer…")).toHaveValue("three retries, then give up");
   await evidence(modal, "restored-after-reload");
@@ -176,6 +172,168 @@ test("a review answer survives closing the modal and reloading the page", async 
   // Delivered drafts are forgotten: nothing is left parked for the next page load.
   const stored = await dashboard.evaluate(() => sessionStorage.getItem("mission.reviewDrafts"));
   expect(stored).toBeNull();
+});
+
+test("a legacy parked draft with both Other and Note keeps the selection and both text values on reopen and submit", async ({
+  dashboard,
+  daemon,
+}) => {
+  await dispatch(dashboard, daemon);
+  const planId = await ask(daemon, PLAN);
+
+  // Seed a pre-change draft holding distinct Other and Note values alongside a selection.
+  await dashboard.evaluate((id) => {
+    sessionStorage.setItem(
+      "mission.reviewDrafts",
+      JSON.stringify({
+        [id]: {
+          note: "",
+          answer: "",
+          approveFuture: false,
+          decisions: {
+            store: {
+              selected: ["disk"],
+              other: "or a sidecar sqlite file",
+              note: "cap it at 200 turns",
+            },
+          },
+        },
+      }),
+    );
+  }, planId);
+
+  await dashboard.reload();
+  const modal = await openReview(dashboard);
+  await expect(modal.getByRole("radio", { name: /On disk beside the transcript/ })).toBeChecked();
+  await expect(
+    modal.getByRole("textbox", { name: "Optional context: Where should the cache live?" }),
+  ).toHaveValue("or a sidecar sqlite file\ncap it at 200 turns");
+
+  await modal.getByRole("button", { name: "Submit" }).click();
+  await expect(modal).toBeHidden();
+
+  const plan = await agentResult(daemon, planId);
+  expect(plan.status).toBe("answered");
+  expect(plan.selections).toEqual([
+    {
+      decisionId: "store",
+      selected: ["disk"],
+      other: "or a sidecar sqlite file",
+      note: "cap it at 200 turns",
+    },
+  ]);
+  expect(plan.response).toContain("On disk beside the transcript");
+  expect(plan.response).toContain("or a sidecar sqlite file");
+  expect(plan.response).toContain("cap it at 200 turns");
+});
+
+test("a legacy parked note-only draft with no selection submits directly as Other without editing", async ({
+  dashboard,
+  daemon,
+}) => {
+  await dispatch(dashboard, daemon);
+  const planId = await ask(daemon, PLAN);
+
+  // Seed a pre-change draft carrying only a multiline `note`, with no option selected and empty `other`.
+  await dashboard.evaluate((id) => {
+    sessionStorage.setItem(
+      "mission.reviewDrafts",
+      JSON.stringify({
+        [id]: {
+          note: "",
+          answer: "",
+          approveFuture: false,
+          decisions: {
+            store: {
+              selected: [],
+              other: "",
+              note: "Keep cache in SQLite\nwith a 50MB cap.",
+            },
+          },
+        },
+      }),
+    );
+  }, planId);
+
+  await dashboard.reload();
+  const modal = await openReview(dashboard);
+  await expect(modal.getByRole("radio", { name: /In memory per session/ })).not.toBeChecked();
+  await expect(modal.getByRole("radio", { name: /On disk beside the transcript/ })).not.toBeChecked();
+  await expect(
+    modal.getByRole("textbox", { name: "Your answer: Where should the cache live?" }),
+  ).toHaveValue("Keep cache in SQLite\nwith a 50MB cap.");
+
+  const submit = modal.getByRole("button", { name: "Submit" });
+  await expect(submit).toBeEnabled();
+  await submit.click();
+  await expect(modal).toBeHidden();
+
+  const plan = await agentResult(daemon, planId);
+  expect(plan.status).toBe("answered");
+  expect(plan.selections).toEqual([
+    {
+      decisionId: "store",
+      selected: [],
+      other: "Keep cache in SQLite\nwith a 50MB cap.",
+    },
+  ]);
+  expect(plan.response).toContain("Other: Keep cache in SQLite\nwith a 50MB cap.");
+});
+
+test("clearing a choice on a legacy draft with both Other and Note keeps focus on the textarea and submits the full text as Other", async ({
+  dashboard,
+  daemon,
+}) => {
+  await dispatch(dashboard, daemon);
+  const planId = await ask(daemon, PLAN);
+
+  // Seed a pre-change draft holding distinct Other and Note values alongside a selection.
+  await dashboard.evaluate((id) => {
+    sessionStorage.setItem(
+      "mission.reviewDrafts",
+      JSON.stringify({
+        [id]: {
+          note: "",
+          answer: "",
+          approveFuture: false,
+          decisions: {
+            store: {
+              selected: ["disk"],
+              other: "or a sidecar sqlite file",
+              note: "cap it at 200 turns",
+            },
+          },
+        },
+      }),
+    );
+  }, planId);
+
+  await dashboard.reload();
+  const modal = await openReview(dashboard);
+  const clearBtn = modal.getByRole("button", { name: /^Clear choice/ });
+  await clearBtn.focus();
+  await expect(clearBtn).toBeFocused();
+  await clearBtn.press("Enter");
+
+  await expect(modal.getByRole("radio", { name: /On disk beside the transcript/ })).not.toBeChecked();
+  const answerBox = modal.getByRole("textbox", { name: "Your answer: Where should the cache live?" });
+  await expect(answerBox).toBeFocused();
+  await expect(answerBox).toHaveValue("or a sidecar sqlite file\ncap it at 200 turns");
+
+  await modal.getByRole("button", { name: "Submit" }).click();
+  await expect(modal).toBeHidden();
+
+  const plan = await agentResult(daemon, planId);
+  expect(plan.status).toBe("answered");
+  expect(plan.selections).toEqual([
+    {
+      decisionId: "store",
+      selected: [],
+      other: "or a sidecar sqlite file\ncap it at 200 turns",
+    },
+  ]);
+  expect(plan.response).toContain("Other: or a sidecar sqlite file\ncap it at 200 turns");
+  expect(plan.response).not.toContain("Note:");
 });
 
 test("an approval note survives a close and reopen", async ({ dashboard, daemon }) => {
@@ -235,11 +393,13 @@ test("a review answered elsewhere does not bring back its old draft", async ({ d
   const parked = () => dashboard.evaluate(() => sessionStorage.getItem("mission.reviewDrafts"));
   await expect.poll(parked).toContain(first);
 
-  // Answered by someone else - another tab, Foreman - straight through the daemon, so the
-  // only thing that can reach this tab is the `review_upsert` the stream delivers.
+  // Answered by someone else - another dashboard tab - straight through the daemon, so the
+  // only thing that can reach this tab is the `review_upsert` the stream delivers. The
+  // resolve route records a `human` answer only from the dashboard, so this post carries the
+  // header a dashboard tab's browser adds.
   const res = await fetch(`${daemon.baseURL}/api/reviews/${first}/resolve`, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", ...DASHBOARD_REQUEST_HEADERS },
     body: JSON.stringify({ action: "answer", response: "answered elsewhere" }),
   });
   expect(res.status, await res.clone().text()).toBe(200);

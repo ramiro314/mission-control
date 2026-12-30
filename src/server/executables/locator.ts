@@ -38,6 +38,7 @@ export interface ExecutableEnvironmentSnapshot {
   generation: number;
   path: string;
   entries: readonly PathEntry[];
+  loginShellFirstEntries: readonly PathEntry[];
   refreshedAtMs: number;
   loginShellProblem: string | null;
 }
@@ -445,7 +446,8 @@ export class ExecutableLocator {
   }
 
   async diagnostic(id: Parameters<typeof executableSpec>[0]): Promise<ExecutableDiagnostic> {
-    const resolved = await this.resolve(executableSpec(id));
+    const spec = executableSpec(id);
+    const resolved = spec ? await this.resolve(spec) : null;
     if (resolved) {
       const { env: _env, ...diagnostic } = resolved;
       return { ...diagnostic, id };
@@ -497,7 +499,8 @@ export class ExecutableLocator {
       if (!isAbsolute(candidate) || !this.isExecutable(candidate)) continue;
       return this.result(spec, candidate, "supported-location", candidate, snapshot, baseEnv);
     }
-    const found = spec.searchPath(this.platform) ? this.find(spec.command, snapshot.entries) : null;
+    const entries = spec.preferLoginShellPath ? snapshot.loginShellFirstEntries : snapshot.entries;
+    const found = spec.searchPath(this.platform) ? this.find(spec.command, entries) : null;
     return found
       ? this.result(spec, found.path, found.entry.source, found.entry.detail, snapshot, baseEnv)
       : null;
@@ -516,6 +519,7 @@ export class ExecutableLocator {
       ...snapshot,
       path: entries.map((entry) => entry.directory).join(delimiter),
       entries,
+      loginShellFirstEntries: entries,
     };
   }
 
@@ -600,6 +604,16 @@ export class ExecutableLocator {
     };
     const { home } = executableCandidateContext(this.env);
     const platform = executableEnvironmentFor(this.platform);
+    const inheritedPath: PathEntryGroup = {
+      values: ranked(splitPath(this.inheritedPath ?? this.env.PATH)),
+      source: "inherited-path",
+      detail: "PATH inherited by Mission Control",
+    };
+    const loginShellPath: PathEntryGroup = {
+      values: ranked(splitPath(shell.path ?? undefined)),
+      source: "login-shell",
+      detail: platform.loginShellPathRead(this.env).command,
+    };
     groups.push(
       // Keep managed toolchains ahead of a Finder/Dock launch's system PATH, including
       // for child hooks that resolve their interpreter through /usr/bin/env.
@@ -608,16 +622,8 @@ export class ExecutableLocator {
         source: "version-manager",
         detail: "supported per-user tool locations",
       },
-      {
-        values: ranked(splitPath(this.inheritedPath ?? this.env.PATH)),
-        source: "inherited-path",
-        detail: "PATH inherited by Mission Control",
-      },
-      {
-        values: ranked(splitPath(shell.path ?? undefined)),
-        source: "login-shell",
-        detail: platform.loginShellPathRead(this.env).command,
-      },
+      inheritedPath,
+      loginShellPath,
       {
         values: this.platform === "win32"
           ? []
@@ -637,6 +643,11 @@ export class ExecutableLocator {
       generation: (this.snapshotValue?.generation ?? 0) + 1,
       path: entries.map((entry) => entry.directory).join(delimiter),
       entries,
+      loginShellFirstEntries: collectPathEntries([
+        ...groups.filter((group) => group.source === "operator-directory"),
+        loginShellPath,
+        ...groups,
+      ]),
       refreshedAtMs,
       loginShellProblem: shell.problem,
     };
@@ -672,6 +683,7 @@ export async function locateExecutable(
   signal?: AbortSignal,
 ): Promise<ResolvedExecutable | null> {
   const spec = executableSpec(id);
+  if (!spec) return null;
   if (!signal) return executableLocator.resolve(spec);
   signal.throwIfAborted();
   // Discovery can share a login-shell refresh with other callers. Each waiter can leave independently.
@@ -689,7 +701,8 @@ export async function locateExecutable(
 export function locateExecutableSync(
   id: Parameters<typeof executableSpec>[0],
 ): ResolvedExecutable | null {
-  return executableLocator.resolveSync(executableSpec(id));
+  const spec = executableSpec(id);
+  return spec ? executableLocator.resolveSync(spec) : null;
 }
 
 export function locateCommandSync(command: string): ResolvedExecutable | null {

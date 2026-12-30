@@ -123,8 +123,10 @@ then OS default directory. There is no recursive or unbounded scan. Successful a
 are generation-scoped. Misses may trigger one cooldown-bounded refresh; **Settings > Setup** forces
 a refresh and reports the selected path and source.
 
-There are two explicit exceptions:
+There are three explicit exceptions:
 
+- [GitHub CLI resolution](../harnesses-and-terminals.md#github-cli-resolution) uses a
+  tool-specific search order.
 - Operator-authored Workflow commands are dynamic by design. They run as direct argv inside the
   shared child environment, under the Workflow process supervisor. Their resolved record carries
   `id: null` so it cannot impersonate a built-in catalog entry.
@@ -299,7 +301,8 @@ terminal standing: when a worker appeared is not evidence of whose it is, since 
 launch's agent can be discovered late. Prompt acceptance is read from the delivered session
 alone, for the same reason.
 
-An invalid stored runtime falls back to terminal and reports what was dropped. If SDK was requested but no supervisor exists, fail instead of silently changing runtime.
+A missing or unusable stored runtime falls back to the harness's first supported runtime.
+An unknown or unsupported stored choice is reported. A resolved SDK runtime requires a supervisor.
 
 A dispatch that declares required Mission MCP tools fails on both arms unless the launch carries the registration **and** the built bundle publishes those tools, established by one real `initialize` + `tools/list` handshake cached per build. Fail before the agent spawns: a scout that cannot call `submit_scout_artifacts`, or a member that cannot call `submit_ensemble_result`, cannot finish its task normally, and the existence check alone cannot see a stale `dist/`. A human may explicitly confirm closing a scout without its report after seeing the archive warning; automatic completion remains gated. An MCP-client dispatch declaring no tools never spawns that probe and is unaffected.
 
@@ -357,12 +360,12 @@ task, and only for a caller `sessionControlCallerRefusal` accepts and a pinned r
 `Registry.setSessionControlEnabled` once the run's session has a `sessionControlIdentity` bound
 to the run's task, and records the conversation, cwd and work episode it applied to before it
 logs the grant. A grant it cannot apply or record is taken back and the record cleared. After SDK
-restore, on the first completed sweep, it re-applies the grant only when those three and the task
+restore, before resuming interrupted moves or on the first completed sweep, it re-applies the grant only when those three and the task
 match exactly, and otherwise clears the record. A revoke through the toggle route clears it
-through `ResidentManager.sessionControlRevoked` before the live grant is turned off. Resident
-launch and restore are the only resident callers of `setSessionControlEnabled(id, true)`; the
-session-control route's trusted menu click above is the other grant source, as
-[security](../security.md#delegated-session-control) states.
+through `ResidentManager.sessionControlRevoked` before the live grant is turned off.
+A same-revision model fallback or return can transfer a live grant once. The handoff record
+joins the old task's completion and durable session closure. A session-only grant stays
+ephemeral. See [security](../security.md#delegated-session-control).
 **Restart on new profile** arms the same resident-launch capability synchronously from its
 desktop click, using `residentRestartRequestId` and the displayed new revision. Its route passes
 the same caller check to `ResidentManager.launch`. The replacement receives its own grant only
@@ -557,10 +560,18 @@ legacy intent/evidence columns as a fallback trigger.
 ### Task completion contract
 
 `src/shared/task-completion.ts` owns the browser-safe completion policy, with an exhaustive
-`Record<TaskKind, TaskCompletionContract | null>` describing what "complete" means for a task kind's initial
-delivered turn: what must be done, and what post-completion work is explicitly deferred to a
-later owner. `ship` and `bugfix` share the implementation handoff; `document` uses the same
-publication deferrals with documentation-specific completion requirements. The delivered handoff appendix
+`Record<TaskKind, TaskCompletionContract | null>` describing what "complete" means for a task kind's
+initial implementation handoff: what must be done, and what post-completion work is explicitly deferred
+to a later owner. That handoff is a completion boundary that can span turns rather than a single-turn
+rule - for example, a `bugfix` task ends its first turn when `request_input` returns an async receipt
+and completes the handoff only after the operator chooses a path and the chosen path is implemented and
+verified. `ship`, `bugfix`, and `document` share the publication deferrals, with kind-specific
+completion requirements (`bugfix` requires a deep root-cause investigation and reproduction where
+practical before framing options, presenting observed evidence, root cause or remaining uncertainty,
+and practical options with tradeoffs - including a remove, simplify, or avoid path when warranted
+alongside targeted fixes - asking via `request_input`, and waiting for the operator's answer before
+implementing and verifying the chosen path; `document` requires repository documentation and
+comparison checks). The delivered handoff appendix
 (`src/server/task-contract.ts`) and Foreman's verify prompt render from that one record, so the
 boundary an agent is told and the boundary it is judged against cannot drift apart.
 
@@ -669,6 +680,19 @@ through a fresh tool-less call and records spend under `foreman:ship-recovery`. 
 post-checked against the pre-PR authority boundary. No recovery model can add repository scope or
 authorize commit, push, pull-request creation, merge, cleanup, another task, or a human answer.
 
+### Immediate holds after publication
+
+The daemon pins the task-owned PR observation on a held decision. Only the immediate route
+can relay that hold. The worker and daemon use the same primary-first open PR projection
+as review follow-through and recheck ownership through the final transport write guard.
+A closed, merged or disappeared PR cannot turn the hold into a delayed pre-PR recovery.
+The existing recovery marker additionally binds the PR URL and a fingerprint of sorted
+tracked gap IDs and paths, falling back to the summary for a hold without structured gaps.
+The claim transaction reserves one of three slots per canonical PR in `foreman_pr_hold_claims`.
+A unique conversation and generation prevent replay and a unique PR and fingerprint prevent
+duplicates across generations. These claims have no next eligibility, including after a
+confirmed non-delivery. They never arm workflow auto-submit.
+
 ## GitHub Inspector and PR provenance
 
 The workflow's Code Quality Judge and GitHub Inspector have different owners. Code Quality Judge
@@ -691,22 +715,33 @@ provenance remain the input Shipping trusts.
 Shipping keeps a durable same-round SessionAction continuation even when Pull Request routes
 directly to End. `captureAndActivate` classifies that immutable downstream graph before applying
 readiness: only-End reachability skips criterion-mapped readiness because there is no evaluator
-consumer, while any reachable Persona or Check preserves the fresh-evidence gate. The Pull Request
-adapter still seals the child only after the adopted pull request is open on the bound repository
-and branch at the captured commit, and after that commit's Git tree equals the parent judged
-submission's server-captured worktree tree. Commit identity may change for packaging; reviewed
-content may not.
+consumer, while any reachable Persona or Check preserves the fresh-evidence gate. A final Pull
+Request action uses the verified publication for that delivery, including with Inspector. The
+receipt pins the original PR and commit, so subsequent pushes cannot replace the content the
+workflow reviewed. Late discovery can establish that original tree from GitHub branch activity.
+Inspector gates verify the live head and require resolution of Inspector findings. Under
+`inspector_only`, an opening with a different tree can prove the reviewed work through
+[Git ancestry](../workflows.md#repairs-pushed-after-review). The gate checks the current
+head against fresh GitHub evidence independently of why it was pushed. Persona review
+stays attached to the original tree.
 
 The GitHub Inspector stays in the daemon so it is present in packaged Electron builds and its state survives restarts.
 
 The GitHub Inspector comment marker `mission-inspector:v1` is append-only because it already exists on GitHub. Parse a future version alongside it rather than replacing it.
 
-The GitHub Inspector owns recurring PR observation. Its tick writes `observed_head_sha`,
+The GitHub Inspector owns recurring observation of adopted PRs. Its tick writes `observed_head_sha`,
 `observed_state` and `head_ref_name` onto the adoption ledger beside `head_sha`, which records
 the last completed review. The `pull_request` session action uses the observed columns to check
-whether the branch reached the PR before downstream stages read fresh evidence.
+whether the branch reached the PR before downstream stages read fresh evidence. For a settled
+Pull Request action that still needs proof, `WorkflowManager` periodically retries discovery in the
+bound checkout's GitHub origin even when the branch poller has no candidate. A branch-poll hint or
+manual recheck can also prompt a lookup. The manager writes verified adoptions to the same ledger.
+A newer observation that contradicts an in-flight verification response keeps the original attempt
+waiting and preserves the reviewed submission. A closure confirmed by current read-back blocks
+the attempt. For candidate selection, blocking rules, and recheck eligibility, see the
+[Pull Request workflow guide](../workflows.md#pull-request-actions).
 
-The review allowance recovery preview does a narrow, read-only GitHub ref check when an
+The review allowance recovery flag (`inspector-review-recovery`, on by default) does a narrow, read-only GitHub ref check when an
 operator requests a grant. The transaction records the receipt and releases any backoff
 earned by the cap. The regular sweep still owns PR observations and completed reviews. Before
 applying a recovered review, it confirms GitHub still reports the head and base it reviewed.

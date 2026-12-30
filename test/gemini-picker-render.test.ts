@@ -24,8 +24,8 @@ import type { TaskSourcesState } from "../src/web/useTaskSources.ts";
 
 function renderWithGeminiFlag(enabled: boolean, element: React.ReactElement): string {
   const value = enabled
-    ? { ...FEATURE_FLAGS_DEFAULTS, overrides: { [GEMINI_INTEGRATION_FLAG_ID]: true } }
-    : FEATURE_FLAGS_DEFAULTS;
+    ? FEATURE_FLAGS_DEFAULTS
+    : { ...FEATURE_FLAGS_DEFAULTS, overrides: { [GEMINI_INTEGRATION_FLAG_ID]: false } };
   return renderToStaticMarkup(createElement(FeatureFlagsContext.Provider, { value }, element));
 }
 
@@ -49,7 +49,7 @@ test("TaskKindDefaults hides Gemini when off, shows it when on, and retains save
 
   const onHtml = renderWithGeminiFlag(true, createElement(TaskKindDefaultsGroup, { state: stateOf() }));
   const shipOn = selectMarkup(onHtml, "Agent for ship tasks");
-  assert.match(shipOn, /<option value="gemini">Gemini CLI<\/option>/);
+  assert.match(shipOn, /<option value="gemini">Gemini \(Antigravity\)<\/option>/);
 
   const savedConfig = HarnessesConfigSchema.parse({
     kindDefaults: {
@@ -61,7 +61,7 @@ test("TaskKindDefaults hides Gemini when off, shows it when on, and retains save
     createElement(TaskKindDefaultsGroup, { state: stateOf(savedConfig) }),
   );
   const shipRetained = selectMarkup(retainedHtml, "Agent for ship tasks");
-  assert.match(shipRetained, /<option value="gemini" selected="">Gemini CLI<\/option>/);
+  assert.match(shipRetained, /<option value="gemini" selected="">Gemini \(Antigravity\)<\/option>/);
   // Other rows without saved Gemini still hide it while the flag is off.
   const planRetained = selectMarkup(retainedHtml, "Agent for plan tasks");
   assert.doesNotMatch(planRetained, /value="gemini"/);
@@ -128,10 +128,10 @@ test("SourceCard hides Gemini when off, shows it when on, and retains saved Gemi
   assert.doesNotMatch(offSelect, /value="gemini"/);
 
   const onSelect = selectMarkup(renderSource(true, "claude"), "Agent for tasks this source files");
-  assert.match(onSelect, /<option value="gemini">Gemini CLI<\/option>/);
+  assert.match(onSelect, /<option value="gemini">Gemini \(Antigravity\)<\/option>/);
 
   const retainedSelect = selectMarkup(renderSource(false, "gemini"), "Agent for tasks this source files");
-  assert.match(retainedSelect, /<option value="gemini" selected="">Gemini CLI<\/option>/);
+  assert.match(retainedSelect, /<option value="gemini" selected="">Gemini \(Antigravity\)<\/option>/);
 });
 
 test("ScheduleEditor reflects Gemini flag on agent and inherited effort pickers and retains saved Gemini", () => {
@@ -151,17 +151,17 @@ test("ScheduleEditor reflects Gemini flag on agent and inherited effort pickers 
   assert.doesNotMatch(offHtml, /<option value="gemini"/);
   assert.match(offHtml, /<option value="high">high<\/option>/);
 
-  // Flag on: Gemini offered; inherited schedule offers no fresh effort levels because Gemini lacks effort.
+  // Flag on: Gemini offered; all harnesses share low, medium and high.
   const onHtml = renderEditor(true, null);
-  assert.match(onHtml, /<option value="gemini">Gemini CLI<\/option>/);
-  assert.doesNotMatch(onHtml, /<option value="high">high<\/option>/);
+  assert.match(onHtml, /<option value="gemini">Gemini \(Antigravity\)<\/option>/);
+  assert.match(onHtml, /<option value="high">high<\/option>/);
 
   // Flag off with saved Gemini schedule: Gemini option is retained as selected.
   const savedHtml = renderEditor(
     false,
     mkSchedule({ template: mkScheduleTemplate({ agent: "gemini", effort: null }) }),
   );
-  assert.match(savedHtml, /<option value="gemini" selected="">Gemini CLI<\/option>/);
+  assert.match(savedHtml, /<option value="gemini" selected="">Gemini \(Antigravity\)<\/option>/);
 });
 
 test("EnsembleDispatch Roster offers MCP-capable Gemini only while its flag is on, retaining saved rows", () => {
@@ -197,7 +197,7 @@ test("EnsembleDispatch Roster offers MCP-capable Gemini only while its flag is o
 
   // Fresh row with flag on: Phase 3 gave Gemini a Mission MCP launch, so it is a candidate.
   const freshOn = selectMarkup(renderEnsemble(true, null), "Candidate 1 agent");
-  assert.match(freshOn, /<option value="gemini">Gemini CLI<\/option>/);
+  assert.match(freshOn, /<option value="gemini">Gemini \(Antigravity\)<\/option>/);
   assert.match(freshOn, /value="claude"/);
   assert.match(freshOn, /value="codex"/);
 
@@ -205,6 +205,6 @@ test("EnsembleDispatch Roster offers MCP-capable Gemini only while its flag is o
   const savedHtml = renderEnsemble(false, "gemini");
   const candidate1 = selectMarkup(savedHtml, "Candidate 1 agent");
   const candidate2 = selectMarkup(savedHtml, "Candidate 2 agent");
-  assert.match(candidate1, /<option value="gemini" selected="">Gemini CLI<\/option>/);
+  assert.match(candidate1, /<option value="gemini" selected="">Gemini \(Antigravity\)<\/option>/);
   assert.doesNotMatch(candidate2, /value="gemini"/);
 });

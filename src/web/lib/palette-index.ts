@@ -21,11 +21,36 @@
 // Pure data and pure functions - no React - for the same reason `settings-search.ts` is: the
 // providers, the component and the tests all read the SAME rows.
 
+import {
+  Clock,
+  Compass,
+  Crosshair,
+  Flag,
+  Home,
+  Layers,
+  MessageSquareQuote,
+  Play,
+  Settings,
+  SlidersHorizontal,
+  Sparkles,
+  Terminal,
+  Workflow,
+  Zap,
+  type LucideIcon,
+} from "lucide-react";
 import { resolveFeatureFlag, type FeatureFlagsConfig } from "@shared/feature-flags.ts";
+import { WORK_STREAMS_FLAG_ID } from "@shared/feature-flag-registry.ts";
 import { VOICE_FLAG } from "@shared/voice.ts";
 import { ensembleStageWord, type EnsembleStrategyId, type EnsembleSummary } from "@shared/ensemble.ts";
 import { creatableStrategies } from "@shared/ensemble-strategies.ts";
 import type { MissionSchedule } from "@shared/schedules.ts";
+import {
+  workStreamColorLabel,
+  type WorkStreamColor,
+  type WorkStreamDefaultCounts,
+  type WorkStreamSummary,
+} from "@shared/work-stream.ts";
+import type { WorkStreamFilter } from "./work-streams-catalogue.ts";
 import {
   sessionActionCompletionLabel,
   workflowRunIsOpen,
@@ -68,6 +93,7 @@ export const PALETTE_GROUP_LABELS: Record<PaletteGroup, string> = {
  */
 export const PALETTE_KINDS = [
   "page",
+  "work-stream",
   "workflow",
   "run",
   "ensemble",
@@ -89,33 +115,37 @@ export interface PaletteKindInfo {
   label: string;
   /** The glyph, matching the Library shelf or the Line surface this kind lives on. */
   glyph: string;
+  /** The Lucide icon rendered in the palette row for this kind unless a row overrides `icon`. */
+  icon: LucideIcon;
   group: PaletteGroup;
 }
 
 /**
- * Glyphs are deliberately the SAME ones the destination wears - `⌁` for workflows and their
- * runs, `❝` for Personas, `▤` for actions, `⧉` for ensembles and their launchers, `◷` for
- * missions (see `library-model.ts`). A palette row is a picture of where you are going.
+ * Glyphs and vector icons live together here as the single owner of palette category
+ * presentation: `⌁` / `Workflow` for workflows, `Play` for runs, `❝` / `MessageSquareQuote`
+ * for Personas, `▤` / `Zap` for actions, `⧉` / `Layers` for ensembles and their launchers,
+ * `◷` / `Clock` for missions. A palette row is a picture of where you are going.
  */
 export const PALETTE_KIND_INFO: Record<PaletteKind, PaletteKindInfo> = {
   // A whole page rather than one object on one, which is why it wears the segmented top
   // bar's own first glyph rather than any one destination's. Each row overrides it with the
   // mark its page wears elsewhere, exactly as a settings panel row wears its rail icon.
-  page: { id: "page", label: "page", glyph: "▦", group: "jump" },
-  workflow: { id: "workflow", label: "workflow", glyph: "⌁", group: "jump" },
-  run: { id: "run", label: "run", glyph: "⌁", group: "jump" },
-  ensemble: { id: "ensemble", label: "ensemble", glyph: "⧉", group: "jump" },
-  persona: { id: "persona", label: "persona", glyph: "❝", group: "jump" },
-  action: { id: "action", label: "action", glyph: "▤", group: "jump" },
-  mission: { id: "mission", label: "mission", glyph: "◷", group: "jump" },
-  strategy: { id: "strategy", label: "strategy", glyph: "⧉", group: "do" },
-  command: { id: "command", label: "command", glyph: "▸", group: "do" },
-  setting: { id: "setting", label: "setting", glyph: "⚙", group: "settings" },
-  panel: { id: "panel", label: "panel", glyph: "⚙", group: "settings" },
+  page: { id: "page", label: "page", glyph: "▦", icon: Compass, group: "jump" },
+  "work-stream": { id: "work-stream", label: "Work stream", glyph: "◈", icon: Layers, group: "jump" },
+  workflow: { id: "workflow", label: "workflow", glyph: "⌁", icon: Workflow, group: "jump" },
+  run: { id: "run", label: "run", glyph: "⌁", icon: Play, group: "jump" },
+  ensemble: { id: "ensemble", label: "ensemble", glyph: "⧉", icon: Layers, group: "jump" },
+  persona: { id: "persona", label: "persona", glyph: "❝", icon: MessageSquareQuote, group: "jump" },
+  action: { id: "action", label: "action", glyph: "▤", icon: Zap, group: "jump" },
+  mission: { id: "mission", label: "mission", glyph: "◷", icon: Clock, group: "jump" },
+  strategy: { id: "strategy", label: "strategy", glyph: "⧉", icon: Layers, group: "do" },
+  command: { id: "command", label: "command", glyph: "▸", icon: Terminal, group: "do" },
+  setting: { id: "setting", label: "setting", glyph: "⚙", icon: SlidersHorizontal, group: "settings" },
+  panel: { id: "panel", label: "panel", glyph: "⚙", icon: Settings, group: "settings" },
   // The Residents button's own glyph, so a live resident row reads as the drawer it opens from.
-  resident: { id: "resident", label: "resident", glyph: "⌂", group: "jump" },
+  resident: { id: "resident", label: "resident", glyph: "⌂", icon: Home, group: "jump" },
   // Copilot's row: the question typed into the palette, sent to Copilot's console.
-  "copilot-ask": { id: "copilot-ask", label: "Copilot", glyph: "✦", group: "do" },
+  "copilot-ask": { id: "copilot-ask", label: "Copilot", glyph: "✦", icon: Sparkles, group: "do" },
 };
 
 export function paletteKindGroup(kind: PaletteKind): PaletteGroup {
@@ -149,7 +179,11 @@ export type PaletteTarget =
   | { kind: "residents-dock" }
   | { kind: "open-resident"; sessionId: string }
   /** Open the Copilot console and send `query` as a question. */
-  | { kind: "ask-copilot"; query: string };
+  | { kind: "ask-copilot"; query: string }
+  /** Open the Create work stream modal (View 24 Option A). */
+  | { kind: "new-work-stream" }
+  /** Filter Fleet to one work stream, Default (`null`), or All streams (`"all"`). */
+  | { kind: "filter-work-stream"; streamId: string | null | "all" };
 
 export interface PaletteRow {
   /** Unique across every provider. Prefixed by kind, so two stores cannot collide on an id. */
@@ -164,6 +198,12 @@ export interface PaletteRow {
   detail: string;
   /** True when `detail` reports something the operator has to answer. Amber, and sorted up. */
   attention?: boolean;
+  /** Optional amber prefix rendered before `detail` (e.g. "2 need you" on Work stream rows). */
+  attentionPrefix?: string;
+  /** Optional work stream swatch: hex color for diamond, `null` for Default hollow ring. */
+  swatchColor?: WorkStreamColor | null;
+  /** True when this filter row matches the active Fleet filter. */
+  checked?: boolean;
   /** Extra words the matcher searches beyond title and detail. */
   keywords: readonly string[];
   /**
@@ -172,6 +212,11 @@ export interface PaletteRow {
    * kind's, which is the case for everything with one shelf or one page behind it.
    */
   glyph?: string;
+  /**
+   * Explicit row-level Lucide icon override when this row's destination carries its own
+   * mark instead of `PALETTE_KIND_INFO[row.kind].icon`.
+   */
+  icon?: LucideIcon;
   target: PaletteTarget;
   /**
    * A settings toggle the palette may flip in place, and its current value. Absent means the
@@ -227,6 +272,14 @@ export interface PaletteStores {
    * off, and no such row.
    */
   copilot?: boolean;
+  /** Work streams catalogue projection when the `work-streams` feature flag is on (View 24). */
+  workStreams?: {
+    open: number;
+    archived: number;
+    openStreams?: readonly WorkStreamSummary[];
+    defaultCounts?: WorkStreamDefaultCounts;
+    activeFilter?: WorkStreamFilter;
+  };
 }
 
 /** One live resident, as the palette names and finds it. */
@@ -263,7 +316,7 @@ const byName = (a: string, b: string): number => a.localeCompare(b, "en-US");
  */
 const pageProvider: PaletteProvider = {
   id: "pages",
-  rows: ({ achievements }) => [
+  rows: ({ achievements, featureFlags, workStreams }) => [
     {
       id: "page:shipped",
       kind: "page",
@@ -274,6 +327,7 @@ const pageProvider: PaletteProvider = {
       // what it is called, and "shipped" is the Line stage this page belongs to.
       keywords: ["shipped", "ship", "pull request", "prs", "merged", "repos", "ledger"],
       glyph: "⚑",
+      icon: Flag,
       target: { kind: "route", route: { page: "shipped" } },
     },
     {
@@ -296,6 +350,7 @@ const pageProvider: PaletteProvider = {
         "audit",
       ],
       glyph: "⌖",
+      icon: Crosshair,
       // ONE static page row, and deliberately no archive provider beside it. Providers
       // derive from client stores and never fetch, and the archive catalog is unbounded
       // history that is deliberately kept out of the SSE snapshot - indexing it here would
@@ -312,6 +367,7 @@ const pageProvider: PaletteProvider = {
       // the product's name for it.
       keywords: ["resident", "profile", "persona", "long-running", "standing", "agent", "launch", "loop"],
       glyph: "⌂",
+      icon: Home,
       target: { kind: "route", route: { page: "residents" } },
     },
     // Offered only while achievements are shown. Hiding the ✦ glyph in Display > Title bar
@@ -323,7 +379,21 @@ const pageProvider: PaletteProvider = {
       detail: "Your level, the next stop, and every achievement, locked or unlocked.",
       keywords: ["achievement", "level", "career track", "goals", "progress", "ladder", "unlock", "badge"],
       glyph: "✦",
+      icon: Sparkles,
       target: { kind: "route" as const, route: { page: "achievements" as const } },
+    }] : []),
+    // Phase 2 command palette subset (View 24 Option A): Work streams page under Jump to.
+    ...(resolveFeatureFlag(WORK_STREAMS_FLAG_ID, featureFlags) ? [{
+      id: "page:work-streams",
+      kind: "page" as const,
+      title: "Work streams",
+      detail: workStreams
+        ? `${workStreams.open} open, ${workStreams.archived} completed`
+        : "Group related tasks and sessions across repositories.",
+      keywords: ["work stream", "work streams", "streams", "group", "filter", "completed", "archive"],
+      glyph: "◈",
+      icon: Layers,
+      target: { kind: "route" as const, route: { page: "work-streams" as const } },
     }] : []),
   ],
 };
@@ -586,6 +656,14 @@ const strategyProvider: PaletteProvider = {
 const commandProvider: PaletteProvider = {
   id: "commands",
   rows: ({ featureFlags }) => [
+    ...(resolveFeatureFlag(WORK_STREAMS_FLAG_ID, featureFlags) ? [{
+      id: "command:new-work-stream",
+      kind: "command" as const,
+      title: "New work stream…",
+      detail: "Create a named work stream to group tasks across repositories.",
+      keywords: ["work stream", "stream", "create", "new", "group"],
+      target: { kind: "new-work-stream" as const },
+    }] : []),
     {
       id: "command:browse-tours",
       kind: "command",
@@ -735,6 +813,77 @@ const settingsProvider: PaletteProvider = {
 };
 
 /**
+ * Dynamic work streams provider (View 24 Option A).
+ *
+ * Pure over the client's loaded open work streams - never fetches. Emits one
+ * `Filter to <name>` row per open stream (with swatch diamond, active/needs-you counts, and
+ * `attention` hoist when `needsYou > 0`), plus `Filter to Default` (hollow ring) and
+ * `Filter to All streams` when currently filtered.
+ */
+const workStreamProvider: PaletteProvider = {
+  id: "work-streams",
+  rows: ({ featureFlags, workStreams }) => {
+    if (!resolveFeatureFlag(WORK_STREAMS_FLAG_ID, featureFlags) || !workStreams) return [];
+    const openStreams = workStreams.openStreams ?? [];
+    const activeFilter = workStreams.activeFilter ?? "all";
+    const rows: PaletteRow[] = openStreams.map((stream) => {
+      const needsYou = stream.needsYou;
+      const activePart = `${stream.counts.active} active`;
+      const detailParts = [
+        ...(needsYou > 0 ? [`${needsYou} need you`] : []),
+        activePart,
+        ...(stream.counts.backlog > 0 ? [`${stream.counts.backlog} backlog`] : []),
+      ];
+      return {
+        id: `work-stream:${stream.id}`,
+        kind: "work-stream" as const,
+        title: `Filter to ${stream.name}`,
+        detail: detailParts.join(" · "),
+        ...(needsYou > 0 ? { attention: true, attentionPrefix: `${needsYou} need you` } : {}),
+        swatchColor: stream.color,
+        ...(activeFilter === stream.id ? { checked: true } : {}),
+        keywords: [
+          "work stream",
+          "stream",
+          "filter",
+          stream.name,
+          workStreamColorLabel(stream.color).toLowerCase(),
+        ],
+        target: { kind: "filter-work-stream" as const, streamId: stream.id },
+      };
+    });
+    const defaultActive = workStreams.defaultCounts?.openSessions ?? 0;
+    const defaultNeedsYou = workStreams.defaultCounts?.needsYou ?? 0;
+    const defaultDetailParts = [
+      ...(defaultNeedsYou > 0 ? [`${defaultNeedsYou} need you`] : []),
+      `${defaultActive} ${defaultActive === 1 ? "session" : "sessions"}`,
+    ];
+    rows.push({
+      id: "work-stream:default",
+      kind: "work-stream",
+      title: "Filter to Default",
+      detail: defaultDetailParts.join(" · "),
+      ...(defaultNeedsYou > 0 ? { attention: true, attentionPrefix: `${defaultNeedsYou} need you` } : {}),
+      swatchColor: null,
+      ...(activeFilter === "default" ? { checked: true } : {}),
+      keywords: ["work stream", "stream", "filter", "default", "no stream", "unassigned"],
+      target: { kind: "filter-work-stream", streamId: null },
+    });
+    if (activeFilter !== "all") {
+      rows.push({
+        id: "work-stream:all",
+        kind: "work-stream",
+        title: "Filter to All streams",
+        detail: `${workStreams.open} open`,
+        keywords: ["work stream", "stream", "filter", "all", "clear", "reset"],
+        target: { kind: "filter-work-stream", streamId: "all" },
+      });
+    }
+    return rows;
+  },
+};
+
+/**
  * The registry, in result order.
  *
  * Order inside a group is this order, after the attention rows have been hoisted (see
@@ -746,6 +895,7 @@ const settingsProvider: PaletteProvider = {
  */
 export const PALETTE_PROVIDERS: readonly PaletteProvider[] = [
   pageProvider,
+  workStreamProvider,
   workflowProvider,
   runProvider,
   ensembleProvider,
@@ -789,6 +939,8 @@ function routeDestination(route: MissionRoute): string {
       return "Residents";
     case "achievements":
       return "Achievements";
+    case "work-streams":
+      return "Work streams";
   }
 }
 
@@ -819,6 +971,12 @@ export function paletteRowHint(row: PaletteRow): string {
       return "Open the Feedback form to file a public GitHub issue about Mission Control.";
     case "open-mission":
       return "Open Recurring Missions on this schedule's run history.";
+    case "new-work-stream":
+      return "Open the dialog to create a new work stream.";
+    case "filter-work-stream":
+      return row.target.streamId === "all"
+        ? "Show all work streams on the Fleet."
+        : `Filter the Fleet to ${row.title.replace(/^Filter to /, "")}.`;
     case "residents-dock":
       return "Open the Residents drawer, or the dock in the top bar when residents live on the Board and Console.";
     case "open-resident":

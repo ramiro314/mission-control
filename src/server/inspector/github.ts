@@ -1,7 +1,6 @@
 import { z } from "zod";
 import { ghBin } from "../config.ts";
-import { run } from "../util/exec.ts";
-import type { RunResult } from "../util/exec.ts";
+import { githubRunner, type GitHubRun, type GitHubTransient } from "../github/quota.ts";
 import { clipUtf8Bytes, utf8Bytes } from "../util/utf8.ts";
 import {
   BODY_ONLY_FINDINGS_MARKER,
@@ -18,8 +17,11 @@ import type { InspectorComment } from "@shared/types.ts";
 import { parseFlakeSummary, type FlakeReport } from "@shared/flake-report.ts";
 import { ciCheckRunsFromRollup, type CiCheckRun } from "@shared/wait-for-ci.ts";
 import { classifyGitHubSsoRefusal, ssoRefusalMessage } from "@shared/github-sso.mjs";
+import type { PrFileLines } from "@shared/cost-parts.ts";
 import { scrubSecrets } from "../util/scrub-secrets.ts";
 import { CHECK_CONTEXTS, rollUpChecks } from "../github/check-rollup.ts";
+
+const run = githubRunner("inspector");
 
 // Everything that talks to GitHub, through the `gh` CLI.
 //
@@ -40,6 +42,7 @@ const GIT_OBJECT_ID = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
 export const GITHUB_PAGE_SIZE = 100;
 
 export interface GhResult<T> {
+  transient?: GitHubTransient;
   ok: boolean;
   value?: T;
   error?: string;
@@ -87,7 +90,7 @@ export function wasRefused(res: GhResult<unknown>): boolean {
  * `target` is the `owner/repo` the call addressed, named in an SSO refusal. No remedy is
  * offered there: the PR URL chose the repository, so the only fix is authorizing the token.
  */
-function fail<T>(what: string, res: RunResult, target?: string): GhResult<T> {
+function fail<T>(what: string, res: GitHubRun, target?: string): GhResult<T> {
   const refusal = classifyGitHubSsoRefusal(res.stderr);
   const detail = refusal
     ? ssoRefusalMessage({ target: target ?? "the pull request's repository", refusal })
@@ -98,6 +101,7 @@ function fail<T>(what: string, res: RunResult, target?: string): GhResult<T> {
     outcomeUnknown: res.outcomeUnknown,
     tooLarge: res.overflowed,
     stderr: res.stderr,
+    ...(res.transient && { transient: res.transient }),
   };
 }
 
@@ -193,12 +197,17 @@ const LOGIN_FAILURE_TTL_MS = 60_000;
 
 let cachedLogin: string | null = null;
 let loginExpiresAt = 0;
+let loginFailure: GitHubTransient | undefined;
 
 export async function authenticatedLogin(
   cwd: string | null,
   now: number = Date.now(),
 ): Promise<string | null> {
-  if (now < loginExpiresAt) return cachedLogin;
+  return (await authenticatedLoginResult(cwd, now)).value ?? null;
+}
+
+export async function authenticatedLoginResult(cwd: string | null, now: number): Promise<GhResult<string>> {
+  if (now < loginExpiresAt) return cachedLogin ? { ok: true, value: cachedLogin } : { ok: false, transient: loginFailure };
   const res = await run(ghBin(), ["api", "user", "--jq", ".login"], {
     cwd: cwd ?? undefined,
     timeoutMs: GH_TIMEOUT_MS,
@@ -208,7 +217,9 @@ export async function authenticatedLogin(
   // we can no longer confirm is exactly the one we must not act on.
   cachedLogin = login || null;
   loginExpiresAt = now + (login ? LOGIN_TTL_MS : LOGIN_FAILURE_TTL_MS);
-  return cachedLogin;
+  loginFailure = res.transient;
+  if (loginFailure && loginFailure.kind !== "network") loginExpiresAt = Math.min(loginExpiresAt, loginFailure.retryAt);
+  return login ? { ok: true, value: login } : { ok: false, transient: loginFailure };
 }
 
 /** Drop the cached login, success or failure. Exists for tests; the tick never calls it. */
@@ -503,6 +514,8 @@ export interface PrSnapshot {
   mergedCiWitness?: MergedCiWitness;
   state: "OPEN" | "CLOSED" | "MERGED";
   headSha: string;
+  /** The root tree when GitHub returned the commit identified by headRefOid. */
+  headTreeOid?: string;
   /**
    * The branch the pull request is opened FROM, or "" when GitHub did not report one.
    *
@@ -512,6 +525,8 @@ export interface PrSnapshot {
    * lets downstream stages run.
    */
   headRefName: string;
+  /** Owner and repository of the source branch when GitHub reports one. */
+  headRepository?: string | null;
   /**
    * The branch the pull request targets, the repository's default branch, and the merge
    * commit once it merged. Read for stacked pull requests: the merge gate's base checks, the
@@ -630,6 +645,7 @@ export type IssueCommentSnapshot = z.infer<typeof IssueCommentSchema>;
 export interface IssueCommentPage {
   comments: IssueCommentSnapshot[];
   pageInfo: ThreadPageInfo;
+  publication?: { headSha: string; state: PrSnapshot["state"] };
   error?: string | null;
   responseBytes?: number;
 }
@@ -643,9 +659,9 @@ const ISSUE_COMMENT_FIELDS = `nodes{ id url body updatedAt author{ __typename lo
 const PR_QUERY = (includeCodeRabbitComments: boolean) => `query($owner:String!,$name:String!,$number:Int!){
   repository(owner:$owner,name:$name){
     pullRequest(number:$number){
-      state headRefOid headRefName isDraft title body createdAt mergeable reviewDecision
+      state headRefOid headRefName headRepository{nameWithOwner} isDraft title body createdAt mergeable reviewDecision
       baseRefName baseRefOid mergeCommit{ oid } mergedAt repository{ defaultBranchRef{ name } }
-      commits(last:1){ nodes{ commit{ oid statusCheckRollup{ state ${CHECK_CONTEXTS}
+      commits(last:1){ nodes{ commit{ oid tree{ oid } statusCheckRollup{ state ${CHECK_CONTEXTS}
         contexts(first:100){ totalCount nodes{
           ... on CheckRun{ name status conclusion detailsUrl title summary isRequired(pullRequestNumber:$number) }
           ... on StatusContext{ context state targetUrl description isRequired(pullRequestNumber:$number) }
@@ -692,6 +708,7 @@ const THREAD_PAGE_QUERY = `query($owner:String!,$name:String!,$number:Int!,$afte
 
 const ISSUE_COMMENT_PAGE_QUERY = `query($owner:String!,$name:String!,$number:Int!,$after:String!){
   repository(owner:$owner,name:$name){ pullRequest(number:$number){
+    headRefOid state
     comments(first:${GITHUB_PAGE_SIZE},after:$after){ ${ISSUE_COMMENT_FIELDS} }
   } }
 }`;
@@ -818,6 +835,7 @@ function toSnapshot(pr: Record<string, unknown>, state: PrSnapshot["state"]): Pr
     ((pr.commits as { nodes?: unknown[] } | undefined)?.nodes ?? []) as {
       commit?: {
         oid?: unknown;
+        tree?: { oid?: unknown } | null;
         statusCheckRollup?: {
           state?: unknown;
           contexts?: { totalCount?: unknown; nodes?: unknown[] } | null;
@@ -826,11 +844,16 @@ function toSnapshot(pr: Record<string, unknown>, state: PrSnapshot["state"]): Pr
     }[]
   )[0]?.commit;
   const createdAt = Date.parse(String(pr.createdAt ?? ""));
+  const headRepository = (pr.headRepository as { nameWithOwner?: unknown } | null)?.nameWithOwner;
+  const headSha = typeof pr.headRefOid === "string" ? pr.headRefOid : "";
+  const headTreeOid = headCommit?.oid === headSha ? headCommit.tree?.oid : undefined;
   return {
     state,
     ...(ci ? { mergedCiWitness: ci } : {}),
-    headSha: typeof pr.headRefOid === "string" ? pr.headRefOid : "",
+    headSha,
+    ...(typeof headTreeOid === "string" ? { headTreeOid } : {}),
     headRefName: typeof pr.headRefName === "string" ? pr.headRefName : "",
+    headRepository: typeof headRepository === "string" ? headRepository : null,
     ...refFields(pr),
     title: typeof pr.title === "string" ? pr.title : "",
     body: typeof pr.body === "string" ? pr.body : "",
@@ -872,16 +895,15 @@ function toSnapshot(pr: Record<string, unknown>, state: PrSnapshot["state"]): Pr
 /** The base, default branch and merge commit of one GraphQL pull request node. */
 function refFields(
   pr: Record<string, unknown>,
-): { baseRefName: string; baseSha: string; defaultBranch: string; mergeCommitSha: string | null; mergedAt: number | null } {
+): { baseRefName: string; baseSha: string; defaultBranch: string; defaultBranchSha?: string; mergeCommitSha: string | null; mergedAt: number | null } {
   const mergeCommit = (pr.mergeCommit as { oid?: unknown } | null | undefined)?.oid;
-  const defaultBranch = (
-    (pr.repository as { defaultBranchRef?: { name?: unknown } | null } | null | undefined)?.defaultBranchRef
-  )?.name;
+  const ref = (pr.repository as { defaultBranchRef?: { name?: unknown; target?: { oid?: unknown } } } | null)?.defaultBranchRef;
   const mergedAt = typeof pr.mergedAt === "string" ? Date.parse(pr.mergedAt) : Number.NaN;
   return {
     baseRefName: typeof pr.baseRefName === "string" ? pr.baseRefName : "",
     baseSha: typeof pr.baseRefOid === "string" ? pr.baseRefOid : "",
-    defaultBranch: typeof defaultBranch === "string" ? defaultBranch : "",
+    defaultBranch: typeof ref?.name === "string" ? ref.name : "",
+    ...(typeof ref?.target?.oid === "string" ? { defaultBranchSha: ref.target.oid } : {}),
     mergeCommitSha: typeof mergeCommit === "string" && mergeCommit ? mergeCommit : null,
     mergedAt: Number.isFinite(mergedAt) ? mergedAt : null,
   };
@@ -899,10 +921,13 @@ export interface PrRefs {
   isDraft: boolean;
   headSha: string;
   headRefName: string;
+  headRepository?: string | null;
   baseRefName: string;
   /** The base branch's tip. Optional only so hand-built fixtures stay valid. */
   baseSha?: string;
   defaultBranch: string;
+  /** Current repository default tip, distinct from a merged PR's historical baseSha. */
+  defaultBranchSha?: string;
   mergeCommitSha: string | null;
   /** When it merged (epoch ms). Optional only so hand-built fixtures stay valid. */
   mergedAt?: number | null;
@@ -911,8 +936,8 @@ export interface PrRefs {
 const PR_REFS_QUERY = `query($owner:String!,$name:String!,$number:Int!){
   repository(owner:$owner,name:$name){
     pullRequest(number:$number){
-      state isDraft headRefOid headRefName baseRefName baseRefOid mergeCommit{ oid } mergedAt
-      repository{ defaultBranchRef{ name } }
+      state isDraft headRefOid headRefName headRepository{ nameWithOwner } baseRefName baseRefOid mergeCommit{ oid } mergedAt
+      repository{ defaultBranchRef{ name target{ oid } } }
     }
   }
 }`;
@@ -944,11 +969,13 @@ export async function fetchPrRefs(
     if (typeof pr.headRefOid !== "string" || !pr.headRefOid || typeof pr.isDraft !== "boolean") {
       return { ok: false, error: "the pull request head was not reported" };
     }
+    const headRepository = (pr.headRepository as { nameWithOwner?: unknown } | null)?.nameWithOwner;
     return {
       ok: true,
       value: {
         state,
         isDraft: pr.isDraft,
+        headRepository: typeof headRepository === "string" ? headRepository : null,
         headSha: pr.headRefOid,
         headRefName: typeof pr.headRefName === "string" ? pr.headRefName : "",
         ...refFields(pr),
@@ -956,6 +983,77 @@ export async function fetchPrRefs(
     };
   } catch (err) {
     return { ok: false, error: `could not parse gh output: ${String(err)}` };
+  }
+}
+
+/** What a pull request changed, file by file, and how it ended. */
+export interface PrFiles {
+  state: PrSnapshot["state"];
+  title: string;
+  /** When it merged or closed, in epoch milliseconds. Null while it is open. */
+  settledAt: number | null;
+  files: PrFileLines[];
+}
+
+/** GitHub lists at most 3,000 files of a pull request, so this is all of them. */
+const PR_FILE_PAGES = 30;
+
+const PR_FILES_QUERY = `query($owner:String!,$name:String!,$number:Int!,$after:String){
+  repository(owner:$owner,name:$name){
+    pullRequest(number:$number){
+      state title mergedAt closedAt
+      files(first:100,after:$after){ pageInfo{ hasNextPage endCursor } nodes{ path additions deletions } }
+    }
+  }
+}`;
+
+const PrFilesAnswerSchema = z.object({
+  data: z.object({
+    repository: z.object({
+      pullRequest: z.object({
+        state: z.enum(["OPEN", "CLOSED", "MERGED"]),
+        title: z.string(),
+        mergedAt: z.string().nullable(),
+        closedAt: z.string().nullable(),
+        files: z.object({
+          pageInfo: z.object({ hasNextPage: z.boolean(), endCursor: z.string().nullable() }),
+          nodes: z.array(z.object({ path: z.string(), additions: z.number(), deletions: z.number() })),
+        }).nullable(),
+      }),
+    }),
+  }),
+});
+
+/** Every file a pull request changed. A page that cannot be read fails the whole answer. */
+export async function fetchPrFiles(owner: string, repo: string, number: number): Promise<GhResult<PrFiles>> {
+  const files: PrFileLines[] = [];
+  let after: string | null = null;
+  for (let page = 1; ; page++) {
+    // `-F` would send a repository named 2048 as a number, which GitHub refuses.
+    const res = await run(
+      ghBin(),
+      ["api", "graphql", "-f", `query=${PR_FILES_QUERY}`, "-f", `owner=${owner}`, "-f", `name=${repo}`, "-F", `number=${number}`,
+        ...(after ? ["-f", `after=${after}`] : [])],
+      { timeoutMs: GH_TIMEOUT_MS },
+    );
+    if (res.code !== 0 || res.overflowed) return fail("gh api graphql (pull request files)", res, `${owner}/${repo}`);
+    let answer: z.infer<typeof PrFilesAnswerSchema>;
+    try {
+      answer = PrFilesAnswerSchema.parse(JSON.parse(res.stdout));
+    } catch (err) {
+      return { ok: false, error: `could not read the pull request's files: ${String(err)}` };
+    }
+    const pr = answer.data.repository.pullRequest;
+    // No list is not an empty list. Taken as one, it would be stored as a size of zero.
+    if (!pr.files) return { ok: false, error: "GitHub gave no list of the pull request's files" };
+    for (const file of pr.files.nodes) files.push({ path: file.path, added: file.additions, removed: file.deletions });
+    after = pr.files.pageInfo.hasNextPage ? pr.files.pageInfo.endCursor : null;
+    if (after && page < PR_FILE_PAGES) continue;
+    const settled = Date.parse(pr.mergedAt ?? pr.closedAt ?? "");
+    return { ok: true, value: {
+      state: pr.state, title: pr.title, files,
+      settledAt: pr.state === "OPEN" || Number.isNaN(settled) ? null : settled,
+    } };
   }
 }
 
@@ -1259,7 +1357,10 @@ export async function fetchIssueCommentPage(
     if (json.errors?.length) return { ok: false, error: "graphql: could not read issue comments" };
     const pr = json.data?.repository?.pullRequest;
     if (!pr) return { ok: false, error: "no such pull request" };
-    return { ok: true, value: { ...issueCommentPage(pr.comments), responseBytes: utf8Bytes(res.stdout) } };
+    const publication = typeof pr.headRefOid === "string"
+      && (pr.state === "OPEN" || pr.state === "CLOSED" || pr.state === "MERGED")
+      ? { headSha: pr.headRefOid, state: pr.state } as IssueCommentPage["publication"] : undefined;
+    return { ok: true, value: { ...issueCommentPage(pr.comments), publication, responseBytes: utf8Bytes(res.stdout) } };
   } catch {
     return { ok: false, error: "could not parse gh issue-comment output" };
   }
@@ -1300,6 +1401,7 @@ export async function cleanReviewExists(
       return {
         ok: false,
         error: previous.error ?? "could not read an earlier pull request review page",
+        transient: previous.transient,
         outcomeUnknown: previous.outcomeUnknown,
         tooLarge: previous.tooLarge,
       };
@@ -1343,7 +1445,7 @@ export async function hasBodyOnlyFindings(
     cursors.add(cursor);
     const previous = await loadPrevious(cursor);
     if (!previous.ok || !previous.value) {
-      return { ok: false, error: previous.error ?? "could not read an earlier pull request review page" };
+      return { ok: false, transient: previous.transient, error: previous.error ?? "could not read an earlier pull request review page" };
     }
     page = previous.value;
   }
@@ -1392,7 +1494,7 @@ export async function ownedThreadsResolved(
     cursors.add(cursor);
     const next = await loadNext(cursor);
     if (!next.ok || !next.value) {
-      return { ok: false, error: next.error ?? "could not read an additional pull request review-thread page" };
+      return { ok: false, transient: next.transient, error: next.error ?? "could not read an additional pull request review-thread page" };
     }
     threads = next.value.threads;
     pageInfo = next.value.pageInfo;
@@ -1424,6 +1526,7 @@ export function ourThreads(snapshot: PrSnapshot, login: string | null): Map<stri
       fingerprint: marker.fingerprint,
       threadId: t.id,
       isResolved: t.isResolved,
+      ...(first.url ? { rootCommentUrl: first.url } : {}),
     });
   }
   return out;
@@ -1567,7 +1670,7 @@ function readDiffResource(
   owner: string,
   repo: string,
   resource: string,
-): Promise<RunResult> {
+): Promise<GitHubRun> {
   return run(
     ghBin(),
     ["api", `repos/${owner}/${repo}/${resource}`, "-H", "Accept: application/vnd.github.v3.diff"],
@@ -1593,7 +1696,7 @@ async function fetchCompareRange(
 }
 
 /** GitHub declining to render a diff: a pull request past 300 files or 20,000 lines. */
-function diffRefused(res: RunResult): boolean {
+function diffRefused(res: GitHubRun): boolean {
   return res.code !== 0 && httpStatus(res.stderr) === 406;
 }
 

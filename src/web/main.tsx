@@ -14,6 +14,8 @@ import "@xyflow/react/dist/style.css";
 // reached by reusable review cards, including server-rendered component tests, while this file
 // is the one surface that actually boots the stylesheet-aware Vite application.
 import "react-diff-view/style/index.css";
+// The bundled Geist face, declared before the stylesheet that names it in `--sans`.
+import "./fonts.css";
 import "./styles.css";
 import "./voice-cards.css";
 // Directly after the base stylesheet, so a skin's `:root[data-skin]` overrides win on order as
@@ -59,8 +61,10 @@ if (window.opener && ["pill", "popover"].some(surface =>
   },
 }).render(
   <StrictMode>
-    <ModelCatalogProvider>
-      {planQuery.has("plan") ? <ManagedPlanReader id={planQuery.get("plan")!} revision={Number(planQuery.get("revision"))} session={planQuery.get("session")} /> : <App />}
-    </ModelCatalogProvider>
+    {planQuery.has("plan") ? (
+      <ModelCatalogProvider>
+        <ManagedPlanReader id={planQuery.get("plan")!} revision={Number(planQuery.get("revision"))} session={planQuery.get("session")} />
+      </ModelCatalogProvider>
+    ) : <App />}
   </StrictMode>,
 );

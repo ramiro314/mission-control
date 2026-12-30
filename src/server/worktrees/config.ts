@@ -1,4 +1,5 @@
 import { normalizeRecoveryDiffRetentionDays, normalizeTaskRetentionDays } from "@shared/worktree-retention.ts";
+import { normalizeAutomaticCleanup } from "@shared/worktree-automatic-cleanup.ts";
 import {
   WorktreesConfigSchema,
   type WorktreeClaim,
@@ -30,6 +31,7 @@ export function getWorktreesConfig(): WorktreesConfig {
     ...stored,
     taskRetentionDays: normalizeTaskRetentionDays(stored?.taskRetentionDays),
     recoveryDiffRetentionDays: normalizeRecoveryDiffRetentionDays(stored?.recoveryDiffRetentionDays),
+    automaticCleanup: normalizeAutomaticCleanup(stored?.automaticCleanup),
   });
 }
 
@@ -60,9 +62,17 @@ export function setWorktreesConfig(patch: WorktreesConfigPatch): WorktreesConfig
   const resolved = WorktreesConfigSchema.parse({
     ...current,
     ...patch,
+    automaticCleanup: { ...current.automaticCleanup, ...patch.automaticCleanup },
     repositories,
   });
-  setAppConfig(CONFIG_ENTRY, resolved);
+  const { automaticCleanup } = resolved;
+  setAppConfig(CONFIG_ENTRY, {
+    ...resolved,
+    automaticCleanup: {
+      ...automaticCleanup,
+      ...(automaticCleanup.mode === "on" && automaticCleanup.pauseRetention === true && { pauseRetentionInOnMode: true }),
+    },
+  });
   return resolved;
 }
 

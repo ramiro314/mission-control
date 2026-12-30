@@ -1,4 +1,5 @@
-const { readFile } = require("node:fs/promises");
+const { readFile, writeFile } = require("node:fs/promises");
+const { join } = require("node:path");
 const { app, BrowserWindow } = require("electron");
 
 app.whenReady().then(async () => {
@@ -9,7 +10,7 @@ app.whenReady().then(async () => {
       readFile(reactFlowCssPath, "utf8"),
     ]);
     const window = new BrowserWindow({ show: false, width: 500, height: 500 });
-    const html = `<!doctype html><style>${reactFlowCss}\n${appCss}</style>
+    const html = `<!doctype html><meta charset="utf-8"><style>${reactFlowCss}\n${appCss}</style>
       <div class="workflow-version-detail">
         <div class="workflow-canvas is-readonly is-compact">
           <div class="react-flow" style="width: 100%; height: 100%; overflow: hidden; position: relative; z-index: 0;">
@@ -18,10 +19,10 @@ app.whenReady().then(async () => {
           </div>
         </div>
       </div>`;
-    // The stylesheet is over 1.4 MB, and URL-encoded it passes Chromium's 2 MiB URL limit
-    // (ERR_INVALID_URL), so the page is written into an empty document instead.
-    await window.loadURL("data:text/html;charset=utf-8,");
-    await window.webContents.executeJavaScript(`document.open(); document.write(${JSON.stringify(html)}); document.close();`);
+    // Encoding both stylesheets exceeds Chromium's data URL limit. The test owns a temporary profile.
+    const htmlPath = join(app.getPath("userData"), "workflow-graph.html");
+    await writeFile(htmlPath, html);
+    await window.loadFile(htmlPath);
     const geometry = await window.webContents.executeJavaScript(`(() => {
       const rect = (element) => {
         const { top, right, bottom, left, width, height } = element.getBoundingClientRect();

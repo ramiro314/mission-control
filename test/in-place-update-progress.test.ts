@@ -11,46 +11,13 @@
 //     are the same bundle in place, so that advice pointed at the app the person just opened.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { prepareStagedInstall } from '../scripts/install-staged-app.mjs';
-import { migrationRollbackMessage, prepareInPlaceInstall, runMigration, readMigrationJournal } from '../scripts/install-migration.mjs';
+import { migrationRollbackMessage, recoverMigration, runMigration, readMigrationJournal } from '../scripts/install-migration.mjs';
 import { MIGRATION_IN_PROGRESS_NOTICE, migrationStartupGate } from '../scripts/migration-runtime.mjs';
 import { waitForBundleExit, type MacAppOps } from '../scripts/mac-app-lifecycle.mjs';
 import { CHECK_SUPERVISOR_MARKER } from '../src/shared/owned-runtime.mjs';
-import { tempDir } from "./temp-root.mjs";
-
-/** `rename` asks for the app-name migration: the same transaction, published under the new name. */
-function inPlaceFixture(t: test.TestContext, {rename = false} = {}) {
-  const root = realpathSync(tempDir('in-place-progress-'));
-  t.after(() => rmSync(root, {recursive: true, force: true}));
-  const stateDirectory = join(root, 'state'); mkdirSync(stateDirectory);
-  const apps = join(root, 'apps'); mkdirSync(apps);
-  const app = join(apps, 'Mission Control.app');
-  const candidate = join(root, 'candidate.app');
-  for (const [path, commit] of [[app, 'a'.repeat(40)], [candidate, 'b'.repeat(40)]] as const) {
-    mkdirSync(join(path, 'Contents/Resources/app'), {recursive: true});
-    mkdirSync(join(path, 'Contents/MacOS'), {recursive: true});
-    writeFileSync(join(path, 'Contents/MacOS/Mission Control'), '#!/bin/sh\nexit 0\n');
-    chmodSync(join(path, 'Contents/MacOS/Mission Control'), 0o755);
-    writeFileSync(join(path, 'Contents/Info.plist'), '<key>CFBundleShortVersionString</key><string>1.26.0</string>');
-    writeFileSync(join(path, 'Contents/Resources/app/package.json'), JSON.stringify({missionCommit: commit,
-      missionInstallMigration: {protocol: 1, automatic: true}, missionInstallTransaction: {protocol: 1, appNaming: 1, receiptSchemas: [1, 2]}}));
-  }
-  const oldReceipt = {schema: 1, repo: 'teamupstart/mission-control', releaseTag: 'v1.26.0', installedVersion: '1.26.0',
-    installedCommit: 'a'.repeat(40), sourceClone: '/source-that-must-not-be-executed', appPath: app, installedAt: '2026-10-14T00:00:00.000Z'};
-  writeFileSync(join(stateDirectory, 'install-receipt.json'), `${JSON.stringify(oldReceipt, null, 2)}\n`);
-  const descriptor = prepareStagedInstall({bundle: candidate, receipt: {...oldReceipt, installedCommit: 'b'.repeat(40),
-    ...(rename ? {appPath: join(apps, 'Agent Mission Control.app')} : {})}});
-  const plan = prepareInPlaceInstall({descriptor, stateDirectory});
-  const events: string[] = [];
-  const ports = {
-    waitForParent: async () => {}, waitForDaemonExit: async () => {},
-    launchTarget: async () => ({pid: 987654, identity: 'fixture'}), waitForReady: async () => {},
-    stopTarget: async () => { events.push('stop-target'); }, launchSource: async () => { events.push('launch-source'); },
-  };
-  return {root, stateDirectory, app, plan, ports, events};
-}
+import { inPlaceFixture } from './helpers/in-place-migration.ts';
 
 /** `ps` as the helper sees it after the daemon was reaped: one detached check supervisor left. */
 function lingeringSupervisorOps(bundle: string, supervisorPid = 4321): {ops: MacAppOps; calls: string[]} {
@@ -162,4 +129,48 @@ test('a no-nonce launch of the in-place target while the helper is alive is told
   release();
   const result = await running;
   assert.equal(result.committed, true, result.error);
+});
+
+// The opt-in background service on the app-name (rename) transaction: same order as in place.
+function withService(f: ReturnType<typeof inPlaceFixture>) {
+  const ports = f.ports as unknown as Record<string, unknown>;
+  const at = (label: string) => f.events.push(label + ':' + (readMigrationJournal(f.stateDirectory)?.service?.state ?? 'none'));
+  Object.assign(ports, {
+    suspendService: async () => { f.events.push('service-stop'); return {jobs: ['com.mission-control.foreman', 'com.mission-control.daemon'], failures: []}; },
+    stopService: async () => { at('service-stop-recorded'); return {ok: true, failures: []}; },
+    resumeService: async () => { at('service-start'); return {ok: true, failures: []}; },
+    waitForBundle: async () => { at('bundle-empty'); },
+  });
+}
+
+test('a rename stops and records the service before the bundle wait and restarts it from the renamed app only after the commit', async (t) => {
+  const f = inPlaceFixture(t, {rename: true});
+  withService(f);
+  const ports = f.ports as unknown as Record<string, () => Promise<unknown>>;
+  ports.launchTarget = async () => { f.events.push('launch-target'); return {pid: 987654, identity: 'fixture'}; };
+  const result = await runMigration(f.plan, f.ports);
+  assert.equal(result.committed, true, result.error);
+  assert.deepEqual(f.events, ['service-stop', 'bundle-empty:stopped', 'launch-target', 'service-start:restarted-from-target']);
+});
+
+test('a failed rename never starts the service from the renamed app and starts it from the old-name app before it reopens', async (t) => {
+  const f = inPlaceFixture(t, {rename: true});
+  withService(f);
+  f.ports.waitForReady = async () => { throw new Error('renamed app never confirmed readiness'); };
+  const result = await runMigration(f.plan, f.ports);
+  assert.equal(result.committed, false);
+  assert.deepEqual(f.events, ['service-stop', 'bundle-empty:stopped', 'stop-target', 'service-start:restarted-from-source', 'launch-source']);
+});
+
+test('crash recovery of an uncommitted rename starts the recorded jobs from the old-name app', async (t) => {
+  const f = inPlaceFixture(t, {rename: true});
+  withService(f);
+  (f.ports as {checkpoint?: (stage: string) => void}).checkpoint = (stage) => { if (stage === 'target-launched') throw Object.assign(new Error('crash'), {migrationCrash: true}); };
+  await assert.rejects(runMigration(f.plan, f.ports), /crash/);
+  f.events.length = 0;
+  (f.ports as {checkpoint?: unknown}).checkpoint = undefined;
+  const journal = await recoverMigration(f.stateDirectory, f.ports);
+  assert.equal(journal?.stage, 'restored');
+  assert.deepEqual(f.events.filter((e) => e.startsWith('service-') || e === 'launch-source'),
+    ['service-start:restarted-from-source', 'launch-source']);
 });

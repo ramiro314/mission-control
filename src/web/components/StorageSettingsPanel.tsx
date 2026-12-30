@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useId, useRef, useState } from "react";
 import {
   alwaysKeptCounts,
   backupRetentionLimits,
@@ -9,9 +9,10 @@ import {
   type DatabaseBackupsConfig,
 } from "@shared/database-backups.ts";
 import {
-  STORAGE_CATEGORIES,
+  storageCategoriesFor,
   type IdleCachePlan,
   type IdleCachePoolView,
+  type RemovedWorktrees,
   type StorageBackupCopy,
   type StorageCategoryId,
   type StorageHealth,
@@ -24,7 +25,9 @@ import {
   type StorageLimitsConfig,
 } from "@shared/storage-limits.ts";
 import type { SettingsNavigate } from "../lib/settings-registry.ts";
-import { LEFTOVER_CHECKOUTS_FLAG_ID } from "@shared/feature-flag-registry.ts";
+import { WORKTREE_CLEANUP_ANCHOR } from "../lib/worktree-view.ts";
+import { counted } from "../lib/worktree-action-copy.ts";
+import { LEFTOVER_CHECKOUTS_FLAG_ID, WORKTREES_SPLIT_VIEW_FLAG_ID } from "@shared/feature-flag-registry.ts";
 import { leftoverRootsComplete, type WorktreeLeftoversView } from "@shared/worktrees.ts";
 import { fetchWorktreeLeftovers } from "../lib/api.ts";
 import { useFeatureFlag } from "../useFeatureFlag.ts";
@@ -232,7 +235,8 @@ function Problems({
             return (
               <li key={problem.id} className={problem.kind === "storage-limit" ? "is-warn" : undefined}>
                 <div>
-                  <strong>{PROBLEM_KIND_LABEL[problem.kind]}</strong>
+                  <strong>{problem.link.target === "backups" && problem.link.kind === "scheduled"
+                    ? "Scheduled backup needs attention" : PROBLEM_KIND_LABEL[problem.kind]}</strong>
                   <span>{problem.message}</span>
                 </div>
                 {target ? (
@@ -501,6 +505,53 @@ export function leftoverReclaimable(leftovers: WorktreeLeftoversView): string {
   return `${leftovers.unmeasured > 0 ? "at least " : ""}${formatBytes(leftovers.bytes)} in ${count}`;
 }
 
+/** Whether automatic cleanup runs at all, so what it holds has an end date. */
+function cleanupRuns(removed: RemovedWorktrees): boolean {
+  return removed.automaticCleanupMode === "on" || removed.automaticCleanupMode === "dry-run";
+}
+
+/** The Removed worktrees row's reclaimable cell: what is held, and when the next of it goes. */
+export function RemovedWorktreesHeld({ removed, now }: { removed: RemovedWorktrees; now: number }): React.JSX.Element {
+  const { heldCount, evidenceCount, dueCount, awaitingApprovalCount, nextPurgeAt } = removed;
+  if (heldCount + evidenceCount === 0) return <>None</>;
+  const dryRun = removed.automaticCleanupMode === "dry-run";
+  // A Dry run reports everything due, copies still waiting for an approval included.
+  const next = dryRun && dueCount > 0 ? `${dueCount} due in Dry run`
+    : nextPurgeAt === null ? "None scheduled"
+      : dryRun ? `Next due ${untilTime(nextPurgeAt, now)}`
+      : nextPurgeAt <= now ? "Next purge at the next sweep" : `Next purge ${untilTime(nextPurgeAt, now)}`;
+  return (
+    <>
+      {[
+        ...(heldCount > 0 ? [`${heldCount} restorable`] : []),
+        ...(evidenceCount > 0 ? [counted(evidenceCount, "ignored-file copy", "ignored-file copies")] : []),
+      ].join(", ")}
+      <small className="storage-muted">{next}</small>
+      {awaitingApprovalCount > 0 && <small className="storage-muted">{awaitingApprovalCount} awaiting approval</small>}
+    </>
+  );
+}
+
+/** The largest entries Everything else is made of, under its row. */
+function OtherEntries({ health, id }: { health: StorageHealth; id: string }): React.JSX.Element {
+  const total = health.usage.totalBytes ?? 0;
+  return (
+    <tr className="storage-other-entries">
+      <td colSpan={7}>
+        <ol id={id} aria-label="Largest entries in Everything else">
+          {health.usage.otherEntries?.map(({ key, bytes }) => (
+            <li key={key}>
+              {key ? <code>{key}</code> : <span>Loose files and folder overhead</span>}
+              <span className="storage-num">{formatBytes(bytes)}</span>
+              <span className="storage-num storage-muted">{total ? Math.round((bytes / total) * 100) : 0}%</span>
+            </li>
+          ))}
+        </ol>
+      </td>
+    </tr>
+  );
+}
+
 function OverviewTab({
   health,
   requestingMeasurement,
@@ -508,6 +559,7 @@ function OverviewTab({
   backupConfig,
   leftovers,
   onOpen,
+  onOpenProblem,
   onNavigate,
   onMeasure,
   now,
@@ -519,17 +571,27 @@ function OverviewTab({
   /** Null while the Leftover checkouts preview is off or not read yet. */
   leftovers: WorktreeLeftoversView | null;
   onOpen: (tab: StorageTabId) => void;
+  /** A problem's link: opens the tab and brings the control that settles it into view. */
+  onOpenProblem: (tab: StorageTabId) => void;
   onNavigate: SettingsNavigate;
   onMeasure: () => void;
   now: number;
 }): React.JSX.Element {
   const { usage } = health;
+  const [showOtherEntries, setShowOtherEntries] = useState(false);
+  const otherEntriesId = useId();
+  const splitWorktrees = useFeatureFlag(WORKTREES_SPLIT_VIEW_FLAG_ID);
+  // The daemon applies `worktree-evidence-cleanup` to the figures, so the rows follow what it
+  // sent: a flag toggle never shows one set of rows with the other's sizes.
+  const categories = storageCategoriesFor(usage.categories.some(({ id }) => id === "removed-worktrees"));
+  const removed = health.removedWorktrees;
   const plan = idle.plan;
   // What the next prune removes under the saved limits, from the plan the Backups tab shows and
   // the daemon applies. Copies outgrow the limits between prunes, by ageing past an age limit or
   // by arriving from elsewhere, so nothing here assumes the last prune left them within limits.
   const backupEffect = backupConfig ? backupDraftEffect(health.backups.copies, backupConfig, now) : null;
-  const reclaimable = (id: StorageCategoryId): string => {
+  const reclaimable = (id: StorageCategoryId): React.ReactNode => {
+    if (id === "removed-worktrees") return removed ? <RemovedWorktreesHeld removed={removed} now={now} /> : "…";
     if (id === "pools") {
       if (!plan) return "…";
       if (plan.budgetBytes === null) return "No budget set";
@@ -547,7 +609,7 @@ function OverviewTab({
   };
   return (
     <>
-      <Problems problems={health.problems} onOpen={onOpen} onNavigate={onNavigate} />
+      <Problems problems={health.problems} onOpen={onOpenProblem} onNavigate={onNavigate} />
       <section className="storage-band" aria-label="Disk use">
         <h3>Disk use</h3>
         <MeasureLine health={health} requestingMeasurement={requestingMeasurement} onMeasure={onMeasure} now={now} />
@@ -568,19 +630,36 @@ function OverviewTab({
               </tr>
             </thead>
             <tbody>
-              {STORAGE_CATEGORIES.map((category) => {
+              {categories.map((category) => {
                 const bytes = categoryBytes(health, category.id) ?? 0;
+                const listsEntries = category.id === "other" && Boolean(usage.otherEntries?.length);
                 return (
-                  <tr key={category.id}>
+                  <Fragment key={category.id}>
+                  <tr>
                     <th scope="row">
                       <span className={`storage-swatch storage-seg-${category.id}`} aria-hidden="true" />
                       {category.label}
                       {category.roots.length > 0 && <small>{category.roots.join(", ")}</small>}
                     </th>
-                    <td className="storage-muted">{category.description}</td>
+                    <td className="storage-muted">
+                      {category.description}
+                      {listsEntries && (
+                        <Tooltip label={showOtherEntries ? "Hide what Everything else is made of" : "List the ten largest files and folders counted here"}>
+                          <button type="button" className="settings-link storage-other-toggle" aria-expanded={showOtherEntries}
+                            aria-controls={showOtherEntries ? otherEntriesId : undefined}
+                            onClick={() => setShowOtherEntries((shown) => !shown)}>
+                            {showOtherEntries ? "Hide largest entries" : "Show largest entries"}
+                          </button>
+                        </Tooltip>
+                      )}
+                    </td>
                     <td className="storage-num">{formatBytes(bytes)}</td>
                     <td className="storage-num storage-muted">{usage.totalBytes ? Math.round((bytes / usage.totalBytes) * 100) : 0}%</td>
-                    <td className="storage-muted">{category.policy}</td>
+                    <td className="storage-muted">
+                      {category.id === "removed-worktrees" && removed
+                        ? cleanupRuns(removed) ? `Keep ${counted(removed.holdDays, "day")}` : "Automatic cleanup off"
+                        : category.policy}
+                    </td>
                     <td className="storage-num">{reclaimable(category.id)}</td>
                     <td>
                       {category.id === "worktrees" && leftovers && (
@@ -597,13 +676,27 @@ function OverviewTab({
                           </button>
                         </Tooltip>
                       )}
+                      {category.id === "removed-worktrees" && (
+                        <Tooltip label="Open Settings > Worktrees, where each copy is listed and restored">
+                          <button
+                            type="button"
+                            className="btn btn-ghost"
+                            aria-label="Open Removed worktrees"
+                            // The split view lists copies on its Cleanup tab; its Automatic
+                            // cleanup anchor is only the mode and the holding period.
+                            onClick={() => onNavigate("worktrees", splitWorktrees ? WORKTREE_CLEANUP_ANCHOR : "worktrees/automatic-cleanup")}
+                          >
+                            Open
+                          </button>
+                        </Tooltip>
+                      )}
                       {category.cleanup && (
                         <Tooltip label={`Show the ${STORAGE_TABS.find((tab) => tab.id === category.cleanup)!.label} tab`}>
                           <button
                             type="button"
                             className="btn btn-ghost"
                             aria-label={`Open ${category.label}`}
-                            onClick={() => onOpen(category.cleanup)}
+                            onClick={() => onOpen(category.cleanup!)}
                           >
                             Open
                           </button>
@@ -611,6 +704,8 @@ function OverviewTab({
                       )}
                     </td>
                   </tr>
+                  {listsEntries && showOtherEntries && <OtherEntries health={health} id={otherEntriesId} />}
+                  </Fragment>
                 );
               })}
               <tr className="storage-total">
@@ -630,18 +725,29 @@ function OverviewTab({
   );
 }
 
-function KindStatus({ label, status }: { label: string; status: DatabaseBackupKindStatus }): React.JSX.Element {
+function KindStatus({ label, status, guidance }: {
+  label: string;
+  status: DatabaseBackupKindStatus;
+  guidance?: string;
+}): React.JSX.Element {
   return (
-    <article aria-label={`${label} backups`}>
+    <article aria-label={`${label} backups`} className={guidance ? "is-danger" : undefined}>
       <span>{label}</span>
       <strong>Last success: {when(status.lastSuccessAt)}</strong>
-      {status.lastFailure ? (
+      {guidance && <small className="storage-failure">{guidance}</small>}
+      {status.lastFailure && (guidance ? (
+        <details>
+          <Tooltip label="Show or hide the last scheduled backup error">
+            <summary>Last failure: {when(status.lastFailure.at)}</summary>
+          </Tooltip>
+          <small>{status.lastFailure.message}</small>
+        </details>
+      ) : (
         <small className="storage-failure">
           Last failure: {when(status.lastFailure.at)} - {status.lastFailure.message}
         </small>
-      ) : (
-        <small>No failures recorded</small>
-      )}
+      ))}
+      {!status.lastFailure && !guidance && <small>No failures recorded</small>}
     </article>
   );
 }
@@ -816,9 +922,9 @@ function BackupsTab({
         )}
         <span className="storage-chip">Newest manual copy</span>
         <p>
-          No age or size limit can delete these, so there is always a recent point to restore to. Each
-          kind&apos;s own count still decides how many it keeps: a pre-migration count of 1 keeps only
-          the newest.
+          If a scheduled backup needs more space, Mission Control removes older scheduled copies
+          one at a time and protects the newest verified copy. Age and size limits also protect
+          the copies listed here. Setting a pre-migration count of 1 keeps only the newest.
         </p>
       </div>
 
@@ -877,7 +983,8 @@ function BackupsTab({
       <div className="storage-status-grid" aria-label="Backup status">
         {health ? (
           <>
-            <KindStatus label="Scheduled" status={health.backups.status.scheduled} />
+            <KindStatus label="Scheduled" status={health.backups.status.scheduled}
+              guidance={health.problems.find(({ link }) => link.target === "backups" && link.kind === "scheduled")?.message} />
             <KindStatus label="Manual" status={health.backups.status.manual} />
             <article aria-label="Total backup size">
               <span>Total size</span>
@@ -893,7 +1000,7 @@ function BackupsTab({
         )}
       </div>
 
-      <div className="storage-primary-action">
+      <div className="storage-primary-action storage-settle">
         <Tooltip label="Take a manual copy of the database now">
           <button type="button" className="btn btn-primary" disabled={busy} onClick={() => void actions.backUpNow()}>
             {state.backingUp ? "Backing up…" : "Back up now"}
@@ -1187,7 +1294,7 @@ function CleanupTab({
           </ul>
         </details>
       )}
-      <div className="storage-preview-foot">
+      <div className="storage-preview-foot storage-settle">
         <span>Owner, processes, Git state and task retention are checked again before each removal.</span>
         <Tooltip label="Build the Worktrees safety preview for exactly these slots">
           <button
@@ -1322,7 +1429,7 @@ function WarningsTab({
       {draft && !patch.success && (
         <p className="settings-error">Limits must be at least 0.25 GiB, and the warning 50 to 100% of the limit.</p>
       )}
-      <div className="storage-primary-action">
+      <div className="storage-primary-action storage-settle">
         <Tooltip label="Save the limits and warning channels. Saving removes nothing">
           <button
             type="button"
@@ -1377,6 +1484,22 @@ export function StorageSettingsPanelView({
     setSelection((current) => ({ ...current, tab: next }));
     if (focus) tabRefs.current.get(next)?.focus();
   };
+  // A problem's link names the control that settles it ("Open backups" is where Back up now
+  // lives, "Open cleanup" where Preview removal does), so it lands on that control rather than
+  // on the top of a tab whose tables and cards can push it below the fold. Each tab marks its
+  // settling row `.storage-settle`, a marker with no style of its own. Once, in the render the
+  // chosen tab is drawn.
+  const panelRef = useRef<HTMLDivElement>(null);
+  const landing = useRef<StorageTabId | null>(null);
+  const openProblem = (next: StorageTabId) => {
+    landing.current = next;
+    choose(next);
+  };
+  useEffect(() => {
+    if (landing.current === null || landing.current !== tab) return;
+    landing.current = null;
+    panelRef.current?.querySelector(".storage-settle")?.scrollIntoView({ block: "nearest" });
+  });
   const onTabKey = (event: React.KeyboardEvent) => {
     const index = STORAGE_TABS.findIndex((entry) => entry.id === tab);
     const step = event.key === "ArrowRight" ? 1 : event.key === "ArrowLeft" ? -1 : 0;
@@ -1433,6 +1556,7 @@ export function StorageSettingsPanelView({
         ))}
       </div>
       <div
+        ref={panelRef}
         className="storage-tabpanel"
         role="tabpanel"
         id={`storage-tabpanel-${tab}`}
@@ -1449,6 +1573,7 @@ export function StorageSettingsPanelView({
             backupConfig={state.view?.config ?? null}
             leftovers={leftovers}
             onOpen={choose}
+            onOpenProblem={openProblem}
             onNavigate={onNavigate}
             onMeasure={() => void actions.measure()}
             now={now}

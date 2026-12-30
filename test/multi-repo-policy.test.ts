@@ -121,6 +121,12 @@ test("every harness answers the multi-repo question, and null means measured-uns
       assert.ok(spec.why.trim(), `${agent} must explain why no grant is needed`);
       continue;
     }
+    if (spec.kind === "session-field") {
+      // Granted by the embedded driver when it opens the session, so only an SDK runtime can.
+      assert.equal(spec.sdk, true, `${agent} grants through its driver`);
+      assert.deepEqual(HARNESS_CAPABILITIES[agent].runtimes, ["sdk"], `${agent} has no terminal runtime to grant through argv`);
+      continue;
+    }
     const args = spec.launchArgs(["/wt/a", "/wt/b"]);
     assert.ok(args.length > 0, `${agent} declares the capability but renders no flags`);
     assert.ok(
@@ -262,6 +268,28 @@ test("an ordinary primary move on a multi-repo task still saves", async () => {
   assert.equal(outcome.ok, true);
   assert.equal(saved[0]?.repoRoot, "/repo/core");
   assert.deepEqual(saved[0]?.extraRepos.map((e) => e.repoRoot), ["/repo/web"]);
+});
+
+test("repository edits preserve a secondary checkout retained by a drained backlog task", async () => {
+  const retained = {
+    ...entry("/repo/web"), worktreePath: "/pool/web", provider: "mission" as const, worktreeLeaseId: "lease-web",
+  };
+  const task = mkTask({
+    id: "retained-repos", status: "backlog", repoRoot: "/repo/api", extraRepos: [retained],
+  });
+  const { manager, saved } = managerOver(task);
+
+  for (const patch of [{ extraRepoRoots: [] }, { extraRepoRoots: [retained.repoRoot] }, { repoRoot: "/repo/core" }]) {
+    const outcome = await manager.update(task.id, patch);
+    assert.equal(outcome.ok, false);
+    assert.match(outcome.error ?? "", /reclaim the retained terminal or worktrees/);
+  }
+  assert.equal(saved.length, 0, "repository edits cannot detach the retained checkout or lease");
+
+  const annotated = await manager.update(task.id, { priority: "high" });
+  assert.equal(annotated.ok, true);
+  assert.equal(saved[0]?.priority, "high");
+  assert.deepEqual(saved[0]?.extraRepos, [retained]);
 });
 
 test("attaching the current primary as a secondary is refused from the other direction too", async () => {

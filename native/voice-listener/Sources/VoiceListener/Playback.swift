@@ -75,10 +75,53 @@ struct SpeechHello: Encodable {
     }
 }
 
+struct PhysicalPlayback: Encodable {
+    let generation, grant: String
+    let part: Int
+    let startedUs: Int64
+    var stoppedUs: Int64?
+    var finishedUs: Int64?
+}
+
+/// Cancelling a remaining job can happen after its last audible part finished.
+struct PlaybackInterruption: Encodable {
+    let generation, grant: String
+    let part: Int
+    let startedUs, onsetUs, stoppedUs: Int64
+}
+
+enum PlaybackBoundary { case awaitingPart, jobEnded, interrupted(PlaybackInterruption) }
+
+/// Freeze the wire payload at the physical event, before any asynchronous reporting or retry.
+struct PlaybackEvent: Encodable {
+    let type: String
+    let outcome: String?
+    let playback: PhysicalPlayback?
+    let interruption: PlaybackInterruption?
+    let finished: PhysicalPlayback?
+
+    init(started: PhysicalPlayback?) {
+        type = "started"
+        outcome = nil
+        playback = started
+        interruption = nil
+        finished = nil
+    }
+
+    init(ended outcome: String, physical: PhysicalPlayback? = nil, interruption: PlaybackInterruption? = nil) {
+        type = "ended"
+        self.outcome = outcome
+        playback = nil
+        self.interruption = outcome == "stopped" ? interruption : nil
+        finished = outcome == "finished" && physical?.finishedUs != nil ? physical : nil
+    }
+}
+
 /// The event a multi-part job posts when a part other than the last ends unstopped.
 struct PartEnded: Encodable {
     let type = "part-ended"
     let part: Int
+    var finished: PhysicalPlayback?
 }
 
 enum SpeechContent: Equatable {
@@ -183,11 +226,15 @@ enum SpeechContent: Equatable {
 @MainActor final class Playback {
     private let player: SpeechPlayer
     private let fetch: (String, Int?) async throws -> Data
-    private let report: (String, String, String?) async throws -> Void
-    private let reportPart: (String, Int) async throws -> Void
+    private let report: (String, PlaybackEvent) async throws -> Void
+    private let reportPart: (String, PartEnded) async throws -> Void
+    /// Matches `VOICE_SPEECH_PART_WAIT_MS` (6 s handoff margin plus two 21 s stall-buffered synthesis attempts).
+    nonisolated static let defaultPartWaitMs = 48_000
     /// How long, after one part ends, to wait for the directive naming the next before the job
-    /// ends as failed. Matches the daemon's start limit plus its per-part synthesis limit.
-    private let partWaitMs: Int
+    /// ends as failed. Covers the daemon's full per-part synthesis retry window plus start margin.
+    let partWaitMs: Int
+    /// Reads the host clock for physical playback receipts. Tests pin it so part boundaries keep a fixed spacing.
+    private let now: () -> Int64
     private var held: String?
     /// The held job's part playing now, or the last one that ended while the next is awaited.
     private var part: Int?
@@ -204,16 +251,45 @@ enum SpeechContent: Equatable {
     private var completion: Task<Void, Error>?
     private var stopped: CheckedContinuation<Void, Never>?
     var changed: (() -> Void)?
+    var began: ((String, PhysicalPlayback) -> Void)?
+    var finished: ((PhysicalPlayback, PlaybackBoundary) -> Void)?
+    private(set) var physical: PhysicalPlayback?
+    private var interruptionOnset: Int64?
+    private var firstStartedUs: Int64?
+    private var audiblePart: Int?
+
+    func waitingForPart(job: String, after part: Int) -> Bool {
+        held == job && awaitingPart && audiblePart == part
+    }
+
+    /// Between parts, the last physical start still identifies the audio that was interrupted.
+    // Acceptance requests a stop. Only the player's completion establishes when it stopped.
+    func interrupt(_ id: String, grant: String, onsetUs: Int64) -> Bool {
+        guard held == id, completion == nil, !stoppingPlayer, !stopRequested,
+              let physical, physical.grant == grant,
+              let firstStartedUs, onsetUs >= firstStartedUs - ConversationTiming.leadInUs else { return false }
+        stopRequested = true
+        interruptionOnset = onsetUs
+        if playing {
+            requestPlayerStop()
+        } else {
+            fetching?.cancel()
+            finish(id, "stopped")
+        }
+        return true
+    }
     var busy: Bool { held != nil }
 
     convenience init(player: SpeechPlayer, fetch: @escaping (String) async throws -> Data,
-         report: @escaping (String, String, String?) async throws -> Void) {
-        self.init(player: player, fetchPart: { id, _ in try await fetch(id) }, report: report, reportPart: { _, _ in })
+         report: @escaping (String, PlaybackEvent) async throws -> Void, now: @escaping () -> Int64 = uptimeUs) {
+        self.init(player: player, fetchPart: { id, _ in try await fetch(id) }, report: report, reportPart: { _, _ in }, now: now)
     }
 
     init(player: SpeechPlayer, fetchPart: @escaping (String, Int?) async throws -> Data,
-         report: @escaping (String, String, String?) async throws -> Void,
-         reportPart: @escaping (String, Int) async throws -> Void, partWaitMs: Int = 7000) {
+         report: @escaping (String, PlaybackEvent) async throws -> Void,
+         reportPart: @escaping (String, PartEnded) async throws -> Void, partWaitMs: Int = Playback.defaultPartWaitMs,
+         now: @escaping () -> Int64 = uptimeUs) {
+        self.now = now
         self.player = player
         self.fetch = fetchPart
         self.report = report
@@ -221,20 +297,20 @@ enum SpeechContent: Equatable {
         self.partWaitMs = partWaitMs
     }
 
-    func apply(_ job: Speak?) async throws {
+    func apply(_ job: Speak?, conversation: ConversationDirective? = nil) async throws {
         switch job {
         case .stop(let id):
             let stoppingHeld = held == id
             if stoppingHeld { stopRequested = true }
             try await stopCurrentJob()
             if !stoppingHeld || !endedAsStopped {
-                try await confirmEnd(id, "stopped")
+                try await confirmEnd(id, PlaybackEvent(ended: "stopped"))
                 lastEnded = id
             }
         case .audio(let id, _):
-            try await play(id) { [fetch] in .audio(try await fetch(id, nil)) }
+            try await play(id, conversation: conversation) { [fetch] in .audio(try await fetch(id, nil)) }
         case .audioPart(let id, _, let part, let last):
-            try await play(id, part: part, last: last) { [fetch] in .audio(try await fetch(id, part)) }
+            try await play(id, part: part, last: last, conversation: conversation) { [fetch] in .audio(try await fetch(id, part)) }
         case .system(let id, let voiceId, let text):
             try await play(id) { .system(voiceId: voiceId, text: text) }
         case nil:
@@ -256,26 +332,40 @@ enum SpeechContent: Equatable {
         try await completion?.value
     }
 
-    private func play(_ id: String, part: Int? = nil, last: Bool = true,
+    private func play(_ id: String, part: Int? = nil, last: Bool = true, conversation: ConversationDirective? = nil,
                       prepare: @escaping () async throws -> SpeechContent) async throws {
+        // Bind authorization before the fetch. Capture can change or disappear
+        // while the player is preparing this part.
+        let grant: (generation: String, grant: String)?
+        if let conversation, let overlap = conversation.overlap {
+            guard overlap.job == id, overlap.part == (part ?? 1) else { throw CaptureError.format }
+            grant = (conversation.generation, overlap.grant)
+        } else { grant = nil }
         if let part, held == id {
             // A later part of the held job plays only once the one before it ended unstopped. A
             // repeated directive for the part playing now, or a stale one, changes nothing.
             guard awaitingPart, let previous = self.part, part == previous + 1, completion == nil else { return }
             awaitingPart = false
+            reporting?.cancel()
+            reporting = nil
             partWait?.cancel()
             partWait = nil
-            start(id, part: part, last: last, prepare: prepare)
+            start(id, part: part, last: last, grant: grant, prepare: prepare)
             return
         }
         try await stopCurrentJob(except: id)
         guard held == nil, id != lastEnded else { return }
         stopRequested = false
+        interruptionOnset = nil
+        firstStartedUs = nil
+        physical = nil
+        audiblePart = nil
         held = id
-        start(id, part: part, last: last, prepare: prepare)
+        start(id, part: part, last: last, grant: grant, prepare: prepare)
     }
 
-    private func start(_ id: String, part: Int?, last: Bool, prepare: @escaping () async throws -> SpeechContent) {
+    private func start(_ id: String, part: Int?, last: Bool, grant: (generation: String, grant: String)?,
+                       prepare: @escaping () async throws -> SpeechContent) {
         self.part = part
         fetching = Task {
             do {
@@ -283,11 +373,31 @@ enum SpeechContent: Equatable {
                 try Task.checkCancellation()
                 playing = true
                 try player.play(content, started: {
+                    let start = self.now()
+                    if self.firstStartedUs == nil { self.firstStartedUs = start }
+                    self.audiblePart = part ?? 1
+                    self.physical = grant.map {
+                        PhysicalPlayback(generation: $0.generation, grant: $0.grant, part: part ?? 1, startedUs: start)
+                    }
+                    if let physical = self.physical { self.began?(id, physical) }
+                    let event = PlaybackEvent(started: self.physical)
                     self.reporting = Task {
-                        do { try await self.report(id, "started", nil) }
-                        catch {
-                            // A late start can receive the stop before the long poll does.
-                            if self.held == id && self.playing { self.requestPlayerStop() }
+                        var backoff = 100
+                        var awaitingPartAttempts = 0
+                        while !Task.isCancelled && self.held == id && self.part == part && (self.playing || (self.awaitingPart && awaitingPartAttempts < 3)) {
+                            if self.awaitingPart { awaitingPartAttempts += 1 }
+                            do {
+                                try await self.report(id, event)
+                                return
+                            } catch where Daemon.isRetryableTransportError(error) {
+                                guard !Task.isCancelled && self.held == id && self.part == part && (self.playing || (self.awaitingPart && awaitingPartAttempts < 3)) else { return }
+                                try? await Task.sleep(for: .milliseconds(backoff))
+                                backoff = min(2000, backoff * 2)
+                            } catch {
+                                // A late start can receive the stop before the long poll does.
+                                if !Daemon.isCancellation(error) && self.held == id && self.part == part && self.playing { self.requestPlayerStop() }
+                                return
+                            }
                         }
                     }
                 }, ended: { self.ended(id, part: part, last: last, $0) })
@@ -308,14 +418,35 @@ enum SpeechContent: Equatable {
         stoppingPlayer = false
         awaitingPart = true
         let started = reporting
+        physical?.finishedUs = now()
+        let receipt = PartEnded(part: part, finished: physical)
+        if let physical { finished?(physical, .awaitingPart) }
+        // Only a physical receipt can stand in for an unacknowledged start.
+        if receipt.finished != nil { started?.cancel() }
         partWait = Task { [partWaitMs, reportPart] in
-            // After this part's start report, so the daemon hears the two in order.
             _ = await started?.result
-            do { try await reportPart(id, part) }
-            catch {
-                // A refused report (the daemon is stopping the job) leaves the stop directive to end it.
+            guard !Task.isCancelled else { return }
+            let deadline = ContinuousClock.now + .milliseconds(partWaitMs)
+            var backoff = 100
+            while !Task.isCancelled && self.held == id && self.awaitingPart && ContinuousClock.now < deadline {
+                do {
+                    try await reportPart(id, receipt)
+                    break
+                } catch where Daemon.isRetryableTransportError(error) {
+                    let remaining = ContinuousClock.now.duration(to: deadline)
+                    guard remaining > .zero else { break }
+                    let wait = min(Duration.milliseconds(backoff), remaining)
+                    try? await Task.sleep(for: wait)
+                    backoff = min(2000, backoff * 2)
+                } catch {
+                    // A refused report (the daemon is stopping the job) leaves the stop directive to end it.
+                    break
+                }
             }
-            try? await Task.sleep(for: .milliseconds(partWaitMs))
+            let remaining = ContinuousClock.now.duration(to: deadline)
+            if remaining > .zero {
+                try? await Task.sleep(for: remaining)
+            }
             guard !Task.isCancelled, self.held == id, self.awaitingPart else { return }
             self.awaitingPart = false
             self.partWait = nil
@@ -324,23 +455,19 @@ enum SpeechContent: Equatable {
         changed?()
     }
 
-    private func confirmEnd(_ id: String, _ outcome: String) async throws {
+    private func confirmEnd(_ id: String, _ event: PlaybackEvent) async throws {
         var backoff = 100
         while true {
             try Task.checkCancellation()
             do {
-                try await report(id, "ended", outcome)
+                try await report(id, event)
                 return
+            } catch where Daemon.isRetryableTransportError(error) {
+                // Even if only the reply was lost, retry the same end with capture closed.
+                try await Task.sleep(for: .milliseconds(backoff))
+                backoff = min(2000, backoff * 2)
             } catch {
-                switch error {
-                case Daemon.ServiceError.http(500...599), Daemon.ServiceError.http(408), Daemon.ServiceError.http(429),
-                     URLError.timedOut, URLError.cannotConnectToHost,
-                     URLError.networkConnectionLost, URLError.notConnectedToInternet:
-                    // Even if only the reply was lost, retry the same end with capture closed.
-                    try await Task.sleep(for: .milliseconds(backoff))
-                    backoff = min(2000, backoff * 2)
-                default: throw error
-                }
+                throw error
             }
         }
     }
@@ -354,6 +481,20 @@ enum SpeechContent: Equatable {
     private func finish(_ id: String, _ outcome: String) {
         guard held == id, completion == nil else { return }
         let hadPlayer = playing
+        let interruption: PlaybackInterruption?
+        if let onset = interruptionOnset, let part = physical {
+            let time = now()
+            interruption = PlaybackInterruption(generation: part.generation, grant: part.grant, part: part.part,
+                                                startedUs: part.startedUs, onsetUs: onset, stoppedUs: time)
+            if part.finishedUs == nil { physical?.stoppedUs = time }
+        } else { interruption = nil }
+        if hadPlayer && outcome == "finished" && !stopRequested && !stoppingPlayer && audiblePart == (part ?? 1) {
+            physical?.finishedUs = now()
+        }
+        let receipt = physical
+        if let receipt, receipt.finishedUs != nil || receipt.stoppedUs != nil {
+            finished?(receipt, interruption.map(PlaybackBoundary.interrupted) ?? .jobEnded)
+        }
         playing = false
         stoppingPlayer = false
         awaitingPart = false
@@ -363,7 +504,7 @@ enum SpeechContent: Equatable {
         stopped = nil
         completion = Task {
             // Let speaker output decay before the end report releases capture.
-            if hadPlayer { try await Task.sleep(for: .milliseconds(250)) }
+            if hadPlayer || (stopRequested && audiblePart != nil) { try await Task.sleep(for: .milliseconds(250)) }
             // Once silent, cancel and join any in-flight started POST so ended stays
             // ordered without spending the daemon's stop deadline on the first reply.
             reporting?.cancel()
@@ -371,7 +512,7 @@ enum SpeechContent: Equatable {
             reporting = nil
             let terminal = stopRequested ? "stopped" : outcome
             endedAsStopped = terminal == "stopped"
-            do { try await confirmEnd(id, terminal) }
+            do { try await confirmEnd(id, PlaybackEvent(ended: terminal, physical: receipt, interruption: interruption)) }
             catch { changed?(); throw error }
             held = nil
             part = nil

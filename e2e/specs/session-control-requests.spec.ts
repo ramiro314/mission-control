@@ -10,6 +10,7 @@ import { expectContentClearsBorder } from "../fixtures/modal-inset.ts";
 import { artifactsDir } from "../fixtures/artifacts.ts";
 import type { DaemonHandle } from "../fixtures/daemon.ts";
 import { api, connect, dispatch } from "../fixtures/session-control.ts";
+import { DASHBOARD_REQUEST_HEADERS } from "../fixtures/dashboard-request.ts";
 
 const REASON = "Read the Target session and answer its open linter question for you.";
 /** Long enough to overflow the reason's own capped box on the default viewport. */
@@ -55,6 +56,12 @@ test("a session's ask appears only in the inbox; the browser cannot accept it, a
     const accept = card.getByRole("button", { name: "Accept", exact: true });
     await expect(accept).toBeDisabled();
     await expect(card).toContainText("Open the Mission Control desktop app to accept. You can decline here.");
+    // Kept unbound on purpose (the operator's decision, docs/security.md): Accept needs a trusted
+    // click, so it is no dialog default and the shortcut presses nothing here.
+    await expect(accept).not.toHaveAttribute("data-dialog-default", "true");
+    await expect(card.getByRole("button", { name: "Decline", exact: true })).not.toHaveAttribute("data-dialog-default", "true");
+    await dashboard.keyboard.press("ControlOrMeta+Enter");
+    await expect(card.getByRole("heading", { name: "Asks to control your other sessions" })).toBeVisible();
     // The decision stays on screen without scrolling, even with a reason long enough to scroll.
     const decline = card.getByRole("button", { name: "Decline", exact: true });
     await expect(decline).toBeInViewport();
@@ -69,7 +76,7 @@ test("a session's ask appears only in the inbox; the browser cannot accept it, a
     expect((await api(daemon, "/api/reviews") as Array<{ sessionId: string; status: string }>)
       .filter((review) => review.sessionId === asker.id && review.status === "pending")).toHaveLength(0);
     const resolved = await fetch(`${daemon.baseURL}/api/reviews/${pending.id}/resolve`, {
-      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action: "approve", by: "human" }),
+      method: "POST", headers: { "content-type": "application/json", ...DASHBOARD_REQUEST_HEADERS }, body: JSON.stringify({ action: "approve", by: "human" }),
     });
     expect(resolved.status).toBe(404);
     const forged = await fetch(`${daemon.baseURL}/api/sessions/${encodeURIComponent(asker.id)}/session-control`, {

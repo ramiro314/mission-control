@@ -3,8 +3,10 @@ import { join } from "node:path";
 
 import type { Locator, Page } from "@playwright/test";
 
+import { waitForDashboardReady } from "../fixtures/dashboard-ready.ts";
 import { expect, test } from "../fixtures/test.ts";
 import { artifactsDir } from "../fixtures/artifacts.ts";
+import { displayItemsShowing } from "../fixtures/display-items.ts";
 import type { DaemonHandle } from "../fixtures/daemon.ts";
 
 /**
@@ -71,6 +73,7 @@ const QUESTION = {
 
 /** Launch one agent and wait for the fleet to have adopted its card. */
 async function dispatch(page: Page, daemon: DaemonHandle): Promise<void> {
+  await waitForDashboardReady(page);
   await page.getByRole("button", { name: "Dispatch" }).click();
   const dialog = page.getByRole("dialog", { name: "Dispatch an agent" });
   await expect(dialog).toBeVisible();
@@ -352,6 +355,15 @@ async function narrowUntilRung(page: Page, rung: string): Promise<Head> {
 
 /** The dispatched session, selected in the console rail, with a review waiting on it. */
 async function asking(page: Page, daemon: DaemonHandle): Promise<Locator> {
+  // Opt into the conversation header mode picker so the ladder sweep exercises its rung too.
+  const uiRes = await fetch(`${daemon.baseURL}/api/ui/config`, {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ hiddenDisplayItems: displayItemsShowing("detailMode") }),
+  });
+  expect(uiRes.ok, `PUT /api/ui/config answered ${uiRes.status}`).toBe(true);
+  await page.reload();
+
   await dispatch(page, daemon);
   await ask(daemon, await checkout(daemon));
 

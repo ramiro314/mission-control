@@ -4,9 +4,9 @@ import { readFileSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import test, { before } from "node:test";
 import { ensureNativeStateLockAddon } from "./helpers/native-state-lock.ts";
-import { VOICE_SPEECH_DEFAULT_NEURAL, VOICE_SPEECH_PREPARE_LIMIT_MS } from "../src/shared/voice-speech.ts";
+import { VOICE_SPEECH_DEFAULT_NEURAL, VOICE_SPEECH_PREPARE_LIMIT_MS, VOICE_SPEECH_START_LIMIT_MS } from "../src/shared/voice-speech.ts";
 import { SPEAKER_VOICE_IDS } from "../src/shared/voice-announcements.ts";
-import { VoiceSpeechManager, type AnnouncementJob } from "../src/server/voice/speech.ts";
+import { SPEECH_STOP_CAUSES, VoiceSpeechManager, type AnnouncementJob } from "../src/server/voice/speech.ts";
 import { tempDir } from "./temp-root.mjs";
 
 Object.assign(process.env, fixtureSupervisorEnv);
@@ -14,7 +14,7 @@ before(() => ensureNativeStateLockAddon());
 
 const flush = async () => { for (let i = 0; i < 5; i++) await Promise.resolve(); };
 
-function harness(t: test.TestContext, options: { failFirst?: number; hold?: () => boolean; runTimers?: boolean; callSign?: (speaker: string) => string | null;
+function harness(t: test.TestContext, options: { now?: () => number; callDetected?: () => boolean; conversation?: () => string | undefined; failFirst?: number; hold?: () => boolean; runTimers?: boolean; callSign?: (speaker: string) => string | null;
   dictation?: () => { open: boolean; openCount: number; draining: number } } = {}) {
   const home = tempDir("speech-announcements-");
   t.after(() => rmSync(home, { recursive: true, force: true }));
@@ -29,9 +29,9 @@ function harness(t: test.TestContext, options: { failFirst?: number; hold?: () =
     handOff(key: string) { if (this.refuseHandoff.has(key) || this.handed.includes(key)) return false; this.handed.push(key); return true; },
     handedOff(key: string) { return this.handed.includes(key); } };
   const manager = new VoiceSpeechManager({
-    directory: join(home, "voice"), now: Date.now, changed() {},
+    directory: join(home, "voice"), now: options.now ?? Date.now, changed() {},
     ...(!options.runTimers && { setTimer: () => 0, clearTimer() {} }), claims, holdAnnouncements: options.hold, callSign: options.callSign,
-    dictation: options.dictation,
+    dictation: options.dictation, conversation: options.conversation, callDetected: options.callDetected,
     target: (purpose, voice) => purpose === "announcement" || purpose === "reply"
       ? voice && ready.has(voice.id) ? { instance, voice } : null
       : { instance, voice: { engine: "neural", id: VOICE_SPEECH_DEFAULT_NEURAL } },
@@ -56,6 +56,49 @@ function job(eventKey: string, voiceId: string, overrides: Partial<AnnouncementJ
     ...overrides,
   });
 }
+
+test("a conversation blocks ordinary jobs, rechecks audio, reports actual start and never holds a line for call replay", async t => {
+  let generation: string | undefined = "first";
+  const { manager, instance, synthesized, finishSynthesis } = harness(t, { conversation: () => generation });
+  const voice = SPEAKER_VOICE_IDS[0]!;
+  const ordinary = job("question:other", voice);
+  assert.equal(manager.open("announcement", "", null, ordinary), null);
+  const events: string[] = [];
+  let current = true;
+  const line = (id: string) => job(id, voice, {
+    text: "I checked. It passed. What next?", conversation: "first", valid: () => current,
+    checkHandoff: () => current, playbackStarted: () => events.push("started"), settled: outcome => events.push(outcome),
+  });
+  const stale = manager.open("announcement", "", null, line("stale"))!;
+  await finishSynthesis();
+  current = false;
+  assert.equal(manager.audio(stale.id, instance), undefined);
+  manager.event(stale.id, instance, "ended", "stopped");
+  current = true;
+  const fetched = manager.open("announcement", "", null, line("fetched"))!;
+  await finishSynthesis();
+  assert.ok(manager.audio(fetched.id, instance));
+  current = false;
+  assert.equal(manager.event(fetched.id, instance, "started"), "stopping");
+  assert.equal(fetched.state, "stopping");
+  assert.deepEqual(events, ["stopped"], "an invalidated job must not announce a start");
+  manager.event(fetched.id, instance, "ended", "finished");
+  assert.deepEqual(events, ["stopped", "stopped"]);
+  current = true;
+  const live = manager.open("announcement", "", null, line("live"))!;
+  await finishSynthesis();
+  assert.ok(manager.audio(live.id, instance));
+  assert.deepEqual(events, ["stopped", "stopped"]);
+  manager.event(live.id, instance, "started");
+  manager.event(live.id, instance, "started");
+  manager.holdAnnouncementsForCall(() => assert.fail("a conversation line entered the held list"));
+  manager.event(live.id, instance, "ended", "finished");
+  assert.deepEqual(events, ["stopped", "stopped", "started", "stopped"]);
+  generation = undefined;
+  assert.equal(manager.open("announcement", "", null, ordinary), null);
+  assert.equal(manager.open("announcement", "", null, line("retired")), null);
+  assert.equal(synthesized.length, 3);
+});
 
 test("each built-in voice reaches synthesis with its exact catalog id, and never a fallback", async t => {
   const { manager, instance, synthesized, finishSynthesis } = harness(t);
@@ -539,8 +582,10 @@ test("no spoken line is handed over while dictation is open, and the wait is log
   await finishSynthesis();
   assert.equal(announcement?.state, "ready");
   assert.deepEqual(claims.handed, ["report:dictating"]);
-  assert.equal(warnings.length, 1);
-  assert.match(warnings[0]!, /^\[voice\] speech handoff waited for dictation purpose=announcement waitedMs=\d+ dictationOpen=0 draining=1$/u);
+  const waits = warnings.filter(line => line.startsWith("[voice] speech handoff waited"));
+  assert.equal(waits.length, 1);
+  assert.match(waits[0]!, /^\[voice\] speech handoff waited for dictation purpose=announcement waitedMs=\d+ dictationOpen=0 draining=1$/u);
+  assert.equal(warnings.filter(line => line.startsWith("[voice] speech handed ")).length, 1, "and the handoff that followed is its own line");
 });
 
 test("an audition also waits for open dictation", async t => {
@@ -593,7 +638,8 @@ test("a line handed over once the dictation wait expired says so in its log line
   manager.open("announcement", "", null, job("report:expired", "supertonic-3/F2"));
   await finishSynthesis();
   assert.deepEqual(claims.handed, ["report:expired"]);
-  assert.deepEqual(warnings, ["[voice] speech handoff waited for dictation purpose=announcement waitedMs=0 dictationOpen=1 draining=2 waitExpired=true"]);
+  assert.deepEqual(warnings.filter(line => line.startsWith("[voice] speech handoff waited")),
+    ["[voice] speech handoff waited for dictation purpose=announcement waitedMs=0 dictationOpen=1 draining=2 waitExpired=true"]);
 });
 
 test("a line waiting out a push-to-talk message's countdown says so in its log line", async t => {
@@ -608,7 +654,8 @@ test("a line waiting out a push-to-talk message's countdown says so in its log l
   manager.resume();
   await finishSynthesis();
   assert.deepEqual(claims.handed, ["report:countdown"]);
-  assert.match(warnings.at(-1) ?? "", /^\[voice\] speech handoff waited for dictation purpose=announcement waitedMs=\d+ dictationOpen=0 draining=1$/u);
+  assert.match(warnings.filter(line => line.startsWith("[voice] speech handoff waited")).at(-1) ?? "",
+    /^\[voice\] speech handoff waited for dictation purpose=announcement waitedMs=\d+ dictationOpen=0 draining=1$/u);
 });
 
 test("every admitted announcement settles exactly once with how it ended", async t => {
@@ -722,4 +769,476 @@ test("Play's reply purpose speaks in the Reply's own voice, takes no announcemen
   assert.equal(synthesized.filter(entry => entry.text === "CI passed on the branch.").length, 2);
   assert.equal(claims.admitted.size, 0, "no claim admitted");
   assert.deepEqual(claims.handed, [], "no handoff recorded in the claims ledger");
+});
+
+test("a start the listener reported only in its end receipt is logged as heard, once, ahead of the outcome", async t => {
+  const lines: string[] = [];
+  const original = console.warn;
+  console.warn = (...args: unknown[]) => { lines.push(args.map(String).join(" ")); };
+  t.after(() => { console.warn = original; });
+  const { manager, instance, finishSynthesis } = harness(t);
+  const recovered: Array<number | undefined> = [];
+  const line = job("question:recovered-start", SPEAKER_VOICE_IDS[0]!, { playbackStarted: (_id, startedUs) => recovered.push(startedUs) });
+  const opened = manager.open("announcement", "", null, line)!;
+  await finishSynthesis();
+  assert.ok(manager.audio(opened.id, instance), "the listener fetched the audio");
+  // The start event never reached the daemon; the end receipt carries the start the listener recorded.
+  assert.equal(manager.event(opened.id, instance, "ended", "finished", false, undefined,
+    { finished: () => ({ endedUs: 4_500_000, recoveredStartUs: 1_000_000 }) }), "accepted");
+  Object.assign(console, { warn: original });
+  assert.deepEqual(recovered, [1_000_000], "the producer still receives the recovered start");
+  const speech = lines.filter(entry => entry.startsWith("[voice] speech "));
+  assert.deepEqual(speech.map(entry => entry.split(" ")[2]), ["handed", "started", "playback"], speech.join("\n"));
+  const job_ = (entry: string) => entry.match(/ job=([0-9a-f-]{36})$/u)![1];
+  assert.equal(job_(speech[0]!), job_(speech[1]!));
+  assert.equal(job_(speech[1]!), job_(speech[2]!));
+  assert.match(speech[2]!, /outcome=finished cause=- handedOff=yes heard=yes sinceStartMs=3500 /u,
+    "the interval is the one the receipt records between the recovered start and the end, not the daemon's clock");
+});
+
+test("the stop causes the log can carry are exactly the ones the voice guide lists", () => {
+  const guide = readFileSync(new URL("../docs/voice.md", import.meta.url), "utf8");
+  const sentence = guide.match(/`cause` says why the daemon ended it \(([^)]*)\)/u);
+  assert.ok(sentence, "the guide lists the causes after 'cause says why the daemon ended it'");
+  const listed = [...sentence[1]!.matchAll(/`([a-z-]+)`/gu)].map(match => match[1]!).sort();
+  assert.deepEqual(listed, [...SPEECH_STOP_CAUSES].sort());
+});
+
+test("a line handed to the listener is logged at the handoff, before any start or outcome", async t => {
+  const lines: string[] = [];
+  const original = console.warn;
+  console.warn = (...args: unknown[]) => { lines.push(args.map(String).join(" ")); };
+  t.after(() => { console.warn = original; });
+  const { manager, finishSynthesis } = harness(t);
+  const announcement = manager.open("announcement", "", null, job("question:handoff-log", SPEAKER_VOICE_IDS[0]!))!;
+  await finishSynthesis();
+  Object.assign(console, { warn: original });
+  assert.equal(announcement.state, "ready", "the line is handed to the listener");
+
+  // Nothing has been fetched, started or ended: the handoff is already in the log.
+  const speech = lines.filter(line => line.startsWith("[voice] speech "));
+  assert.equal(speech.length, 1, speech.join("\n"));
+  assert.match(speech[0]!, /^\[voice\] speech handed purpose=announcement part=1\/1 voice=\S+ durationMs=\d+ textChars=\d+ nameChars=0 kind=\w+ speaker=session:s-1 call=no job=[0-9a-f-]{36}$/u);
+  assert.ok(speech[0]!.endsWith(" job=" + announcement.id));
+});
+
+test("a recovered start that does not precede the end receipt reports the elapsed time as unknown", async t => {
+  const lines: string[] = [];
+  const original = console.warn;
+  console.warn = (...args: unknown[]) => { lines.push(args.map(String).join(" ")); };
+  t.after(() => { console.warn = original; });
+  const { manager, instance, finishSynthesis } = harness(t);
+  const opened = manager.open("announcement", "", null, job("question:unordered-recovery", SPEAKER_VOICE_IDS[0]!))!;
+  await finishSynthesis();
+  assert.ok(manager.audio(opened.id, instance));
+  manager.event(opened.id, instance, "ended", "finished", false, undefined, { finished: () => ({ endedUs: 1_000_000, recoveredStartUs: 2_000_000 }) });
+  Object.assign(console, { warn: original });
+  const playback = lines.find(line => line.startsWith("[voice] speech playback "))!;
+  assert.match(playback, /heard=yes sinceStartMs=- /u, playback);
+});
+
+/** The playback line for one job, with the log captured around `run`. */
+async function playbackLine(t: test.TestContext, run: () => Promise<string> | string): Promise<string> {
+  const lines: string[] = [];
+  const original = console.warn;
+  console.warn = (...args: unknown[]) => { lines.push(args.map(String).join(" ")); };
+  try { await run(); } finally { console.warn = original; }
+  const playback = lines.filter(line => line.startsWith("[voice] speech playback "));
+  assert.equal(playback.length, 1, lines.join("\n"));
+  void t;
+  return playback[0]!;
+}
+
+test("the playback line tells a synthesis failure, a listener failure, a start that timed out and a line dropped before handoff apart", async t => {
+  const voice = SPEAKER_VOICE_IDS[0]!;
+
+  // Synthesis fails on every attempt: the line was never handed over, never started.
+  const synthesis = await playbackLine(t, async () => {
+    const { manager } = harness(t, { failFirst: 5 });
+    manager.open("announcement", "", null, job("question:synthesis-fails", voice));
+    await flush();
+    return "";
+  });
+  assert.match(synthesis, /outcome=failed cause=- handedOff=no heard=no sinceStartMs=0 /u, synthesis);
+
+  // The listener starts the line and then reports it failed: handed over and heard.
+  const listener = await playbackLine(t, async () => {
+    const { manager, instance, finishSynthesis } = harness(t);
+    const opened = manager.open("announcement", "", null, job("question:listener-fails", voice))!;
+    await finishSynthesis();
+    assert.ok(manager.audio(opened.id, instance));
+    manager.event(opened.id, instance, "started");
+    manager.event(opened.id, instance, "ended", "failed");
+    return "";
+  });
+  assert.match(listener, /outcome=failed cause=- handedOff=yes heard=yes /u, listener);
+
+  // Handed over, but the listener never reports a start within its limit: timed out, handed and not heard.
+  const timedOut = await playbackLine(t, async () => {
+    let clock = 1_000;
+    const { manager, instance, finishSynthesis } = harness(t, { now: () => clock });
+    const opened = manager.open("announcement", "", null, job("question:start-times-out", voice))!;
+    await finishSynthesis();
+    clock += VOICE_SPEECH_START_LIMIT_MS + 1;
+    manager.audio(opened.id, instance);
+    manager.event(opened.id, instance, "ended", "stopped");
+    return "";
+  });
+  assert.match(timedOut, /outcome=timed-out cause=- handedOff=yes heard=no sinceStartMs=0 /u, timedOut);
+
+  // Invalid before it was handed over: dropped, with the reason, never handed and never heard.
+  const dropped = await playbackLine(t, async () => {
+    const { manager, finishSynthesis } = harness(t);
+    let valid = true;
+    manager.open("announcement", "", null, job("question:dropped", voice, { valid: () => valid }));
+    valid = false;
+    manager.revalidate();
+    await finishSynthesis();
+    return "";
+  });
+  assert.match(dropped, /outcome=dropped cause=no-longer-valid handedOff=no heard=no /u, dropped);
+});
+
+
+test("a start recovered from the end receipt is marked, keeps the receipt's start time, and reports the call state at the receipt", async t => {
+  const lines: string[] = [];
+  const original = console.warn;
+  console.warn = (...args: unknown[]) => { lines.push(args.map(String).join(" ")); };
+  t.after(() => { console.warn = original; });
+  let call = true;
+  const { manager, instance, finishSynthesis } = harness(t, { callDetected: () => call });
+  const opened = manager.open("announcement", "", null, job("question:recovered-during-call", SPEAKER_VOICE_IDS[0]!))!;
+  await finishSynthesis();
+  assert.ok(manager.audio(opened.id, instance));
+  // The line started during the call and the start report was lost; the call clears before the end receipt arrives.
+  call = false;
+  manager.event(opened.id, instance, "ended", "finished", false, undefined, { finished: () => ({ endedUs: 4_500_000, recoveredStartUs: 1_000_000 }) });
+  Object.assign(console, { warn: original });
+  const started = lines.find(line => line.startsWith("[voice] speech started "))!;
+  assert.match(started, / recovered=yes startUs=1000000 callAtReceipt=no job=/u, started);
+  assert.ok(!/ call=/u.test(started), "a recovered start does not claim the call state at the start: " + started);
+  // A live start still reports call= as before.
+  const handed = lines.find(line => line.startsWith("[voice] speech handed "))!;
+  assert.match(handed, / call=yes job=/u);
+});
+
+test("queued replies waiting behind a >180 s dictation hold survive past 120 s and 180 s, stay bounded by dictationWaitMs(), and preserve unspoken and call-hold invariants", async t => {
+  const { randomUUID } = await import("node:crypto");
+  const { applyFeatureFlagIntent } = await import("../src/server/feature-flags/index.ts");
+  const { getVoiceConfig, setVoiceConfig } = await import("../src/server/voice/config.ts");
+  const { VoiceStateStore } = await import("../src/server/voice/state.ts");
+  const { voiceStateStore } = await import("../src/server/voice/state.ts");
+  const { InboxAnnouncer } = await import("../src/server/voice/announcements.ts");
+  const { speakerStore } = await import("../src/server/voice/speakers.ts");
+  const { Registry } = await import("../src/server/registry.ts");
+  const { createPendingTurn, claimNextPendingTurn, openDb, retireDeliveredPendingTurnKey } = await import("../src/server/db.ts");
+  const { bindWrittenReply, stageWrittenReply } = await import("../src/server/voice/direct-answer-records.ts");
+  const { admitWrittenAnswer } = await import("../src/server/voice/direct-answer-playback.ts");
+  const { ReplyManager } = await import("../src/server/voice-replies.ts");
+  const { toMessage } = await import("../src/server/harness/claude/transcript.ts");
+  const { VOICE_CONFIG_DEFAULTS, VOICE_DICTATION_HANDOFF_GRACE_MS, VOICE_FLAG, VOICE_LOCAL_HOLDS_FLAG, VOICE_MAX_HOLD_MS, VOICE_MODEL_STATE_NONE } = await import("../src/shared/voice.ts");
+  const { ANNOUNCEMENT_FRESH_MS, VOICE_SPOKEN_REPLIES_FLAG } = await import("../src/shared/voice-announcements.ts");
+  const { VOICE_SPEECH_NEURAL_VOICES } = await import("../src/shared/voice-models.ts");
+  const { VOICE_INBOX_REPLIES_FLAG } = await import("../src/shared/voice-replies.ts");
+  const { FOCUSED_INBOX_FLAG_ID } = await import("../src/shared/feature-flag-registry.ts");
+
+  const home = tempDir("speech-long-dictation-hold-");
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const speechDirectory = join(home, "voice");
+  mkdirSync(speechDirectory);
+
+  const flags = [VOICE_FLAG, VOICE_LOCAL_HOLDS_FLAG, VOICE_SPOKEN_REPLIES_FLAG, VOICE_INBOX_REPLIES_FLAG, FOCUSED_INBOX_FLAG_ID] as const;
+  for (const id of flags) {
+    applyFeatureFlagIntent({ kind: "flag", id, enabled: true });
+    t.after(() => applyFeatureFlagIntent({ kind: "flag", id, enabled: false }));
+  }
+  const beforeConfig = getVoiceConfig();
+  t.after(() => setVoiceConfig(beforeConfig));
+  setVoiceConfig({
+    listeningMode: "push-to-talk",
+    muted: false,
+    speech: { playback: true, voice: { engine: "neural", id: SPEAKER_VOICE_IDS[0]! } },
+    spokenReplies: {
+      directAnswers: true,
+      completionAcknowledgment: true,
+      inboxQuestions: true,
+      reports: true,
+      replyFiling: "unspoken",
+      replyScope: "voice",
+      muteDuringCalls: true,
+      holdDuringCalls: true,
+    },
+  });
+  openDb().exec("DELETE FROM voice_replies; DELETE FROM reply_mutes; DELETE FROM voice_announcements");
+
+  let wallNow = Date.now();
+  let monoNow = 1_000_000;
+  t.mock.method(Date, "now", () => wallNow);
+  t.mock.method(performance, "now", () => monoNow);
+  const storeTimers: Array<{ fn: () => void; at: number }> = [];
+  const replyTimers: Array<{ fn: () => void; at: number; cleared: boolean }> = [];
+  const synthesized: string[] = [];
+  let nextSynthDurationMs = 400;
+  const store = new VoiceStateStore({
+    speechDirectory,
+    now: () => monoNow,
+    wallNow: () => wallNow,
+    hostNowUs: () => monoNow * 1000,
+    enabled: id => (flags as readonly string[]).includes(id),
+    config: () => getVoiceConfig(),
+    announcementClaims: { admit: () => true, handOff: () => true, handedOff: () => false, inheritHandoff: () => {} },
+    setTimer: (fn, ms) => { const entry = { fn, at: monoNow + ms }; storeTimers.push(entry); return entry; },
+    clearTimer: handle => { const i = storeTimers.indexOf(handle as (typeof storeTimers)[number]); if (i >= 0) storeTimers.splice(i, 1); },
+    speechBackend: {
+      model: () => ({ ...VOICE_MODEL_STATE_NONE, status: "ready" }),
+      neural: () => VOICE_SPEECH_NEURAL_VOICES,
+      synthesizer: {
+        warm() {},
+        stop() {},
+        synthesize: async (text) => {
+          synthesized.push(text);
+          return { durationMs: nextSynthDurationMs, wav: new Uint8Array([82, 73, 70, 70]) };
+        },
+      },
+    },
+  });
+  t.after(() => store.reset());
+
+  const { instance, proof } = fixtureVoiceSupervisor();
+  store.speech.supervised(instance, "started", proof("started"));
+  const listenerId = randomUUID();
+  const hello = () => assert.ok(store.acceptHello(listenerId, {
+    backend: "fluidaudio", version: "4.3", configurableCapture: true, devices: [], modelLoaded: true,
+    microphone: "granted", speech: { audio: true, systemVoices: [] },
+  }, instance).ok);
+  hello();
+  assert.equal(store.dictationWaitMs(), VOICE_MAX_HOLD_MS + VOICE_DICTATION_HANDOFF_GRACE_MS, "hold limit plus 30 s grace");
+  const report = (patch: Partial<import("../src/shared/voice.ts").VoiceShellReport> = {}) => {
+    store.acceptShellReport({
+      capabilities: { hotkey: { available: true, reason: null } },
+      microphone: null, callActive: false, pushToTalk: false, hotkeyError: null,
+      registeredHotkey: VOICE_CONFIG_DEFAULTS.hotkey, reportedAtHostUs: monoNow * 1000,
+      pushToTalkSession: store.state().pushToTalkSession, ...patch,
+    });
+  };
+  report();
+
+  // Route `admitWrittenAnswer`'s singleton lookups to our fake-clock store.
+  t.mock.getter(voiceStateStore, "speech", () => store.speech);
+  t.mock.method(voiceStateStore, "speakerUnavailable", (voiceId: string, state?: unknown, queueDuringTalk?: boolean) =>
+    store.speakerUnavailable(voiceId, state as undefined, queueDuringTalk));
+  t.mock.method(voiceStateStore, "speechParts", () => store.speechParts());
+
+  const registry = new Registry();
+  const sessionId = "sdk:long-hold-agent";
+  registry.registerSdkSession({ id: sessionId, name: "Finch", cwd: "/test", agent: "claude", agentSessionId: "long-hold-agent" });
+  const identity = registry.operatorReplyIdentity(sessionId)!;
+  const replies = new ReplyManager(registry, {
+    now: () => wallNow,
+    timers: {
+      set: (fn, ms) => { const entry = { fn, at: wallNow + ms, cleared: false }; replyTimers.push(entry); return entry; },
+      clear: handle => { (handle as (typeof replyTimers)[number]).cleared = true; },
+    },
+    speech: () => ({ open: (...args: Parameters<typeof store.speech.open>) => store.speech.open(...(args as [never, never, never, never])) }),
+    speakerUnavailable: () => null,
+    callHolds: () => store.callHolds,
+  });
+  t.after(() => replies.stop());
+
+  const pendingReviews = new Map<string, import("../src/shared/types.ts").ReviewItem>();
+  const announcer = new InboxAnnouncer({
+    registry: {
+      getSession: id => registry.getSession(id),
+      getTask: () => undefined,
+      getReview: id => pendingReviews.get(id),
+      listResidentRuns: () => [],
+      reportsToRead: () => [],
+      listReportMutes: () => [],
+    },
+    speakers: speakerStore,
+    claims: { handedOff: () => false, inheritHandoff: () => {} },
+    speech: () => store.speech,
+    enabled: id => (flags as readonly string[]).includes(id),
+    config: () => getVoiceConfig(),
+    now: () => wallNow,
+  });
+
+  const settle = async () => { for (let i = 0; i < 10; i++) await new Promise(resolve => setImmediate(resolve)); };
+  const advance = async (ms: number, keepHold?: { pressUs: number }) => {
+    for (let left = ms; left > 0;) {
+      const step = Math.min(left, 10_000);
+      left -= step;
+      monoNow += step;
+      wallNow += step;
+      hello();
+      if (keepHold) report({ pushToTalk: true, pushToTalkPressedAtHostUs: keepHold.pressUs });
+      else report();
+      for (let due = storeTimers.find(entry => entry.at <= monoNow); due; due = storeTimers.find(entry => entry.at <= monoNow)) {
+        storeTimers.splice(storeTimers.indexOf(due), 1);
+        due.fn();
+      }
+      for (const timer of replyTimers.slice()) {
+        if (!timer.cleared && timer.at <= wallNow) {
+          timer.cleared = true;
+          timer.fn();
+        }
+      }
+      await settle();
+    }
+  };
+
+  // Start a 210-second (3.5-minute) push-to-talk hold.
+  const armed = store.directiveFor(instance);
+  assert.ok(armed.localHold);
+  store.directiveServed(listenerId, armed);
+  monoNow += 10; wallNow += 10;
+  const pressUs = monoNow * 1000;
+  report({ pushToTalk: true, pushToTalkPressedAtHostUs: pressUs });
+  store.noteDictation(listenerId, "1", "1");
+
+  // Queue BOTH a verified direct answer (covers: true, replyFiling: unspoken) AND an inbox question announcement.
+  const reqId = "long-hold-direct";
+  createPendingTurn({ noteKey: sessionId, id: reqId, text: "Did CI pass?", now: wallNow,
+    operatorTarget: { sessionId, answerPolicy: "questions" } });
+  const turn = claimNextPendingTurn(sessionId, wallNow)!;
+  retireDeliveredPendingTurnKey(reqId, turn.revision, wallNow, null, sessionId, identity);
+  openDb().prepare("UPDATE operator_request_deliveries SET channel = 'voice' WHERE request_id = ?").run(reqId);
+  const takeaway = "CI passed on the branch.";
+  const receipt = stageWrittenReply(sessionId, identity, { requestId: reqId, kind: "information", final: true, takeaway, covers: true })?.receipt;
+  assert.ok(receipt);
+  replies.stage(sessionId, reqId, { takeaway, covers: true });
+  const msg = toMessage({ type: "assistant", uuid: `${reqId}-final`, message: { role: "assistant", stop_reason: "end_turn",
+    content: `${takeaway}\n\n[mission-control:final receipt=${receipt}]` } })!;
+  assert.equal(bindWrittenReply(identity, msg), reqId);
+  admitWrittenAnswer(registry, sessionId, reqId, "receipt", { recordId: `${reqId}-final`, text: takeaway }, replies);
+
+  const review: import("../src/shared/types.ts").ReviewItem = {
+    id: "q-long-hold", sessionId, kind: "input", title: "Deploy staging?", body: "", status: "pending",
+    response: null, createdAt: wallNow, resolvedAt: null, decisions: [],
+  };
+  pendingReviews.set(review.id, review);
+  announcer.questionFiled(review, []);
+  await settle();
+  assert.equal(store.speech.live?.state, "preparing", "direct answer defers while holding the talk key");
+
+  // Hold for 210 seconds (> 120 s ANNOUNCEMENT_FRESH_MS AND > 180 s VoiceReplies base outcome_deadline).
+  await advance(210_000, { pressUs });
+  assert.equal(store.speech.live?.state, "preparing", "queued reply survives past 120 s and 180 s during active dictation");
+  assert.equal(replies.list().length, 0, "ReplyManager must not prematurely file deadline-expired during active dictation");
+  assert.equal(
+    (openDb().prepare("SELECT state FROM voice_replies WHERE request_id = ?").get(reqId) as { state: string } | undefined)?.state,
+    "awaiting-outcome",
+    "reply row stays awaiting-outcome throughout the 210 s hold",
+  );
+
+  // Release the hold, settle dictation, and verify the 700 ms post-dictation grace before handoff.
+  monoNow += 10; wallNow += 10;
+  report({ pushToTalk: false, pushToTalkReleasedAtHostUs: monoNow * 1000 });
+  store.settlePendingRelease(`${armed.localHold.grant}:${pressUs}`);
+  store.noteDictation(listenerId, "0", "2");
+  await settle();
+  assert.equal(store.speech.live?.state, "preparing", "queued reply waits through post-dictation grace after release");
+  await advance(700);
+
+  const directJob = store.speech.live;
+  assert.equal(directJob?.state, "ready", "direct answer hands off cleanly after a 210 s hold");
+  assert.equal(directJob?.text, takeaway, "direct answer keeps its actual takeaway instead of degrading to a generic cue");
+  assert.equal(store.speech.event(directJob!.id, instance, "started"), "accepted");
+  assert.equal(store.speech.event(directJob!.id, instance, "ended", "finished"), "accepted");
+  await settle();
+
+  // Verified complete playback under `unspoken` suppresses filing cleanly (no duplicate written Reply).
+  assert.equal(replies.list().length, 0, "unspoken suppresses written Reply after complete post-hold playback");
+  assert.equal(openDb().prepare("SELECT state FROM voice_replies WHERE request_id = ?").get(reqId), undefined);
+
+  // The queued inbox question announcement behind it ALSO survived and now hands off.
+  const inboxJob = store.speech.live;
+  assert.equal(inboxJob?.state, "ready", "queued inbox announcement also survived the 210 s hold");
+  assert.match(inboxJob?.text ?? "", /Deploy staging/u);
+  assert.equal(store.speech.event(inboxJob!.id, instance, "ended", "finished"), "accepted");
+  await settle();
+
+  // Credit is strictly bounded by dictationWaitMs(): waiting beyond dictationWaitMs() + ANNOUNCEMENT_FRESH_MS expires.
+  const maxCredit = store.dictationWaitMs();
+  const armedCap = store.directiveFor(instance);
+  assert.ok(armedCap.localHold);
+  store.directiveServed(listenerId, armedCap);
+  monoNow += 10; wallNow += 10;
+  let capPressUs = monoNow * 1000;
+  report({ pushToTalk: true, pushToTalkPressedAtHostUs: capPressUs });
+  store.noteDictation(listenerId, "1", "3");
+  const reviewCapped: import("../src/shared/types.ts").ReviewItem = {
+    id: "q-capped-hold", sessionId, kind: "input", title: "Ship release?", body: "", status: "pending",
+    response: null, createdAt: wallNow, resolvedAt: null, decisions: [],
+  };
+  pendingReviews.set(reviewCapped.id, reviewCapped);
+  announcer.questionFiled(reviewCapped, []);
+  await settle();
+  assert.equal(store.speech.live?.state, "preparing");
+  // Hold #1 (240 s) + Hold #2 (240 s) = 480 s > maxCredit (360 s) + ANNOUNCEMENT_FRESH_MS (120 s) -> must expire!
+  await advance(240_000, { pressUs: capPressUs });
+  assert.equal(store.speech.live?.state, "preparing", "still within bounded credit at 240 s");
+  monoNow += 10; wallNow += 10;
+  report({ pushToTalk: false, pushToTalkReleasedAtHostUs: monoNow * 1000 });
+  store.settlePendingRelease(`${armedCap.localHold.grant}:${capPressUs}`);
+  store.noteDictation(listenerId, "0", "4");
+  monoNow += 100; wallNow += 100;
+  capPressUs = monoNow * 1000;
+  report({ pushToTalk: true, pushToTalkPressedAtHostUs: capPressUs });
+  store.noteDictation(listenerId, "1", "5");
+  await advance(maxCredit + ANNOUNCEMENT_FRESH_MS - 240_000 + 1_000, { pressUs: capPressUs });
+  assert.equal(store.speech.live, null, "dictation credit is strictly capped at dictationWaitMs() so expired items drop");
+  monoNow += 10; wallNow += 10;
+  report({ pushToTalk: false, pushToTalkReleasedAtHostUs: monoNow * 1000 });
+  store.settlePendingRelease(`${armedCap.localHold.grant}:${capPressUs}`);
+  store.noteDictation(listenerId, "0", "6");
+  await advance(700);
+
+  // Without dictation, a reply still expires cleanly at ANNOUNCEMENT_FRESH_MS (120 s) and files under `unspoken`.
+  const noDictId = "no-dictation-expiry";
+  createPendingTurn({ noteKey: sessionId, id: noDictId, text: "Status?", now: wallNow,
+    operatorTarget: { sessionId, answerPolicy: "questions" } });
+  const turn2 = claimNextPendingTurn(sessionId, wallNow)!;
+  retireDeliveredPendingTurnKey(noDictId, turn2.revision, wallNow, null, sessionId, identity);
+  openDb().prepare("UPDATE operator_request_deliveries SET channel = 'voice' WHERE request_id = ?").run(noDictId);
+  const receipt2 = stageWrittenReply(sessionId, identity, { requestId: noDictId, kind: "information", final: true, takeaway: "All green.", covers: true })?.receipt;
+  assert.ok(receipt2);
+  replies.stage(sessionId, noDictId, { takeaway: "All green.", covers: true });
+  // Hold the speaker with a long playing line so the new reply waits WITHOUT active dictation.
+  nextSynthDurationMs = 200_000;
+  const blocker = store.speech.open("audition", "Blocking line.", null)!;
+  await settle();
+  nextSynthDurationMs = 400;
+  assert.equal(blocker.state, "ready");
+  assert.equal(store.speech.event(blocker.id, instance, "started"), "accepted");
+  const msg2 = toMessage({ type: "assistant", uuid: `${noDictId}-final`, message: { role: "assistant", stop_reason: "end_turn",
+    content: `All green.\n\n[mission-control:final receipt=${receipt2}]` } })!;
+  assert.equal(bindWrittenReply(identity, msg2), noDictId);
+  admitWrittenAnswer(registry, sessionId, noDictId, "receipt", { recordId: `${noDictId}-final`, text: "All green." }, replies);
+  await advance(ANNOUNCEMENT_FRESH_MS + 1_000);
+  // Without dictation credit, revalidation drops it at 120 s and `unspoken` files the written fallback!
+  assert.equal(replies.get(noDictId)?.deliveryReason, "not-admitted", "non-dictation wait still expires at 120 s and falls back to written Reply");
+  assert.equal(store.callHolds.summary().unread, 0, "dictation deferral never spills into the call-hold queue");
+  assert.equal(store.speech.event(blocker.id, instance, "ended", "finished"), "accepted");
+  await settle();
+
+  // Call-hold behavior and Focused Inbox proof/fallback invariants remain unchanged when a call starts.
+  const callId = "call-hold-invariant";
+  createPendingTurn({ noteKey: sessionId, id: callId, text: "Deploy status?", now: wallNow,
+    operatorTarget: { sessionId, answerPolicy: "questions" } });
+  const turn3 = claimNextPendingTurn(sessionId, wallNow)!;
+  retireDeliveredPendingTurnKey(callId, turn3.revision, wallNow, null, sessionId, identity);
+  openDb().prepare("UPDATE operator_request_deliveries SET channel = 'voice' WHERE request_id = ?").run(callId);
+  const receipt3 = stageWrittenReply(sessionId, identity, { requestId: callId, kind: "information", final: true, takeaway: "Deploy finished.", covers: true })?.receipt;
+  assert.ok(receipt3);
+  replies.stage(sessionId, callId, { takeaway: "Deploy finished.", covers: true });
+  monoNow += 10; wallNow += 10;
+  report({ callActive: true });
+  const msg3 = toMessage({ type: "assistant", uuid: `${callId}-final`, message: { role: "assistant", stop_reason: "end_turn",
+    content: `Deploy finished.\n\n[mission-control:final receipt=${receipt3}]` } })!;
+  assert.equal(bindWrittenReply(identity, msg3), callId);
+  admitWrittenAnswer(registry, sessionId, callId, "receipt", { recordId: `${callId}-final`, text: "Deploy finished." }, replies);
+  await settle();
+  assert.equal(store.callHolds.summary().unread, 1, "active call diverts spoken reply to call-hold queue unchanged");
+  assert.equal(replies.get(callId)?.deliveryReason, "held-during-call", "Focused Inbox call-hold filing invariant unchanged");
 });

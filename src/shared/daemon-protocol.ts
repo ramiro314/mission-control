@@ -4,6 +4,14 @@ export const EVENT_STREAM_HEARTBEAT_MS = 15_000;
 /** Named SSE frame and /events query selector for the desktop tray. */
 export const REPORT_COUNTS_EVENT = "report_counts";
 
+/** Private Electron utility-process status for a completed timed shutdown. Standalone daemons exit zero. */
+export const DAEMON_LIVE_DURATION_EXIT_CODE = 91;
+/** Private utility-process status for a refused live duration configuration. */
+export const DAEMON_LIVE_DURATION_REFUSED_EXIT_CODE = 92;
+
+/** Positive refusal before a prompt crossed its transport's write boundary. */
+export const LIVE_RUN_DRAINING_CODE = "live_run_draining";
+
 /**
  * Capabilities that let independently updated clients prove the daemon speaks the wire
  * contract they are about to use. Keep values append-only: an older client may inspect a
@@ -13,6 +21,7 @@ export const DAEMON_PROTOCOL_CAPABILITIES = {
   criterionMappedWorkflowEvidence: "criterion-mapped-workflow-evidence-v1",
   daemonExecutableEnvironment: "daemon-executable-environment-v1",
   multipleScoutReports: "multiple-scout-reports-v1",
+  inboxScoutReports: "inbox-scout-reports-v1",
   explicitScoutFiles: "explicit-scout-files-v1",
   workflowCoverageMutations: "workflow-coverage-mutations-v1",
   /**
@@ -29,6 +38,8 @@ export const DAEMON_PROTOCOL_CAPABILITIES = {
    * the capability tells a daemon that omits it on purpose from one too old to send it.
    */
   inboxFigures: "inbox-figures",
+  workflowEvidenceReplacements: "workflow-evidence-replacements-v1",
+  workflowTextWithdrawals: "workflow-text-withdrawals-v1",
 } as const;
 
 export type DaemonProtocolCapability =
@@ -65,6 +76,19 @@ export function daemonHealthSupports(
   capability: DaemonProtocolCapability,
 ): boolean {
   return daemonHealthCompatibility(value, capability) === "compatible";
+}
+
+/**
+ * Whether `GET /api/health` says this daemon can ask the desktop shell to confirm a workflow
+ * decision, which it can only do when the app started it (the private utility-process channel).
+ * `null` means the response says nothing: an older daemon, an unreadable body or no answer. A
+ * caller keeps its earlier behavior then, so only an explicit `false` ever changes what it does.
+ */
+export function daemonHealthWorkflowDecisionChannel(value: unknown): boolean | null {
+  if (typeof value !== "object" || value === null) return null;
+  const health = value as { service?: unknown; workflowDecisionChannel?: unknown };
+  if (health.service !== "mission-control") return null;
+  return typeof health.workflowDecisionChannel === "boolean" ? health.workflowDecisionChannel : null;
 }
 
 /** Whether a workflow-evidence request would be changed or rejected by the older wire shape. */

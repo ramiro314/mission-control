@@ -4,6 +4,7 @@ import type { Page } from "@playwright/test";
 
 import { artifactsDir } from "../fixtures/artifacts.ts";
 import type { DaemonHandle } from "../fixtures/daemon.ts";
+import { displayItemsShowing } from "../fixtures/display-items.ts";
 import { expect, test } from "../fixtures/test.ts";
 
 /**
@@ -66,7 +67,7 @@ test("the nav-bar search matches a card's repository, agent name and backlog fac
     workflowId: null,
     enabled: false,
   });
-  await api(daemon, "/api/ui/config", { layout: "board" }, "PUT");
+  await api(daemon, "/api/ui/config", { layout: "board", hiddenDisplayItems: displayItemsShowing("mode") }, "PUT");
   await dashboard.reload();
 
   const tiles = dashboard.locator("main.board .tile");
@@ -103,8 +104,14 @@ test("the nav-bar search matches a card's repository, agent name and backlog fac
   await filter.fill(costChip);
   await expect(tiles).toHaveCount(1);
   await expect(backlogCards).toHaveCount(0);
-  await filter.fill(await tiles.locator(".tile-seen").innerText());
-  await expect(tiles).toHaveCount(1);
+  // The last-seen cell ticks ("26s ago" becomes "27s ago"), so a value read once can be stale by the
+  // time the filter applies it on a slow runner. Read it fresh and try again until one lands.
+  await expect(async () => {
+    await filter.fill("");
+    await expect(tiles).toHaveCount(1);
+    await filter.fill(await tiles.locator(".tile-seen").innerText());
+    await expect(tiles).toHaveCount(1, { timeout: 2_000 });
+  }).toPass({ timeout: 20_000 });
   await filter.fill(daemon.repo);
   await expect(tiles).toHaveCount(1);
 
@@ -133,7 +140,7 @@ test("the nav-bar search matches a card's repository, agent name and backlog fac
 
 test("the nav-bar search skips the recent-command line on a card", async ({ dashboard, daemon }) => {
   await dispatch(dashboard, daemon);
-  await api(daemon, "/api/ui/config", { layout: "board" }, "PUT");
+  await api(daemon, "/api/ui/config", { layout: "board", hiddenDisplayItems: displayItemsShowing("mode") }, "PUT");
   await dashboard.reload();
 
   // A tool call with a name nothing else on the card carries, through the real hook ingest:

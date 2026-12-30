@@ -1,3 +1,4 @@
+import { tempDir } from "./temp-root.mjs";
 import type { StorageUnitSink } from "../src/server/storage-unit-sink.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -29,7 +30,7 @@ import {
   type NativeWorktreeLease,
   type WorktreeManagerDeps,
 } from "../src/server/worktrees/manager.ts";
-import { NativeWorktreeGit, type GitResult } from "../src/server/worktrees/git.ts";
+import { NativeWorktreeGit, type GitResult, type LeaseReset } from "../src/server/worktrees/git.ts";
 import type { WorktreeOccupancy } from "../src/server/worktrees/occupancy.ts";
 import { nativeWorktreeOwnerReferenced } from "../src/server/worktrees/owners.ts";
 import { run, type RunResult } from "../src/server/util/exec.ts";
@@ -125,7 +126,10 @@ test("maintenance reclaims domain leases even when no native pool exists", async
 });
 
 test("worktree config defaults on, is bounded, and merges repository patches", () => {
-  assert.deepEqual(getWorktreesConfig(), { enabled: true, maxSlots: 16, staleLeaseDays: 7, repositories: {}, taskRetentionDays: 7, recoveryDiffRetentionDays: 14 });
+  assert.deepEqual(getWorktreesConfig(), {
+    enabled: true, maxSlots: 16, staleLeaseDays: 7, repositories: {}, taskRetentionDays: 7, recoveryDiffRetentionDays: 14,
+    automaticCleanup: { mode: "on", holdDays: 3, pauseRetention: false },
+  });
   assert.throws(() => WorktreesConfigSchema.parse({ maxSlots: 0 }));
   assert.throws(() => WorktreesConfigSchema.parse({ maxSlots: 129 }));
   assert.throws(() =>
@@ -448,6 +452,25 @@ test("native Git operations fail closed when a subprocess outcome is unknown", a
   assertUnknown(merged, /git merge-base --is-ancestor/);
 });
 
+test("native Return rechecks the advertised default and can settle on the third fetch", async () => {
+  const { origin, clone } = mkOriginAndClone("mission-return-moving-default-");
+  let fetches = 0;
+  const git = new NativeWorktreeGit(async (bin, args, opts) => {
+    const result = await run(bin, args, opts);
+    if (args.includes("fetch") && ++fetches <= 2) {
+      gitIn(origin, "commit", "--allow-empty", "-qm", `merge ${fetches}`);
+    }
+    // Between observations the server changes which branch it publishes as HEAD.
+    if (args.includes("rev-parse") && fetches === 1) gitIn(origin, "branch", "-m", "trunk");
+    return result;
+  });
+  const identity = worktreeRepositoryIdentity(clone);
+  assert.ok(identity);
+  const result = await git.fetchDefaultSha(identity);
+  assert.equal(fetches, 3);
+  assert.deepEqual(result, { ok: true, value: gitIn(origin, "rev-parse", "HEAD") });
+});
+
 test("concurrent acquires receive different exact slots and respect capacity", async (t) => {
   const { clone, sha } = repository("mission-native-concurrent-");
   let announceFirstAdd!: () => void;
@@ -555,7 +578,8 @@ test("task acquisition uses native identity, degrades at capacity, and reuses a 
   const first = await provisionWorktree(clone, "task-native-1", "native", "native", sha, 0, m);
   assert.equal(first.provider, "mission");
   assert.ok(first.leaseId);
-  assert.equal(first.branch, null, "a detached native checkout must not invent a harness branch");
+  assert.equal(first.branch, "harness/native-native");
+  assert.equal(gitIn(first.path, "symbolic-ref", "--short", "HEAD"), first.branch, "a task starts on its own named branch");
   assert.equal(gitIn(first.path, "rev-parse", "HEAD"), sha);
   m.settleDomainLease(first.leaseId!);
 
@@ -611,6 +635,42 @@ test("task acquisition uses native identity, degrades at capacity, and reuses a 
   const ordinal = dirname(first.path);
   assert.deepEqual(events, [[ordinal, "created"], [fallback.path, "created"], [ordinal, "released"],
     [fallback.path, "removed"], [ordinal, "reset"], [ordinal, "released"], [ordinal, "removed"]]);
+});
+
+test("a returned task's starting branch is deleted when unused and kept when it holds commits", async () => {
+  const { clone, sha } = repository("mission-native-task-branch-");
+  const m = manager({
+    ownerReferenced: async () => false,
+    resolvePolicy: () => ({ enabled: true, maxSlots: 1, setupArgv: null }),
+  });
+  const branches = () => gitIn(clone, "for-each-ref", "--format=%(refname:short)", "refs/heads/harness").split("\n").filter(Boolean);
+  const start = async (taskId: string) => {
+    const wt = await provisionWorktree(clone, taskId, "slug", "abc123", sha, 0, m);
+    assert.equal(wt.provider, "mission");
+    m.settleDomainLease(wt.leaseId!);
+    return wt;
+  };
+  const finish = (taskId: string, wt: Awaited<ReturnType<typeof start>>) => teardownWorktree({
+    taskId, repoRoot: clone, worktreePath: wt.path, branch: wt.branch, baseSha: wt.baseSha,
+    provider: wt.provider, worktreeLeaseId: wt.leaseId, homeName: null,
+  }, undefined, undefined, m);
+
+  const unused = await start("task-branch-1");
+  assert.deepEqual(branches(), ["harness/slug-abc123"]);
+  await finish("task-branch-1", unused);
+  assert.deepEqual(branches(), [], "an unused starting branch must not outlive its task");
+
+  const worked = await start("task-branch-2");
+  gitIn(worked.path, "commit", "-q", "--allow-empty", "-m", "work");
+  const tip = gitIn(worked.path, "rev-parse", "HEAD");
+  await finish("task-branch-2", worked);
+  assert.equal(gitIn(clone, "rev-parse", "harness/slug-abc123"), tip, "a branch holding commits is somebody's work");
+
+  // The kept name is taken, so the next attempt gets a numbered one and never those commits.
+  const retried = await start("task-branch-3");
+  assert.equal(retried.branch, "harness/slug-abc123-2");
+  assert.equal(gitIn(retried.path, "rev-parse", "HEAD"), sha);
+  assert.equal(gitIn(clone, "rev-parse", "harness/slug-abc123"), tip);
 });
 
 test("a manual release revalidates cleanliness inside the conditional return", async () => {
@@ -882,7 +942,7 @@ test("an exact active lease can be released after a transient observation quaran
   assert.equal(m.store.slot(held.slotId)?.state, "available");
 });
 
-test("reset removes nonignored work while preserving ignored warm caches", async () => {
+test("return removes local work while preserving configured dependency paths", async () => {
   const { origin, clone } = mkOriginAndClone("mission-native-reset-");
   writeFileSync(join(origin, ".gitignore"), "node_modules/\n");
   writeFileSync(join(origin, "package.json"), "{}\n");
@@ -891,7 +951,7 @@ test("reset removes nonignored work while preserving ignored warm caches", async
   gitIn(clone, "fetch", "-q", "origin");
   gitIn(clone, "reset", "-q", "--hard", "origin/main");
   const sha = gitIn(clone, "rev-parse", "HEAD");
-  const m = manager({ resolvePolicy: () => ({ enabled: true, maxSlots: 1, setupArgv: null }) });
+  const m = manager({ resolvePolicy: () => ({ enabled: true, maxSlots: 1, setupArgv: null, preservePaths: ["node_modules"] }) });
   const first = lease(await acquire(m, clone, sha, "task-cache-1"));
   const cache = join(first.path, "node_modules", "cache.txt");
   const scratch = join(first.path, "scratch.txt");
@@ -900,7 +960,7 @@ test("reset removes nonignored work while preserving ignored warm caches", async
   writeFileSync(scratch, "discard\n");
 
   assert.equal((await m.release(first)).outcome, "released");
-  assert.equal(existsSync(cache), true, "the sweep must preserve the installed dependency root");
+  assert.equal(existsSync(cache), true, "return preserves the configured dependency root");
   assert.equal(existsSync(scratch), false, "nonignored untracked work is removed on release");
   assert.equal(detachedOnDisk(first.path), true, "a returned slot holds no branch");
   const second = lease(await acquire(m, clone, sha, "task-cache-2"));
@@ -1016,9 +1076,9 @@ test("release rechecks occupancy after target validation before recording reset 
       return super.list(identity);
     }
 
-    override async reset(path: string, commit: string) {
+    override async reset(...args: Parameters<NativeWorktreeGit["reset"]>) {
       this.resetCalls++;
-      return super.reset(path, commit);
+      return super.reset(...args);
     }
   }
   const git = new OccupiedDuringValidationGit();
@@ -1075,9 +1135,9 @@ test("release revalidates a physical registered slot after fetch before reset", 
       return result;
     }
 
-    override async reset(path: string, commit: string) {
+    override async reset(...args: Parameters<NativeWorktreeGit["reset"]>) {
       this.resetCalls++;
-      return super.reset(path, commit);
+      return super.reset(...args);
     }
   }
   const git = new SwapAfterFetchGit();
@@ -1151,10 +1211,10 @@ test("an unknown reset outcome on a reused slot is quarantined", async () => {
   // Once the reset has run, its outcome is what is unknown, and that still quarantines.
   class ResetUnknownGit extends NativeWorktreeGit {
     failReset = false;
-    override async reset(path: string, commit: string) {
+    override async reset(path: string, commit: string, lease: LeaseReset) {
       return this.failReset
         ? { ok: false as const, reason: "git reset timed out after 15 s", outcomeUnknown: true }
-        : super.reset(path, commit);
+        : super.reset(path, commit, lease);
     }
   }
   const { clone, sha } = repository("mission-native-fresh-reset-unknown-");
@@ -1223,10 +1283,10 @@ test("unknown Git add, lease commit, and return reset outcomes quarantine instea
 
   class ReturnUnknownGit extends NativeWorktreeGit {
     failReset = false;
-    override async reset(path: string, commit: string) {
+    override async reset(...args: Parameters<NativeWorktreeGit["reset"]>) {
       return this.failReset
         ? { ok: false as const, reason: "reset timed out", outcomeUnknown: true }
-        : super.reset(path, commit);
+        : super.reset(...args);
     }
   }
   const returnRepo = repository("mission-native-return-unknown-");
@@ -1281,7 +1341,7 @@ class PreDetachGit extends NativeWorktreeGit {
   }
 }
 
-test("a reused slot attached to the previous occupant's branch is leased detached", async () => {
+test("a reused slot attached to the previous occupant's branch is leased without it", async () => {
   const { clone } = mkOriginAndClone("mission-native-detach-");
   const sha = gitIn(clone, "rev-parse", "HEAD");
   const m = manager({ resolvePolicy: () => ({ enabled: true, maxSlots: 1, setupArgv: null }) });
@@ -1304,15 +1364,14 @@ test("a reused slot attached to the previous occupant's branch is leased detache
   // checkout is not licence to move or delete the ref.
   assert.equal(gitIn(clone, "rev-parse", "codex/settings-status-hermetic-path"), branchSha);
 
-  // The next task takes the same physical slot and starts with no branch, which is what
-  // makes its first real branch the SAME work episode rather than a takeover of somebody
-  // else's.
+  // The next task takes the same physical slot and starts on its own branch, never the previous
+  // occupant's: that name already has a pull request, and leaving it would read as a takeover.
   const wt = await provisionWorktree(clone, "task-attached-2", "slug", "abc123", sha, 0, m);
   assert.equal(wt.path, first.path);
   assert.equal(wt.provider, "mission");
-  assert.equal(wt.branch, null);
+  assert.equal(wt.branch, "harness/slug-abc123");
   assert.equal(gitIn(wt.path, "rev-parse", "HEAD"), sha);
-  assert.equal(detachedOnDisk(wt.path), true);
+  assert.equal(gitIn(wt.path, "symbolic-ref", "--short", "HEAD"), wt.branch);
   assert.equal(gitIn(clone, "rev-parse", "codex/settings-status-hermetic-path"), branchSha);
 });
 
@@ -1325,7 +1384,7 @@ test("a warm slot left attached by an older build is repaired on its next acquis
   gitIn(clone, "fetch", "-q", "origin");
   gitIn(clone, "reset", "-q", "--hard", "origin/main");
   const sha = gitIn(clone, "rev-parse", "HEAD");
-  const policy = { resolvePolicy: () => ({ enabled: true, maxSlots: 1, setupArgv: null }) };
+  const policy = { resolvePolicy: () => ({ enabled: true, maxSlots: 1, setupArgv: null, preservePaths: ["node_modules"] }) };
 
   const old = manager({ ...policy, git: new PreDetachGit() });
   const first = lease(await acquire(old, clone, sha, "task-legacy-1"));
@@ -1432,4 +1491,43 @@ test("lifecycle guard runs after native fetch and refuses newly created work bef
   assert.equal(result.outcome, "refused");
   assert.ok(existsSync(local));
   assert.equal(m.lookupLease({ leaseId: held.leaseId, path: held.path, owner: held.owner }).state, "active");
+});
+
+test("ordinary reset cannot exclude late writes even with a pinned checkout and explicit Git paths", async () => {
+  const { openSync, closeSync, writeSync, readFileSync, statfsSync } = await import("node:fs");
+  const { seedGitRepo, mkLinkedWorktree } = await import("./helpers/git-fixture.ts");
+  const { ensureNativeStateLockAddon } = await import("./helpers/native-state-lock.ts");
+  const addon = ensureNativeStateLockAddon();
+  const { nativePlanFiles } = await import("../src/server/plans/native.ts");
+  const root = realpathSync(tempDir("reset-proof-"));
+  const main = join(root, "main");
+  seedGitRepo(main);
+  const path = mkLinkedWorktree(main, "lease", join(root, "slot"));
+  const admin = gitIn(path, "rev-parse", "--absolute-git-dir").trim();
+  const head = gitIn(path, "rev-parse", "HEAD").trim();
+  const file = gitIn(path, "ls-files").trim().split("\n")[0]!;
+  const writer = openSync(join(path, file), "r+");
+  const held = openSync(path, "r");
+  try {
+    // Pass the held directory to a disposable child. Even an explicit private
+    // index and fchdir do not fence writes between checkout and clean.
+    const child = (args: string[]) => execFileSync(process.execPath, ["-e", `
+      require(process.argv[1]).enterCheckoutDirectory(3);
+      require("node:child_process").execFileSync("git", JSON.parse(process.argv[2]));
+    `, addon, JSON.stringify(args)], {
+      env: { ...process.env, GIT_DIR: admin, GIT_WORK_TREE: ".", GIT_INDEX_FILE: join(admin, "index") },
+      stdio: ["ignore", "pipe", "pipe", held],
+    });
+    assert.equal(gitIn(path, "status", "--porcelain").trim(), "");
+    child(["checkout", "--detach", head]);
+    writeSync(writer, "late edit");
+    assert.match(readFileSync(join(path, file), "utf8"), /^late edit/);
+    assert.ok(nativePlanFiles().readPlanDirectory(held).includes(file));
+    assert.equal(gitIn(path, "rev-parse", "HEAD").trim(), head);
+    assert.equal(gitIn(main, "status", "--porcelain").trim(), "");
+    console.log("reset / native lease / linked Git", process.platform, statfsSync(root).type, "writer survived detach");
+  } finally {
+    closeSync(writer);
+    closeSync(held);
+  }
 });

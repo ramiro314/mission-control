@@ -1,4 +1,21 @@
-import { Fragment, useState } from "react";
+import { Fragment, useCallback, useRef, useState } from "react";
+import {
+  SESSION_RAIL_MIN_DETAIL_WIDTH,
+  SESSION_RAIL_WIDTH_MAX,
+  SESSION_RAIL_WIDTH_MIN,
+} from "@shared/protocol.ts";
+import {
+  AlertCircle,
+  Archive,
+  CheckCircle2,
+  ChevronLeft,
+  CircleDot,
+  Play,
+  ShieldAlert,
+  X,
+  type LucideIcon,
+} from "lucide-react";
+import { Icon } from "../Icon.tsx";
 import { Keycap } from "../Keycap.tsx";
 import { reviewShortcutTarget } from "../../lib/review-shortcut.ts";
 import { askDots, asksHeldBy } from "../../lib/inbox-title-bar.ts";
@@ -28,7 +45,8 @@ import {
 import { repoColor } from "../../lib/repo-color.ts";
 import { hiddenSessionIds, toggleRepoCollapsed, useRepoCollapsed } from "../../lib/repo-collapse.ts";
 import { updateUiConfig, useUiConfig } from "../../lib/uiConfig.ts";
-import { useSessionRailFolded } from "../../lib/session-rail.ts";
+import { useSessionRailFolded, useSessionRailWidth } from "../../lib/session-rail.ts";
+import { ResizablePaneDivider } from "../ResizablePaneDivider.tsx";
 import { idleRailFocusFallback } from "../../lib/idle-rail-sections.ts";
 import {
   collapsedColumnSessionIds,
@@ -39,7 +57,7 @@ import {
 } from "../../lib/column-width.ts";
 import { heldSessionIds, newestSessionRun } from "../../lib/held.ts";
 import { NO_AWAITING_SESSIONS } from "../../lib/awaiting.ts";
-import { NO_STALLED_SESSIONS } from "../../lib/stalled.ts";
+import { NO_STALLED_SESSIONS, stalledCardProps } from "../../lib/stalled.ts";
 import { pinnedResidentSessions } from "../../residents/marker.ts";
 import { AssignResetModal } from "../AssignResetModal.tsx";
 import { PendingList } from "../PendingDispatch.tsx";
@@ -74,6 +92,22 @@ import { Tooltip } from "../Tooltip.tsx";
 import { useTourTargetRef } from "../../tour/target-context.tsx";
 import { RestoringSessionsColumn } from "../RestoringSessionsColumn.tsx";
 import { BlockedColumnAge, BlockedFrameHead, BlockedLane, BlockedRailHead } from "../BlockedGroup.tsx";
+import {
+  WorkStreamDiamond,
+  WorkStreamRing,
+  workStreamAccentStyle,
+} from "../work-streams/palette.tsx";
+import { taskMatchesWorkStreamFilter } from "../../lib/work-streams-catalogue.ts";
+import { WORK_STREAM_DEFAULT_FILTER } from "../../lib/work-streams-catalogue.ts";
+
+const BOARD_LANE_ICONS: Record<FleetColumnId, LucideIcon> = {
+  attention: AlertCircle,
+  working: Play,
+  idle: CheckCircle2,
+  exited: Archive,
+  blocked: ShieldAlert,
+  neutral: CircleDot,
+};
 
 /**
  * Whether a cluster frame is one an operator has to do something about.
@@ -146,6 +180,15 @@ interface PendingDrop {
 export function BoardView(props: SessionViewProps): React.JSX.Element {
   const boardTourRef = useTourTargetRef<HTMLElement>("see-work:board");
   const detailTourRef = useTourTargetRef<HTMLElement>("see-work:session-detail");
+  const boardRef = useRef<HTMLElement | null>(null);
+  const railRef = useRef<HTMLElement | null>(null);
+  const setBoardRef = useCallback((el: HTMLElement | null) => {
+    boardRef.current = el;
+    boardTourRef(el);
+  }, [boardTourRef]);
+  const setRailRef = useCallback((el: HTMLElement | null) => {
+    railRef.current = el;
+  }, []);
   // Which background sub-agent treatment the board draws. The tile draws the chip itself; the
   // nested sub-cards hang beneath it from here.
   const agentsStyle = useDisplayChoice("backgroundAgentsStyle");
@@ -209,6 +252,7 @@ export function BoardView(props: SessionViewProps): React.JSX.Element {
     props.awaitingIds ?? NO_AWAITING_SESSIONS,
     // App's one map, for the same reason.
     props.stalledById ?? NO_STALLED_SESSIONS,
+    props.workflowInboxLinks,
   );
   const groups = order.groups;
   // The cards drawn under Idle's Stalled rule, which alone carry their stall's facts.
@@ -254,7 +298,9 @@ export function BoardView(props: SessionViewProps): React.JSX.Element {
    * a fleet filter is still typed, which would recreate the dropped-dispatch symptom this
    * placeholder closes.
    */
-  const pending = provisioningTasks(props.tasks);
+  const pending = provisioningTasks(props.tasks).filter((t) =>
+    taskMatchesWorkStreamFilter(t, props.workStreams?.filter ?? "all", t.kind === "resident"),
+  );
   // Dispatches that failed before their session started, drawn where their placeholder was.
   // From the full task list for the same reason: a filter must not hide a dispatch that failed.
   // A returned failure is shown on its Backlog card and a kept one on its session card - when
@@ -276,6 +322,13 @@ export function BoardView(props: SessionViewProps): React.JSX.Element {
     const onRail = focusedColumn != null
       && columns.some((c) => c.id === focusedColumn && c.sessions.some((s) => s.id === sessionId));
     return !onRail && props.sessions.some((s) => s.id === sessionId);
+  }).filter((group) => {
+    const latest = latestLaunchFailure(group);
+    return taskMatchesWorkStreamFilter(
+      latest,
+      props.workStreams?.filter ?? "all",
+      latest.kind === "resident",
+    );
   });
   const starters = pending.length + failed.length;
 
@@ -286,10 +339,12 @@ export function BoardView(props: SessionViewProps): React.JSX.Element {
   // fleet filter hides - so no rail is drawn. The detail takes the board, and its head
   // carries the way back the rail head would have.
   const railHidden = focusedColumn != null && modes.get(focusedColumn) === "hidden";
-  // The one rail fold the Console reads too. It only draws while drilled in: the overview's
-  // columns are Board columns, folded with their own width control, not the rail.
+  // The one rail fold and width the Console reads too. They only draw while drilled in: the
+  // overview's columns are Board columns, sized with their own width control, not the rail.
   const [railFolded, setRailFolded] = useSessionRailFolded();
+  const [railWidth, setRailWidth] = useSessionRailWidth();
   const railShape = railHidden ? "none" : focusedColumn != null && railFolded ? "folded" : undefined;
+  const showRailDivider = focusedColumn != null && !railHidden && !railFolded && !boardSidebarAllSessions;
 
   // One spelling of each row, so a session drawn inside a cluster frame and one drawn loose
   // beside it are the SAME element with the same props - the frame is a wrapper, never a
@@ -324,13 +379,21 @@ export function BoardView(props: SessionViewProps): React.JSX.Element {
   );
   const card = (s: Session): React.JSX.Element => {
     const asVisitor = visitor(s, "tile");
-    const stall = stallOf(s);
+    const stalled = stalledCardProps(props, stalledHere, s.id);
+    const { stall } = stalled;
     if (asVisitor) return asVisitor;
     const commission = pipelineCommissionForSession(props, s);
     const resident = props.residentBySession?.get(s.id);
+    const ws = props.workStreams;
+    const cardStream =
+      ws && ws.filter === "all" && !resident && s.task?.workStreamId
+        ? (ws.streamsById.get(s.task.workStreamId) ?? null)
+        : null;
     return <SessionTile
       key={s.id}
       session={s}
+      workStream={cardStream ? { name: cardStream.name, color: cardStream.color } : null}
+      workStreamMoveEnabled={Boolean(ws)}
       callSignElement={props.cardCallSignElementBySession?.get(s.id)}
       selected={s.id === props.selectedId}
       onOpen={() => props.onSelect(s.id)}
@@ -377,12 +440,10 @@ export function BoardView(props: SessionViewProps): React.JSX.Element {
       shortcutChord={props.cardShortcutBySession?.get(s.id) ?? null}
       resident={resident}
       residentLoopFeedback={resident && props.residentLoopFeedbackFor?.(resident.runId)}
-      stall={stall}
+      {...stalled}
       onDismissStall={stall && props.onDismissStall ? () => props.onDismissStall!(s.id, stall) : undefined}
     />
   };
-  /** The stall a card in the Stalled section carries, or null for every other card. */
-  const stallOf = (s: Session) => (stalledHere.has(s.id) ? props.stalledById?.get(s.id) ?? null : null);
   /**
    * One column's rows - section rules and repository frames included - rendered by whichever
    * row component this surface uses. The rule and frame placement lives in `fleetRows`, so the
@@ -454,7 +515,8 @@ export function BoardView(props: SessionViewProps): React.JSX.Element {
       pipelineCommissionRun={commissionRun}
       onOpenPipelineCommission={props.onOpenPipelineCommission}
       resident={props.residentBySession?.get(s.id) ?? null}
-      stall={stallOf(s)}
+      workStreamMoveEnabled={Boolean(props.workStreams)}
+      {...stalledCardProps(props, stalledHere, s.id)}
     />
   };
 
@@ -569,13 +631,130 @@ export function BoardView(props: SessionViewProps): React.JSX.Element {
     );
   }
 
+  const ws = props.workStreams;
+  const wsFiltered = Boolean(ws && ws.filter !== "all");
+  const wsName =
+    ws?.filter === WORK_STREAM_DEFAULT_FILTER
+      ? "Default"
+      : (ws?.stream?.name ?? "Work stream");
+  const wsColor = ws?.stream?.color ?? null;
+  const foldedWsMark =
+    ws?.filter === WORK_STREAM_DEFAULT_FILTER
+      ? ("default" as const)
+      : ws?.stream
+        ? { name: ws.stream.name, color: ws.stream.color }
+        : null;
+  const nonResidentSessionsCount = props.sessions.filter(
+    (s) => !props.residentBySession?.has(s.id),
+  ).length;
+  const showFilteredEmpty =
+    wsFiltered &&
+    focusedColumn === null &&
+    nonResidentSessionsCount === 0 &&
+    props.backlog.length === 0 &&
+    (props.hibernated?.length ?? 0) === 0 &&
+    (props.restoringSessions?.length ?? 0) === 0 &&
+    starters === 0;
+
   return (
+    <div className={`board-shell${wsFiltered && focusedColumn === null ? " has-stream-bar" : ""}`}>
+      {wsFiltered && focusedColumn === null && ws && (
+        <div
+          className="fb-bar"
+          role="region"
+          aria-label="Active work stream filter"
+          style={wsColor ? workStreamAccentStyle(wsColor) : undefined}
+        >
+          <div className="fb-bar-info">
+            {wsColor ? (
+              <WorkStreamDiamond color={wsColor} size={8} />
+            ) : (
+              <WorkStreamRing size={8} />
+            )}
+            <span className="fb-bar-name">{wsName}</span>
+            <span className="fb-bar-meta">
+              {ws.touchedRepos !== null && (
+                <>
+                  · {ws.touchedRepos.length}{" "}
+                  {ws.touchedRepos.length === 1 ? "repo" : "repos"}{" "}
+                </>
+              )}
+              · Residents always shown
+            </span>
+          </div>
+          <div className="fb-bar-actions">
+            {ws.stream && (
+              <Tooltip label="Open Work streams management page">
+                <button
+                  type="button"
+                  className="btn btn-xs btn-ghost"
+                  onClick={ws.onManage}
+                >
+                  Manage
+                </button>
+              </Tooltip>
+            )}
+            <Tooltip label="Return to All streams">
+              <button
+                type="button"
+                className="btn btn-xs btn-ghost"
+                onClick={ws.onClearFilter}
+              >
+                Clear filter
+              </button>
+            </Tooltip>
+          </div>
+        </div>
+      )}
+      {showFilteredEmpty && ws && (
+        <div className="fb-empty" role="status">
+          <div className="fb-empty-head">
+            {wsColor ? (
+              <WorkStreamDiamond color={wsColor} size={10} />
+            ) : (
+              <WorkStreamRing size={10} />
+            )}
+            <h3>No active sessions in {wsName}</h3>
+          </div>
+          <p className="fb-empty-body">
+            {ws.visibleResidentCount > 0
+              ? `${ws.visibleResidentCount} ${ws.visibleResidentCount === 1 ? "resident remains" : "residents remain"} visible. `
+              : ""}
+            Dispatch into this stream or clear the filter to view all{" "}
+            {ws.totalFleetSessions}{" "}
+            {ws.totalFleetSessions === 1 ? "session" : "sessions"}.
+          </p>
+          <div className="fb-empty-actions">
+            <Tooltip label={`Open Dispatch preselected to ${wsName}`}>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={ws.onDispatchIntoStream}
+              >
+                Dispatch into {wsName}
+              </button>
+            </Tooltip>
+            <Tooltip label="Clear the work stream filter and view all sessions">
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={ws.onClearFilter}
+              >
+                Show all streams
+              </button>
+            </Tooltip>
+          </div>
+        </div>
+      )}
     <main
-      ref={boardTourRef}
+      ref={setBoardRef}
       className="board"
       data-focus={focusedColumn ?? "none"}
       data-rail={railShape}
       data-dragging={draggingRepo != null ? "task" : undefined}
+      style={showRailDivider && railWidth !== null
+        ? ({ "--session-rail-saved-width": `${railWidth}px` } as React.CSSProperties)
+        : undefined}
     >
       {backlogMode !== "hidden" && <BacklogColumn
         width={columnWidthOf(widths, "backlog")}
@@ -599,6 +778,7 @@ export function BoardView(props: SessionViewProps): React.JSX.Element {
         sessions={props.sessions}
         workflowSummaries={props.workflowSummaries}
         stackShipping={props.stackShipping}
+        workStreams={props.workStreams}
       />}
 
       {props.managedHistory}
@@ -659,6 +839,7 @@ export function BoardView(props: SessionViewProps): React.JSX.Element {
               <section key="folded-session-rail" className={`board-col tone-${c.id} is-rail is-folded`}>
                 <FoldedSessionRail
                   label={c.label}
+                  workStream={foldedWsMark}
                   groups={lane
                     ? [
                         { tone: c.id, label: c.label, count },
@@ -707,6 +888,7 @@ export function BoardView(props: SessionViewProps): React.JSX.Element {
           return (
             <section
               key={c.id}
+              ref={isRail ? setRailRef : undefined}
               className={`board-col tone-${c.id}${isRail ? " is-rail" : ""}${wide ? " is-wide" : ""}${
                 lane ? " has-blocked-lane" : ""}${idleRail ? " has-idle-sections" : ""}`}
               inert={focusedColumn != null && !isRail}
@@ -725,17 +907,41 @@ export function BoardView(props: SessionViewProps): React.JSX.Element {
                 onDoubleClick={isRail ? undefined : () => toggleWide(c.id)}
               >
                 {isRail && (
-                  <Tooltip label="Back to the board (Esc)">
+                  <Tooltip
+                    label={
+                      wsFiltered
+                        ? `Back to the board (${wsName}) (Esc)`
+                        : "Back to the board (Esc)"
+                    }
+                  >
                     <button
-                      className="board-back"
-                      aria-label="Back to the board"
+                      type="button"
+                      className={`board-back${wsFiltered ? " has-stream" : ""}`}
+                      aria-label={
+                        wsFiltered
+                          ? `Back to the board (${wsName})`
+                          : "Back to the board"
+                      }
+                      style={wsColor ? workStreamAccentStyle(wsColor) : undefined}
                       onClick={props.onDeselect}
                     >
-                      ‹
+                      <Icon icon={ChevronLeft} size="sm" />
+                      {wsFiltered && (
+                        <>
+                          {wsColor ? (
+                            <span className="ws-dot" aria-hidden="true" />
+                          ) : (
+                            <WorkStreamRing size={7} />
+                          )}
+                          <span className="board-back-stream">{wsName}</span>
+                        </>
+                      )}
                     </button>
                   </Tooltip>
                 )}
-                <span className="board-swatch" aria-hidden />
+                <span className="board-lane-icon" aria-hidden="true">
+                  <Icon icon={BOARD_LANE_ICONS[c.id]} size="sm" />
+                </span>
                 <h2>{c.label}</h2>
                 {/* Remind the operator of the attention shortcut when this column has a review. */}
                 {c.id === "attention" && g !== null && reviewShortcutTarget(g.sessions, null) && (
@@ -861,7 +1067,7 @@ export function BoardView(props: SessionViewProps): React.JSX.Element {
           {dropError}
           <Tooltip label="Dismiss this message">
             <button onClick={() => setDropError(null)} aria-label="Dismiss">
-              ×
+              <Icon icon={X} size="sm" />
             </button>
           </Tooltip>
         </p>
@@ -877,6 +1083,22 @@ export function BoardView(props: SessionViewProps): React.JSX.Element {
           taskTitle={pendingTarget.title}
           confirm={pendingTarget.confirm}
           onClose={() => setPendingDrop(null)}
+        />
+      )}
+
+      {showRailDivider && (
+        <ResizablePaneDivider
+          containerRef={boardRef}
+          leadingPaneRef={railRef}
+          className="session-rail-divider"
+          label="Resize session rail"
+          sizeProperty="--session-rail-width"
+          minLeadingSize={SESSION_RAIL_WIDTH_MIN}
+          maxLeadingSize={SESSION_RAIL_WIDTH_MAX}
+          minTrailingSize={SESSION_RAIL_MIN_DETAIL_WIDTH}
+          overlay
+          value={railWidth}
+          onCommit={setRailWidth}
         />
       )}
 
@@ -896,7 +1118,7 @@ export function BoardView(props: SessionViewProps): React.JSX.Element {
             key={selected.id}
             view={props}
             session={selected}
-            stall={stallOf(selected)}
+            {...stalledCardProps(props, stalledHere, selected.id)}
             // The rail head's back button is off screen both when no rail is drawn and when
             // the rail is folded to its strip, so the detail head carries the way back then.
             onBack={railHidden || railFolded ? props.onDeselect : undefined}
@@ -904,11 +1126,12 @@ export function BoardView(props: SessionViewProps): React.JSX.Element {
         )}
       </aside>
     </main>
+    </div>
   );
 }
 
 /**
- * The Needs you header's ask dots (the `inbox-title-bar` preview): one 6px dot per ask held by the
+ * The Needs you header's ask dots (the `inbox-title-bar` flag): one 6px dot per ask held by the
  * column's sessions, amber for blocking and blue for still working, at most eight and then `+n`.
  * Sessions stay a number and asks stay marks, so the two units never share a figure. The dots
  * are `aria-hidden`; the header's accessible text carries the count in words.

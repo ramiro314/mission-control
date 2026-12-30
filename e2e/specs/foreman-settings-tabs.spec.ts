@@ -1,7 +1,7 @@
 import { mkdirSync } from "node:fs";
 import type { Locator, Page } from "@playwright/test";
 
-import { FOREMAN_SETTINGS_TABS } from "../../src/web/lib/foreman-settings-tabs.ts";
+import { FOREMAN_SETTINGS_TABS, foremanVisibleAnchors } from "../../src/web/lib/foreman-settings-tabs.ts";
 import { expect, test } from "../fixtures/test.ts";
 import { artifactsDir } from "../fixtures/artifacts.ts";
 
@@ -11,17 +11,19 @@ import { artifactsDir } from "../fixtures/artifacts.ts";
 const GROUPS = ["Posture", "Launches", "Safety"] as const;
 
 // The selects and switches that carry a per-field explanation. Posture's tier buttons are
-// not counted: the panel prints the chosen tier's sentence on purpose.
+// not counted: the panel prints the chosen tier's sentence on purpose. Launches draws one
+// backlog-model select per harness, Gemini's included now that it is default-on.
 const EXPLAINED_FIELDS: Record<(typeof GROUPS)[number], number> = {
   Posture: 0,
-  Launches: 3,
+  Launches: 4,
   Safety: 2,
 };
 
 function declaredCount(name: (typeof GROUPS)[number]): number {
   const group = FOREMAN_SETTINGS_TABS.find((candidate) => candidate.label === name);
   if (!group) throw new Error(`no Foreman settings group is labelled ${name}`);
-  return group.anchors.length;
+  // Every preview is off in this suite, so a preview-gated row is neither drawn nor counted.
+  return foremanVisibleAnchors(group, () => false).length;
 }
 
 function controls(page: Page): Locator {

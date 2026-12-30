@@ -111,7 +111,9 @@ volume check that moved, and limits save, after every worktree maintenance pass,
 automatic task worktree return, and whenever the worktree pool publishes a change, and emits the
 event only when the result changed. The
 aggregate is bounded: eight categories, at most 64 pools, and no per-slot sizes, which stay in the
-daemon for `GET /api/storage/pool-caches`. The
+daemon for `GET /api/storage/pool-caches`. While `worktree-evidence-cleanup` is on it has nine
+categories, at most ten `otherEntries` and the `removedWorktrees` counts, and is also recomputed when
+the flag or what automatic cleanup holds changes. The
 reconnect snapshot carries the same value as `storageHealth`, or null before the service has
 computed it once, and `GET /api/storage` returns it with the backup config. Settings > Storage
 shows whichever of the two arrived last, so its re-read after a write is not hidden by an older
@@ -134,6 +136,13 @@ the list it already has. When the daemon cannot read its index config, the snaps
 carries `REPO_INDEX_IDENTITY_UNKNOWN` instead of omitting the field: the window drops its list,
 since nothing vouches for it, and takes the next real answer.
 
+A repository clone (`/api/repos/clones`, behind the `repository-clone` flag, on by default) emits the
+content-free `repo_clone_changed`, carrying only the job's id, each time a job starts, moves, ends
+or is swept after a restart. The hook's `repoCloneRevision` counter, bumped on that event and on
+every reconnect (jobs ride no snapshot), makes the hook that holds the list re-read the route. A
+clone that lands also moves the index, which `repo_index_changed` announces as for a save in
+Settings. See [Clone repositories from GitHub](configuration.md#clone-repositories-from-github).
+
 The backup config is not part of that aggregate. Saving it through
 `PUT /api/storage/backups/config` emits the content-free `storage_config_changed`, and the
 hook's `storageConfigRevision` counter, bumped on that event and on every reconnect, makes each
@@ -151,6 +160,30 @@ when serialized even at the maximum. Identical frames are suppressed by comparin
 and every override, independent of key order. It is not a `LINE_INPUT_EVENTS` member: no Line
 stage consumes flags. Writes and settings restores publish after persistence, without polling.
 See [Feature flags](feature-flags.md).
+
+### Card acknowledgments
+
+The snapshot and each `feature_flags` frame replace the optional `whatsNew` list.
+An absent list clears the Fleet stack. The daemon sends only released, enabled and
+unseen cards, bounded by the shipped registry's 64 KiB budget.
+
+`POST /api/whats-new/:id/ack` accepts any registered card id released in or before
+the installed version, even if its feature flag has since turned off. Unknown and
+unreleased ids return HTTP 404. The daemon records the id once in
+`app_config.ui.whatsNewSeen` alongside other one-time UI acknowledgments. Repeated
+requests succeed without duplicating the id. Settings restores preserve this history.
+
+On success the daemon returns `{ ok: true, availableCategory }`. The value of
+`availableCategory` is the registered Settings category id if the card has a shortcut
+and the current flags allow both the card and its destination. Otherwise it is `null`.
+Fleet opens a requested shortcut only if the category matches and the latest confirmed
+flags still allow it. While waiting for a fresh snapshot after a disconnect, Fleet
+disables shortcuts and skips navigation for replies already in flight.
+
+The initiating window removes the card on HTTP success even while reconnecting.
+The daemon also emits `whats_new_seen` with the card id so other windows remove it.
+Each window filters confirmed ids out of incoming snapshots and flag updates, even
+if an older frame arrives late. Neither event affects the Line.
 
 ## Achievements
 
@@ -176,7 +209,10 @@ open, and a repeated `started` that only refreshes a run, emit nothing.
 
 `shaping_config` carries `{ config }`, Task shaping's config view: `caller`, `limits`, `shapers`,
 `overrides` and `order`, where each shaper this build understands appears in full and an entry it
-cannot run appears only as `{ id, label, unsupported }`. Its raw stored envelope never leaves the
+cannot run appears only as `{ id, label, unsupported }`. The config also carries `revisions` and
+`definitions`: one opaque revision per stored shaper id, and the SHA-256 of each known owner's stored
+entry, which the review dialog compares with the hash a launch recorded. An unsupported entry and a
+repeat of an id have no definition hash, and an older daemon sends no `definitions`. Its raw stored envelope never leaves the
 daemon. The event and the reconnect snapshot's `shaping` field are both behind the `task-shaping`
 flag. While it is off, the snapshot has no `shaping` field, no frame carries a config, and nothing
 reads the stored shapers; the only frame is `{ config: null }`. That clearing frame is sent when
@@ -305,3 +341,22 @@ inbox fold leaves them out, so an unmute lists them again without a fetch.
 
 `MissionState.reports` is the only browser owner. It is not a `LINE_INPUT_EVENTS` member: no Line
 stage folds reports.
+
+## Work streams
+
+While the `work-streams` preview flag is enabled, the reconnect snapshot carries `workStreams`
+(`WorkStreamSnapshot` in `src/shared/work-stream.ts`), bounded by the shared limits in that
+module (`WORK_STREAM_SNAPSHOT_MAX_BYTES`, `WORK_STREAM_SNAPSHOT_OPEN_LIMIT` open summaries
+ordered by `id ASC`, `WORK_STREAM_SNAPSHOT_ARCHIVED_LIMIT` archived summaries ordered by
+`archivedAt DESC, id DESC`, and cursors up to `WORK_STREAM_CURSOR_MAX_LENGTH`). The snapshot
+also carries separate `defaultCounts`, exact `totals`, status-specific base64url cursors, and
+`offPageNeedsYou` for open streams beyond page 1. Summaries carry only bounded scalars and
+numeric counts; touched repositories, dialog projections, and archived task history are read on
+demand via `GET /api/work-streams`, `GET /api/work-streams/:id`, and
+`GET /api/work-streams/:id/tasks`.
+
+Live updates arrive through `work_stream_remove` (evictions, deletions, or `reason: "flag_disabled"`
+to clear every open window immediately when the flag turns off) followed by `work_stream_upsert`
+(window updates, Default/envelope updates, off-page invalidations, and a one-time `autoReopen`
+reason on live automatic reopen transitions that is never replayed on snapshot). Both events are
+deliberately absent from `LINE_INPUT_EVENTS`, because the Line reads no work stream state.

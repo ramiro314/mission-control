@@ -1,8 +1,9 @@
 import { transferHold } from "./session-transfers/store.ts";
 import { PAUSED_SESSION_REASON } from "@shared/pause.ts";
+import type { LIVE_RUN_DRAINING_CODE } from "@shared/daemon-protocol.ts";
 import { taskHasRepository } from "@shared/task.ts";
 import { readInventory } from "./terminal/inventory.ts";
-import type { PermissionMode, ResetPreview, ResetResult, Session, Task, ThinkingLevel } from "@shared/types.ts";
+import type { PermissionMode, ResetPreview, ResetResult, SdkSendDisposition, Session, Task, ThinkingLevel } from "@shared/types.ts";
 import type { FormOutcome } from "@shared/protocol.ts";
 import { capturePaneText } from "./discovery/pane-capture.ts";
 import { parsePaneModeLine, readPaneModeLine, type PaneModeLine } from "./discovery/pane-mode.ts";
@@ -51,6 +52,7 @@ import type {
 import { run, type RunResult } from "./util/exec.ts";
 import { sleep } from "./util/timers.ts";
 import { resetWorktreeToCommit } from "./git/ensemble-snapshot.ts";
+import { isStartingBranchName } from "./git/task-branch.ts";
 
 /**
  * Why nothing may be written into this pane right now: a terminal handoff holding it, or an
@@ -376,7 +378,10 @@ async function writeText(
 }
 
 /** The SDK can reject a queued send before it reaches its serialized write boundary. */
-export type PromptWriteGuard = (phase?: "preflight" | "submit", receiptTarget?: Pick<SdkTurn, "clientMessageId">) => string | null;
+export type PromptWriteGuard = (
+  phase?: "preflight" | "submit",
+  receiptTarget?: Pick<SdkTurn, "clientMessageId" | "turnLifecycle">,
+) => string | null;
 
 async function sendKeys(
   pane: BoundPane,
@@ -384,12 +389,24 @@ async function sendKeys(
   describe?: DescribeMode,
   beforeWrite?: PromptWriteGuard,
 ): Promise<ActionResult> {
-  if (!pane.write) return { ok: false, error: cannotType(pane) };
+  const { outcomeUnknown: _outcomeUnknown, ...result } = await sendKeysWithOutcome(pane, keys, describe, beforeWrite);
+  return result;
+}
+
+/** Enter after a paste needs the write evidence, not just the ordinary action result. */
+async function sendKeysWithOutcome(
+  pane: BoundPane,
+  keys: readonly Key[],
+  describe?: DescribeMode,
+  beforeWrite?: PromptWriteGuard,
+): Promise<ActionResult & Pick<TerminalResult, "outcomeUnknown">> {
+  if (!pane.write) return { ok: false, error: cannotType(pane), outcomeUnknown: false };
   const blocked = await paneWriteBlock(pane, describe);
-  if (blocked) return blocked;
+  if (blocked) return { ...blocked, outcomeUnknown: false };
   const refused = beforeWrite?.();
-  if (refused) return { ok: false, error: refused };
-  return fromTerminal(await pane.write.keys(keys));
+  if (refused) return { ok: false, error: refused, outcomeUnknown: false };
+  const result = await pane.write.keys(keys);
+  return { ...fromTerminal(result), outcomeUnknown: result.outcomeUnknown };
 }
 
 /**
@@ -406,11 +423,11 @@ export async function sendText(
   deps: PaneDeps = defaultPaneDeps,
   beforeWrite?: PromptWriteGuard,
   lockOwner?: PaneLockToken,
-): Promise<ActionResult> {
-  return withPaneLock<ActionResult>(
+): Promise<ActionResult & Pick<InjectResult, "submitRefused">> {
+  return withPaneLock<ActionResult & Pick<InjectResult, "submitRefused">>(
     session,
     () => ({ ok: false, error: PANE_BUSY, pasted: false }),
-    () => sendTextLocked(session, text, submit, deps, () => writeHold(session) ?? beforeWrite?.() ?? null),
+    () => sendTextLocked(session, text, submit, deps, phase => writeHold(session) ?? beforeWrite?.(phase) ?? null),
     lockOwner,
   );
 }
@@ -790,15 +807,16 @@ async function sendTextLocked(
   submit: boolean,
   deps: PaneDeps,
   beforeWrite?: PromptWriteGuard,
-): Promise<ActionResult> {
+): Promise<ActionResult & Pick<InjectResult, "submitRefused">> {
   const pane = deps.pane(session);
   if (!pane) return { ok: false, error: NO_HANDLE, pasted: false };
-  const typed = await writeText(pane, text, undefined, beforeWrite);
+  const typed = await writeText(pane, text, undefined, () => beforeWrite?.("preflight") ?? null);
   if (!typed.ok || !submit) return typed;
   // Re-probed rather than covered by the check above, exactly as the two `send-keys` calls
   // this replaced were: the mode can be entered between them, and the Enter is the half
   // that commits.
-  return sendKeys(pane, ["enter"], undefined, beforeWrite);
+  const { outcomeUnknown, ...result } = await sendKeysWithOutcome(pane, ["enter"], undefined, () => beforeWrite?.("submit") ?? null);
+  return { ...result, ...(!result.ok && !outcomeUnknown ? { submitRefused: true as const } : {}) };
 }
 
 /**
@@ -813,6 +831,9 @@ async function sendTextLocked(
  */
 export interface InjectResult extends ActionResult {
   pasted: boolean;
+  code?: typeof LIVE_RUN_DRAINING_CODE;
+  /** The Enter was refused or the composer stayed pending. Not set for a lost write acknowledgement. */
+  submitRefused?: true;
   /**
    * True ONLY when the collapsed-paste placeholder was seen PENDING before the Enter and
    * seen GONE after it. Verification is that transition, never a single reading, because
@@ -834,6 +855,8 @@ export interface InjectResult extends ActionResult {
    * never trigger a second paste.
    */
   submitVerified: boolean;
+  /** How an embedded SDK driver accepted the turn; absent for terminal pane sends. */
+  delivery?: SdkSendDisposition;
 }
 
 /**
@@ -949,11 +972,17 @@ async function pasteIsCollapsed(
  */
 async function awaitPasteSubmitted(
   session: Session,
-  pressEnter: () => Promise<ActionResult>,
+  pressEnter: () => Promise<ActionResult & Pick<TerminalResult, "outcomeUnknown">>,
   placeholder: RegExp | null,
   pasteWasPending: boolean,
   deps: InjectDeps,
-): Promise<ActionResult & { submitVerified: boolean }> {
+): Promise<ActionResult & Pick<InjectResult, "submitVerified" | "submitRefused">> {
+  let earlierEnterAccepted = false;
+  const unverified = ({ outcomeUnknown, ...result }: Awaited<ReturnType<typeof pressEnter>>) => ({
+    ...result,
+    submitVerified: false,
+    ...(!result.ok && !outcomeUnknown && !earlierEnterAccepted ? { submitRefused: true as const } : {}),
+  });
   // No placeholder means this harness renders nothing that could ever show a pending
   // paste, so every poll would read "clear" from a blank screen and every retry would be
   // gated on evidence that cannot appear. Spend ONE Enter and say plainly that the
@@ -965,14 +994,14 @@ async function awaitPasteSubmitted(
   // `reload.ts` warns about - the one that answers a foreground dialog on the operator's
   // behalf.
   if (!placeholder) {
-    const entered = await pressEnter();
-    return { ...entered, submitVerified: false };
+    return unverified(await pressEnter());
   }
 
   let unreadable = 0;
   for (let attempt = 1; attempt <= MAX_SUBMIT_ENTERS; attempt++) {
     const entered = await pressEnter();
-    if (!entered.ok) return { ...entered, submitVerified: false };
+    if (!entered.ok) return unverified(entered);
+    earlierEnterAccepted = true;
 
     // Re-armed per Enter, because the next one is only safe while THIS wait is still
     // looking at a pending paste. Evidence from a wait ago is stale by a second and more.
@@ -1085,12 +1114,14 @@ export async function paneAcceptsPrompt(
  * landed and then failed to submit must not be retyped over. Note that the second
  * of those is now RARE rather than routine, and it is reported honestly instead of
  * being returned as a success the agent never saw.
+ * A paste guard can refuse preparation, then runs again at the adapter's write boundary.
  */
 export async function injectPrompt(
   session: Session,
   text: string,
   deps: InjectDeps = defaultInjectDeps,
   beforeWrite?: PromptWriteGuard,
+  beforePaste?: (phase: "prepare" | "write") => void,
 ): Promise<InjectResult> {
   // A refusal here is `pasted: false`, and that is the contract doing its job rather
   // than a detail: the lock turns a would-be write away BEFORE any byte reaches the
@@ -1099,7 +1130,7 @@ export async function injectPrompt(
   return withPaneLock<InjectResult>(
     session,
     () => undelivered({ ok: false, error: PANE_BUSY }),
-    () => injectPromptLocked(session, text, deps, phase => writeHold(session) ?? beforeWrite?.(phase) ?? null),
+    () => injectPromptLocked(session, text, deps, phase => writeHold(session) ?? beforeWrite?.(phase) ?? null, beforePaste),
   );
 }
 
@@ -1108,6 +1139,7 @@ async function injectPromptLocked(
   text: string,
   deps: InjectDeps,
   beforeWrite?: PromptWriteGuard,
+  beforePaste?: (phase: "prepare" | "write") => void,
 ): Promise<InjectResult> {
   // Refused ahead of every pane question, and `undelivered` because nothing was written:
   // this session's pane is real and writable, and the process behind it reads none of it.
@@ -1141,7 +1173,8 @@ async function injectPromptLocked(
 
   const resourceBlock = beforeWrite?.();
   if (resourceBlock) return undelivered({ ok: false, error: resourceBlock });
-  const pasted = await paste(text);
+  beforePaste?.("prepare");
+  const pasted = await paste(text, beforePaste && (() => beforePaste("write")));
   if (!pasted.ok) {
     // The one place `TerminalResult.outcomeUnknown` decides something, and the reason the
     // interface makes it required. A paste that REPORTED failure resolved its target
@@ -1160,20 +1193,20 @@ async function injectPromptLocked(
   // whatever the turn it just started has put on screen - a permission dialog answered on
   // the operator's behalf. Reported unverified because it is: the backend's word that it
   // wrote a CR is the same class of evidence as `ok`, and nothing here watched the paste
-  // leave the composer.
-  if (pasted.submitted) return { ok: true, pasted: true, submitVerified: false };
+  // leave the composer. A backend that saw the program start the turn says so itself.
+  if (pasted.submitted) return { ok: true, pasted: true, submitVerified: pasted.submitVerified === true };
   await deps.sleep(settleMs);
   const wasPending = await pasteIsCollapsed(session, text, control, deps);
   // Re-probed per Enter rather than trusting the pre-paste check: the settle window and
   // the submit polls are ~1.6s of wall clock during which a human can start scrolling,
-  // and this Enter is an ordinary keystroke like any other. Routing it through `sendKeys`
-  // is what makes that guard's invariant true instead of nearly true - and it upgrades
+  // and this Enter is an ordinary keystroke like any other. Using the same guarded write
+  // as `sendKeys` keeps the check current, and it upgrades
   // the failure a caller sees from the generic "the agent never took the Enter", reached
   // only after three swallowed presses and ~3.6s of pane captures, to one that names the
   // mode a person can actually clear.
   const submitted = await awaitPasteSubmitted(
     session,
-    () => sendKeys(
+    () => sendKeysWithOutcome(
       pane,
       ["enter"],
       inModeAfterPasteError,
@@ -2276,17 +2309,13 @@ async function raiseOutward(
   //    workspace is drawn by the cmux app from the moment it exists, and step 1 already
   //    selected it there, so the session is showing what it should be showing. That is the
   //    same claim `attached` makes below for a terminal we cannot raise, arrived at by
-  //    declaration instead of by observation.
-  //
-  //    What is NOT claimed is that anything was brought to the FRONT. Raising a
-  //    self-hosting multiplexer's own window is a capability this interface still does not
-  //    have; cmux can do it (`focus-window`) and the adapter deliberately did not invent a
-  //    slot for it. It stays uninvented HERE too, because the rule that kept it out of the
-  //    adapter is the same one that governs this file - a capability gets designed against a
-  //    live backend, and there is no cmux on the machine this was written on to point one at.
-  //    Recorded as an open gap on the plan rather than guessed at.
+  //    declaration instead of by observation. A backend that can raise its own window is asked
+  //    to; one that cannot ends the walk without claiming anything came to the front.
   const attachArgv = mux.sessions?.attachArgv;
-  if (mux.sessions && !attachArgv) return { ok: true };
+  if (mux.sessions && !attachArgv) {
+    if (!mux.raise) return { ok: true };
+    return fromTerminal(await mux.raise(inside), `${mux.label} could not bring that pane forward`);
+  }
 
   // 4. Nothing hosts it yet: open it in a fresh tab, titled with the session name, running
   //    the multiplexer's own attach argv. A backend that cannot say what it opened still
@@ -2543,7 +2572,8 @@ export async function resetWouldDestroyWork(session: Session): Promise<string | 
  *
  * Mirrors `releaseBranch`'s rule rather than restating it loosely: an already-detached
  * checkout and one sitting on the repo's default branch both answer null, because
- * neither of them ends up anywhere else.
+ * neither of them ends up anywhere else. So does a branch Mission Control started a task on
+ * that still holds nothing of its own: nobody chose the name and there is no work under it.
  */
 export async function branchReleasedByReset(session: Session): Promise<string | null> {
   if (!taskHasRepository(session.task ?? {})) return null;
@@ -2557,7 +2587,10 @@ export async function branchReleasedByReset(session: Session): Promise<string | 
   const branch = held.code === 0 ? held.stdout.trim() : "";
   if (!branch) return null;
   const target = await remoteDefaultRef(root);
-  return target && branch === defaultBranchOf(target) ? null : branch;
+  if (!target) return branch;
+  if (branch === defaultBranchOf(target)) return null;
+  const unused = isStartingBranchName(branch) && (await git(root, ["merge-base", "--is-ancestor", "HEAD", target])).code === 0;
+  return unused ? null : branch;
 }
 
 /**
@@ -2812,6 +2845,7 @@ export async function resetToCommit(
   deps: InjectDeps = defaultInjectDeps,
   lockOwner?: PaneLockToken,
   driverClear?: DriverClear,
+  beforeReset?: () => string | null,
 ): Promise<ResetResult> {
   if (!taskHasRepository(session.task ?? {})) {
     return { ok: false, error: "the session has no repository to reset", root: null, cleared: false, detached: false };
@@ -2828,6 +2862,9 @@ export async function resetToCommit(
   }
   const root = top.stdout.trim();
 
+  // The Git lookup yielded. Recheck ownership and checkout state immediately before the write.
+  const refusal = beforeReset?.();
+  if (refusal) return { ok: false, error: refusal, root, cleared: false, detached: false };
   try {
     await resetWorktreeToCommit(root, commit);
   } catch (err) {

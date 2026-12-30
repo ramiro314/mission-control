@@ -7,6 +7,7 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -19,6 +20,7 @@ import {
   ghProductScriptPath,
   ghWritebackScriptPath,
   ghIssueCreateScriptPath,
+  ghCloneScriptPath,
   ghIssueListRefusalPath,
   productAuthorizationBinPath,
   productAuthorizationScriptPath,
@@ -150,8 +152,10 @@ export interface DaemonHandle {
   crash(): Promise<void>;
   /** Gracefully suspend SDK sessions, retaining the home and database for restart(). */
   shutdown(): Promise<void>;
+  /** Wait for an autonomous graceful shutdown without signalling the daemon. */
+  waitForShutdown(): Promise<void>;
   /**
-   * Boot a fresh daemon on the same port and home after `crash()` or `shutdown()`.
+   * Boot a fresh daemon on the same port and home after the previous process exits.
    *
    * `envChanges` alters the successor's environment - an `undefined` value removes a variable -
    * for the states a different launch produces on the same installation, such as a Mac its
@@ -166,6 +170,13 @@ export interface DaemonHandle {
 const REPO_ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const BOOT_TIMEOUT_MS = 30_000;
 const POLL_MS = 100;
+
+/**
+ * The feature-flag choices every fixture daemon's fresh database starts with
+ * (`MISSION_FEATURE_FLAGS_SEED`, `docs/configuration.md`). An empty value seeds nothing, so the
+ * shipped defaults apply: that is `shippedFlagDefaults` in `test.ts`.
+ */
+export const FIXTURE_FEATURE_FLAGS_SEED = JSON.stringify({ overrides: { copilot: false, achievements: false, voice: false } });
 
 /**
  * A terminal identity for the daemon to leak, seeded so that "it did not leak" can fail.
@@ -271,6 +282,27 @@ export function seedRepo(workspace: string, name: string): string {
   return realpathSync(repo);
 }
 
+function geminiReviewDaemon(home: string): string {
+  // The worker has a deliberately private environment. Give just this daemon a
+  // sibling provider entry point so no test hook or endpoint override ships.
+  const root = join(home, "sdk-fixture");
+  const entry = join(root, "dist/server/index.mjs");
+  const worker = join(root, "dist/repository-mcp");
+  mkdirSync(dirname(entry), { recursive: true });
+  mkdirSync(worker, { recursive: true });
+  copyFileSync(join(REPO_ROOT, "dist/server/index.mjs"), entry);
+  for (const file of readdirSync(join(REPO_ROOT, "dist/server"))) {
+    if (file !== "index.mjs") symlinkSync(join(REPO_ROOT, "dist/server", file), join(dirname(entry), file));
+  }
+  for (const path of ["node_modules", "personas", "skills", "dist/native", "dist/mcp", "dist/copilot", "dist/satellites"]) {
+    symlinkSync(join(REPO_ROOT, path), join(root, path));
+  }
+  symlinkSync(join(REPO_ROOT, "dist/repository-mcp/server.mjs"), join(worker, "server.mjs"));
+  symlinkSync(join(REPO_ROOT, "dist/repository-mcp/provider.mjs"), join(worker, "real-provider.mjs"));
+  copyFileSync(fileURLToPath(new URL("./fake-gemini-review-sdk.mjs", import.meta.url)), join(worker, "provider.mjs"));
+  return entry;
+}
+
 /**
  * Boot the built daemon bundle against a throwaway state dir and wait for `/api/health`.
  *
@@ -289,31 +321,45 @@ export async function startDaemon(extraEnv: Record<string, string> = {}): Promis
   // unresolved fixture path and the daemon's own view would disagree by a prefix and the
   // conversation would silently never be found.
   const home = realpathSync(tempDir("mc-e2e-"));
-  const workspace = join(home, "workspace");
+  // Normally the OS home and the state directory are one temp dir. A real machine keeps them
+  // apart - the state directory sits beside `~/workspace`, never around it - and Trusted folders
+  // refuses a folder inside Mission Control's state, so a spec that needs the home's default
+  // folders trusted on a fresh install (`trusted-folders-defaults.spec.ts`) asks for an OS home of
+  // its own with `MC_E2E_HOME_OUTSIDE_STATE`. The seeded workspace lives in that home.
+  const osHome = extraEnv.MC_E2E_HOME_OUTSIDE_STATE === "1" ? realpathSync(tempDir("mc-e2e-os-home-")) : home;
+  const workspace = join(osHome, "workspace");
   const port = await freeLoopbackPort();
   const { recordDir, bins } = writeFakeAgents(home);
+  // agy has run on this machine: its conversation store exists, as it does after a real login.
+  // A Resident or session-skills Gemini launch links it into its private `--gemini-dir`.
+  mkdirSync(join(home, ".gemini", "antigravity-cli"), { recursive: true });
   if (extraEnv.MC_E2E_RESUME_PRIVATE_MCP === "1") {
     copyFileSync(join(REPO_ROOT, "dist/mcp/server.mjs"), join(home, "resume-mcp.mjs"));
     extraEnv = { ...extraEnv, MISSION_MCP_SERVER: join(home, "resume-mcp.mjs") };
   }
   writeProductAuthorizationBin(home);
   const herdrEnabled = extraEnv.MC_E2E_HERDR === "1";
+  const herdrDesktopEnabled = extraEnv.MC_E2E_HERDR_DESKTOP === "1";
   const piOnLoginShellOnly = extraEnv.MC_E2E_PI_LOGIN_SHELL_ONLY === "1";
+  const ghOnLoginShellWithOlderShim = extraEnv.MC_E2E_GH_LOGIN_SHELL_WITH_OLDER_SHIM === "1";
   const piOnVersionManagerShimOnly =
     extraEnv.MC_E2E_PI_VERSION_MANAGER_SHIM_ONLY === "1";
   const codexOnDaemonPathOnly = extraEnv.MC_E2E_CODEX_ON_DAEMON_PATH_ONLY === "1";
   const gitFetchRefRace = extraEnv.MC_E2E_GIT_FETCH_REF_RACE === "1";
   const gitCheckHandBackTimeout = extraEnv.MC_E2E_GIT_CHECK_HAND_BACK_TIMEOUT === "1";
+  const gitReviewSnapshotHold = extraEnv.MC_E2E_GIT_REVIEW_SNAPSHOT_HOLD === "1";
   const conductorNodeVersion = extraEnv.MC_E2E_CONDUCTOR_NODE_VERSION;
   const loginShell = join(home, "fake-login-shell");
   const loginPiBin = join(home, "login-bin", "pi");
+  const loginGhBin = join(home, "login-bin", "gh");
+  const shimGhBin = join(home, ".local", "share", "mise", "shims", "gh");
   const versionManagerPiBin = join(home, "tool-data", "mise-shims", "pi");
   const versionManagerRuntimeBin = join(home, "version-manager-runtime-bin");
   const daemonPathBin = join(home, "daemon-path-bin");
   const gitFetchRefRaceMarker = join(home, "git-fetch-ref-race");
   const gitFetchRefRaceCallsLog = join(home, "git-fetch-ref-race-calls.jsonl");
   // The fetch ref race is not here: it is injected through demo-repo's upload-pack below.
-  if (gitCheckHandBackTimeout) {
+  if (gitCheckHandBackTimeout || gitReviewSnapshotHold) {
     const fakeGit = join(home, "bin", "git");
     mkdirSync(dirname(fakeGit), { recursive: true });
     writeFileSync(
@@ -324,15 +370,30 @@ export async function startDaemon(extraEnv: Record<string, string> = {}): Promis
         "const { spawnSync } = require('node:child_process');",
         `const realPath = ${JSON.stringify(process.env.PATH ?? "")};`,
         "const args = process.argv.slice(2);",
-        `const stalled = ${JSON.stringify(join(home, "git-check-hand-back-stalled"))};`,
-        "const reviews = process.env.MC_E2E_RECORD_DIR + '/coderabbit.jsonl';",
-        "if (args.slice(2).join(' ') === 'ls-remote --symref origin HEAD' && !existsSync(stalled)",
-        "    && existsSync(reviews) && readFileSync(reviews, 'utf8').includes('\"args\":[\"review\"')) {",
-        "  writeFileSync(stalled, '', { flag: 'wx' });",
-        // Leave the probe unanswered until the daemon's real 30-second deadline.
-        "  setInterval(() => {}, 1000);",
-        "  return;",
-        "}",
+        ...(gitCheckHandBackTimeout ? [
+          `const stalled = ${JSON.stringify(join(home, "git-check-hand-back-stalled"))};`,
+          "const reviews = process.env.MC_E2E_RECORD_DIR + '/coderabbit.jsonl';",
+          "if (args.slice(2).join(' ') === 'ls-remote --symref origin HEAD' && !existsSync(stalled)",
+          "    && existsSync(reviews) && readFileSync(reviews, 'utf8').includes('\"args\":[\"review\"')) {",
+          "  writeFileSync(stalled, '', { flag: 'wx' });",
+          // Leave the probe unanswered until the daemon's real 30-second deadline.
+          "  setInterval(() => {}, 1000);",
+          "  return;",
+          "}",
+        ] : []),
+        ...(gitReviewSnapshotHold ? [
+          `const hold = ${JSON.stringify(join(home, "git-review-snapshot-hold"))};`,
+          `const held = ${JSON.stringify(join(home, "git-review-snapshot-held"))};`,
+          // Review-snapshot creation checks HEAD's tree under its explicit Git identity.
+          // The pre-acceptance repository probe does not use this identity.
+          "if (process.env.GIT_AUTHOR_EMAIL === 'mission-control@localhost' && args[2] === 'rev-parse'",
+          "    && args[3] === '--verify' && args[4]?.endsWith('^{tree}') && existsSync(hold)) {",
+          "  writeFileSync(held, '');",
+          "  const parent = process.ppid;",
+          "  setInterval(() => { if (process.ppid !== parent || !existsSync(hold)) process.exit(1); }, 50);",
+          "  return;",
+          "}",
+        ] : []),
         "const result = spawnSync('git', args, { env: { ...process.env, PATH: realPath }, stdio: 'inherit' });",
         "if (result.error) throw result.error;",
         "process.exit(result.status ?? 1);",
@@ -345,7 +406,19 @@ export async function startDaemon(extraEnv: Record<string, string> = {}): Promis
     mkdirSync(daemonPathBin, { recursive: true });
     writeFakeCodex(join(daemonPathBin, "codex"));
   }
-  if (piOnLoginShellOnly || conductorNodeVersion !== undefined) {
+  if (ghOnLoginShellWithOlderShim) {
+    mkdirSync(dirname(loginGhBin), { recursive: true });
+    copyFileSync(bins.gh, loginGhBin);
+    chmodSync(loginGhBin, 0o755);
+    mkdirSync(dirname(shimGhBin), { recursive: true });
+    writeFileSync(
+      shimGhBin,
+      '#!/bin/sh\nif [ "$1" = "--version" ]; then\n  printf "gh version 2.98.0 (fake)\\n"\nelse\n  exec ' +
+        '"${0%/*}/../../../../bin/gh" "$@"\nfi\n',
+      { mode: 0o755 },
+    );
+  }
+  if (piOnLoginShellOnly || ghOnLoginShellWithOlderShim || conductorNodeVersion !== undefined) {
     if (piOnLoginShellOnly) {
       mkdirSync(dirname(loginPiBin), { recursive: true });
       copyFileSync(bins.pi, loginPiBin);
@@ -488,7 +561,7 @@ export async function startDaemon(extraEnv: Record<string, string> = {}): Promis
     // The OS home, NOT the state dir. Claude transcripts are derived from `homedir()` as
     // `~/.claude/projects/<mangled cwd>/<session id>.jsonl`, so without this the fake
     // agent would write conversations into the operator's real ~/.claude.
-    HOME: home,
+    HOME: osHome,
     CODEX_HOME: join(home, ".codex"),
     // Keep Claude's global MCP catalog at the fixture's ~/.claude.json. An explicit
     // config directory relocates that file too, so clear any inherited override.
@@ -497,6 +570,12 @@ export async function startDaemon(extraEnv: Record<string, string> = {}): Promis
     // that exports them would point the fixture at another Mission Control's token.
     MISSION_API_TOKEN: undefined,
     MISSION_API_TOKEN_FILE: undefined,
+    // A session started by the installed app, or its background service, inherits these, and a daemon that
+    // has them takes itself for the packaged one: turning Headless mode off then removes the service, and the
+    // failed removal shows in Settings > Setup. CI has none of them. A spec that needs one passes `daemonEnv`.
+    MISSION_APP_ROOT: undefined,
+    MISSION_APP_EXECUTABLE: undefined,
+    MISSION_BACKGROUND_SERVICE: undefined,
     // A Codex session's private home passes an inherited value on rather than the fixture's Codex
     // home, so a runner that exports it would see another database location than the specs expect.
     CODEX_SQLITE_HOME: undefined,
@@ -512,7 +591,7 @@ export async function startDaemon(extraEnv: Record<string, string> = {}): Promis
     PATH:
       conductorNodeVersion === undefined
         ? [
-            ...(gitCheckHandBackTimeout ? [join(home, "bin")] : []),
+            ...(gitCheckHandBackTimeout || gitReviewSnapshotHold ? [join(home, "bin")] : []),
             ...(codexOnDaemonPathOnly ? [daemonPathBin] : []),
             process.env.PATH ?? "",
           ].filter(Boolean).join(delimiter)
@@ -522,13 +601,11 @@ export async function startDaemon(extraEnv: Record<string, string> = {}): Promis
     MISSION_CLAUDE_BIN: bins.claude,
     MISSION_CODEX_BIN: codexOnDaemonPathOnly ? "codex" : bins.codex,
     MISSION_PI_BIN: bins.pi,
-    MISSION_GEMINI_BIN: bins.gemini,
-    // Setup reads the Antigravity CLI while `gemini-integration` is on. A missing override reads
-    // as "not installed" with no PATH fallback, so a developer's real, signed-in `agy` is never
-    // run. The Setup spec points it at `fake-agy-status.mjs` through `daemonEnv`.
-    MISSION_AGY_BIN: join(home, "missing-agy"),
-    // Keep Gemini CLI config/transcript reads inside the disposable home, never host ~/.gemini.
-    GEMINI_CLI_HOME: join(home, "gemini-home"),
+    // Every Gemini session runs on the Antigravity CLI, so it is the scripted `fake-agy.mjs`:
+    // a developer's real, signed-in `agy` is never run. It reads `$HOME/.gemini`, the fixture's
+    // disposable home above. Specs flip its sign-in and version through `fake-agy-state.json`
+    // in the record directory.
+    MISSION_AGY_BIN: bins.agy,
     // Catalog-only fake has no installed extension unless a spec explicitly supplies one.
     MISSION_PI_EXTENSION: join(home, "missing-pi-extension.js"),
     // Pi's MANAGED runtime has no subprocess - its SDK is imported into the daemon - so the
@@ -567,6 +644,12 @@ export async function startDaemon(extraEnv: Record<string, string> = {}): Promis
     MC_E2E_WEZTERM_SOCKET: herdrEnabled ? join(home, "wez.sock") : undefined,
     GHOSTTY_BIN: join(home, "missing-ghostty"),
     ITERM_BIN: join(home, "missing-iterm"),
+    // Herdr Desktop and its core, plus the core's socket, so no spec can reach the window or
+    // terminals of a Herdr Desktop installed on the machine running it. Only a spec that sets
+    // MC_E2E_HERDR_DESKTOP gets the fakes, and their socket lives in the disposable home.
+    MISSION_HERDR_APP_BIN: herdrDesktopEnabled ? bins.herdrApp : join(home, "missing-herdr-app"),
+    MISSION_HERDR_CORE_BIN: herdrDesktopEnabled ? bins.herdrCore : join(home, "missing-hc"),
+    HC_SOCKET: join(home, herdrDesktopEnabled ? "hc.sock" : "missing-hc.sock"),
     // The Linux default terminal's two launchers. Without both, a Linux developer's desktop
     // terminal would open a real window on every Focus a spec drives.
     MISSION_XDG_TERMINAL_EXEC_BIN: join(home, "missing-xdg-terminal-exec"),
@@ -637,6 +720,8 @@ export async function startDaemon(extraEnv: Record<string, string> = {}): Promis
     // And its scripted task-source issue creates. Absent content means every create prints
     // issue 123, which is what every push spec before ticket mirroring already expects.
     MC_E2E_GH_ISSUE_CREATE: ghIssueCreateScriptPath(home),
+    // The clone service's answers (`writeGhCloneScript`). Absent: signed in as ada, knowing no repository.
+    MC_E2E_GH_CLONE: ghCloneScriptPath(home),
     // And the stderr a refused `gh issue list` prints. Absent means every list answers.
     MC_E2E_GH_ISSUE_LIST_REFUSAL: ghIssueListRefusalPath(home),
     // The public repository product reports would target. Pointed at a fixture owner/name so
@@ -686,6 +771,9 @@ export async function startDaemon(extraEnv: Record<string, string> = {}): Promis
     // managed panel opts in through `daemonEnv` with `MISSION_ORGANIZATION=upstart` and a
     // loopback `MISSION_ORGANIZATION_ENDPOINT`.
     MISSION_ORGANIZATION: "none",
+    // Keep fake Copilot sessions, achievement celebrations and Voice call signs and controls
+    // out of unrelated specs. Tests opt into each feature or use shippedFlagDefaults in test.ts.
+    MISSION_FEATURE_FLAGS_SEED: FIXTURE_FEATURE_FLAGS_SEED,
     // No spec reads the real managed Claude Code policy on the Mac that runs the suite. This
     // root holds no policy, so Settings > Cost reads as it does on an unmanaged machine. A
     // spec that drives the managed-policy warning points it at a fixture through `daemonEnv`.
@@ -716,6 +804,20 @@ export async function startDaemon(extraEnv: Record<string, string> = {}): Promis
     isolatedEnv.MC_E2E_LOGIN_SHELL_PATH =
       `${dirname(loginPiBin)}${delimiter}${dirname(process.execPath)}${delimiter}/usr/bin${delimiter}/bin`;
     delete isolatedEnv.MC_E2E_PI_LOGIN_SHELL_ONLY;
+  } else if (ghOnLoginShellWithOlderShim) {
+    // Both candidates are local fakes. Keep them ahead of the host's real gh even when
+    // resolution picks the wrong version or preserves the inherited order.
+    isolatedEnv.MISSION_GH_BIN = "";
+    isolatedEnv.FLEET_GH_BIN = "";
+    isolatedEnv.HARNESS_GH_BIN = "";
+    isolatedEnv.MISSION_EXECUTABLE_PATHS = "";
+    isolatedEnv.FLEET_EXECUTABLE_PATHS = "";
+    isolatedEnv.HARNESS_EXECUTABLE_PATHS = "";
+    isolatedEnv.MISE_SHIMS_DIR = dirname(shimGhBin);
+    isolatedEnv.PATH = [dirname(shimGhBin), dirname(process.execPath), "/usr/bin", "/bin"].join(delimiter);
+    isolatedEnv.SHELL = loginShell;
+    isolatedEnv.MC_E2E_LOGIN_SHELL_PATH =
+      [dirname(loginGhBin), isolatedEnv.PATH].join(delimiter);
   } else if (piOnVersionManagerShimOnly) {
     delete isolatedEnv.MISSION_PI_BIN;
     isolatedEnv.PATH = `${versionManagerRuntimeBin}${delimiter}/usr/bin${delimiter}/bin`;
@@ -746,7 +848,9 @@ export async function startDaemon(extraEnv: Record<string, string> = {}): Promis
         REPO_ROOT, `${process.pid}-${Date.now()}`, extraEnv.MC_E2E_WEZTERM_BOUNDARY === "1",
         extraEnv.MC_E2E_MIXED_EPISODE === "1",
       )
-    : extraEnv.MC_E2E_FEATURE_FLAGS_BUNDLE ?? join(REPO_ROOT, "dist/server/index.mjs");
+    : extraEnv.MC_E2E_GEMINI_REVIEW_SDK === "1"
+      ? geminiReviewDaemon(home)
+      : extraEnv.MC_E2E_FEATURE_FLAGS_BUNDLE ?? join(REPO_ROOT, "dist/server/index.mjs");
 
   // Herdr's host CLI must expose a real socket identity to the WezTerm adapter. The
   // fixture owns its lifetime; the fake CLI only connects and never starts a server.
@@ -757,6 +861,24 @@ export async function startDaemon(extraEnv: Record<string, string> = {}): Promis
       weztermSocket.listen(isolatedEnv.MC_E2E_WEZTERM_SOCKET!, resolve);
     });
     weztermSocket.unref();
+  }
+
+  // The fake herdr-core is a process of its own, as the real one is, so the daemon reaches it
+  // only through its socket. The window CLI the daemon execs asks this core for every answer.
+  let herdrDesktopCore: ChildProcess | null = null;
+  if (herdrDesktopEnabled) {
+    herdrDesktopCore = spawn(process.execPath, [bins.herdrCore, "serve", isolatedEnv.HC_SOCKET!, String(process.pid)], {
+      env: isolatedEnv,
+      stdio: "ignore",
+    });
+    const deadline = Date.now() + 5_000;
+    while (!existsSync(isolatedEnv.HC_SOCKET!)) {
+      if (Date.now() > deadline) {
+        herdrDesktopCore.kill("SIGKILL");
+        throw new Error("the fake herdr-core did not open its socket");
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
   }
 
   /** Spawn the daemon bundle and wire its log and exit tracking to the shared state. */
@@ -843,6 +965,7 @@ export async function startDaemon(extraEnv: Record<string, string> = {}): Promis
     if (weztermSocket?.listening) {
       await new Promise<void>((resolve) => weztermSocket.close(() => resolve()));
     }
+    herdrDesktopCore?.kill("SIGTERM");
     // Retried past late `git` writers, and through directories the daemon left without a search
     // bit, such as a repository snapshot's removal-slot guard in transit. See `removeDaemonHome`.
     removeDaemonHome(home);
@@ -898,7 +1021,7 @@ export async function startDaemon(extraEnv: Record<string, string> = {}): Promis
   };
 
   const restart = async (envChanges: Record<string, string | undefined> = {}): Promise<void> => {
-    if (!exited) throw new Error("restart() is for a dead daemon - call crash() or shutdown() first");
+    if (!exited) throw new Error("restart() requires the previous daemon process to have exited");
     for (const [key, value] of Object.entries(envChanges)) {
       if (value === undefined) delete isolatedEnv[key];
       else isolatedEnv[key] = value;
@@ -912,12 +1035,18 @@ export async function startDaemon(extraEnv: Record<string, string> = {}): Promis
     await awaitBoot();
   };
 
+  const waitForShutdown = async (): Promise<void> => {
+    const { code, signal } = exited ?? await new Promise<{ code: number | null; signal: string | null }>(resolve => {
+      child.once("exit", (code, signal) => resolve({ code, signal }));
+    });
+    if (code !== 0 || signal !== null) {
+      throw new Error(`daemon did not shut down gracefully (code ${code}, signal ${signal}):\n${log}`);
+    }
+  };
+
   const shutdown = async (): Promise<void> => {
     if (exited) throw new Error("shutdown() requires a running daemon");
-    const gone = new Promise<void>((resolve, reject) => child.once("exit", (code, signal) => {
-      if (code === 0 && signal === null) resolve();
-      else reject(new Error(`daemon did not shut down gracefully (code ${code}, signal ${signal}):\n${log}`));
-    }));
+    const gone = waitForShutdown();
     child.kill("SIGTERM");
     await gone;
   };
@@ -962,6 +1091,7 @@ export async function startDaemon(extraEnv: Record<string, string> = {}): Promis
     startForeman,
     crash,
     shutdown,
+    waitForShutdown,
     restart,
     desktopLaunchConfig: () => {
       if (!exited) throw new Error("Crash the fixture daemon before transferring its home to Electron");

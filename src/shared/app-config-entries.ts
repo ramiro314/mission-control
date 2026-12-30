@@ -1,8 +1,12 @@
+import { SkillsConfigSchema, type SkillsConfig } from "./skills-config.ts";
 import { SESSION_SETTINGS_ACCESS } from "./session-settings-metadata.ts";
 import { FeatureFlagsConfigSchema } from "./feature-flags.ts";
+import { CostDashboardConfigSchema, type CostDashboardConfig } from "./cost-dashboard.ts";
+import { StoredAutomaticCleanupConfigSchema, SweepStateSchema } from "./worktree-automatic-cleanup.ts";
 import { ShapingConfigSchema, ShapingSignInConfigSchema } from "./shaping.ts";
 import { VoiceConfigSchema, type VoiceConfig } from "./voice.ts";
 import { z } from "zod";
+import { SlugLedgerSchema } from "./home-dispatch-catalog.ts";
 import { ResidentSkillSourcesSchema } from "./resident-skills.ts";
 import { ResidentMcpServersDocumentSchema } from "./resident-mcp.ts";
 import {
@@ -17,7 +21,6 @@ import {
   InspectorConfigSchema,
   LlmConfigSchema,
   ShippingConfigSchema,
-  SkillsConfigSchema,
   StandingInstructionsConfigSchema,
   StoredPauseStateSchema,
   StoredWorkflowPolicySchema,
@@ -34,7 +37,6 @@ import type {
   LlmConfig,
   ReportsSettings,
   ShippingConfig,
-  SkillsConfig,
   TerminalsConfig,
   UiConfig,
   WorktreesConfig,
@@ -46,6 +48,7 @@ import type { WorkflowPolicy } from "./workflow.ts";
 import type { SettingsBackupDomainId } from "./settings-backup-domains.ts";
 import { SetupBannerDismissalSchema } from "./setup-catalog.ts";
 import { RepoIndexConfigSchema, type RepoIndexConfig } from "./repo-index.ts";
+import { RepoCloneConfigSchema } from "./repo-clone.ts";
 import { TelemetryConfigSchema } from "./telemetry.ts";
 import { TelemetryOrganizationRecordSchema } from "./organizations.ts";
 import {
@@ -169,6 +172,7 @@ const terminalsFields = {
 
 const worktreesFields = {
   taskRetentionDays: "setting",
+  automaticCleanup: "setting",
   recoveryDiffRetentionDays: "setting",
   enabled: "setting",
   maxSlots: "setting",
@@ -176,8 +180,13 @@ const worktreesFields = {
   repositories: "setting",
 } satisfies Record<keyof WorktreesConfig, AppConfigValueClass>;
 
+const storedWorktreesConfigSchema = WorktreesConfigSchema.safeExtend({
+  automaticCleanup: StoredAutomaticCleanupConfigSchema.prefault({}),
+});
+
 const skillsFields = {
   alwaysDraftPr: "setting",
+  pullRequestSkillMarkdown: "setting",
   commitPlanHtml: "setting",
   planStorage: "setting",
   grillFirstKinds: "setting",
@@ -194,6 +203,11 @@ const costFields = {
   exportIntervalMs: "setting",
   view: "setting",
 } satisfies Record<keyof CostConfig, AppConfigValueClass>;
+
+const costDashboardFields = {
+  sizeBands: "setting",
+  ignoredPaths: "setting",
+} satisfies Record<keyof CostDashboardConfig, AppConfigValueClass>;
 
 const foremanFields = {
   runner: "setting",
@@ -220,6 +234,7 @@ const foremanFields = {
   trackMergeConflicts: "setting",
   keepShipTasksMoving: "setting",
   shipRecoveryMinutes: "setting",
+  autoSubmitUnstartedWorkflows: "setting",
   autoBacklog: "setting",
   backlogRespectOpenPrs: "setting",
   backlogDefaultModel: "setting",
@@ -239,6 +254,7 @@ const workflowFields = {
   checkTestLease: "setting",
   checkTestConcurrency: "setting",
   autoTrustRepos: "setting",
+  checkConcurrency: "setting",
 } satisfies Record<keyof WorkflowPolicy, AppConfigValueClass>;
 
 const taskSourcesFields = {
@@ -266,6 +282,7 @@ const awayFields = {
 
 const standingFields = {
   default: "setting",
+  residents: "setting",
   repositories: "setting",
 } satisfies Record<keyof StandingInstructionsConfig, AppConfigValueClass>;
 
@@ -303,6 +320,7 @@ const uiFields = {
   conversationView: "setting",
   lineDensity: "setting",
   lineHidden: "setting",
+  lineHiddenDefaultApplied: "setting",
   idleBandHidden: "setting",
   skin: "setting",
   taskKindHeader: "setting",
@@ -314,13 +332,19 @@ const uiFields = {
   alerts: "setting",
   inbox: "setting",
   inboxCategoriesSeeded: "setting",
+  workflowStallDefaultApplied: "setting",
   richText: "setting",
   keybindingHints: "setting",
   guidedDispatch: "setting",
   guidedTour: "setting",
+  operatorName: "setting",
+  namePromptSeen: "operational",
   showToursOnStartup: "setting",
   announcedTours: "setting",
+  whatsNewSeen: "operational",
   trustStaged: "setting",
+  // `operational`: a restored snapshot must not carry another machine's Remind me tomorrow.
+  shapingSignInReminders: "operational",
   hiddenDisplayItems: "setting",
   hiddenDisplayItemsSeed: "setting",
   groupBoardByRepo: "setting",
@@ -332,6 +356,9 @@ const uiFields = {
   blockedFrameCollapsed: "setting",
   collapsedBoardColumns: "setting",
   sessionRailFolded: "setting",
+  sessionRailWidth: "setting",
+  scoutHeaderCollapsed: "setting",
+  scoutPromptHeight: "setting",
   hiddenTopbarItems: "setting",
   compactTopbarItems: "setting",
   pauseCardControls: "setting",
@@ -369,6 +396,8 @@ const voiceFields = {
   focusSpoken: "setting",
   heardLog: "setting",
   inputDevice: "setting",
+  // Local consent stays out of snapshots. The restore parser rejects injected operational keys.
+  conversationRouting: "operational",
   decisionProvider: "setting",
   backend: "setting",
   customWords: "setting",
@@ -404,6 +433,21 @@ const reportsFields = {
 const ForemanLeaseSchema = z.object({
   workerId: z.string(),
   expiresAt: z.number(),
+});
+
+const HeldCompletionFenceEntrySchema = z.object({
+  heldLineId: z.string().min(1),
+  requestId: z.string().min(1),
+  conversationKey: z.string().min(1),
+  finishedAt: z.number(),
+  proofEpoch: z.number().int().min(0),
+});
+
+const VoiceReplyFenceSchema = z.object({
+  proofEpoch: z.number().int().min(0).default(0),
+  disabledRequestIds: z.array(z.string()).default([]),
+  disabledBeforeAt: z.number().nullable().default(null),
+  completedHeld: z.array(HeldCompletionFenceEntrySchema).default([]),
 });
 
 /** This installation's telemetry pseudonym and its reset epoch. Never an account or a person. */
@@ -458,6 +502,14 @@ export const APP_CONFIG_ENTRIES = {
    * later phases read is declared here from the start, so none of them changes this entry.
    */
   voice: { ...fieldsEntry("voice", VoiceConfigSchema, "voice", voiceFields), optionalInSnapshot: true },
+  /**
+   * Monotonic toggle fences for voice replies (`voice-replies.ts` and `call-holds.ts`). Written in
+   * the same SQLite transaction as `featureFlags` whenever `focused-inbox` or `voice-inbox-replies`
+   * turns off so preview rollback and invalidated unfiled rows survive restarts even when
+   * table-specific cleanup or the out-of-band file fence fails. `operational` with no backup
+   * domain: it records this machine's local toggle history.
+   */
+  voiceReplyFence: wholeEntry("voice.replyFence", VoiceReplyFenceSchema, "operational", null),
   residentSkillSources: { ...fieldsEntry("residents.skillSources", ResidentSkillSourcesSchema, "resident-skill-sources", { directories: "setting" }), optionalInSnapshot: true },
   // Custom MCP server DEFINITIONS only. A field marked secret stores its name here and its
   // value in the write-only `resident_mcp_secrets` table, so a snapshot never carries one.
@@ -465,7 +517,7 @@ export const APP_CONFIG_ENTRIES = {
   harnesses: fieldsEntry(
     "harnesses", HarnessesConfigSchema, "harnesses", harnessesFields, "harnesses",
   ),
-  worktrees: fieldsEntry("worktrees", WorktreesConfigSchema, "worktrees", worktreesFields),
+  worktrees: fieldsEntry("worktrees", storedWorktreesConfigSchema, "worktrees", worktreesFields),
   skills: fieldsEntry("skills", SkillsConfigSchema, "skills", skillsFields),
   cost: fieldsEntry("cost", CostConfigSchema, "cost", costFields),
   foreman: fieldsEntry("foreman", ForemanConfigSchema, "foreman", foremanFields, "foreman"),
@@ -496,12 +548,35 @@ export const APP_CONFIG_ENTRIES = {
   shipping: fieldsEntry("shipping", ShippingConfigSchema, "shipping", shippingFields),
   pipelines: fieldsEntry("pipelines", PipelinesConfigSchema, "pipelines", pipelinesFields),
   ui: fieldsEntry("ui", UiConfigSchema, "ui", uiFields, "ui"),
+  // Installation history for dashboards without saved preferences. A settings restore
+  // from another machine cannot tell us whether this installation upgraded.
+  predatesNamePrompt: wholeEntry("installation.predatesNamePrompt", z.boolean(), "operational", null),
   // Installation consent stays outside settings snapshots, so a restore cannot undo revocation.
   sessionSettingsAccess: wholeEntry(SESSION_SETTINGS_ACCESS.key, z.boolean(), "operational", null),
+  /** Automatic worktree cleanup's bounded run history. Operational, never in a settings backup. */
+  worktreeSweep: wholeEntry("worktrees.sweep", SweepStateSchema, "operational", null),
   foremanLease: wholeEntry("foreman.lease", ForemanLeaseSchema, "operational", null),
   // This records what one operator has already seen about this machine. Restoring it from
   // another installation could suppress a new break or resurrect a reminder already handled.
   setupBanner: wholeEntry("setup.banner", SetupBannerDismissalSchema, "operational", null),
+  /**
+   * The one-time Trusted folders offer in Settings > Setup > Repositories has been answered, or
+   * never applies: a fresh install writes it when its database is created (`createAppConfig`),
+   * beside the folders it trusts silently, and an existing install writes it when its operator
+   * answers the card (`POST /api/trust/folders/offer`). Absent means an upgraded install that has
+   * not answered yet. `operational` with no backup domain: it records what happened on this
+   * machine, and restoring it from another installation could hide the offer or bring it back.
+   */
+  trustedFoldersOffer: wholeEntry("trustedFolders.offer", z.literal("done"), "operational", null),
+  /**
+   * Whether the operator has set Live delivery (`workflows.liveEnabled`): from the dashboard,
+   * `mctl trust`, `mission_settings`, or `mctl setup`'s first run. `false` means never set, so the
+   * first setup may turn it on; anything else, including an absent row, reads as set, so an
+   * upgraded install is never changed. `createAppConfig` writes it: `false` for a fresh database,
+   * `true` for one that existed. `operational` with no backup domain: it records what happened on
+   * this machine, and a restore from another installation must not make an opt-out look unset.
+   */
+  liveDeliverySet: wholeEntry("workflows.liveDeliverySet", z.boolean(), "operational", null),
   /**
    * Whether the one-time "global skill links removed" notice was raised (`skills/cleanup-notice.ts`).
    * `operational` with no backup domain: it records what happened to this machine's home folders,
@@ -514,6 +589,13 @@ export const APP_CONFIG_ENTRIES = {
    * contract is unchanged; `GET /dispatch/config` is its only reader.
    */
   dispatchLauncherPrompt: wholeEntry("dispatch.launcher.prompt", z.boolean(), "operational", null),
+  /**
+   * The slugs `GET /dispatch/catalog/:name` has handed out, by catalog and item identity, so a
+   * slug keeps naming the same item for as long as the install lives, and one a removed item held
+   * is never reissued. `operational` with no backup domain: it names this install's own ids and
+   * paths, and a restored snapshot must not rebind them.
+   */
+  dispatchCatalogSlugs: wholeEntry("dispatch.catalog.slugs", SlugLedgerSchema, "operational", null),
   backlogPlan: wholeEntry("backlog.plan", StoredBacklogPlanSchema, "derived", null),
   /**
    * Whether this Mac should be kept awake (`src/server/keep-awake.ts`). `operational` with no
@@ -535,6 +617,15 @@ export const APP_CONFIG_ENTRIES = {
   repoIndex: fieldsEntry(
     "repoIndex", RepoIndexConfigSchema, "repo-index", repoIndexFields,
   ),
+  /**
+   * The folder GitHub clones land in (`repoClone.directory`): absolute, or empty until the
+   * operator confirms the suggestion. `operational` with no backup domain, as `keepAwake` is: it
+   * names a folder on THIS machine, so a snapshot restored from another installation must not
+   * point clones at it. A new domain was not the alternative: the snapshot envelope holds at most
+   * 32 domains and every one is taken (`SettingsBackupEnvelopeBodyV1Schema`). The daemon judges the
+   * stored folder again whenever it is used.
+   */
+  repoClone: wholeEntry("repoClone", RepoCloneConfigSchema, "operational", null),
   terminals: fieldsEntry("terminals", TerminalsConfigSchema, "terminals", terminalsFields),
   /**
    * Full-database backup counts and cadence. `openDb` reads this row straight through its own
@@ -590,6 +681,13 @@ export const APP_CONFIG_ENTRIES = {
     "worktrees.leaseActivity", WorktreeLeaseActivitySchema, "operational", null,
   ),
   /**
+   * How far past judge runs have been matched to their workflow calls. A position in this
+   * machine's own ledger, so it is never restored onto another installation.
+   */
+  pastJudgeSpendCursor: wholeEntry(
+    "spend.pastJudgeCursor", z.object({ ts: z.number().int(), runId: z.string() }), "operational", null,
+  ),
+  /**
    * General telemetry collection and export.
    *
    * `operational` with NO backup domain, and that classification is the privacy contract
@@ -632,6 +730,14 @@ export const APP_CONFIG_ENTRIES = {
     "operational",
     null,
   ),
+  /**
+   * Settings > Cost > Dashboard: the pull request size limits, and the files whose lines do not
+   * count. Not part of `cost`, because saving that one can edit `~/.claude/settings.json`.
+   */
+  costDashboard: {
+    ...fieldsEntry("costDashboard", CostDashboardConfigSchema, "cost-dashboard", costDashboardFields),
+    optionalInSnapshot: true,
+  },
 } as const;
 
 export type AppConfigEntry = (typeof APP_CONFIG_ENTRIES)[keyof typeof APP_CONFIG_ENTRIES];

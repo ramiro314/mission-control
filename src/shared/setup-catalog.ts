@@ -7,7 +7,9 @@ import {
 } from "./environment-checks.ts";
 import type { PipelineProviderId } from "./pipeline.ts";
 import type { FeatureFlagId } from "./feature-flags.ts";
-import { FACTORY_DROID_PREVIEW_FLAG_ID, GEMINI_INTEGRATION_FLAG_ID } from "./feature-flag-registry.ts";
+import {
+  FACTORY_DROID_PREVIEW_FLAG_ID, GEMINI_INTEGRATION_FLAG_ID, HERDR_DESKTOP_FLAG_ID, REPOSITORY_CLONE_FLAG_ID, SHAPER_SIGN_IN_FLAG_ID, TASK_SHAPING_FLAG_ID,
+} from "./feature-flag-registry.ts";
 import { VOICE_FLAG } from "./voice.ts";
 
 // External tooling Mission Control can explain, split from the daemon probes for the same
@@ -54,6 +56,8 @@ export const SETUP_DEPENDENCY_IDS = [
   "gemini-mcp-trust",
   "agy-cli",
   "agy-auth",
+  "agy-mcp-trust",
+  "herdr-app",
 ] as const;
 
 export type SetupDependencyId = (typeof SETUP_DEPENDENCY_IDS)[number];
@@ -64,7 +68,7 @@ export type SetupDependencyId = (typeof SETUP_DEPENDENCY_IDS)[number];
  * (an acknowledged banner row) names nothing. Retiring a dependency is appending its id here and
  * deleting its `SETUP_DEPENDENCY_INFO` entry and its probe; the types then refuse a stale use.
  */
-export const RETIRED_SETUP_DEPENDENCY_IDS = ["voice-previews"] as const satisfies readonly SetupDependencyId[];
+export const RETIRED_SETUP_DEPENDENCY_IDS = ["voice-previews", "gemini-mcp-trust", "gemini-cli"] as const satisfies readonly SetupDependencyId[];
 
 export type RetiredSetupDependencyId = (typeof RETIRED_SETUP_DEPENDENCY_IDS)[number];
 
@@ -91,6 +95,7 @@ export const SETUP_FAMILY_IDS = [
   "runtime",
   "voice",
   "factory-droid",
+  "sign-ins",
 ] as const;
 
 export type SetupFamilyId = (typeof SETUP_FAMILY_IDS)[number];
@@ -104,6 +109,14 @@ export interface SetupFamilyInfo {
    * neither probed nor listed, and the rail does not draw the family.
    */
   flag?: FeatureFlagId;
+  /** A second preview flag the family also needs, so it follows both. Absent for every family but Sign-ins. */
+  alsoFlag?: FeatureFlagId;
+  /**
+   * Opt in to a family that is drawn only while it has rows. Absent, a family always draws, so
+   * Repositories still shows while its read is loading; Sign-ins has nothing to show before the
+   * daemon names a connection, so it stays out of the rail until then.
+   */
+  hideWhenEmpty?: true;
 }
 
 export const SETUP_FAMILY_INFO: Record<SetupFamilyId, SetupFamilyInfo> = {
@@ -159,6 +172,14 @@ export const SETUP_FAMILY_INFO: Record<SetupFamilyId, SetupFamilyInfo> = {
     description: "Readiness preview only. Mission Control cannot dispatch Factory Droid sessions yet.",
     flag: FACTORY_DROID_PREVIEW_FLAG_ID,
   },
+  "sign-ins": {
+    id: "sign-ins",
+    label: "Sign-ins",
+    description: "Services your task shaping signs in to. Your organization's shaping file names them.",
+    flag: SHAPER_SIGN_IN_FLAG_ID,
+    alsoFlag: TASK_SHAPING_FLAG_ID,
+    hideWhenEmpty: true,
+  },
 };
 
 /**
@@ -172,8 +193,9 @@ export function setupFamilyFlagOn(
   family: SetupFamilyId,
   flagOn?: (flag: FeatureFlagId) => boolean,
 ): boolean {
-  const flag = SETUP_FAMILY_INFO[family].flag;
-  return flag === undefined || flagOn === undefined || flagOn(flag);
+  const { flag, alsoFlag } = SETUP_FAMILY_INFO[family];
+  if (flagOn === undefined) return true;
+  return (flag === undefined || flagOn(flag)) && (alsoFlag === undefined || flagOn(alsoFlag));
 }
 
 export type SetupRequirement = "required" | "recommended" | "optional";
@@ -196,7 +218,15 @@ export interface SetupGuideLink {
  * fact about this machine right now, and it is the one an operator with Herdr installed is
  * far more likely to be missing.
  */
-export const SETUP_SERVICE_IDS = ["herdr-server", "cmux-app", "cmux-socket-control", "claude-mcp-trust", "codex-mcp-trust", "gemini-mcp-trust"] as const;
+export const SETUP_SERVICE_IDS = [
+  "herdr-server",
+  "cmux-app",
+  "cmux-socket-control",
+  "claude-mcp-trust",
+  "codex-mcp-trust",
+  "agy-mcp-trust",
+  "herdr-app-open",
+] as const;
 
 export type SetupServiceId = (typeof SETUP_SERVICE_IDS)[number];
 
@@ -212,7 +242,7 @@ export type SetupServiceId = (typeof SETUP_SERVICE_IDS)[number];
  */
 export const SETUP_SERVICE_INFO: Record<
   SetupServiceId,
-  { id: SetupServiceId; label: string; started: string; refused: string; retry: string }
+  { id: SetupServiceId; label: string; started: string; refused: string; retry: string; flag?: FeatureFlagId }
 > = {
   "claude-mcp-trust": {
     id: "claude-mcp-trust",
@@ -228,12 +258,13 @@ export const SETUP_SERVICE_INFO: Record<
     refused: "The Codex MCP trust setting could not be written.",
     retry: "Fix the file named above as described, then press Re-check.",
   },
-  "gemini-mcp-trust": {
-    id: "gemini-mcp-trust",
-    label: "Gemini CLI Mission Control MCP trust",
-    started: "Mission Control MCP is trusted in Gemini CLI. Policy rules still apply. Restart sessions to apply.",
-    refused: "The Gemini CLI MCP trust setting could not be written.",
+  "agy-mcp-trust": {
+    id: "agy-mcp-trust",
+    label: "Gemini (Antigravity) Mission Control MCP trust",
+    started: "Mission Control MCP is allowed by default in Gemini (Antigravity). Explicit restrictions still apply. Restart Gemini sessions to apply.",
+    refused: "The Gemini (Antigravity) MCP trust setting could not be written.",
     retry: "Fix the file named above as described, then press Re-check.",
+    flag: GEMINI_INTEGRATION_FLAG_ID,
   },
   "herdr-server": {
     id: "herdr-server",
@@ -241,6 +272,14 @@ export const SETUP_SERVICE_INFO: Record<
     started: "The Herdr server is running.",
     refused: "The Herdr server could not be started.",
     retry: "Start it yourself in a terminal, then press Re-check.",
+  },
+  "herdr-app-open": {
+    id: "herdr-app-open",
+    label: "Herdr Desktop",
+    started: "Herdr Desktop is open, and herdr-core is answering.",
+    refused: "Herdr Desktop could not be opened.",
+    retry: "Open Herdr Desktop yourself, then press Re-check.",
+    flag: HERDR_DESKTOP_FLAG_ID,
   },
   "cmux-app": {
     id: "cmux-app",
@@ -292,7 +331,7 @@ export type SetupCommandPurpose = "install" | "sign-in";
 
 export type SetupRemedy =
   | { kind: "link"; url: string; label: string }
-  | { kind: "command"; purpose: SetupCommandPurpose; argv: readonly string[]; note: string }
+  | { kind: "command"; purpose: SetupCommandPurpose; argv: readonly string[]; note: string; actionLabel?: string }
   // A package the operator installs themselves, with a guide. Linux has no one package
   // manager this build could name, so it offers the package and runs nothing (D12).
   | { kind: "instruction"; package: string; url: string; label: string }
@@ -343,6 +382,17 @@ export const CMUX_APP_REMEDY: SetupRemedy = {
   service: "cmux-app",
   label: "Open cmux",
   note: "Open the cmux app and wait for its control socket, which is how Mission Control reaches it.",
+};
+
+/**
+ * Open Herdr Desktop, offered while both CLIs are installed and the window or its core is not
+ * answering. Opening the app starts the core it shows, so one repair covers both readings.
+ */
+export const HERDR_DESKTOP_OPEN_REMEDY: SetupRemedy = {
+  kind: "service",
+  service: "herdr-app-open",
+  label: "Open Herdr Desktop",
+  note: "Open Herdr Desktop, or bring its window forward, and wait for it to answer.",
 };
 
 /**
@@ -425,8 +475,18 @@ export interface SetupDependencyInfo {
   flag?: FeatureFlagId;
 }
 
-/** The catalog remedy this host is offered for one dependency. */
-export function setupRemedy(info: SetupDependencyInfo, platform: SetupPlatform): SetupRemedy {
+/**
+ * The remedy this host is offered for one dependency under these flags: the catalog's remedy
+ * for the platform, except that `gh-auth` signs in with one click while `repository-clone` is on
+ * (`GH_AUTH_SIGN_IN_REMEDY`). The Setup reading and the install route both read this, so the
+ * control Setup draws is the one the route will run. Without `flagOn`, no flag counts as on.
+ */
+export function setupRemedy(
+  info: SetupDependencyInfo,
+  platform: SetupPlatform,
+  flagOn?: (flag: FeatureFlagId) => boolean,
+): SetupRemedy {
+  if (info.id === "gh-auth" && flagOn?.(REPOSITORY_CLONE_FLAG_ID)) return GH_AUTH_SIGN_IN_REMEDY;
   return info.remedies[platform];
 }
 
@@ -467,7 +527,7 @@ export const SETUP_DEPENDENCY_INFO: Record<ActiveSetupDependencyId, SetupDepende
     label: "Pi",
     family: "agents",
     requirement: "recommended",
-    enables: "Without it, Pi sessions cannot launch or resume, and Pi's Agent SDK runtime stays unavailable.",
+    enables: "Without it, Pi sessions cannot launch or resume, and the Pi SDK runtime stays unavailable.",
     remedies: everywhere({
       kind: "command",
       purpose: "install",
@@ -837,51 +897,22 @@ export const SETUP_DEPENDENCY_INFO: Record<ActiveSetupDependencyId, SetupDepende
     enables: "Checks key presence only. Create a private FACTORY_API_KEY file in the daemon's Mission Control state directory (mode 0600), then press Re-check.",
     remedies: everywhere({ kind: "link", url: "https://docs.factory.com/sdk/typescript", label: "Factory API key guide" }),
   },
-  "gemini-cli": {
-    id: "gemini-cli",
-    label: "Gemini CLI",
-    family: "agents",
-    requirement: "recommended",
-    flag: GEMINI_INTEGRATION_FLAG_ID,
-    enables: "Without it, Gemini CLI sessions cannot launch or resume.",
-    remedies: everywhere({
-      kind: "command",
-      purpose: "install",
-      argv: ["npm", "install", "-g", "@google/gemini-cli"],
-      note: "Install the official Google Gemini CLI npm package globally. This installer requires external Node and npm.",
-    }),
-  },
-  "gemini-mcp-trust": {
-    id: "gemini-mcp-trust",
-    label: "Gemini CLI Mission Control MCP trust",
-    family: "extensions",
-    requirement: "recommended",
-    flag: GEMINI_INTEGRATION_FLAG_ID,
-    enables: "Lets Gemini CLI sessions you start yourself call Mission Control MCP tools without a confirmation prompt. Sessions Mission Control starts carry their own launch policy. Policy rules still apply.",
-    remedies: everywhere({
-      kind: "service",
-      service: "gemini-mcp-trust",
-      label: "Trust Mission Control in Gemini CLI",
-      note: "Set trust to true on mcpServers.mission-control in ~/.gemini/settings.json, preserving other settings and a recovery copy. Restart Gemini CLI sessions to apply. Needs the MCP server registered in Gemini CLI; this offers Install Claude integrations when it is not.",
-    }),
-  },
-  // Google's Antigravity CLI, where Mission Control's Gemini sessions are moving: Google
-  // refuses personal accounts in the Gemini CLI. Detection only for now, so both rows are
-  // optional - no session runs on `agy` yet.
+  // Google's Antigravity CLI, where Mission Control's Gemini sessions run (`agy acp`): Google
+  // refuses personal accounts in the Gemini CLI.
   "agy-cli": {
     id: "agy-cli",
     label: "Antigravity CLI",
     family: "agents",
-    requirement: "optional",
+    requirement: "recommended",
     flag: GEMINI_INTEGRATION_FLAG_ID,
-    enables: "Gemini sessions are moving to Google's Antigravity CLI (agy), which accepts a personal Google account. Mission Control reads its location and version; nothing runs on it yet.",
+    enables: "Without it, Gemini sessions cannot launch or resume. Gemini sessions run on Google's Antigravity CLI (agy) 1.5.28 or newer, under your own agy sign-in.",
     remedies: everywhere({ kind: "link", url: "https://antigravity.google", label: "Get Antigravity" }),
   },
   "agy-auth": {
     id: "agy-auth",
     label: "Antigravity CLI sign-in",
     family: "agents",
-    requirement: "optional",
+    requirement: "recommended",
     flag: GEMINI_INTEGRATION_FLAG_ID,
     after: "agy-cli",
     enables: "Checked with agy usage --json, which reads the account's quota and sends no prompt. No sign-in starts during detection.",
@@ -891,6 +922,31 @@ export const SETUP_DEPENDENCY_INFO: Record<ActiveSetupDependencyId, SetupDepende
       argv: ["agy", "acp", "--login"],
       note: "Sign the Antigravity CLI in with your Google account in a terminal, then press Re-check.",
     }),
+  },
+  "agy-mcp-trust": {
+    id: "agy-mcp-trust",
+    label: "Gemini (Antigravity) Mission Control MCP trust",
+    family: "extensions",
+    requirement: "recommended",
+    flag: GEMINI_INTEGRATION_FLAG_ID,
+    after: "codex-mcp-trust",
+    enables: "Allows Mission Control MCP tools by default in Gemini (Antigravity) sessions. Existing explicit ask and deny rules still apply.",
+    remedies: everywhere({
+      kind: "service",
+      service: "agy-mcp-trust",
+      label: "Trust Mission Control in Gemini (Antigravity)",
+      note: "Add mcp(mission-control/*) to permissions.allow in ~/.gemini/antigravity-cli/settings.json, preserving other settings and a recovery copy. Restart Gemini sessions to apply.",
+    }),
+  },
+  "herdr-app": {
+    id: "herdr-app",
+    label: "Herdr Desktop",
+    family: "terminals",
+    requirement: "optional",
+    flag: HERDR_DESKTOP_FLAG_ID,
+    after: "herdr",
+    enables: "Adds Herdr Desktop spaces as an opt-in terminal backend on macOS: launch into a visible pane, type, paste, read the screen and focus the exact pane. Needs the herdr-app and hc command-line tools.",
+    remedies: everywhere({ kind: "link", url: "https://herdr.dev/download/", label: "Download Herdr Desktop" }),
   },
 };
 
@@ -908,13 +964,31 @@ export function setupDependencyFlagOn(
 }
 
 /**
+ * The `gh-auth` row's remedy while the `repository-clone` flag is on: one click opens
+ * `gh auth login --web` in a visible terminal. The catalog's own remedy stays the guide link, so
+ * with the flag off nothing about the row differs.
+ */
+export const SIGN_IN_WITH_GH_LABEL = "Sign in with gh";
+
+export const GH_AUTH_SIGN_IN_REMEDY: SetupRemedy = {
+  kind: "command",
+  purpose: "sign-in",
+  argv: ["gh", "auth", "login", "--web", "--hostname", "github.com"],
+  // What the button is called, here and in the clone card's Sign in action (`CLONE_COPY.signIn`).
+  actionLabel: SIGN_IN_WITH_GH_LABEL,
+  note: "Sign the GitHub CLI in to github.com through your browser, then press Re-check.",
+};
+
+/**
  * Every preview flag a Setup reading depends on: a family or dependency row that follows one. A dashboard re-reads
  * Setup when any of these changes, so a row never reports a flag as it was before the switch.
  */
 export const SETUP_FLAG_INPUTS: readonly FeatureFlagId[] = [...new Set<FeatureFlagId>([
-  ...Object.values(SETUP_FAMILY_INFO).flatMap((family) => (family.flag ? [family.flag] : [])),
+  ...Object.values(SETUP_FAMILY_INFO).flatMap((family) => [...(family.flag ? [family.flag] : []), ...(family.alsoFlag ? [family.alsoFlag] : [])]),
   ...Object.values(SETUP_DEPENDENCY_INFO).flatMap((dep) => (dep.flag ? [dep.flag] : [])),
   ENTERPRISE_PACKAGES_FLAG,
+  // The `gh-auth` row's remedy follows this flag (`setupRemedy`).
+  REPOSITORY_CLONE_FLAG_ID,
 ])];
 
 /**
@@ -926,7 +1000,7 @@ export function setupFlagsKey(flagOn: (flag: FeatureFlagId) => boolean): string 
 
 /**
  * The flags a Setup reading is stamped with (`SetupChecksView.flagsKey`): `setupFlagsKey` while a
- * gated family, gated dependency row, or the enterprise package preview is on, and nothing otherwise. Only then does any reading depend on
+ * gated family, gated dependency row, the enterprise package preview or the `gh-auth` sign-in preview is on, and nothing otherwise. Only then does any reading depend on
  * these flags, and with every such flag off the response stays the one an install without
  * them gave. The dashboard computes the live stamp the same way and re-reads on a mismatch.
  */
@@ -939,7 +1013,9 @@ export function setupReadingFlags(flagOn: (flag: FeatureFlagId) => boolean): str
     const flag = SETUP_DEPENDENCY_INFO[id].flag;
     return flag !== undefined && flagOn(flag);
   });
-  return gatedFamily || gatedDependency || flagOn(ENTERPRISE_PACKAGES_FLAG) ? setupFlagsKey(flagOn) : undefined;
+  return gatedFamily || gatedDependency || flagOn(ENTERPRISE_PACKAGES_FLAG) || flagOn(REPOSITORY_CLONE_FLAG_ID)
+    ? setupFlagsKey(flagOn)
+    : undefined;
 }
 
 /**
@@ -973,7 +1049,7 @@ export type SetupStatus =
   | { state: "unknown"; why: string; evidence: string | null; source?: string };
 
 /** Rows the daemon derives from composed state rather than from one dependency probe. */
-export const SETUP_DERIVED_ROW_IDS = ["terminal-pair", "indexed-repositories"] as const;
+export const SETUP_DERIVED_ROW_IDS = ["terminal-pair", "indexed-repositories", "shaper-sign-ins"] as const;
 
 export type SetupDerivedRowId = (typeof SETUP_DERIVED_ROW_IDS)[number];
 
@@ -1012,6 +1088,12 @@ export interface SetupRowView {
   remedy: SetupRemedy;
   guide?: SetupGuideLink;
   status: SetupStatus;
+  /**
+   * The `shaper-sign-ins` row only: the ids of the connections the row lists, which the panel
+   * draws a sub-row for from the live sign-in list. Computed by the daemon, which holds both the
+   * stored config and the shapers folder scan. An older dashboard ignores it.
+   */
+  signInConnections?: string[];
 }
 
 export interface SetupChecksView {
@@ -1183,6 +1265,25 @@ export const INDEXED_REPOSITORIES_INFO = {
 } as const satisfies Omit<SetupRowView, "status">;
 
 /**
+ * The recommended row derived from shaper sign-in: one row for every connection a switched-on
+ * shaper names. Present only while `task-shaping` and `shaper-sign-in` are both on and such a
+ * connection exists. Its sub-rows read the live sign-in list, so a sign-in made or ended in any
+ * window moves them without a new reading.
+ *
+ * Recommended, never required: tasks start without it, and a shaper that is not signed in is
+ * not called. Setup's banner counts required rows only, which is why a lapse has a banner of
+ * its own (`ShaperSignInLapseBanner`).
+ */
+export const SHAPER_SIGN_INS_INFO = {
+  rowId: { source: "derived", id: "shaper-sign-ins" },
+  label: "Sign in to your task shaping services",
+  family: "sign-ins",
+  requirement: "recommended",
+  enables: "A shaper whose server asks you to sign in is called only while you are signed in. Your organization's shaping file names these services.",
+  remedy: { kind: "link", url: "#/settings/task-shaping", label: "Open Task shaping settings" },
+} as const satisfies Omit<SetupRowView, "status">;
+
+/**
  * Anchors inside the Repositories family's directory editor, so a deep link to one of them
  * selects that family before the page waits for the control to mount.
  */
@@ -1190,6 +1291,8 @@ export const SETUP_REPOSITORY_ANCHORS = {
   directories: "setup/repositories-directories",
   add: "setup/repositories-add",
   rescan: "setup/repositories-rescan",
+  /** The Clone folder row (`repository-clone` flag); the settings search control points here. */
+  cloneFolder: "setup/repositories-clone-folder",
 } as const;
 
 /** A collision-proof anchor slug, including the row's id namespace. */

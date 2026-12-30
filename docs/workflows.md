@@ -11,19 +11,42 @@ Caller identity comes from that credential, never from a supplied session id or 
 Bindings must match both the current session and its conversation identity. Reattachment checks
 both the source binding and destination; delivery actions also check the packet's original destination.
 An orphaned or historical binding that cannot establish current ownership requires delegation.
+Delegation permits the request. The destination must still belong to the same unfinished task or
+work unit, as verified from the task assignment or recorded launch. Matching a pool slot, branch,
+agent or directory alone never establishes ownership.
 
 `list_workflow_runs` accepts optional `status`, `workflowId`, `session`, `limit`
 (1 through 200), and `cursor` filters. Follow its `nextCursor` until it is null.
 `get_workflow_run({runId})` returns the dashboard's run detail, including the binding,
 submissions, deliveries, and current recovery options. Inspect that state before taking an action.
+For [compact status and queue controls](#workflow-check-controls-preview), use
+`get_workflow_run({runId, view: "compact"})` with the preview enabled.
 If the serialized result would fill the MCP stdio buffer, the tool returns
 `workflow_run_detail_too_large` and the connection stays open. Open the run in the Mission Control
-dashboard for its full detail and recovery actions.
+dashboard for its full detail and recovery actions. With the
+[recovery flag](#recovery-from-a-session) on, a stopped run's detail also carries
+`recoveryChoices`, and the fallback keeps them.
 Command attempts in that detail carry bounded artifact descriptors, never full output bodies.
 Read one stream with
 `read_workflow_command_output({runId, attemptId, artifactId, cursor?, limit?})`, using the
 opaque ids from run detail and following `nextCursor` until it is null. A page is at most 64
-KiB. The same owning-session and **Control other sessions** authorization applies.
+KiB. The same owning-session and **Control other sessions** authorization applies. A CodeRabbit
+attempt's `findings` stream lists verified findings first, then any findings CodeRabbit could not
+verify as `unverified_finding` rows labelled `unverified, may be wrong`. That full stream is the
+operator's, read in the dashboard with **Load findings**. A session reading through this tool sees
+the verified findings only: each row is parsed and the stream ends at the first row that is not a
+verified finding, whatever its spelling or order. A CodeRabbit attempt's stderr is the vendor's own
+prose, so it is operator-only for a session and the repair packet does not point at it. The attempt's raw stdout
+is served to it only as the same approved-field projection the repair output tail uses (a finding's
+severity, file, lines, title, comment and instructions, and the completion's status and gate counts;
+unknown events, other properties, `message` text and stderr are dropped), paged over the projected
+text, and not at all when it holds, or may hold, an unverified record. The dashboard's retained copy is
+the whole raw stream, stdout and stderr, exactly as Mission Control has always kept and shown it: it is
+the operator's own diagnostic copy (it is what "Inspect this attempt's retained CodeRabbit output" opens),
+so the rule that stderr, account data and vendor text are not surfaced governs what a session, a
+Persona, a diagnostic or a live event stream carries, not this viewer. The operator decided to keep it.
+Act on the verified findings; the unverified
+rows are never part of the gate and are not a reason to change code.
 
 `configure_workflow_command({runId, slot, command})` sets the argv one slot (`test`, `lint`,
 `typecheck`, `build`, `documentation`, or `affected-tests`, whose argv must carry the `{files}` /
@@ -71,13 +94,14 @@ and `parameters` using the dashboard's existing request body schema:
 
 | Actions | Target | Additional parameters |
 | --- | --- | --- |
-| `grant-rounds` | `runId` | `rounds` |
+| `grant-rounds` | `runId` | `rounds`; with `headless-mode` on only the operator's pick runs it, see [Recovery from a session](#recovery-from-a-session) |
+| `cancel-and-publish` | `runId` | [Workflow attention](#workflow-attention-preview) must be on. Omit `publish` for the normal checkout check. Pass `false` only to detach without a PR. |
 | `cancel`, `prepare-pr` | `runId` | None |
-| `recheck-inspector` | `runId` | Optional `recoverStaleGrant` for [legacy grant recovery](#legacy-inspector-grant-recovery) |
-| `retry` | `runId` | Optional `nodeAttemptId` |
+| `recheck-inspector` | `runId` | Optional `retryHead` and `retryAt` together for a failed review, or `recoverStaleGrant` for [legacy grant recovery](#legacy-inspector-grant-recovery) |
+| `retry` | `runId` | Optional `nodeAttemptId`. With [check controls](#workflow-check-controls-preview), pair it with `moveToFront: true` to prioritize an overdue Command. |
 | `resubmit` | `runId` | Optional `resubmitUnchanged` and `evidence` |
 | `restart-full` | `runId` | `confirmation` when required by the server |
-| `set-nodes-disabled` | `runId` | `nodeIds`, `disabled` |
+| `set-nodes-disabled` | `runId` | `nodeIds`, `disabled`. With the Inbox stage ledger on, see [check controls](#workflow-check-controls-preview) for the grant and scope. |
 | `set-persona-directive` | `runId` | `nodeId`, `feedback` |
 | `remove-persona-directive` | `runId` | `nodeId` |
 | `recover-evidence`, `retry-evidence-readiness` | `runId`, `submissionId` | None |
@@ -101,11 +125,197 @@ use the existing dashboard handlers with MCP/agent telemetry attribution for act
 They do not impersonate a human. Use them for operator-authorized workflow actions. The daemon
 retains ownership of state transitions, round limits, idempotency, evidence policy, confirmation
 checks, and delivery/session matching. Failed calls return the daemon's error without an automatic
-retry or fallback. Workflow definition and Persona authoring remain in the Library.
+retry or fallback. To read workflow definitions, Personas, Session Actions and Commands, use
+[workflow authoring through MCP](#workflow-authoring-through-mcp).
+
+## Workflow authoring through MCP
+
+The `workflow_library` MCP tool lets a session read Mission Control's workflow library through
+the MCP server alone, with no Workflow Builder involved. It is a preview behind the
+`workflow-mcp-authoring` flag in Settings > Advanced, and only the operator can turn it on. It
+reads, validates, and writes drafts, Personas and custom Session Actions directly. Publishing a
+version, changing a built-in's round limits, and editing a Persona in use or the built-in Grill
+action raise an Inbox card instead, and only your answer applies them; see
+[approval cards](#approval-cards).
+
+The tool takes two fields, `operation` and `input`, and its definition never grows as operations
+are added. Call `describe` with no input to list every operation with its gate and a one-line
+summary, then `describe` with `{"operation": name}` for that operation's input schema, an example
+and the result shape. The schema is rendered from the same Zod schema the daemon validates with,
+so it cannot drift from what is enforced.
+
+| Operation | Input | Result |
+| --- | --- | --- |
+| `describe` | `operation?` | The operation index, or one operation's schema, example and result |
+| `list_workflows` | `includeArchived?`, `query?`, `cursor?`, `limit?` (1 to 100) | Workflows by name, built-ins included, with `nextCursor` |
+| `get_workflow` | `workflowId`, `detail?` | Policies, binding defaults, `draftRevision`, the draft as a stage list (or why only Graph view can show it), errors and warnings, usage (task-kind defaults and bindings per version) and the newest 10 versions |
+| `get_version` | `workflowId`, `version`, `detail?` | The frozen version's stages and its Persona and Session Action snapshots, each marked outdated when its source has changed since |
+| `validate` | `workflowId` and `expectedDraftRevision`, or a `candidate` | `valid`, `errors`, `warnings`, `pipelineView {available, blockers}` and the stage list. Nothing is saved |
+| `list_personas`, `get_persona` | filters, or `personaId` and `includeGuidance?` | Identity, revision, routing, repository access and `inUse`; `get_persona` adds the residents and open tasks that use it, and the guidance on request |
+| `list_session_actions`, `get_session_action` | filters, or `sessionActionId` and `includeInstruction?` | Identity, revision, completion, required skill, `addableAsStage` and `editable`, and the instruction on request |
+| `list_commands` | none | Each Command slot: interpreter, whether this build offers it, the default command, override repository roots and limits |
+| `get_proposal` | `reviewId` | One of your own approval requests: `pending`, or its outcome once answered. Another session's request reads as `not_found` |
+
+`get_version` also returns `publishedBy` (see [attribution](#approval-cards)) and a
+`changeSummary` against the version before it: a few bounded lines naming stages added, removed,
+reordered or changed, policies and binding defaults changed, and refreshed Persona and Action
+snapshots. `get_workflow` lists `publishedBy` on each of its recent versions.
+
+**Direct writes.** These change the library at once, through the same managers the Library's
+buttons use. A workflow written here opens in the builder exactly as one made there, and an open
+builder follows the write: a clean draft reloads, and one with unsaved edits keeps them behind
+the "A newer draft revision exists" banner.
+
+| Operation | Input | Result |
+| --- | --- | --- |
+| `create_workflow` | `name`, `description?`, `stages?` or `graph?`, `completionPolicy?`, `resumptionPolicy?`, `evidenceReadinessPolicy?`, `bindingDefaults?` | The workflow, its `draftRevision`, stage list, `pipelineView` and `validation` (errors and warnings) |
+| `duplicate_workflow` | `sourceWorkflowId` (a built-in or custom workflow), `name` | The copy, as above, and `evidenceReadinessReset`: a copy starts with evidence preflight off. It is the builder's Duplicate |
+| `update_workflow` | `workflowId`, `expectedDraftRevision`, and any of `name`, `description`, `stages` or `graph`, `confirmReplaceGraph`, the policies and `bindingDefaults` | As `create_workflow` |
+| `delete_workflow` | `workflowId`, `expectedDraftRevision` | `deletedWorkflowId`. Only a workflow never published |
+| `archive_workflow`, `restore_workflow` | `workflowId`, `expectedDraftRevision` | The workflow and its new `draftRevision` |
+| `create_persona` | `name`, `description?`, `guidanceMarkdown`, `runner?`, `model?`, `effort?`, `repositoryAccess?` | The Persona. Guidance is text: there is no import from a file path |
+| `update_persona`, `archive_persona` | `personaId`, `expectedRevision`, and the fields to change | The Persona, or an approval card while it is in use |
+| `set_persona_repository_access` | `personaId`, `expectedAccessRevision`, `repositoryAccess` (`none` or `read`) | The Persona, or an approval card while it is in use |
+| `create_session_action` | `name`, `description?`, `promptMarkdown`, `requiredSkillId?`, `completion?` | The Session Action |
+| `update_session_action`, `archive_session_action` | `sessionActionId`, `expectedRevision`, and the fields to change | The Session Action. An edit to Grill raises an approval card |
+
+Each write is direct, with the flag as its only gate, but it is checked as the Library checks it:
+
+- **Revision tokens.** Every edit names the revision it was read at: `expectedDraftRevision` for
+  a workflow, `expectedRevision` for a Persona or Session Action, and `expectedAccessRevision`
+  for repository access. A stale one is refused with `revision_conflict`, and `current` carries
+  the live revision, so a retry needs no extra read.
+- **Retries.** Names are unique, so a create retried after it succeeded is refused with
+  `name_conflict`, and `current.id` names the one it made. `duplicate_workflow` requires a name
+  for the same reason.
+- **Built-ins.** A built-in workflow is refused with `builtin`; duplicate it and edit the copy,
+  or ask for new repair round limits with `request_round_limit`. Built-in Personas are refused
+  the same way, and so is every built-in Session Action write except an edit or reset of Grill,
+  which raises an approval card.
+- **Personas in use.** A Persona that a resident profile names, or that a task which is not done
+  or cancelled names, is not written at once: the edit raises an approval card listing those
+  uses. The check and the write run in one step, so no use can appear between them. Creating a
+  new Persona is always direct.
+- **Lifecycle rules.** Archiving a workflow a session is bound to is refused with
+  `active_binding`, and archiving or deleting a task kind's dispatch default with `kind_default`.
+  Deleting a published workflow is refused with `published`; archive it instead. Editing an
+  archived workflow is refused with `archived`; restore it first.
+- **Repository access.** Asking for `read` access on create, or setting access at all, is
+  refused with `flag_disabled` while the Persona repository access preview is off.
+
+**Audit and telemetry.** Every write, applied or refused after its input parsed, leaves one
+`workflow_library_write` event on the calling session, with the operation, the target's kind
+and id, the revision before and after, the outcome, the actor (`session:<id>`) and, for a
+refusal, its code. The write and its event are committed together: if the event cannot be
+written, the write is rolled back, the dashboard hears of no change, and the call fails with
+`unavailable`. It also records one action under the Library's own action name
+(`workflow.create`, `persona.edit`, `library.action_create` and so on), with the surface `mcp` and
+an agent as the actor. See [the action manifest](observability-action-manifest.md).
+
+### Approval cards
+
+Four writes reach work that is already running, so a session can only ask for them:
+
+| Operation | Input | What your approval does |
+| --- | --- | --- |
+| `request_publish` | `workflowId`, `expectedDraftRevision`, `rebindMyBinding?` | Publishes the draft as the next version. With `rebindMyBinding`, also moves the asking session's own binding of this workflow to it, cancelling that binding's active run |
+| `request_round_limit` | `workflowId` (a built-in), `maxRepairRounds` (null for the shipped value), `judgeRepairPolicy?` | Changes the built-in's repair round limits for new bindings, as **Built-in repair settings** does |
+| `update_persona`, `archive_persona`, `set_persona_repository_access` on a Persona in use | As above | Writes the edit to the Persona every resident and open task that uses it reads |
+| `update_session_action` on Grill, `reset_session_action` | `sessionActionId`, `expectedRevision`, and the fields to change | Changes, or puts back on what ships, the instruction every later Grill-me-first task receives |
+
+The call returns at once with `{status: "pending_approval", reviewId, superseded}` and raises a
+card in the Inbox under the asking session. The card is in Mission Control's own words: what
+changes (for a publish, a change summary against the current version, its warnings, and the task
+kinds and bindings it affects; for a Persona or Grill, each changed field's old and new value
+and a diff of the text, with a few unchanged lines around each change), with anything the session
+wrote shown only as a clipped name or inside a quoted, bounded block. A change too large to show
+whole on a card is refused with `invalid_input` rather than carded, so an approval never covers
+text the card left out. Its buttons apply or decline it, for example **Publish v3** and
+**Don't publish**.
+
+- **Only you apply it.** An answer from Foreman, a standing approval, `mctl`, a home session or a
+  session controlling another is refused and audited, and the card stays open.
+- **Against what you saw.** Approving re-checks the draft revision, the snapshot fingerprint and
+  the version number for a publish, the current limits for a round-limit card, and the revision
+  for a Persona or Grill. If any changed, the card settles `stale` and nothing is written.
+- **One open card per target.** A newer request for the same workflow, Persona or action
+  supersedes the open card; the same request again returns the open card.
+- **Outcomes.** `applied`, `declined` (declined or dismissed; a card offers no **Chat about it**),
+  `stale`, `superseded` or `withdrawn` (the session withdrew it with `withdraw_question`). An
+  operator's answer, and so `applied`, `declined` or `stale`, reaches the session as a message. A
+  card a newer request replaced settles `superseded` with no answer, so no message arrives for it:
+  `get_proposal` reads every outcome at any time. Each step leaves a `workflow_library_write`
+  event under the asking session's id.
+- **Already published.** `request_publish` on a draft revision and snapshot that are already a
+  version returns `{status: "already_published", version}` and raises no card. An unchanged
+  draft whose frozen Persona or Action has changed since is a new snapshot, so it asks for the
+  next version: that is how you refresh a version's snapshots.
+- **After the session ends.** A card outlives the session that asked. The Inbox lists it on its
+  own under **Workflow library approvals**, still answerable, and an approval still applies; a
+  rebind it asked for is skipped. This listing does not depend on the preview flag.
+
+A version published through a card records who asked: while the preview is on, the Library's
+version history shows "Requested by <session> · approved by you", and a version published with
+the Library's own **Publish** shows "Published from the Library". See
+[version attribution](library-and-line.md#version-attribution).
+
+**Compact reads.** Reads omit positions, guidance and instruction text unless asked. A draft is
+returned as the same stage list `validate` accepts: an evaluation stage is
+`{members: [{persona, nodeId}, {check, nodeId}], joinId?}` and a Session Action stage is
+`{action, nodeId}`. A diagnostic on a stage member carries its `stage` and `member` index.
+`detail: "full"` adds the exact graph.
+
+**Candidate drafts.** A `candidate` is a stage list (`stages`) for a linear workflow or a full
+`graph` for anything else, never both. A stage list is compiled exactly as Pipeline view would
+compile it, keeping each `nodeId` it names and reusing existing nodes for the same Persona,
+Command or Action when it names none. A graph needs node ids; a missing edge id becomes
+`source~port~target~port`, and a missing position takes the node's old position or the next free
+cell on the builder's grid. Sending a stage list against a draft only Graph view can show is
+refused with `graph_only_draft` and its blockers, unless `confirmReplaceGraph` is set.
+
+**Warnings.** `validate` and `get_workflow` list three non-blocking warnings beside the errors.
+A draft with warnings and no errors is still `valid`, and publishing never checks them.
+
+| Code | When |
+| --- | --- |
+| `check_command_unconfigured` | A Check names a command slot that has no default command and no repository override, so the check will be skipped at run time |
+| `check_slot_not_offered` | A Check names a slot this build hides, such as `inspector` while `local-inspector-opt-in` is off |
+| `published_snapshot_outdated` | The current published version froze a Persona or Session Action that has changed since. Republishing would pick up the change |
+
+The Workflow Builder shows the same warnings in its validation rails while the preview is on.
+See [the workflow builder's warnings](library-and-line.md#warnings-and-repair-resumption-in-the-workflow-builder).
+
+**Errors.** Every failure is `{ok: false, code, message, hint?, issues?, current?, blockers?}`.
+`issues` lists each schema problem with its path from `input`.
+
+| Code | Status | When |
+| --- | --- | --- |
+| `caller_required` | 403 | The call carries the machine token but no current signed session credential |
+| `flag_disabled` | 403 | The `workflow-mcp-authoring` preview is off (the tool stays listed), or a Persona write asks for repository access while that preview is off |
+| `invalid_input` | 400 | An unknown operation, input that fails its schema, a bad cursor, both `stages` and `graph`, or a request body over the size limit |
+| `not_found` | 404 | No workflow, version, Persona or Session Action has that id |
+| `revision_conflict` | 409 | A revision token is not the live revision; `current` carries it |
+| `graph_only_draft` | 409 | A stage list would replace a draft only Graph view can show |
+| `name_conflict` | 409 | Another workflow, Persona or Session Action has the name; `current.id` names it |
+| `builtin` | 409 | The target ships with Mission Control and is not changed through this tool |
+| `archived`, `not_archived` | 409 | The workflow is archived (restore it first), or a restore names one that is not |
+| `active_binding` | 409 | A session is bound to a version of the workflow being archived |
+| `kind_default` | 409 | The workflow is a task kind's dispatch default; `current.kinds` lists them |
+| `published` | 409 | A workflow with published versions cannot be deleted |
+| `persona_in_use` | 409 | No longer returned: an edit to a Persona in use raises an approval card. Kept for older clients |
+| `validation` | 400 | `request_publish` on a draft with errors; `diagnostics` lists them |
+| `unsupported_effort` | 400 | The Persona's provider and model do not offer that reasoning effort |
+| `library_result_too_large` | 413 | The result would overflow the MCP client's buffer. Narrow the request |
+| `unavailable` | 503 | A manager the operation needs is not available, or the MCP server could not reach the daemon |
+
+Every call passes through the daemon route `POST /mcp/workflow-library`, which checks the machine
+token, then the signed caller, then the flag, then the operation and its input. Each call is
+tagged `workflow_library:<operation>`, so Copilot may make every read at any time, and may write
+or ask for an approval only on a turn the operator started. On a wake turn the Copilot gate refuses a write with
+`copilot_wake_cannot_act` before it reaches the route.
 
 The **Follow the review** guided tour is the fastest orientation to the run side of
-everything below: it walks one real No-Mistakes Review run stage by stage, from the Settings
-rail's **Help & tours** footer or the ⌘K palette; see [guided tours](ui.md#guided-tours).
+everything below: it walks one real No-Mistakes Review run stage by stage, from Settings or the ⌘K palette; see [guided tours](ui.md#guided-tours).
 
 A Persona is a reusable Markdown review role, not an agent, terminal session, Foreman rule,
 or GitHub Inspector setting. Personas you create or import live in Mission Control's SQLite
@@ -319,8 +529,9 @@ General suits ordinary changes. Bug Fix trades general quality review for causal
 proof. High Rigor adds design and documentation review plus remote Inspector follow-through for
 complex work. The three implementation workflows begin with configured typecheck, test, and lint
 Commands in parallel.
-Unconfigured slots skip and pass. All presets use Foreman complete, live repair delivery, automatic
-resumption, and up to five repair rounds, subject to the existing trust and execution settings.
+Unconfigured slots skip and pass. All presets use Foreman complete, live repair delivery, and
+automatic resumption, subject to the existing trust and execution settings. See
+[Built-in repair settings](#built-in-repair-settings) for the default limits and overrides.
 The current versions pin no provider or model: each judge uses its Persona's routing, then
 the app-wide provider and model defaults. Earlier published versions retain their pinned Codex
 routing for existing bindings.
@@ -409,7 +620,7 @@ The durable No-Mistakes workflow ID remains
 The **Author what runs** guided tour walks No-Mistakes Review - its seven stages, its disabled
 Publish, and its binding control - after teaching the three assets it is composed of, and then
 follows one already-ended run of it - completed, cancelled or failed - into the Runs page and
-its session's Workflows tab. Start it from the Settings rail's **Help & tours** footer or the
+its session's Workflows tab. Start it from Settings or the
 ⌘K palette. See [guided tours](ui.md#guided-tours).
 
 Stage 1 is a deterministic gate: the [`typecheck`, `test`, and `lint` Commands](#command-nodes),
@@ -501,28 +712,51 @@ complete and Live. Live still requires the subsystem switch and repository allow
 every binding can override the version default. Version 1 retains its original Manual and
 Preview defaults for existing pinned bindings.
 
-Like the built-in Personas it is **app data, not your data**, and the workflow list marks it
-`Built-in`. Opening it shows it read-only: it draws in the Pipeline view with every editing
-affordance off, Archive and Publish are disabled, the settings rail does not take an edit, and
-there is a line saying why. **Duplicate** is the way to a version you own - the copy is an
+The workflow list marks it `Built-in`. Its graph is read-only, and Archive and Publish are
+disabled. See [Built-in repair settings](#built-in-repair-settings) for the fields you can
+edit in the settings rail. **Duplicate** is the way to a version you own - the copy is an
 ordinary workflow with its own name, editable, publishable, archivable, and never touched by
 an upgrade. Duplicating changes nothing about the built-in, which stays listed and stays
 bindable. To have new tasks use your copy, publish it and choose it in each task kind's
 **After work** row under **Settings → Tasks** (see
 [Dispatch an agent](dispatch-and-backlog.md), under **After work**).
 
-The one exception is **Maximum repair rounds**. On any built-in, that field stays live in the
-settings rail of both the Pipeline and Graph views, with its own **Save rounds** button. Saving
-it changes the round budget for that built-in on this installation and leaves its graph,
-policies, trigger and delivery as they were. The new value is shown on the workflow and on
-every one of its versions. Every new binding starts from it, including the bindings Foreman
-creates for dispatched tasks. A binding or run that already exists keeps the budget it copied
-when it was created; use the binding dialog or **Grant rounds** on a blocked run to change
-those. **Reset to** returns to the value this build ships, and a later build's new default is
-then followed again. The value is stored in the daemon's database through
-`PUT /api/workflows/:id/round-limit`, which accepts only `{ "maxRepairRounds": 1-40 | null }`
-and refuses a workflow you own (edit and publish its draft instead). Settings backups do not
-carry it yet.
+#### Built-in repair settings
+
+Repair settings are editable on every built-in in both Pipeline and Graph. **No-Mistakes Review
+(High Rigor)**, **General Review**, and **Bug Fix Review** ship with **15 maximum repair rounds**
+and **5** per judge; **Plan Validation**, **Local Plan Validation**, and **Documentation Review**
+ship with **10 maximum repair rounds** and **3** per judge (all with **Skip this judge and
+continue** selected). Saving repair settings applies to new bindings of any published version,
+including bindings Foreman creates. Existing bindings keep the settings they copied. Reset follows
+the defaults shipped by the installed build. For workflows you own, edit these fields in the draft
+and publish the version.
+
+#### Per-judge repair limits
+
+Set **Maximum repair rounds per judge** and choose what happens when a judge reaches its limit
+in Workflow settings. New workflow drafts default to **15** overall repair rounds, **5** per judge,
+and **Skip this judge and continue**. Built-in workflows ship with **15 / 5** for code reviews
+(**No-Mistakes Review (High Rigor)**, **General Review**, **Bug Fix Review**) and **10 / 3** for
+plan and documentation reviews (**Plan Validation**, **Local Plan Validation**, **Documentation
+Review**). Per-judge repair limits are always active by default.
+Each Persona node gets its own allowance after its first review. Repeated attempts and
+evidence captures within one round count once. Changing HEAD or the working tree during
+a repair keeps the judge's failure count, even though the new checkout needs fresh proof.
+Reattaching starts each judge with its full allowance. Commands and GitHub Inspector use their
+own budgets. Once the workflow uses its full repair allowance, a request for another
+repair is refused and the run moves to a blocked state.
+
+- **Skip this judge and continue** keeps the last verdict in the run record and skips that
+  judge for later repairs until the run ends or is reattached. Other judges and workflow gates can keep working.
+- **Pause and let me decide** pauses the run at the judge. In **Runs**, choose
+  **Skip judge and continue** or **Cancel run**.
+
+See [judge policy capture and inheritance](workflow-system.md#judge-policy-inheritance) for
+how bindings get their policy.
+Built-in repair overrides are installation settings
+in the daemon database. They are saved through `PUT /api/workflows/:id/round-limit` and are
+outside the settings backup.
 
 Because it always exists, its name is reserved: creating or renaming a workflow to
 `No-Mistakes Review (High Rigor)` is refused the way any duplicate name is. The one exception is
@@ -576,16 +810,24 @@ a seeding step that could half-run. It is compiled into the build beside the Per
 
 ### Workflow drafts and published versions
 
+A session can read drafts and published versions, and validate a candidate draft, through
+[workflow authoring through MCP](#workflow-authoring-through-mcp).
+
 A workflow is a chain of **stages**, and the **Pipeline** view is where you author one. It
-draws Session, the stages between it, and the End outcome; you add, remove and reorder stages,
-and everything structural is generated for you. Every fail returns to Session for repair, and
-the last stage's pass reaches End. Nothing is hand-drawn, so none of it can be got wrong.
+draws Session, the stages between it, and the End outcome. You add, remove and reorder stages,
+and Pipeline generates the connections. On the ordinary repair path, a failure returns the submission
+to Session. [Per-judge repair limits](#per-judge-repair-limits) govern what happens when a
+judge reaches its allowance. The last stage's pass reaches End.
 
 There are two kinds of stage, and the difference is what they do to the run:
 
+<a id="evaluation-stage-advancement"></a>
+
 - An **evaluation** stage holds one or more Persona reviewers and deterministic Checks. They
-  all read the same submission, a stage of two or more gets its all-pass Join, and the stage
-  moves on only when every member passes.
+  all read the same submission. A stage with two or more members uses an all-pass Join that
+  waits for a passing result from each member. A judge skipped under
+  [per-judge repair limits](#per-judge-repair-limits) supplies its own passing result.
+  The Join still waits for passing results from the other members.
 - A **[session action](#session-actions)** stage holds exactly one action and no members. It
   does not judge the work - it *sends* an instruction to the bound session, waits for that
   turn to finish, and captures fresh evidence. Its outgoing seam says `complete`, never
@@ -594,8 +836,8 @@ There are two kinds of stage, and the difference is what they do to the run:
 
 A brand-new workflow opens on Session, one empty stage affordance, and End - opening it never
 edits it. Picking a Persona from the stage's inline list makes it stage 1; picking a second
-makes the two run **in parallel on the same submission**, both of which must pass before
-anything moves on. That is the whole gesture: two picks, no validation error. A version
+makes the two run **in parallel on the same submission**. See
+[how an evaluation stage advances](#evaluation-stage-advancement). A version
 published with that shape runs correctly on any build, but an older build refuses to
 re-publish it.
 
@@ -615,7 +857,7 @@ connect the directional handles: Session emits `submitted`; a Persona, Check or 
 `pass` and `fail`; a session action emits only `complete`; failures may return to Session for
 changes. Session needs at least one `submitted` route and may fan out to several. A Join needs
 both outcomes from at least two distinct predecessors, waits for one result from each, and
-passes only when all passed; a predecessor may be a Persona, a Check or another Join, and
+passes only when every result is `pass`. A predecessor may be a Persona, a Check or another Join, and
 never a session action - an action produces no verdict for a join to aggregate. Cycles are
 legal only when they include Session. Persona-only cycles are rejected because they could
 spend repeatedly against unchanged work. There is no checkpoint node and GitHub Inspector is not a
@@ -640,6 +882,16 @@ final gate is GitHub Inspector. It is a projection of the completion policy and 
 no drag handle, no member list, no graph edge and no delete, it is marked `Fixed`, and its
 switches are the ones in the settings rail. End is still where the graph succeeds; GitHub Inspector
 claims that success afterwards. A workflow whose final gate is None shows no footer at all.
+
+### Evidence preflight
+
+In **Workflow settings**, choose **Evidence preflight** for a custom draft. **Off** keeps
+evidence gaps advisory. **Criterion mapped** pauses review for missing required evidence
+before a Persona or Check runs. The choice autosaves in both Pipeline and Graph. Publish
+to apply it to a new version. Earlier versions and their bindings keep their original policy.
+To change this setting on a built-in, duplicate it first. Restore an archived workflow to edit it.
+
+If the evidence tray is full, see [text limits and withdrawal rules](#workflow-text-withdrawals).
 
 ### Per-node provider and model
 
@@ -794,15 +1046,40 @@ its eight-second exit linger, or a session that ends for good, is evicted, and e
 its binding. The run is blocked straight away (**session gone**), and the action then blocks as
 `session_lost` because the binding no longer names its session. Neither the automatic re-check
 nor **Check the action again** applies there, because both need an active binding. To resume
-the run, open **Bind workflow** on a live session in the same checkout, with the same agent, and
-choose **Reattach only**. The run then waits at `reattached_resubmit_required` and offers its next
-round. Otherwise cancel it. The run page and the resubmit refusal both name this way out. A
-step the session already did by hand, such as opening the pull request, is seen by that next
-round's evidence and its Pull Request action, so it is not lost.
+an unfinished task, open **Bind workflow** on its replacement session and choose the same
+published version. The server checks the agent, checkout and repository together with the task
+or work unit. **Reattach only** opens the run at `reattached_resubmit_required`. Register fresh
+evidence and explicitly resubmit, even if nothing changed. Automatic resumption and Foreman
+completion wait for this step. If the original owner cannot be verified, cancel the old run and
+start a new review. Completing a task cancels any unfinished run and archives its binding.
+For a hand-started session without a task or work unit, recovery requires both the original
+session ID and the original conversation key. Linking the first task to that conversation
+records it as the owner. Reassigning the session does not transfer the review.
 
-An instruction the session positively **refused** was never typed: its driver or pane turned the
-write away. The action blocks as `delivery_refused`, and a restart never sends it again on its
-own, because nobody re-authorized the write. The run's next move is **Send the action again**,
+The timeline records the session name and identifier at the time of each event, including the
+last owner when a session disappears. Reattachment records both endpoints and the request
+surface. A signed MCP request also identifies its caller. Older events without owner snapshots
+remain unattributed. The dashboard label uses same-origin request information and cannot
+authenticate a person.
+
+A new round after reattachment starts with fresh checks, judges and evidence. The same rule
+applies when a manual or automatic repair captures a different HEAD or working tree. Earlier
+rounds remain in history. Their passes, spent check allowances, images, logs and coverage
+cannot satisfy the new review. A previous Pull Request action cannot resume on a replacement.
+If the old session answers an in-flight delivery after reattachment, the delivery keeps its
+receipt. That answer cannot change the new review's state or restart the action.
+The daemon checks the reviewed head and tree again before sending a publication prompt.
+
+If the checkout commit or tree changed after review, **Resubmit** starts a fresh review of the
+current checkout and spends one repair round. The run and its MCP recovery choices explain why.
+The same applies when a packet depends on an obsolete instruction, skill command or review.
+A **Retry** request for such a packet records `delivery_retry_refused` without sending it or
+spending a round. If no repair rounds remain, the run explains why Resubmit is unavailable.
+A temporary failure to read the checkout still blocks publication and allows **Retry**.
+Older refusals that reported a changed checkout require a fresh review.
+
+When a session's driver or pane **refused** an instruction, nothing was typed. The action blocks
+as `delivery_refused`, and a restart never sends it again on its own, because nobody re-authorized the write. The run's next move is **Send the action again**,
 offered through `retry`. The Deliveries tab's **Retry** does the same. Both re-arm the same packet,
 return the action to waiting and send the packet once, spending no repair round. They are offered
 on a Live binding, while it still names the session and conversation the packet was addressed
@@ -835,6 +1112,55 @@ repository has no changes to publish. Duplicating it keeps
 that completion and that skill, so you can rewrite the instruction without losing the adoption
 proof.
 
+The default-on `pull-request-writing` flag lets the operator
+[edit or import the active skill](skills-and-settings.md#edit-the-pull-request-skill) in Settings.
+For example, a team can use `fix(api): preserve the response (MC-42)`, replace the shipped
+headings with **Impact** and **Verification**, require a migration note, and place screenshot
+proof in a comment. Mandatory repository fields, task requirements and
+[release title rules](release-verification.md#choosing-the-release-version) still apply to each
+changed repository.
+
+Review the implementation, plan and evidence first. No PR text needs to be staged or
+reaffirmed. After review, the Pull Request action or Inspector handoff invokes the skill in
+the issued checkout. The session calls `get_pull_request_writing` with version 1, operation
+`publish` and the issued repository slot. It uses the current Markdown, even for a frozen
+action that mentions an earlier format. The response includes evidence names, captions,
+digests, availability and inheritance for this submission, plus any publication requirements
+deferred by evidence readiness. Check the actual results and
+publish relevant current proof. Include required attachments, redact sensitive data and
+verify that images render with alt text. Summarize logs unless the task or repository
+requires the full output. The session checks GitHub's final title, body and required comments.
+Reviewers judge the work and its evidence without approving each word of the PR.
+
+**Upgrading an active run.** Old snapshots, findings and deliveries remain in history.
+Ignore old staging instructions. Refresh the session's tools and skill. In Runs, resubmit
+a waiting draft preflight to capture a fresh segment in the same round. For blocked draft
+capture or exhausted preflight, start a repair round, confirming unchanged work if needed.
+[Startup recovery](#automatic-recovery-before-review) checks interrupted captures on the same
+checkout. Resolve any uncertain delivery before starting a new review.
+If the budget is exhausted or an obsolete packet cannot be retried, cancel the old run and
+start a fresh review. Keep any existing PR on the same branch and verify it before editing.
+No database edits or new PR are needed for recovery.
+
+The daemon retains the issued checkout, work episode and intended base independently of
+writing preferences. After review, the Pull Request action, its delivery and the Inspector's
+read-back use the checkout and work episode the review recorded. They do not ask the live session
+again, so a daemon restart, a session reset or a task marked done after its merge does not block
+publication. GitHub's record of the branch, head, tree and base remains the proof. A legacy review
+without that record, or a no-change proof, still resolves the checkout from the live session. For a non-stacked task, a directive such as `PR base: release+hotfix`, a sentence naming the branch, or a literal
+base argument in a GitHub PR creation example selects the primary repository's base. An explicit
+destination that cannot be resolved requires clarification. The repository default applies when
+the task has no named base. Capture records the base selection for each reviewed repository.
+Changing that selection requires a fresh review, even when the checkout is unchanged. Stacked
+reviews keep their parent identity and follow the parent's live state. An explicit base that
+conflicts with the stack requires confirmation before publication. A no-change proof uses the
+tip advertised by `origin` for the named branch or the repository default. If Git cannot verify
+that tip, the workflow has no proof that publication can be skipped. Legacy Inspector workflows
+check the proof again after review. If it fails, submit a fresh review. For an existing PR,
+include its URL in the signed publication read before editing. Resolve conflicts with human
+edits before retrying. A verified unchanged checkout gets a no-change acknowledgment.
+Custom actions with other completion contracts retain their own prompt and skill.
+
 PR phases share **Settings → Skills → Always create draft PRs** with the Pull Request skill.
 When enabled, new PRs are drafts and only the human promotes them to ready for review. A draft
 still counts as an open PR for this phase. The runtime instruction also reaches actions frozen
@@ -842,13 +1168,15 @@ in older versions and the **Prepare PR in session** handoff; it asks the agent t
 setting immediately before creation. CI follow-through never authorizes promotion. See the
 [shared setting](skills-and-settings.md#skills-every-session-mixed-reload-behavior).
 
-What the daemon has to see before the stages below it run, and before End:
+The daemon checks these conditions before the action completes.
 
-1. the packet was confirmed sent, something newer than the send anchor proved the session read
-   it, and the session has since settled without a question outstanding;
-2. Mission Control has **adopted** a pull request - the same ledger the
-   [GitHub Inspector](inspector-and-shipping.md#inspector-automated-pr-review) reviews from, which only records pull requests it can prove are
-   ours.
+1. The packet was confirmed sent, something newer than the send anchor proved the session read
+   it, and the session has since settled without a question outstanding.
+2. Mission Control has **adopted** a pull request into the
+   [GitHub Inspector ledger](inspector-and-shipping.md#inspector-automated-pr-review).
+3. GitHub confirms the scoped publication's repository, intended base and head.
+   A URL alone cannot complete the action. The PR's branch name is not compared: the session can
+   create or rename its branch after the review.
 
 When Mission Control verifies there are no changes to publish, the action completes and Runs
 explains **No changes to publish**. If required proof is unavailable and no PR was adopted,
@@ -857,20 +1185,82 @@ and blocking release any sibling repository's held feedback. See the
 [Pull Request adapter contract](agent-guides/change-contracts.md#the-pull_request-adapter)
 for the proof and continuation rules.
 
-None of that can be satisfied by the session saying so. A pull request URL on the session card
-is a lookup hint and nothing more. The durable adoption record is the proof that the creation
-command succeeded. The daemon still compares the observed repository, branch, pushed head, and
-content tree with the workflow evidence, but those comparisons are diagnostics rather than a
-second definition of whether the PR action happened. Adoption completes the action even when
-the provider poll has not populated repository, branch, state, or pushed-ref metadata yet; the
-missing comparison values are retained as warnings.
+While a Pull Request action is waiting, Mission Control periodically looks for an open PR on the
+branch in the bound checkout's GitHub origin, including PRs opened through GitHub's API or web UI.
+The general poller can also prompt a lookup. When multiple open PRs share that branch, the workflow
+continues only if exactly one targets the intended base. Before adopting a discovered PR or a PR the session
+supplies by URL during the publication handoff, the daemon verifies the repository, intended base,
+and reviewed content. A different commit can publish the reviewed tree. If the branch has
+already moved to different content, the workflow checks
+[what was originally published](#repairs-pushed-after-review).
+Transient GitHub failures leave the action waiting for another observation.
 
-The tree comparison is content-semantic rather than commit-semantic. A packaging commit may
-change author, message, parent, or commit id without changing reviewed content. If the published
-tree or pushed ref differs, the action completes with a durable **PR opened with warning**
-notice, preserves both identities, and activates its `complete` route. Inspector and every other
-downstream stage can continue. When the run finishes, **Run this review again** captures the
-published state for a fresh full workflow run.
+**Recheck pull request** appears in **Runs** while the Pull Request action is **Awaiting PR**
+(`awaiting_pull_request`) and the run has an active session binding. The same conditions
+apply to `trigger_workflow_action` with `action: "retry"` for that action. A recheck looks for a
+new or reopened pull request in the original action attempt and review round. If a check is already
+in progress, the requested lookup follows it while the action is still waiting.
+
+A pull request URL on the session card is a lookup hint. The adoption ledger can establish
+publication before the poller fills in the session's PR details. For an already-adopted PR,
+differences between the pushed and checked-out commits can appear as a **PR opened with warning**
+notice. A packaging commit can have a different ID and still contain the reviewed tree.
+
+While verification is pending, a temporary read failure or conflicting observations leave
+the action waiting. A confirmed mismatch with the intended repository or base blocks the action.
+
+<a id="repairs-pushed-after-review"></a>
+**Repairs pushed after review.** When Pull Request leads directly to End, the action finishes
+once Mission Control verifies the original publication. This includes workflows with a GitHub
+Inspector gate, such as No-Mistakes Review. Merging main, addressing review comments or adding
+tests can change the head before discovery, during verification or while Inspector is reviewing.
+These pushes do not need a failed check or an Inspector finding to explain them.
+
+Mission Control saves the PR and opening commit for this delivery. Late discovery checks GitHub
+branch history and the original commit's tree. The repository, PR and intended base branch
+must match. Advancing the tip of that branch does not invalidate the verified opening.
+The [Inspector gate](inspector-and-shipping.md#completion-and-status) can follow a verified
+move from a merged stack parent to the default branch. Other confirmed base branch changes
+require a fresh review.
+
+For a final action with `inspector_only`, the opening push can already include changes after
+review. For example, a session can commit the reviewed files, merge main, resolve conflicts
+and add a test before pushing. If the opening commit differs, Mission Control checks its Git
+history in the issued checkout. It must contain the reviewed commit, even if the files match.
+An abbreviated ID from an older review must resolve to exactly one commit in that checkout.
+For work reviewed before commit, the session's commit must have the exact reviewed files
+and the same parent as the private review snapshot. Unrelated history and a combined commit
+that never contained the reviewed snapshot fail this check.
+
+This proves the reviewed work appeared in history. Later commits can change or even undo
+it. Those changes remain unreviewed by Personas. GitHub Inspector reviews the current PR
+and unresolved findings still block completion.
+
+**Runs** shows the opening commit and the latest observed push on the Pull Request action.
+When the opening already contains unreviewed changes, the notice names the last reviewed
+commit and the opening push separately. When Git can replay the latest merge of main
+on the branch since review, the notice counts files changed automatically by main and
+files requiring conflict resolution separately. The merged commit must be on main's
+first-parent history. A side branch merged separately into both branches does not count
+as a merge of main. If GitHub's main tip is newer than the last
+fetch, Mission Control checks the merge parent against the last fetched `origin/main`, or
+the local `main` branch if there is no tracking ref. It replays the original merge parents,
+so later changes on main do not affect either count. This analysis only describes the
+merge and never decides whether to accept the push. The opening notice remains visible even when
+a later push restores the reviewed files before Mission Control discovers the PR.
+The Inspector details retain the opening notice as review advances. The publishing session
+reads the requirements with the PR URL, puts the same review boundary in the PR note,
+updates the latest commit after a push and verifies the note on GitHub. For example, “Changes after `abc123456789` through `def123456789`
+are unreviewed by Personas.” That distinction remains visible after Inspector clears the PR.
+
+| What follows Pull Request | How later pushes affect the run |
+|---|---|
+| End with no completion policy, as in Bug Fix Review | The run finishes on the verified publication. |
+| GitHub Inspector with `inspector_only` | Inspector reviews the latest head. Open findings, missing review proof or required checks that have yet to pass keep the gate open. |
+| GitHub Inspector with `restart_workflow` | The action retains its publication. The gate still requires fresh workflow review for changed content. |
+| Further workflow stages | The action verifies the head those stages consume. Without Inspector, only a proven failed-CI repair can replace the reviewed tree there. |
+
+See [Completion and status](inspector-and-shipping.md#completion-and-status) for gate checks.
 
 **Downgrade compatibility:** the no-change result stores a `no_change` expectation that older
 builds cannot read. Keep a build that supports this result when inspecting or resuming those
@@ -901,9 +1291,9 @@ existing delivery authorization still applies. Other completion kinds and on-dem
 actions receive no CI policy. The existing legacy missing-PR handoff is unchanged.
 
 The instruction is not a new CI completion gate. Sessions report absent or unavailable checks
-and concrete external blockers accurately. CI repairs and rebases may produce an advisory ref or
-content warning, but they do not stop the PR action. Inspector comments and merge authority remain
-with their existing owners.
+and concrete external blockers accurately. A rebase can preserve the reviewed tree.
+For pushes after verified publication, the [rules above](#repairs-pushed-after-review) apply.
+Inspector comments and merge authority remain with their existing owners.
 
 When a [Wait for CI](#wait-for-ci) node follows the action, the CI instructions are left out
 whatever the preference says: the node owns CI for that pull request, and an agent chasing the
@@ -921,35 +1311,32 @@ independent of the CI preference, so either can be on without the other. It is r
 newly prepared packet and frozen with it, like the CI policy. Where a Wait for CI node follows
 the action, the node handles a conflict itself, as described below.
 
-**Mission Control never polls GitHub for this.** The creation hook durably adopts the pull request.
-The GitHub Inspector's existing poller is the only thing that later asks the provider for
-comparison metadata, and the PR action never waits for that optional diagnostic enrichment.
+The creation hook durably adopts the pull request. Branch discovery and publication read-back
+query GitHub directly. The PR action can proceed without the optional comparison metadata that
+GitHub Inspector records when it polls adopted PRs.
 
-While it waits, the run says which of four things it is waiting for, because the remedies
-differ:
+Runs can show these current and historical states.
 
 | State | What it means |
 |---|---|
-| **Awaiting PR** | The turn finished and no pull request was durably adopted for it or identified on the checked branch. |
-| **Awaiting push** | Historical state from older daemon versions; a pushed-ref mismatch now completes with a warning. |
-| **PR on another repo** | Historical state from older daemon versions; a repository mismatch now completes with a warning. |
-| **PR on another branch** | Historical state from older daemon versions; a branch mismatch now completes with a warning. |
+| **Awaiting PR** | The action still needs an adoption or a current GitHub observation confirming the publication. |
+| **Awaiting push** | Historical state. A moved head needs a matching tree or authorized repair proof. |
+| **PR on another repo** | Historical state. Verify the origin and the PR source repository. |
+| **PR on another branch** | Historical state. The source branch is no longer compared with the reviewed one. |
 
 Mission Control attributes an adoption opened during this action to it only when the pull request
 belongs to the bound session and was adopted after the instruction was delivered. A pull request
-adopted earlier is covered by the separate rule below. Once that durable fact exists,
-a closed or merged state, a moved checkout, a changed pushed ref, or missing provider metadata is
-reported on the completed action. None sends a repair packet or spends a repair round.
+adopted earlier is covered by the separate rule below. Earlier reviews use the checkout identity from the historical draft record or the issued
+binding if no draft was saved. The action verifies the publication against GitHub either way.
+The action can remain waiting while GitHub is unavailable or block on a confirmed mismatch.
 
-A pull request the bound session adopted **before** the instruction was delivered also completes
-the action, so a session that finds its existing pull request and opens no duplicate is not left
-waiting. It must belong to the same session, still be open (or have been observed merging
-during the action wait), resolve to this checkout's
-repository, and have no observed branch or state that contradicts it. When the ledger recorded
+A pull request the bound session adopted **before** the instruction was delivered can also satisfy
+the publication requirement. It must belong to the same session, still be open or have been
+observed merging during the action wait, and resolve to this checkout's repository. The observed
+branch and state must be consistent with those requirements. When the ledger recorded
 the checkout it was opened from, that must match this one too; when it recorded none, the looser
-rule applies and the completion warning says so. The branch and state are normally unobserved
-here, because only the GitHub Inspector's poller records them and it does not run while the
-Inspector is disabled.
+rule applies and the completion warning says so. An adoption made by the creation hook may lack
+branch and state metadata until the Inspector observes the pull request.
 
 A pull request that **merged before** the action was delivered can also satisfy it. Mission
 Control reads the retained Inspector observation for the same repository and branch and resolves
@@ -1173,9 +1560,9 @@ and 10 minutes for the remaining slots.
 The effective value is frozen when an attempt starts. A later catalog edit cannot change a
 running process or rewrite a completed result.
 
-**A Command runs once per workflow run by default.** Beside the command itself, each slot
-carries **how often this Command may run** - how many times it may actually execute inside a
-single workflow run, counted across every repair round. The default is **once**, and the
+**A Command runs once per reviewed checkout by default.** Each slot sets
+**how often this Command may run** across rounds of the same run with the same HEAD and tree.
+Reattachment or a change to either Git identity starts a fresh allowance. The default is **once**, and the
 ceiling is 21, which is the initial submission plus the repair-round ceiling and therefore
 means "every round, without ever being skipped".
 
@@ -1627,8 +2014,8 @@ exact Persona Markdown from the version route.
 
 **Settings > Workflows > Judge passes** offers **Skip judges that already passed**, enabled
 by default, including for saved settings that predate the option. Each Persona judge node needs
-to pass once within a workflow run: if one passes and another fails, subsequent repair rounds
-reuse the earned pass and run the remaining judges. Runs shows **Not re-run** with a link to the
+to pass once for the current review. If one passes and another fails, subsequent repair rounds
+can reuse the earned pass while the attachment, HEAD and working tree stay the same. Runs shows **Not re-run** with a link to the
 round that earned the pass. Disabled nodes and cancelled or unsuccessful attempts do not earn
 passes. Separate runs and separate nodes using the same Persona earn their own passes.
 Adding, editing, or removing critical feedback requires that judge to review again. Once it
@@ -1641,6 +2028,23 @@ outcome. Commands retain their own execution budgets, and Session actions and co
 gates still follow the workflow graph.
 The checkbox appears above the consent controls. **Allowed repositories**, including its Trust
 link, sits below the **Workflow Commands** toggle.
+
+**Settings > Workflows > Check concurrency** sets how many local Commands (typecheck, lint, test
+and the other build slots) the daemon runs at once, across every run. It defaults to 2, accepts 1
+to 16, and is also a `mission_settings` key, `workflows.checkConcurrency`. A Command beyond the
+limit shows **Queued**. Admission follows arrival order unless a controller
+[prioritizes an overdue check](#workflow-check-controls-preview). Hover the chip to read how long
+it has waited and what for. The
+limit applies to a running daemon within a second. A raise admits waiting Commands at once, before
+any check has finished. A lowering never stops one that is already running, and a Command waits
+until fewer checks than the new limit are running, which can take more than one finishing. Each running
+check also holds a pooled worktree that dispatched sessions draw from, so raise it only as far as
+the machine and the repository's pool allow. A CodeRabbit review is not counted: the review runs
+on the vendor's side, so it neither waits for a slot nor holds one. CodeRabbit is queued only
+behind another CodeRabbit review of the same run. A Command disabled for the run (including one
+disabled while already queued) or whose per-run execution allowance is already spent also
+bypasses the check queue and settles without waiting for a slot, except for a Local Inspector
+attempt that already holds an active reservation.
 
 Workflow settings also store binding defaults: Manual or Foreman-complete trigger, Preview
 or Live delivery, and a repair-round limit. Foreman complete plus Live is the default for
@@ -1717,14 +2121,14 @@ forward and names the other:
 
 - **Accept objective as is** records the pending instructions as steering and confirms the
   current objective as the completion contract, through the same route as the
-  [Foreman drawer's control](foreman.md). The notice and the chip's stalled state clear as the
+  [Intent tab's confirmation](sessions.md#the-intent-tab). The notice and the chip's stalled state clear as the
   goal resolves, and Foreman verifies the work and claims the run on its next tick. It is offered
   only when the goal has an objective.
 - **Submit bound version** is the dialog's existing footer button, which the notice names rather
   than repeats. The run freezes the objective as it stands.
 
-With the `editable-intent` preview on, a manual submission is refused while an
-[intent card](sessions.md#intent-cards-preview) is open for the conversation: the daemon answers
+With `editable-intent` on (the default), a new manual submission is refused while an
+[intent card](sessions.md#intent-cards) is open for the conversation: the daemon answers
 409 with the code `workflow_intent_proposal_open` and the card's `reviewId` in `current`, and the
 dialog shows the refusal with a link to the card. Answer the card, then submit again. A run
 already in progress does not start another round until the card is answered, the existing rule
@@ -1743,9 +2147,14 @@ continue in the background. The first request is acknowledged with HTTP `202`; r
 request key returns the same row with HTTP `200`. One submission captures one shared snapshot
 for every concurrent Persona. It preserves the raw goal, refined goal when present, human
 decisions and rationale, repository HEAD and diff, transcript evidence, repository standards,
-and prior Persona feedback. Confirmed workflow packets are matched to the transcript turn at
-their durable delivery byte anchor and excluded from both transcript evidence and human decisions,
-including after a daemon restart. A later human turn that repeats the same text remains evidence.
+and prior Persona feedback. Capture uses delivery receipts and transcript anchors from the
+conversation, including earlier runs. It checks the delivered text as the harness records it,
+including Claude's formatting between a slash command and its arguments. Confirmed workflow
+packets and Claude records marked `isCompactSummary: true` are excluded before counting
+transcript slots or freezing human decisions. Explicit human attribution takes precedence
+over the summary marker. A pasted continuation without the marker remains a human turn,
+even when it starts with Claude's exact preamble. This also applies when adopting an intent.
+A later human turn that repeats a packet has its own message ID and remains a decision.
 Capture freezes the transcript window at a byte offset. Progress and tool events appended
 after that offset stay outside the review, including when capture retries a repository seal.
 A worker establishes the initial file identity, byte offset, and prefix hash together.
@@ -1869,20 +2278,54 @@ with the snoozable flag. The daemon accepts that format and records the review's
 Existing rows without provenance still use their stored snoozable flag.
 Submit an input-review answer in the Mission Control desktop app to give it authority over
 the run's requirements. The daemon verifies the exact answer through the desktop before
-recording that authority. Other clients can still answer the question for the session.
-If the desktop app is connected to a standalone daemon, it asks before sending an
-answer to the session without recording it in workflow history.
+recording that authority. A single unmodified **Retry the failed call** selection on the
+owning session's current, daemon-worded recovery form stays in review history as an operational
+answer. It leaves the requirements digest intact so the retry can use the same snapshot.
+Added instructions, edited forms and unrecognized offers retain ordinary decision handling.
+Other clients can still answer the question for the session.
+If the desktop app is connected to a daemon it did not start, such as the
+[background service](background-service.md) or a daemon launched on its own, that daemon has no
+private channel to the shell and cannot confirm the click. It reports
+`workflowDecisionChannel: false` on `GET /api/health`, and the answer form says before Submit that
+the answer goes to the agent but is not recorded as a workflow decision. Submit then sends it to
+the session in one step and arms no click.
+
+The send controls wait for a health answer read when the card appears and again each time the
+window regains focus. That takes milliseconds on loopback and at most three seconds from a busy
+daemon, because the shell arms a click only during the click itself and the click cannot wait for
+it, so no earlier answer is trusted at click time. Only the newest read decides how Submit sends.
+The previous answer stays on screen while a read runs and is dropped if that read says nothing, so
+a daemon the app has since changed is never treated as the old one.
+
+A daemon that reports nothing, such as an older build or one that did not answer in time, is still
+asked first. If it refuses with `workflow_decision_channel_unavailable`, the form keeps the draft,
+names the cause in the error and offers **Send answer to session only**.
+
+A spoken answer to such a question has no session-only send, because the server refuses an
+unconfirmed one. The voice form's "send it" is available only while the Send button is, so a spoken
+send waits for the pending health read exactly as a click does. When the daemon has reported that it
+cannot confirm, the card refuses the spoken send itself, with no request to the daemon. It ends the
+voice fill, keeps the words in the field and says nothing was sent, and the button then sends them
+session-only. The note on a card that can be answered by voice says so beforehand.
+
+When the daemon reported nothing, a spoken send stops one step later, still on the card. It reaches
+the desktop authorization check, and the shell arms a workflow decision only during a trusted click
+or dialog shortcut, which speech is not. The card shows "The desktop could not verify this answer"
+and sends nothing, so no request reaches the daemon and there is no 409. The words stay in the field.
+The button then submits them like any typed answer, which asks first as described above.
+
 When the same run moves between sessions, both reviewers receive eligible answers recorded
 after the original freeze while the answering session was attached. Returning to a session
 keeps its earlier attached answers and excludes answers from the gap.
 
-If a conflict surfaces without a pending question, enable the **Workflow decision recording**
-preview and open the affected active run in the Mission Control desktop app. In **Intent**,
+If a conflict surfaces without a pending question, open the affected active run in the Mission
+Control desktop app. **Workflow decision recording** (`workflow-decision-recording`) is on by
+default; an operator who switched it off turns it on again under **Settings > Feature flags > Advanced**. In **Intent**,
 enter the decision and click **Record decision**. The app's
 own daemon verifies the click for the exact decision and run before writing it to the run history.
 A fresh resubmission applies the decision even when the checkout has stayed the same. Recording
 a decision neither starts a submission nor changes the run's repair allowance.
-An external result can refresh its review only from its original pinned commit and a clean
+A Preview handoff can refresh its review only from its original pinned commit and a clean
 checkout. If a decision changes after Persona review, the Inspector gate waits for fresh
 evaluation before completing the run.
 
@@ -1891,7 +2334,7 @@ without adopting the durable objective or its new provenance fields mid-run.
 
 <a id="a-run-adopts-an-approved-intent"></a>
 
-**A run adopts an approved intent.** With the `editable-intent` preview on, a run in progress
+**A run adopts an approved intent.** With `editable-intent` on (the default), a run in progress
 reviews the intent the operator approved. When the operator edits the intent in the session's
 Intent tab, reverts a change, or accepts an intent card, every live run of that conversation
 takes the new intent in the same write: its next round is judged against it, its criteria are
@@ -1907,7 +2350,7 @@ intent. `mctl` reaches the same action through its door (see
 [the intent door](headless-mode.md#one-global-status)). An adoption starts no round by itself: the next
 round starts the way rounds start, and a parked run whose checkout is unchanged may resume once
 it has adopted an intent newer than its last judged round. A finished run and a run created
-before intents were frozen cannot adopt. With the preview off no adoption is written and the
+before intents were frozen cannot adopt. With the flag off no adoption is written and the
 apply routes are closed, while adoptions already written stay in force.
 
 A deterministic intent fingerprint covers only the raw/refined goal and deduplicated genuine
@@ -1924,20 +2367,18 @@ instead of falling back to the live Goal, and the run stays visible and diagnosa
 Repository state, transcript evidence, evidence metadata, prior Persona feedback, automated
 deliveries, and author coverage never enter criterion extraction. A separate source reconciliation call receives only those stable criteria
 and bounded author claim ids and text. Its schema and failure boundary are independent, so invalid
-mapping output leaves stable extraction intact and fails closed to deterministic mappings. Each
+mapping output leaves stable extraction intact and fails closed to deterministic mappings. The
+mapping prompt names its required keys, and a second mapping attempt after an unusable reply
+states what was wrong (the schema issue, never the reply), so a provider that cannot enforce the
+schema is not handed the identical request twice. Each
 150-second attempt cannot replace the raw evidence. An unparsable reply gets one fresh 150-second
 attempt; invalid, timed-out, or unavailable stable compaction produces a deterministic visible
 fallback.
 
-Preflight checks locally inspectable work, including requested draft PR title and body content
-and deviation notes. Criterion extraction preserves publication-only outcomes as explicitly
-classified criteria and records publication details in constraints. The daemon defers their proof
-only while the pinned graph still has a pending Pull Request action.
-Personas apply the same boundary on initial and repair rounds, while continuing to check draft
-content, implementation, tests and other deliverables. The Pull Request action reads back the
-created or updated PR from GitHub, verifies its title and required notes, and returns the verified
-URL. This publication instruction also accompanies existing frozen action prompts. It does not
-change the action's durable adoption check, Inspector checks, CI policy, or other evidence gates.
+Evidence preflight checks local implementation, plan and test proof. Criterion extraction
+preserves publication-only requirements, including PR wording and deviation notes. Proof can be
+deferred only while the pinned graph still has a pending Pull Request action. The publishing
+session verifies required notes and evidence on GitHub and returns the verified URL.
 Already-frozen criterion identities and wording remain immutable; existing runs can classify
 missing publication timing without rewriting the rubric or historical submissions.
 
@@ -1952,9 +2393,35 @@ its exact output directly through the existing evidence tool, so normalized tran
 ordinary tool-result bodies do not lose the proof. This is a bounded evidence intake, not a daemon
 command-execution endpoint; Check nodes remain the server-observed execution path.
 
+<a id="workflow-text-withdrawals"></a>
+
 Text artifacts and completed-command outputs share a 48-item limit, with at most 64 KiB
-per artifact and 384 KiB combined. Command and exit-code framing counts toward these byte
-limits. The complete serialized workflow context must also fit its 2,000,000-byte limit.
+per artifact and 384 KiB (393,216 bytes) combined. Command and exit-code framing counts
+toward both byte limits. These limits apply to the conversation's staged text across intent
+episodes and to each submission. The complete serialized workflow context must also fit its
+2,000,000-byte limit.
+
+Superseding or withdrawing a claim leaves its files available for other claims. To free space,
+pass the obsolete text or command `clientItemId` values in `withdrawClientItemIds` on
+`submit_workflow_evidence`. For example, when registering the next plan revision, include
+`"withdrawClientItemIds": ["plan-21-a", "plan-21-b"]` and update the existing claim to link
+the new files. You can also withdraw claims with `withdrawClientCriterionIds`.
+
+Do not register and withdraw the same `clientItemId` in one request. If an ID in
+`withdrawClientItemIds` also appears in `images`, `artifacts` or `commandOutputs`, the
+protocol rejects the entire request, even if the ID is unknown or already reserved.
+Otherwise, the daemon ignores unknown and already reserved IDs in the withdrawal list.
+
+If the withdrawal list includes a staged image, the daemon rejects the entire request
+with `invalid_text_withdrawal`. A surviving staged link, including one retained for
+another repository, also prevents removal. The daemon applies all changes in one
+transaction, so a refusal leaves the tray and claims unchanged. Files on disk and
+frozen submissions stay intact.
+
+A 409 `artifact_aggregate` reports the current usage, byte limit, proposed size and staged text
+IDs with their byte counts. A request that exceeds the limit by itself must be reduced. When
+a request fits on its own but conflicts with staged text, the daemon records that refusal for
+[Foreman's completion review](foreman.md).
 
 The same tool and dashboard composer accept `coverage` claims. Each claim carries a stable
 caller-owned criterion id, the criterion text, an author-selected proof class, an issued
@@ -2029,18 +2496,46 @@ changed, missing, oversized, or invalid source blocks the whole run in the histo
 `image_evidence_capture` recovery phase. Explicit retry of a capture fault revives the same
 submission and therefore the same reserved bytes.
 
+When the live GitHub base of a stacked review cannot be read because of a
+[GitHub limit or network failure](inspector-and-shipping.md#github-retries-and-quota-logs),
+capture waits in the same submission and verifies the base again. Automatic
+recovery continues for other runs while it waits. A stage exception keeps its
+original capture and attempt count across sweeps. Waiting on a known pause
+uses no attempt. The same retries cover DNS and other transport failures during
+`git fetch` and `git ls-remote` when verifying the branch tip. These Git reads
+can use a different remote or credential, so they do not pause the GitHub API.
+Missing or mismatched local repository configuration still fails immediately.
+Network failures wait five seconds and then ten seconds. After three failed
+attempts, the run card shows the cause and the usual
+manual recovery remains available. Capture never substitutes a cached base.
+
 A repository snapshot can also block capture. The free-space guard records
 `artifact_storage_space` when a write would cut into the 64 MiB reserve.
 `ENOSPC` means the filesystem reported that it ran out of space during capture.
+If the checkout also changed, the failure names the affected input and keeps the
+disk-space remedy. Automatic capture attempts stop at the first space refusal.
 Free space on the volume holding Mission Control state. For the latest failed
 manual or session-triggered submission, **Retry repository capture** reuses the
-same round and its reserved evidence, even at the repair limit. If the operator
-chose **Review it anyway**, retry honors that decision for the same submission.
+same round and its reserved evidence, even at the repair limit. Retry honors the
+operator's decision to review an unchanged checkout for that submission.
 The dashboard keeps retry as the primary action if a fresh request reaches the round
 limit. To include new evidence, grant more rounds if needed, then start a fresh
 repair round and select its images. Granting rounds alone leaves the reservation intact. Other submissions keep their usual resubmission
 or external-source replay path. Prior review evidence and snapshots remain available
 under the normal retention policy.
+
+When both candidate captures detect repository changes, a new local submission can report
+`repository_capture_changed`. This includes an edit after sealing that leaves a stable
+checkout different from the sealed candidate. An unknown or discarded candidate cannot
+establish a repository change. Each attempt names the check that failed. Wait for checkout
+writes to finish before choosing **Retry repository capture** in Runs or through the owning
+session's recovery question. This rechecks every input using the same evidence reservation.
+An ordinary trigger replay or daemon restart cannot restart that failed capture. Mixed
+failures and historical `repository_capture_unavailable` errors do not establish this remedy.
+If a snapshot write fails with an I/O error such as `EIO` during sealing or promotion,
+check that Mission Control can write to its data volume before capturing again. Runs identifies the failed write
+and reports any concurrent checkout change. The write failure stops automatic capture
+and the original reservation remains ineligible for retry.
 
 The refusal names the registered item's display name and client id. The run page shows what
 capture found, which item failed, that no reviewer ran and no repair round was spent, and the
@@ -2049,7 +2544,7 @@ recovery path that applies.
 For new agent-file failures in full-workflow submissions, an active, live binding with automatic
 resumption and a compatible bound session receives an `evidence_capture_repair` packet. The agent
 registers valid replacement proof and updates its coverage links. After confirmed delivery and a
-settled session, changed evidence or an explicitly restaged valid parent item triggers a child
+settled session, replacement proof for the failed source triggers a child
 segment in the same round. Changed reserved content needs a new item id; the failed submission
 and its reservations stay intact. No manual resubmission or new Persona repair round is needed.
 The limits and exclusions are described in [Automatic recovery before review](#automatic-recovery-before-review).
@@ -2075,12 +2570,13 @@ queue rather than deleted.
 Registering byte-identical evidence under an id a previous submission already reserved returns
 it to the mutable tray for the next submission instead of doing nothing. That is not new
 evidence about the work, so it does not move the staged generation or by itself resume an ordinary
-readiness wait. A pending automatic capture repair can use an explicitly restaged parent item to
-trigger its same-round child after confirmed delivery and a settled session. Restaging does not
+readiness wait. A pending automatic capture repair can use the explicitly restaged failed id to
+trigger its same-round child once the rest of the batch is accounted for, delivery is confirmed
+and the session has settled. Restaging does not
 detach anything from the submission that reserved it: that submission's frozen bytes are
 immutable. Registering genuinely different content under a reserved id is still refused.
 
-In a draft PR description, cite a registered command output or text log by its manifest
+In workflow evidence, cite a registered command output or text log by its manifest
 `txt_` ID. Personas resolve the ID against the submission they review. Carrying an output
 forward preserves its citation. Restaging an output preserves a legacy citation only if
 the repair’s designated source submission retains an artifact with the same staging ID and
@@ -2095,7 +2591,7 @@ required. The interrupted submission keeps its original frozen evidence.
 Retrying evidence reconciliation reuses the parent snapshot, including its retained report
 bytes and citations.
 
-A repair round's first submission and an `evidence_preflight` refinement child both start from
+Within the same review, a repair round's first submission and an `evidence_preflight` refinement child both start from
 what they staged themselves and then carry forward what the previous submission of the run
 froze and this one did not supply. When the previous round ended with a completed Pull Request
 action, the repair uses the review submission behind that action as its evidence source.
@@ -2247,7 +2743,8 @@ same fresh budget. Later automatic rounds retain the failed budget until inputs 
 operator intervenes again. Replayed requests and daemon restarts resume the current operation's
 checkpoint rather than resetting its two-execution cap. The resumption observer picks up root
 manual and session submissions with a saved mapping checkpoint, including captures marked
-interrupted during startup. Captures without that checkpoint keep their existing recovery path.
+interrupted during startup. For captures without that checkpoint, see
+[automatic recovery before review](#automatic-recovery-before-review).
 Successful mappings stay cached.
 
 Eligible attached runs expose an explicit evidence recovery action. It reserves one idempotent
@@ -2284,6 +2781,12 @@ Implementation, tests, and verification still need pre-review evidence. Mixed re
 be split during compaction; an explicit requirement to open the PR before review is not deferred.
 A workflow without that action, or a review after it, still requires publication proof. The
 classification is frozen with the run's criteria and reused across repair rounds.
+Personas still review proposed wording when the operator explicitly requests it at review time.
+If required proof cannot be published or verified, the publishing session uses `report_blocker`
+to hold the action. The same blocker holds legacy Inspector completion, even if it arrives
+during publication verification. Verify the repaired evidence on the same PR before using
+`clear_blocker`. Clearing it triggers a fresh Inspector evaluation without another review round.
+The session owns this evidence check. The daemon independently verifies the PR identity and content tree.
 
 Existing runs whose criteria predate the classification receive a bounded timing-only
 classification on their next capture when their pinned graph still has a pending Pull Request
@@ -2321,7 +2824,11 @@ immutable source supplied them. A run created before the intent snapshot existed
 behaviour: it compacts per submission and a preflight child reuses its parent's criteria only
 when their intent fingerprints match. The LLM ledger records stable extraction as
 `context_compaction`, semantic claim mapping as `context_reconciliation`, and no call for
-deterministic reuse.
+deterministic reuse. A capture-time call that fails before answering records the provider's own
+verdict where it gave one (`<purpose>_provider_retryable`, `<purpose>_token_exhausted`,
+`<purpose>_turn_limit` or `provider_authentication_required`) and `<purpose>_infrastructure`
+otherwise, and the daemon log's `model_call_finished` line carries the runner's bounded,
+secret-scrubbed error as its `message`.
 The operator may instead use **Continue to review** in the run detail. The action explains that it
 sends the current packet to reviewers without resolving the evidence preflight gaps and that Test
 Evidence Auditor may still reject it. The click records a standard append-only operator decision;
@@ -2353,6 +2860,21 @@ same submission without creating another refinement or recording an operator dec
 
 ### Automatic recovery before review
 
+**Restart during capture.** After session discovery, Mission Control checks newly interrupted
+evidence captures, including reviews Foreman already claimed. If the same session still owns
+the checkout and both the full Git HEAD and the working tree match the saved capture, it
+resumes the original submission once. This keeps the reserved evidence, round and segment
+and spends no repair round. The run history records `capture_auto_resumed`.
+
+If the checkout changed, the capture stopped before saving its Git identity, or Git cannot
+verify it, the run stays blocked. Runs shows the reason on the card and in the run header.
+A second interruption of that automatic retry also leaves the run blocked. A later restart
+does not reopen a refusal, cancellation or historical block. The manual fresh evidence
+action can still start a new round and spend a repair round.
+
+Session actions, scoped stage exceptions, external submissions and the readiness observer's
+checkpointed mappings and repair operations keep their own recovery paths.
+
 Capture integrity compares each file with its registered byte count and SHA-256 before copying
 it into immutable evidence storage. Only the latest registration of a checkout path is reserved,
 as submission creation above describes: an earlier id at the same path whose digest the file no
@@ -2363,19 +2885,32 @@ checks evidence identity, not whether the proof is sufficient or the implementat
 New agent-file capture failures on active, live bindings with automatic resumption now send an
 `evidence_capture_repair` packet to the bound session. It names the failure and reserved sources,
 explains how to register replacements and update coverage, and asks the agent to finish its turn
-without manually resubmitting. Changed reserved content needs a new item id; unchanged valid
-content can be restaged under its existing id. Uncaptured items must be registered again. Already
-frozen proof carries forward, and the failed submission and its reservations remain in history.
+without manually resubmitting. Account for each unfrozen registration separately, even when
+several ids refer to the same file. Restage valid proof, including command output, under its
+original id. Each changed file registration needs its own new id at the same path with the
+same proof kind and repository scope. Unfrozen operator images require the dashboard. Already
+frozen proof carries forward by reservation even if its tray entry was later removed or
+rewritten. An exact restage of a frozen screenshot reuses its verified parent bytes in
+the same-round repair. A rewrite gets a distinct identity and requires fresh capture.
+The original submission keeps its client id and scope. If the original registration of
+an unfrozen item is missing or has changed, automatic repair stays blocked. The failed
+submission and its reservations remain in history.
 
-After confirmed delivery, a new registration for the failed source or an explicitly restaged
-parent item and a settled compatible session permit an atomic `evidence_capture_repair` child in
-the same round. Unrelated evidence and coverage registrations do not spend repair attempts.
-When a replacement uses a new path, also restage a valid parent item unchanged to identify the
-registration as a repair. If no valid parent item remains, regenerate the failed source at its
-original path and register its final bytes under a new item id.
-There are at most three automatic capture-repair children per round. The 15-minute idle allowance
+After confirmed delivery and a settled compatible session, a complete batch permits an atomic
+`evidence_capture_repair` child in the same round. Restaging a different parent item alone
+cannot replace missing proof. Unrelated registrations do not spend repair attempts.
+Only the failed item may move to a new path. Set `replacesClientItemId` on the new image or
+text artifact to the failed item's original `clientItemId`. The daemon resolves that id
+within the session and checks the original kind, checkout and repository scope. Restaging a
+different item cannot link the replacement. If two fresh items explicitly replace the
+same failed item, automatic repair waits until only one remains. If the tool lacks this
+field, regenerate the failed source at its original path and register its final bytes
+under a new item id.
+There are at most three automatic capture-repair children per round. The 30-minute idle allowance
 starts at the first eligible sweep after confirmed delivery, persists across restart, and resets
-when the session works or awaits permission. Without relevant evidence progress during that idle
+when the session works, awaits permission or holds an active declared wait (`report_awaiting`
+before its `expectedBy` deadline; once overdue, the idle allowance applies). Without relevant
+evidence progress during that idle
 allowance, the repair is marked visibly stalled. Exhaustion or a stalled repair requires operator
 intervention; neither waives the integrity check.
 
@@ -2424,11 +2959,20 @@ a durable maximum of two correction executions with parsing, local transport and
 A confirmed provider refusal has a separate, durable ten-minute window measured from the first
 refusal. The daemon retries the same frozen input after progressive delays of 1, 2, 4, 8, 16, 32,
 then at most 60 seconds, without consuming the correction budget. A restart preserves the window
-and pending retry. When the window ends, the run pauses in `infrastructure_error`; an explicit
-infrastructure retry starts a new bounded operation. Provider token or quota exhaustion instead
-pauses immediately in `provider_token_exhausted` and shows the error to the operator. Local CLI
-timeouts, process failures, parse errors, and contract violations keep their existing bounded
-policy. Rejected responses remain inspectable on the attempt. When the 64,000-byte
+and pending retry. When the window ends, the run pauses in `infrastructure_error`. An explicit
+infrastructure retry starts a new bounded operation. The [infrastructure auto-retry preview](#workflow-infrastructure-auto-retry-preview)
+can also resume a confirmed timeout or disconnect. Provider token or quota exhaustion instead
+pauses immediately in `provider_token_exhausted` and shows the error to the operator. With **Workflow Persona model fallback**
+(`workflow-persona-model-fallback`, on by default; switch it off under **Settings > Feature flags > Advanced**),
+a Claude account usage limit starts a fresh Codex Persona review
+with the same submission evidence. Codex uses its configured Persona model resolution and
+provider-default effort. Each attempt records its actual provider and model. A context limit
+still pauses the review, as does a usage limit on Codex. Switching the flag on or starting
+the daemon with it on also resumes submissions blocked by a confirmed Claude quota
+failure, including older runs whose provider retry window expired. An explicit off choice for
+Workflow Persona model fallback takes precedence over the default and over **Enable all feature flags**. Local CLI
+timeouts, process failures, parse errors, and contract violations use this bounded policy before
+any cool-off. Rejected responses remain inspectable on the attempt. When the 64,000-byte
 retention limit clips a first rejected reply, the engine saves its fitted correction with
 the same record. On restart it checks the saved correction format, frozen label-to-ID
 mapping and request budget. A direct review without a saved provider conversation can send a fresh retry when the
@@ -2632,8 +3176,8 @@ submission of a run that has not finished. An earlier round keeps its waiting st
 history and is never re-delivered. Startup recovery selects the submissions it can act on by id
 and does not load or parse the stored context and evidence of superseded rounds or finished
 runs. A disappearing session orphans its binding. A conversation
-clear pauses it. Reattachment is explicit and validates the harness and repository identity,
-then requires a fresh resubmit. Reset removes bindings, runs, submissions, attempts, receipts,
+clear pauses it. Reattachment validates the task or work unit, harness and checkout, then
+requires explicit resubmission with fresh proof. Reset removes bindings, runs, submissions, attempts, receipts,
 captured context, retained image bodies, and model-call metadata through the same session reset
 owner. Raw-evidence retention keeps image metadata and digests while marking bodies pruned.
 It keeps the same metadata and digests for text artifacts while clearing their retained
@@ -2702,6 +3246,10 @@ copy of it, so a screenshot sits beside the thing it proves. Every thumbnail of 
 opens it full size, wherever it is drawn - the strip card and each small copy alike -
 with its caption, item id, repository scope, MIME type, byte size, availability and full sha256
 digest, plus **Use in next review**, which stages a fresh immutable copy in the binding's composer.
+The server refuses an image from a previous attachment or review, another binding or an
+unverifiable conversation. If the checkout or review changes after staging, capture skips the
+retained image and any coverage claim that relies on it. The timeline records **Retained image
+skipped** and explains how to replace it. Other fresh evidence still reaches the review.
 A body that was refused or pruned still opens, because that dialog is where the record says why
 there is no picture.
 Image bodies load lazily through the authenticated dashboard route - one request per image whatever
@@ -2714,6 +3262,77 @@ the only place the browser is sent both the author's public item id and the daem
 id. A submission whose reconciliation resolved neither - one that came back `unavailable`, or a
 claim no canonical criterion matched - shows its images without an item id and without a "cited by"
 line rather than guessing at one.
+
+### When review cannot advance
+
+If the daemon cannot create an attempt or advance the workflow, it blocks the run in
+`infrastructure_error` and records `workflow_advancement_failed` in the timeline. Completed
+verdicts stay intact. The Runs banner and daemon log show a bounded reason with credentials
+redacted. For a rejected database row, the reason includes the table and row ID. The call ID
+can belong to the reviewer that just finished.
+
+**Retry the failed call** requires a saved failed attempt. If the insert rolled back, there
+is no such call to retry. Once the cause is fixed, an attached run that allows another manual
+round offers a fresh review in Runs and through MCP `resubmit`. This captures current evidence
+and spends one repair round. A disabled Check still needs an attempt before it can be skipped.
+
+### Workflow check controls (preview)
+
+Enable **Workflow check controls** under **Settings > Feature flags**. In **Runs**, open a
+Command's **•••** menu and choose **Disable for new runs on this binding**. Only the operator
+can set this default. It applies to new manual and Foreman runs of the same binding. To undo
+it, choose **Enable for new runs on this binding**. The current run keeps its own switches.
+Turning off the preview keeps saved defaults but stops applying them to new runs.
+
+**Disable for this run** works with either flag state. A pending Command skips its retry
+backoff unless it has a Local Inspector reservation. The review worklist names the Command
+and marks it **Skipped**. A disabled result lets the graph advance and earns no review coverage.
+
+With the preview enabled, agents and residents with **Control other sessions** can use
+`trigger_workflow_action` to switch Commands even with the Inbox stage ledger on. Look for
+`set-nodes-disabled` in `recovery.operations` during capture or execution. Use a fresh request
+ID and one or more IDs from `commandNodeIds`. For example, to disable two Commands, use
+`parameters: {requestId: "pause-builds-1", nodeIds: ["bfr-test", "bfr-lint"], disabled: true}`.
+Set `disabled` to false with a new request ID to restore future executions. Scoped Inbox
+exceptions remain operator decisions. With the ledger on and check controls off, disable
+nodes in Runs. Command catalog writes still require ownership.
+
+Use `get_workflow_run({runId, view: "compact"})` with the usual run read permissions. It
+returns the latest submission ID and round, disabled IDs, Command IDs and each node's latest
+non-completed attempt, without the history or output bodies. The machine-wide `queue` reports
+occupied slots, concurrency limit and waiting count. Each attempt includes `ageMs` since
+creation, `retryAt` in epoch milliseconds and a one-based `position` when waiting for a
+local slot. A null position can mean backoff, a held run or work outside the local queue.
+A due retry can still say `retry_wait` until admitted.
+
+When `canPrioritize` is true, a controller can send `retry` with `nodeAttemptId`,
+`moveToFront: true` and a fresh `requestId`. The attempt must have been eligible for at
+least five minutes since it last entered the queue or its retry became due, whichever is
+later. Requeueing a recovered attempt restarts this wait and preserves its original `ageMs`.
+The first waiter already has priority, so its `canPrioritize` is false.
+The daemon records the actor and previous position and moves that same ticket to the front.
+It leaves active work and retry budgets intact. Queue position is live and resets on daemon
+restart. Ordinary retry without this option retains its existing recovery checks.
+
+### Workflow infrastructure auto-retry (preview)
+
+Enable **Workflow infrastructure auto-retry** under **Settings > Feature flags > Advanced**.
+After normal retries are spent, a confirmed Persona timeout or disconnect pauses the run in
+`infrastructure_error`. Runs shows when the same submission will retry. The daemon waits five
+minutes before making one additional call and fifteen minutes after another eligible failure
+before making the second. It saves each deadline across restarts and records each resumption as
+`infrastructure_auto_retry` in the run timeline. Both retries reuse the submitted evidence and
+leave the repair-round count alone.
+
+If the run still needs help, [Workflow attention](attention-and-alerts.md#workflow-runs-preview)
+shows the Persona and the failure that needs attention. For a timeout or disconnect that has
+exhausted its automatic retries, it offers **Retry the failed call**. If provider sign-in fails,
+the Inbox shows the sign-in reason so you can restore credentials before retrying manually.
+Manual Retry restores the usual call budget on the same submission. You can also retry during
+a cool-off from Runs.
+Turning the preview off clears pending cool-offs. Only recorded timeout or connection evidence
+qualifies for a cool-off. Older pauses, contract failures, exhausted quotas and unrelated
+infrastructure errors keep their manual recovery paths.
 
 ### Watching a run
 
@@ -2772,7 +3391,10 @@ refreshes from the compact SSE summary's `updatedAt` signal; the SSE payload its
 The **Runs** tab reads a run on **the pipeline it was authored on** - the same Session,
 stages and End the Pipeline view draws, with a live status on every member. Reviewers show
 queued, reviewing, passed, or changes requested; Checks show their corresponding command
-state. Click a settled reviewer or Command tile to select that node's result in the review
+state, and a queued Check's tooltip says how long it has been queued and whether it waits for a
+free check slot or for the run's other CodeRabbit review. A Check queued in a run that is blocked or
+waiting stays **Queued** and says it is held until the run resumes. One still queued when its round
+ended reads **Not started** and says it will not start. Click a settled reviewer or Command tile to select that node's result in the review
 worklist below. A single-member stage header does the same; a multi-member stage keeps the
 choice on each member so the pointer target is unambiguous. Session actions stay in their own
 section because they report a lifecycle rather than a verdict. <kbd>↑</kbd> and <kbd>↓</kbd>
@@ -2962,7 +3584,10 @@ run** and the row turns red with a ⊘ mark; choose **Enable for this run** to r
 stage menu switches every eligible member at once. A disabled gate auto-passes instead of
 running: any round that has not reached it yet, the current one included, records a pass
 verdict that says plainly the gate was disabled, stamps no provider, and appears in the
-timeline as `Disabled node auto passed`. A gate already running or already finished this
+timeline as `Disabled node auto passed`. Disabled Commands and Personas settle right away
+without waiting for a check or review slot, including when disabled while already queued behind
+other runs (except a Local Inspector attempt that already holds an active reservation, which
+still waits for a check slot). A gate already running or already finished this
 round keeps its real outcome - the red row treatment says the gate is switched off going
 forward, while the member's chip stays the viewed round's history: **Disabled** only for
 a gate the round has not reached (or the auto-pass itself), the recorded verdict
@@ -2971,7 +3596,11 @@ scoped to that one run - the published version, other runs of the same workflow,
 workflow editor are untouched - and it is how you force a phase to pass on the next
 resubmission when a reviewer keeps blocking for reasons outside the work. A **Disabled**
 chip never folds its stage to **Failed**; the stage counts it with the not-run gates
-("Passed, 1 not run"), and the session tile's compact ladder shows the same boundary.
+("Passed, 1 not run"), and the session tile's compact ladder shows the same boundary. An
+evaluation stage header folds to **Changes requested** when change requests from Personas or
+Local Inspector are the only thing blocking the stage, and to **Failed** whenever any member
+actually broke (a failing deterministic Command, a provider error, or a command that failed to
+run).
 
 Verdicts are cards: the outcome, the reviewer, its summary, its approval rationale or
 requested changes with evidence references, and the runner, model, duration and cost that
@@ -3024,24 +3653,20 @@ graph from the Session node with an empty attempt slate, and every reviewer that
 round runs again. The old copy made the round it spends look like a bug rather than the
 documented cost, so the label now says which round it opens and the tooltip says what it does.
 
-A resubmission the daemon refuses turns that same primary into the recovery for exactly that
-refusal, which is the only state either recovery appears in. There are two, and they refuse
-different things:
+**Start repair round N**, **Preview fresh evidence**, and **Resubmit** open the requested
+review even when the commit and working tree are unchanged. If the action opens an evidence
+composer, submit from that composer once. The same action can review an updated transcript,
+such as a manual verification, without a code change.
 
-Both write a sentence into the header beside the button, which the older no-move sentence
-could not do: that one explains an *empty* action row, and a refusal leaves a button standing.
-A repaint from **Start repair round 2** to **Review it anyway** with nothing else on the page
-is the same unexplained click the grant used to produce.
+The dashboard sends `resubmitUnchanged: true` and the displayed submission as
+`expectedSubmissionId` to the resubmit route. The daemon checks that the offer still applies
+before starting a new capture. Repeating the same `requestId` returns the existing
+submission. A second request against a submission that has already advanced is stale.
 
-- **Review it anyway** answers `unchanged_repository`. Before capturing anything, the
-  resubmit route asks the same two git reads the resumption observer gates on, and a
-  repository byte-identical to the one the last round reviewed is refused there - no
-  submission, no round spent. The recovery names the round, says it spends one, and says who
-  it is for: an operator whose evidence is the transcript itself, such as a manual
-  verification they have just carried out.
-- **Review this snapshot anyway** answers `unchanged_evidence`, the older post-capture
-  refusal, which now stands as a backstop for the cases the pre-capture probe cannot read.
-  It replays the snapshot already taken, so it names the images frozen into it.
+Freshness-dependent callers without the same-head permission can still encounter two
+refusals. **Review it anyway** answers `unchanged_repository`, which spends no round before
+the operator proceeds. **Review this snapshot anyway** answers `unchanged_evidence`, which
+can replay the already captured snapshot and its frozen images.
 
 When there is no move, the header says so **in a sentence** and names where the decision
 actually lives: "Confirm or discard it in the run record's Deliveries tab", "they are listed in
@@ -3215,7 +3840,8 @@ run sat in `waiting_for_session` until a human opened the Runs page and clicked 
 `manual`, and it is `auto` for every workflow you create. Versions published before it existed
 read as `manual`, so nothing you are already bound to changes behaviour under you.
 
-Under `auto` the daemon watches its own parked runs. When the bound session has been idle for
+A run awaiting explicit resubmission after reattachment always stays parked.
+For other runs under `auto` the daemon watches its own parked runs. When the bound session has been idle for
 the settle window, is not waiting on you, has been handed its packet, and the **repository has
 changed or new workflow evidence has been staged**, the run opens the next repair round by
 itself - fresh evidence, same graph, the round counter and `Max repair rounds` budget it always
@@ -3239,11 +3865,8 @@ Five things it deliberately does not do:
   gated on repository bytes or the staged-evidence generation: a repair that changed neither
   is not a repair, and resubmitting byte-identical input into the same reviewers would spend
   the whole budget proving nothing.
-  If the transcript itself is the intended repair, such as a newly captured manual
-  verification, the manual round is still the way through - but it now says the same thing
-  first. **Start repair round N** asks the repository before it captures, refuses an unmoved
-  one for free, and offers **Review it anyway** as the deliberate override. The automatic
-  observer will never infer that override; a person has to state it.
+  Use the explicit review action if the transcript itself is the intended repair, such as a
+  newly captured manual verification. That action can spend a round on the same checkout.
 - **It does not touch a run waiting for a new pushed head.** The `inspector_only` findings
   policy already resumes on its own, when the GitHub Inspector observes a head that is not the failed
   one, and that remains its business.
@@ -3475,6 +4098,227 @@ its Shipping veto and CodeRabbit follow-up keeps waiting for it. The list is
 `WORKFLOW_FOLLOWUP_RELEASE_PHASES` in `src/shared/workflow.ts`, and it is an allowlist: every
 other blocked phase, including one added later, keeps holding the follow-through.
 
+### Workflow attention (preview)
+
+Turn on **Workflow attention** in **Settings > Feature flags** to count runs that need a
+person on the Line, in its Review drawer and in headless Needs you. A live hard block, a failed
+run or a wait that requires an answer counts immediately. A manual resubmission counts once the
+session stops working. A run loses that count when its session exits, changes conversation or
+loses the active binding. The Line
+lists blocked runs without a verdict under **stalled**. A failed run leaves Review when its
+session goes away.
+
+Other open runs count under **Needs you** once they have waited longer than 30 minutes by
+default (upgrading a saved 15-minute prior default once while keeping any other chosen value).
+Work by the session resets the clock, and an active declared wait (`report_awaiting` before its
+`expectedBy` deadline) holds off workflow stalls and deferred resubmission or recovery reminders
+until the deadline passes, at which point the stall clock applies. The daemon counts from the
+latest of the
+run update, session activity and scheduled wake, including Local Inspector retries, Inspector
+backoff and mapping retries. A run under review is not stalled while the daemon is running or
+has queued one of its steps, however long the round takes. If no step is live, the count
+restarts from the last step to start, finish or come due for a retry. A step that stays live
+past its own time limit counts once the same interval has passed again, and its cause reads
+**a step has been past its time limit**. A command's limit starts when the command launches,
+not while it waits for capacity or dependency setup. Pending automatic preparation repairs stay quiet. Interrupted
+capture, legacy readiness and automatic check cleanup get one stall interval without progress
+to recover. A cleanup that explicitly requests help counts immediately.
+
+The daemon publishes `WorkflowRunSummary.attention` with the kind of need, a stable stop key,
+a start time and a cause, or null when nothing is owed. It checks runs on publication, session
+changes and the 15-second maintenance sweep. The verdict stays in memory. With the preview off
+or on an older daemon, the field is absent and `workflowRunWaitsOnOperator` uses the original
+rule. It counts blocks, operator action waits and repair rounds that cannot resume themselves.
+The original Line split puts every block under **stalled**.
+
+With this preview on, `get_workflow_run` returns `attentionMoves` for a run needing a person
+when the caller can act. The list follows the stop key. Blocked runs keep the recovery choices
+in order, including dashboard evidence capture and grants. Other moves include skipping a
+judge, resolving delivery, recovering evidence, opening settings, continuing a session,
+requesting a push, preparing a PR, rechecking Inspector, retrying or overriding readiness
+and running a failed review again. Only `session` moves carry requests for
+`trigger_workflow_action`. The Runs timeline records each accepted recovery move, who ran it
+and where. Replaying the same accepted request adds no second move.
+
+**Cancel and open PR** detaches only this repository's binding. A failed run keeps its
+outcome and offers **Tell it to open a PR** instead. Use
+`POST /api/workflow-runs/:id/cancel-and-publish` with a unique `requestId`. The label uses
+`summary.publishable`, refreshed on the maintenance sweep with a 60-second cache. The server
+checks the worktree and local Git refs again on every new request. It queues the PR stage
+packet with the session's own PR skill only when it finds dirty work or unpushed commits and
+the conversation can receive messages. When there is no work or the session cannot take
+messages, the action reads **Cancel run** for an active run or **Detach workflow** for a
+failed run. Both detach the binding. The existing `cancel` action keeps its binding.
+
+The response reports `outcome`, `published` and `reason`. Published means the outbox accepted
+the packet, not that GitHub has a PR. A pending handoff survives restart and retries every
+15 seconds independently of the archived binding. A missing or changed conversation abandons
+delivery immediately. After 20 unsuccessful attempts including the initial submission, the
+outcome becomes `abandoned` with reason `retry_exhausted`. Run history records each attempt
+and a scrubbed diagnostic when submission throws. Reuse the request ID to read the current outcome.
+With the preview off, both entry points refuse the new action with HTTP 409
+`feature_disabled` and recovery moves add no attribution events.
+
+### Recovery from a session
+
+With `workflow-inbox-cards` enabled, the Inbox card asks the operator. The recovery note
+tells the session to carry on or wait, and `recoveryChoices.ask` is null. Enabling the preview
+withdraws open marked message questions across sessions. Call-mode questions remain with
+their calls. Late marked questions receive `409 recovery_offer_stale`.
+
+The following describes recovery with the Inbox preview off.
+
+With **Workflow recovery from sessions** (`workflow-session-recovery`) on, a run that stops and
+offers at least one recovery move is handled where its session is, not only in the dashboard. The
+flag is on by default; switch it off under **Settings > Feature flags > Advanced**. With it off no
+note is sent and `get_workflow_run` omits `recoveryChoices`. A run that is published again after its stop
+was announced, or while no session outbox exists, is not read again for the note, so a sweep over
+a blocked run never opens its submission payloads for nothing.
+
+1. **The note.** When a run owned by a live session becomes blocked, including a spent repair
+   budget, the daemon queues one hidden note to that session. It names the run and says where the
+   choices are; it carries no move to run. The same run, phase and round is announced once, and
+   that record is stored (`workflow_recovery_notes`), so re-evaluating the run or restarting the
+   daemon sends nothing more. A note that could not be queued is retried at the next evaluation.
+2. **The choices.** `get_workflow_run` then returns `recoveryChoices`. It uses the same recovery
+   moves the Runs page draws from (`src/shared/workflow-recovery-moves.ts`: `runNextMove`,
+   `captureAlternativeMove`, `spentInspectorGateCondition`). The session's fresh resubmit
+   label and confirmation tell the operator that the action starts a repair round without
+   image uploads. A spent Inspector-only gate whose current head is open,
+   exactly reviewed, live and has no open findings reads **Adopt clean Inspector head**; any
+   dirty, stale, closed, mismatched, non-live or unavailable evidence reads the ordinary grant.
+   A choice with `mode: "session"` carries the exact `request` for `trigger_workflow_action`, with
+   a stable `requestId`, so repeating it after a lost response answers with the move that already
+   ran. A fresh resubmit can run through MCP with its supplied `resubmitUnchanged` and
+   `expectedSubmissionId` parameters. The dashboard lets the operator attach optional images
+   before resubmitting. The MCP request can omit image uploads and still capture a new snapshot.
+   A choice with `mode: "dashboard-only"`, such as skipping a judge from the run page, carries a
+   `reason` and no request.
+   When a session can take a move, `ask` includes every runnable choice plus **Leave blocked**.
+   When every move needs the dashboard, `ask` is null. The session gives directions to the
+   run and its named controls once, without filing a question. Pending automatic evidence
+   repair or mapping recovery suppresses both the note and the offer. Obsolete marked questions
+   are refused or withdrawn. The choices stay in the "too large" fallback of `get_workflow_run`.
+3. **The question.** With a non-null `ask`, the session asks the operator through `request_input` and runs a move only
+   when the operator picked it. Reading or running a move on another session's run needs **Control
+   other sessions**, as before.
+4. **First answer wins.** The question carries a marker for what was on offer. When the operator
+   acts in the dashboard first, the run changes, and the daemon withdraws the session's
+   message-mode question; a question that waits inside a call cannot be withdrawn and is left to
+   its call. When the session answers first, the dashboard receives the same run update it
+   always does. A stale second action is refused by the existing state checks, and the agent
+   reports "already handled" and stops.
+
+An offer has an identity: the run, phase, round, the moves and, for a spent Inspector gate, the
+head the verdict was read on. A question carries it and is refused at registration (409
+`recovery_offer_stale`, nothing shown to the operator) if the run has overtaken it, and a recovery
+request made under an older verdict, such as "Adopt clean Inspector head" after a push, is refused
+the same way before it can raise the budget. Only a caller who may run the move (the owner, or a
+session with **Control other sessions**) is given `recoveryChoices`; a read-only grant sees the run
+without them.
+
+The session never invents a move: it can only run the request a choice carries. What each move
+does server-side and the set of moves are unchanged.
+
+**Repair round grants are the operator's (`headless-mode`).** With `headless-mode` on, the daemon
+refuses `grant-rounds` from `trigger_workflow_action` unless the operator chose that grant, whether
+the session owns the run or controls it through **Control other sessions**. The refusal (403,
+`grant_operator_only`) changes no budget and tells the agent to ask with `recoveryChoices.ask` or
+leave the run blocked for the operator's inbox. The grant runs only when an answered recovery
+question, answered by the operator and not by another session, picked the grant's label, the
+card is the daemon's own wording of the offer the run makes now (`recoveryChoices.ask` as
+`request_input` builds it, word for word, so an agent cannot word a card that shows the operator
+a different run or count), and the request is exactly the one the choice carries, count included. An
+answer to an earlier stop, or a different `rounds`, is refused; a retry of a grant the run already
+recorded still replays. This needs the recovery preview above, since without it no question names
+an offer. The dashboard, the inbox pane and confirmed chat grant as before, and every other action
+a session may run is unchanged. With `headless-mode` off, a session's grant behaves as it always
+did.
+
+### Workflow Inbox stage ledger preview
+
+Enable **Workflow Inbox stage ledger** (`workflow-inbox-stage-ledger`) with **Workflow attention**
+to see the selected stop's stage and member progress. One bar shows every stage and marks the
+current one. Members that failed are listed in full; the rest fold into counts, such as
+**4 passed**, that expand to each member. The ledger reads the pinned graph and
+current submission. After the run reaches its GitHub Inspector final gate, the card shows that
+gate below the authored stages. A pull request awaiting Inspector adoption is shown separately
+from a missing pull request. The ledger distinguishes a judge's requested changes, an exited command, and an
+execution error. Expand **Failure evidence** for the bounded, redacted excerpt and retained
+output availability. If bytes were dropped from the beginning of command output, the ledger
+uses a readable retained stream from its start to preserve redaction context. When that stream
+is unavailable, the command tail is withheld. **Open run** opens the attempt history. Carried
+passes name their source round, and a missing graph leaves the recorded phase and known attempts visible.
+
+**Start next round** spends one repair round with the currently enabled stages. The card shows
+existing exclusions and keeps the evidence composer available for an explicit fresh packet.
+Command+Enter or Control+Enter invokes the same move when available, with the selected stop and
+revision rechecked by the daemon.
+
+In Library, **Optional after execution error** marks a Command or Persona
+as optional for recovery. Publishing freezes that choice on the workflow version. When the
+current attempt records an eligible command timeout or judge provider error, the Inbox offers **Skip … and
+rerun** beside the card's other actions, and says above them what the skip costs. One click reserves the disclosed round, grants it if needed, and applies
+the exclusion to this run's repository for its remaining rounds. Required members, failing
+assertions and adverse judge verdicts still need repair. Administrative node controls in Runs
+can re-enable a member for future attempts.
+
+If the checkout or evidence changes after acceptance and before the rerun starts, the reserved
+rerun fails and Mission Control automatically re-enables the member. Start a fresh review with
+the updated evidence.
+
+Runs shows the accepted rerun, the members omitted from the result and the counts for the
+reviewed round. While a scoped exception leaves a member omitted, successful completion and
+activation of the Pull Request action require at least one earned or carried review result.
+A skipped member's routing result earns no proof. Without earned or carried review proof, the
+run stays blocked. Re-enable a member and start a new round to restore review coverage.
+Publication still follows the workflow's completion policy. Turning off the preview hides new
+scoped offers while accepted reruns remain recorded. Reduced-coverage disclosure stays on with
+the preview off for scoped exceptions, members disabled in Runs and judges skipped at the
+repair limit. Run history, the headless Inbox, and Persona and Pull Request handoffs disclose
+these omissions so the next reviewer can see what the round actually verified.
+
+With **Headless mode** also enabled, the Inbox includes the same ledger for the caller's
+repository. It names the failed member, gives its recorded reason and progress, and shows the
+next round, grant, repository, omitted members and lifetime before the operator chooses a fix.
+Artifact references use the session's retained-output access rules. Older clients can read the
+diagnosis and see why a scoped fix needs a client update. The session's `get_workflow_run` tool
+includes the redacted ledger and describes scoped moves as operator actions. Use the Inbox or the
+[conversation tool](headless-mode.md#fixing-a-blocked-run-from-the-conversation) to choose one.
+
+#### Rolling back the stage ledger preview
+
+Turn off **Workflow Inbox stage ledger** to stop new scoped offers. Keep the upgraded daemon
+running while accepted reservations settle. In **Runs**, inspect the receipt and reduced
+coverage for each affected run. For open runs where full coverage should resume, re-enable the
+member in the run's node controls and start a fresh round. This lifts the exception for future
+attempts. Earlier attempts keep their omitted-member history. A request replay can return its
+receipt or resume its existing reservation without adding another grant or submission.
+
+Database schema 183 introduces typed failure evidence and scoped exception receipts. A daemon
+that supports only an older schema refuses to open that database. For a binary rollback below
+schema 183, first drain affected runs or lift their exceptions and finish any pending reruns.
+Use the verified pre-upgrade backup for the older daemon. Restoring it rolls state back to the
+backup time, so keep the upgraded database and its receipts separately. See
+[Database and migrations](database-and-migrations.md).
+
+### Recovery from a headless client
+
+With `headless-mode` and `workflow-inbox-cards` on, Needs you reads the same attention
+verdict and `workflowAttentionMoves` as the workflow card. Each run has its own stop, including
+owed waits, stalls and failures. A registered home session can run an offered fix through
+`POST /dispatch/workflow-fixes`. The daemon checks the repository and current offer, then
+invokes the corresponding dashboard route. This includes delivery and readiness moves and Cancel and open PR. The legacy offer includes
+Skip judge while the stage ledger preview is off. The pane lists Settings links and moves that need the dashboard's
+evidence composer with an explanation. See [Running a workflow fix](headless-mode.md#running-a-workflow-fix)
+for the inputs and refusals.
+
+The route records a successful new move once as `recovery_move` with actor `operator` and
+surface `headless`. With `workflow-inbox-cards` off the pane keeps the blocked-run offer from
+`recoveryChoicesFor` and writes `headless_fix_run`. Existing history and replay work across
+flag changes. The [conversation tool](headless-mode.md#fixing-a-blocked-run-from-the-conversation)
+still requires the operator's own typed approval.
+
 ### One run, one lifecycle state
 
 A run says where it is in three stored columns - its status, its phase, and a free-form detail
@@ -3528,6 +4372,11 @@ those runs to `inspector_disabled`, where both routes find them again.
 
 ### Live repair delivery and Foreman completion
 
+With [Live review for ensemble winners](ensembles.md#the-workflow-handoff) (on by default), confirming a winner
+starts the pinned workflow on that session. Ensemble supplies the first clean commit. Subsequent
+Live repair submissions use the current checkout and the workflow's normal trigger. Foreman
+Complete advances the existing run after repairs. The original commit stays in round one's history.
+
 Live workflow delivery is **on by default, and authorised nowhere**. Those are two halves of
 one gate, and only the second one is consent: the switch says *this machine may type repair
 packets into panes*, and the **Workflows** grant says *in these repositories*. The grant
@@ -3579,18 +4428,27 @@ through the same consent gates, so a run interrupted mid-delivery resumes withou
 action. A write that may have landed before the process exited still becomes **Delivery
 uncertain** and waits for you.
 
-A completed review can continue to own the author's CI turns on the primary checkout. When
-the confirmed Pull Request action includes CI follow-through, a pending check observation
-can extend its handoff by one consecutive generation. Each claim verifies the action's own
-prompt, the current intent, the adopted branch and exact reviewed head, and the accepted
-checkout content. From the first publication handoff onward, the daemon verifies the full
-commit ID before the checkout probe and again when it spends the handoff. A different
-commit starts a fresh review even if it has the same tree. Another pending observation
-can extend the handoff again. A passing observation spends the final handoff. An explicit
-**Run again** starts a separate review.
+After a Pull Request action reaches End, each prompted completion checks the latest run
+on that repository's binding. If the completed publication still matches, Foreman attaches
+the claim to it without capturing evidence, running reviewers or repeating the PR action.
+This includes read-only turns prompted by a resident, repeated reports, skipped generations
+and daemon restarts, with or without Inspector. Each claim consumes its own generation once.
+Some earlier releases counted the workflow's own instructions or a compaction summary as
+human decisions. For this comparison only, the daemon discounts an old entry when the current
+transcript read identifies the same automated turn by message ID and decision text. Missing
+proof leaves the entry in the comparison. The original intent, fingerprint and criteria stay
+intact.
+The daemon checks the full commit ID before probing the checkout and again at the claim.
+A different commit, even with the same tree, changed content or unverifiable proof earns a
+fresh review. **Run again** explicitly starts a separate review.
 
-The author's idle after End belongs to the completed publication while the session's intent is
-still the run's frozen intent, or that intent has advanced only by recorded steering. Steering
+CI tracking has a separate window on the primary checkout. When the confirmed Pull Request
+action includes CI follow-through, a fresh pending observation from Inspector can extend
+that window by one consecutive generation. Each extension requires the action's own prompt,
+the adopted branch and the exact reviewed head. A stale, missing or finished check cannot
+extend the window. Ending CI tracking alone does not invalidate the review.
+
+The current ask and human decisions must still match the run's frozen intent. Steering
 never changes acceptance criteria, so a message such as "I bypassed what was blocking you",
 typed while the run is in flight or after it publishes, does not make unchanged accepted content
 earn a second review. The objective version must still match, and every later revision must be in
@@ -3600,11 +4458,11 @@ follows it. An unclear instruction judged while a newer one was already waiting 
 [kept as steering](sessions.md#goal), and counts like any other steering. A pruned note proves
 nothing either.
 
-Without an Inspector head, the published head comes from the completed Pull Request action. That
-action completes on adoption and keeps the head the adoption ledger held at that moment. The
-Inspector reads GitHub about every ninety seconds, so that head is often missing or still the
-previous push when Foreman claims the author's next idle a few seconds after End. Before such a
-claim, the daemon requires the checkout to still be at the exact commit the publication's
+Without an Inspector head, the published head comes from the completed Pull Request action.
+A final action keeps the first verified publication even when the branch moves before the session settles.
+For older reviews without scoped read-back, the action records the head available in the adoption ledger, which can
+still be missing or refer to the previous push when Foreman claims the author's next idle. Before
+such a claim, the daemon requires the checkout to still be at the exact commit the publication's
 continuation captured. A commit made after the action, even with the same tree, keeps its fresh
 review. The daemon then reads the ledger row for that same pull request. An observation
 qualifies only when it names that commit, belongs to the same session, repository and branch, is
@@ -3673,6 +4531,94 @@ asked for, and stating that the only two acceptable answers are to make the chan
 it should not be made. That happens at most **twice**. A third consecutive unchanged completion
 blocks the run for you to resolve, and any round that captures a real change resets the count.
 
+### When a bound workflow has not started
+
+A Foreman Complete binding gets its run from Foreman's completion claim, and some finished
+sessions never get that claim. The diff may hold only plan or review files, so Foreman retires
+the completion. A chat's completion may be retired before its binding counted as its Workflow.
+The session may have gone quiet, or the latest instruction may still be unresolved. Your own
+"do not open a PR" instruction may be holding it, Foreman may have held the work with gaps that
+are still open, or Foreman may simply not have judged it within a quiet window.
+
+With the `foreman-workflow-auto-submit` preview on, the daemon notices each of these. A session
+bound to an active Foreman Complete binding is listed when all of these are true:
+
+- it is idle, its last work cycle finished, and no run started after it finished;
+- no run is open on the binding, and the session is not paused, blocked or awaiting a process;
+- nothing is queued for it, and no pull request its task owns is open.
+
+It then gets one **Stuck** row in the attention inbox, after the same quiet window that
+**Idle with work open** uses, or at once when its automatic start is counting down or held. The row names the workflow and version and says why it did not
+start, in plain words. Its controls:
+
+| Cause | Control |
+| --- | --- |
+| The latest instruction is unresolved | **Accept intent and start workflow**: accepts the objective the row quotes as the session's intent, then starts the workflow on it. The run's Intent tab shows that objective |
+| Every other cause | **Submit now**: starts the bound version on the session's current objective |
+| Counting down (see below) | **Submit now**, and **Hold**, which stops the automatic start for this instruction |
+
+The binding's chip in the session header shows the same sentence and turns stalled, and the
+`stuck` desktop alert fires once for each intent episode, however often the row clears and
+returns within it. A refused start (an open run, an open intent card, a binding no longer
+active, or a version that changed) is recorded and shown on the row, and the row stays so you
+can try again. The row says when no Foreman worker is running.
+
+These controls are the operator's alone. Each request names the binding, version, intent episode
+and work generation the row was drawn for. The daemon recomputes the row from live state and
+refuses a stale request. One compare-and-set on the conversation's queue row decides the single
+winner of two clicks, or of a click and Foreman's own claim. A start on a generation Foreman had
+not judged records `operator_submitted` as that generation's completion decision, so Foreman
+then skips it. A start on a generation Foreman already retired or held keeps that decision and
+adds `operator_submitted` to `foreman.log` with `previous=` naming the earlier one. The
+decision records the request: a start the workflow refuses adds `refused=` with the reason to
+that line, starts no run, and keeps the row with **Submit now**. A start Mission Control was
+stopped in the middle of returns the same way on the next launch. The run
+reserves the session's registered [workflow evidence](#evidence-preflight) exactly as a Foreman
+claim does, and the request id is fixed by the episode and generation, so a repeated click
+answers with the run it already started.
+
+#### Automatic start after one continuation
+
+With **Settings > Foreman > Safety > Auto-submit idle bound workflows** on (the default inside the
+preview), Foreman starts the workflow itself for the causes it may act on:
+
+1. Foreman sends the session one continuation, after one quiet window
+   (`shipRecoveryMinutes`, 20 minutes by default) from the completion. It names the workflow and
+   asks the agent to finish or verify the work, register any required workflow evidence and
+   report completion, without committing, pushing or opening a pull request. For work Foreman
+   held with gaps, the first gap relay is this step instead, and the later relays are not sent
+   while the countdown runs.
+2. Sending it arms a countdown. The row and the chip read "Starts automatically in N min", which
+   runs out one quiet window after the continuation was delivered.
+3. When it runs out and the session is still idle and the workflow still unstarted, Foreman
+   submits the bound version through the same start the row's **Submit now** uses. The
+   generation's decision is `auto_submitted`, and the workflow's reviewers judge whether the work
+   meets the intent.
+
+The continuation is sent once for each instruction. If the agent answers it and Foreman's normal
+completion pass starts the workflow, the countdown is moot. If the answer is retired again, the
+countdown carries to the new completion and runs out one quiet window after it. A new
+instruction from you starts again from step 1.
+
+**Hold** on the row or in the bind dialog stops the automatic start for the current instruction.
+The row then reads "Auto-submit held for this instruction" and keeps **Submit now**. If a
+**Submit now** after a hold is refused, the hold stays. Only a new instruction from you clears it. **Dismiss** only hides the row: it does not stop the
+countdown.
+
+Foreman never starts these on its own, and they keep the notice row with **Submit now** only:
+
+- an unresolved latest instruction, or your "do not open a PR" instruction;
+- a session with no task, or a resident session;
+- Foreman off, in dry-run or semi-auto, or not trusted in the repository;
+- the setting off, or **Keep Ship tasks moving** off, which sends no continuation.
+
+A chat session bound at Foreman Complete, by Dispatch or from its bind chip, gets the
+continuation and the held-gap relay through this net; it gets no other pre-PR recovery. Each step
+writes one `[foreman] unstarted-workflow` line to `foreman.log` with `event=armed` or `event=held`
+and its origin, and the start itself is the completion line with `origin=foreman` or
+`origin=operator`. Turning the setting off mid-countdown returns the row to a notice at once. The
+plan is in [the unstarted-workflow safety net](plans/foreman-unstarted-workflow-safety-net/plan.md).
+
 ### GitHub Inspector final gate
 
 A GitHub Inspector completion policy adds a final stage after a successful End. End stays successful,
@@ -3681,15 +4627,17 @@ submission. A PR URL on the session is only a lookup hint. The gate can use it o
 durable GitHub Inspector ledger already says the hook saw the pull request created. A URL alone never adopts a
 pull request and never grants permission to comment on it.
 
+The gate matches GitHub owner and repository names case-insensitively and uses the stored
+Inspector key. If casing left a run waiting for PR adoption, the next Inspector observation or
+**Check again** can resume it through the ordinary repository and exact-head checks.
+
 Gate entry records the local committed HEAD, then waits for a normal GitHub Inspector sweep observed
-after entry. It does not start a second GitHub poller. The observed PR must still be open, its
-remote head must equal that captured HEAD, and its complete Git tree must match the submission's
-publication tree. Required changes need commit, push, and a fresh full submission. Local report
-artifacts can remain uncommitted under the publication policy below. A pre-pin mismatch waits for
-GitHub Inspector to observe the captured committed head; a
-push after pinning requires a fresh full submission. A stale ledger timestamp or reviewed head
-alone, including one loaded after a daemon restart, cannot satisfy the gate; the next normal
-GitHub Inspector observation must first prove which head is current.
+after entry. It does not start a second GitHub poller. The observed PR must still be open.
+With `inspector_only`, [verified publication](#repairs-pushed-after-review) lets Inspector
+follow changes beyond the reviewed commit, including changes in the opening push.
+The `restart_workflow` policy still requires a fresh submission for changed content.
+A stale ledger timestamp or reviewed head alone, including one loaded after a daemon
+restart, cannot satisfy the gate. GitHub Inspector must establish which head is current.
 
 ### Publication content and local artifacts
 
@@ -3719,9 +4667,9 @@ The same view shows how many local artifacts were retained outside Git.
 
 The PR action compares the accepted publication tree with the complete published commit tree.
 Inspector also compares the complete tree when deciding completion. A shipping-only continuation
-must still match its parent's accepted publication tree; recapturing a packaging result does not
-review newly added or omitted code. This check also runs for continuations captured before
-publication proofs existed. For a legacy capture without publication proof, Inspector compares
+retains its parent's accepted publication tree even when [Inspector follows additional
+changes](#repairs-pushed-after-review). Recapturing a packaging result cannot grant Persona
+review to new code. For a legacy capture without publication proof, Inspector compares
 its full content tree instead. A missing accepted or captured tree requires a fresh full
 review before completion. Neither comparison filters the PR tree,
 so missing deliverables and unexpected committed content remain visible. Check nodes verify that
@@ -3945,6 +4893,11 @@ After the handoff turn settles, unchanged repository evidence advances the gate 
 observation without spending another Persona round. If PR preparation changed the head, the normal
 full resubmission requirement still applies. The durable adoption also preserves the workflow's
 Shipping veto across a daemon or SDK-session restart before the gate has pinned the PR key.
+For a failed review in backoff, **Retry now** sends the failed head and retry deadline
+(epoch milliseconds) to `recheck-inspector`. If the open PR still has that head and deadline,
+the next Inspector poll may retry it immediately. A stale click cannot clear a newer wait.
+The failure count and the requirement for a fresh verdict remain in force.
+
 **Recheck GitHub Inspector** only appears while the run is in a live gate wait that the
 evaluator can process. It reevaluates the current durable observation and remains waiting until
 GitHub Inspector's normal sweep has seen a new head. GitHub Inspector no longer sweeps a pull
@@ -3981,8 +4934,28 @@ its session stay as they were. A retired record whose last read did not say the 
 finished, or one that is not the pull request the gate pinned, proves nothing, and the run
 keeps waiting until **Check again** reads GitHub.
 
-For a ship or bugfix task stranded by a duplicate automatic review, use **Check again** on the
-**PR closed** run. Recovery requires a fresh GitHub read of the merged head, a complete green
+Once a workflow run on a non-chat task has completed and created or pinned a pull request that
+remains associated with the task (open or merged), subsequent commits or repairs on that pull
+request - CI fixes, review feedback, stacked restacks, or follow-up edits - do not trigger
+another automatic Foreman workflow run. Foreman skips re-verification and `claimCompletion`
+attaches to the completed run as `already_claimed` instead of starting a second run. Operators
+can still start a fresh review explicitly with **Run again**. Chat tasks keep an episode-scoped
+latch so repairs on an open pull request under the same intent do not re-trigger while a new
+human objective still earns its own workflow run.
+
+If an automatic Foreman run reaches **PR closed** (`inspector_pr_closed`) while an earlier run
+on the same binding already completed for that pull request - including runs stranded before
+this change - the daemon suppresses any workflow inbox card for it unconditionally and
+automatically cancels the superseded run (`superseded_by_completed_pr`) at gate evaluation, on
+daemon startup, and on recheck so normal task settlement can finish the merged task, unless a
+safety hold is active (an operator persona directive, an open Inspector finding or ledger error,
+`CHANGES_REQUESTED` or an unresolved GitHub review thread, a session blocker, a pending or
+Inbox-dismissed question, a snoozed plan form, an active/paused/queued/awaiting session, or a
+changed checkout). When a hold is present, no workflow inbox card is raised for the superseded
+run, and the run stays blocked with the merged task running until the hold clears.
+
+For a ship or bugfix task stranded by a duplicate automatic review whose earlier run no longer
+qualifies for automatic superseding, use **Check again** on the **PR closed** run. Recovery requires a fresh GitHub read of the merged head, a complete green
 page of check runs and a successful final check that was running at the preceding handoff
 and finished by the duplicate claim. The daemon compares the two consecutive Foreman claims,
 the delivered CI action and prompt receipts, pinned workflow, intent, completed first-round
@@ -4005,8 +4978,9 @@ Age-based cleanup starts automatically on upgrade. The first sweep after recover
 
 **Eligible finished runs** counts completed or cancelled runs that have a recorded completion time,
 no uncertain delivery, and no outstanding repository workload cleanup. The count excludes the
-latest run for a Foreman binding while its accepted pull request publication can still serve a handoff.
-After Foreman consumes a handoff, its proof remains available through the next work cycle, when a prompted claim can start a duplicate review.
+latest run for a Foreman binding during its initial publication handoff or an armed CI follow-up.
+After a prompted claim attaches, retention protects its proof through the next work cycle.
+Later claims can still reuse the review while its proof remains available under the retention policy.
 A duplicate review that may need recovery also keeps its preceding accepted publication and raw
 evidence until the duplicate finishes or is superseded. The panel counts eligible runs
 before applying the age cutoff, so the total includes runs still within the selected retention period.
@@ -4024,6 +4998,15 @@ if the request omits retention or supplies an empty retention object. The saved 
 stay in place until an explicit retention edit repairs them.
 
 A full batch or a partial failure schedules an hourly retry, even if only one run failed. Evidence compaction and history deletion each continue past failed rows and return to retry them.
+
+Large runs are processed in [small transactions](database-and-migrations.md). If the
+daemon stops or the retention policy changes during cleanup, committed changes remain.
+History can show a partially cleaned run until a later sweep finds it eligible again.
+If resetting a newer binding interrupts legacy deletion, the next sweep can finish
+the recorded deletion even when fewer intact runs remain. Increasing the keep
+limit protects the run until enough newer intact runs exist. Failed compaction,
+unreleased snapshot claims and unsettled reader attempts prevent deletion of the affected evidence.
+The sweep counts a run only when it finishes that stage.
 
 The binding remembers that it has run after its last history entry expires. Later reviews on that binding still require current evidence when the session continues. A compact receipt keeps each accepted manual request ID and external result key after its review expires. Replaying an expired manual request on the original binding resumes retained sibling captures that are eligible for retry, including when the primary checkout had no changes and only sibling repositories received reviews. A retry can resume an interrupted sibling capture even after the expired lead repository is detached. If none can resume, the request reports that the history expired. An external result stays pinned to its original commit. Resetting the binding removes its receipts.
 
@@ -4197,22 +5180,36 @@ to a custom or duplicated workflow before its **Pull Request** action, then publ
 new version. The Inspector must be on, and Workflow Commands must be enabled for the repository
 through Trust.
 
-Local Inspector uses the Inspector's provider and model. On both Codex and Claude it has read
+Local Inspector uses the Inspector's provider and model. On Codex, Claude and [Gemini](configuration.md#gemini-local-inspector) it has read
 access to the exact submitted checkout through the [read-only repository workload](repository-review-workloads.md),
 including staged, unstaged and nonignored untracked files within the repository policy. The review
 prompt directs the Inspector to read the repository brief and applicable standards from that
 checkout, skip optional guidance confirmed absent, and review the changes against the workflow
 goal. Before accepting a verdict, the stage requires a successful repository query that returns
 at least one item.
+By default, if the patch exceeds the model's byte limit, Local Inspector requests the same comparison
+once more with zero unchanged context lines. It checks every allowed path and the aggregate
+byte limit again, retaining additions, deletions and hunk positions. A patch that still exceeds
+the limit blocks before provider review. The repository query and verdict gates still apply.
 The run records the publication tree, base ref, merge base, threshold and outcome. Open findings
 carry forward on the next submission and are available under **Load findings**. Closing a
 finding outside the new diff requires an audited read of its file or confirmation that its
 exact path is absent from the submitted worktree.
 
 The defaults in **Library > Commands > Local Inspector** are **Major and above**, **10 executions
-per run**, a **20-minute timeout** and **Block for operator action** on exhaustion. Lower-severity
-findings are advisory. Blocking findings return a repair packet to the session. The session can
-repair and resubmit before the workflow opens a pull request or runs CI. The workflow's repair
+per reviewed checkout**, a **20-minute timeout** and **Block for operator action** on exhaustion.
+A repair that changes HEAD or the working tree gets a fresh allowance. The reviewer still
+checks unresolved findings from the same attachment, including findings outside the new diff.
+Lower-severity findings are advisory. Blocking findings and requests for additional evidence
+return a repair packet to the session and read **Changes requested** across the pipeline,
+worklist, ladder, board peek, headless band and stage ledger - matching Persona judges -
+while genuine review errors (such as missing permission, provider auth failures or execution
+errors) read **Command failed to run** and fold the stage to **Failed** on the pipeline,
+worklist, ladder, board peek and headless band (and **Action required**, **Timed out** or
+**Execution error**, with the stage **Blocked**, in the stage ledger). Deterministic
+Commands such as `typecheck`, `lint`, `test`, `build` and `documentation` still show **Failed**
+for a failing result. The CodeRabbit review Command can also request changes.
+The session can repair and resubmit before the workflow opens a pull request or runs CI. The workflow's repair
 limit applies to those rounds. A repository review spends an execution once its provider
 returns a response, even if the stage then rejects that response: a malformed verdict, a verdict
 without a verified repository query, a failed audit, an interruption, or findings that cannot be
@@ -4222,12 +5219,61 @@ still running. A restart after the provider returned still spends the execution.
 allowance runs out with blocking findings still open or a review result that could not be
 processed, the stage pauses for operator action even when its exhaustion policy is **Skip**.
 
-Submission capture records whether local review is enabled. When the preview, Inspector or
-local review is off, the stage skips with a note. An enabled stage blocks for operator action
-if the repository lacks Commands permission, the submitted worktree is unavailable, the
+Submission capture records whether local review is enabled. With no automatic policy
+recorded, the stage skips with a note if the preview, Inspector or local review is off.
+Under that original policy, an enabled stage blocks for operator action if the repository
+lacks Commands permission, the submitted worktree or comparison is unavailable, the
 provider fails, the diff is oversized, or findings cannot be retained. When the provider refuses
 the login the review copied, the stage reads the login again and retries the review once before
 it asks you to sign in; see [provider sign-in](repository-review-workloads.md#provider-sign-in).
+
+### Automatic Local Inspector recovery
+
+Turn on **Automatic Local Inspector recovery** under **Settings > Feature flags** in
+addition to the permissions above. New submissions pin the `reviewer-v1` policy.
+Earlier submissions keep their captured policy across restarts, including `automatic-v1`.
+With `automatic-v1`, the daemon requires specific caller checks and a missing Git
+comparison blocks for operator action. The following behavior applies to `reviewer-v1`.
+
+Inspector sees the frozen changes, upstream check results and bounded excerpts of
+submitted evidence. Its attempt keeps the completed Check results routed to it in the same
+submission, including skips and spent allowances. These remain distinct from passing results.
+It uses read-only MCP to investigate the submission, including
+unchanged callers and tests. It chooses which searches matter. An optional lookup
+can run out of space without invalidating a completed review. A missing material
+check goes to the implementing session through the normal return-for-changes edge.
+For example, Inspector can ask for a compatibility test for an old function signature.
+An unresolved question keeps the merge on hold.
+
+Before each reviewer starts, Local Inspector reads earlier findings' locations
+from the captured worktree. It supplies audited line or file-absence evidence
+where available. A reviewer who cannot verify a fix leaves the finding open.
+If a reviewer cites invalid proof to close a finding, Inspector retries just
+that reviewer once with fresh evidence. A second rejection keeps the merge
+on hold. Only Inspector can provide the required audit from its own review call.
+
+An ordinary review can finish in one call.
+Larger changes use serial calls and a final cross-file review. The Command timeout
+applies to each workload. The first response spends one execution for the
+entire operation. Extra calls can increase elapsed time and provider cost.
+
+**Runs** shows reviewed units, synthesis steps, open gaps, retries, the next
+attempt, elapsed time, input estimates and known spend. A wait releases both
+scheduler slots. The daemon rechecks the frozen evidence and continues on the
+same attempt after interruption. Ordinary gaps need no operator decision.
+Blocking findings request a repair. A missing Git comparison gets one retry,
+then a request to restore the inputs. Neither a request for evidence nor a
+skipped review qualifies for the GitHub review replacement. Turning off either preview, Inspector or Local review,
+or withdrawing Commands permission, keeps the merge on hold. Restore access
+before retrying. If no repository snapshot was captured or the automatic
+allowance expired, submit fresh evidence. See [recovery limits](repository-review-workloads.md#automatic-recovery-limits).
+
+If a Claude Code login expires too soon, **Runs** shows the hold while Inspector
+waits for a login that can cover the next step. The daemon checks every minute
+for up to 25 minutes and can resume the same submission automatically. Open
+Claude Code or use `/login` to renew sooner. If the wait ends without a usable
+login, the hold remains and Runs asks for a fresh submission. See
+[Local Inspector login recovery](repository-review-workloads.md#local-inspector-login-recovery).
 
 ### Local review replaces the GitHub round
 
@@ -4317,7 +5363,9 @@ explicitly raise the allowance in Library > Commands, then submit a new round to
 Retrying the same submission keeps its frozen allowance. YAML-enabled reviews with
 remaining allowance require Commands permission, repository Trust, CodeRabbit CLI >=0.9.1,
 and stored authentication under the daemon's effective `HOME`. Unavailability, authentication
-or vendor-wait problems block with an error and a **Settings > Setup** link. A review that ran but
+or vendor-wait problems block with an error and a **Settings > Setup** link. If the check
+supervisor times out before starting CodeRabbit, the review keeps its allowance and the run
+asks you to retry when the machine is less busy. A review that ran but
 returned a result Mission Control cannot accept blocks with an error that points at the attempt's
 retained output instead, since Setup would show a healthy CLI. Neither spends a repair round or
 sends code-fix instructions. Correct the problem and explicitly retry. No install, login, CLI
@@ -4356,13 +5404,68 @@ findings, incomplete reviews and skips never supply a reusable pass. A refusal b
 review starts leaves previous review evidence available once the preflight problem is fixed.
 
 A complete gate, explicit full coverage and matching exit code pass or return findings for
-repair. The CLI reports coverage in one of two shapes: CLI 0.9.1 prints an unreviewed-file count,
+repair. A review can also finish with findings CodeRabbit could not verify (CLI 0.9.5). Its
+`complete` event then reports `gate.status: incomplete` and an `unverifiedFindings` count, beside
+`unverified_finding` events that carry a file, line range and comment but no severity. Verified
+findings decide that review exactly as they decide any other: at or above the severity threshold
+the Command shows **Changes requested** and the owning session receives the verified findings
+to repair. A stage with change requests and no failures shows **Changes requested**. An operationally
+incomplete review or CLI error shows **Command failed to run** with its recorded cause, including in
+the compact headless Inbox. When multiple CodeRabbit checks need attention, the Inbox names each
+check alongside its status and any recorded cause. A stage with any failed member shows **Failed**.
+Historical errors keep their original Inbox labels and Runs attempt headers. If no verified finding
+reaches the threshold and some findings could not be verified, the review passes **with a warning**.
+The run card shows **Passed with warning** and says how many findings could not be verified, with
+stronger wording when nothing was verified. No execution is spent on a retry. Unverified findings
+are for the operator only. They are retained in
+the findings stream as `unverified, may be wrong` rows, listed in a labelled block on the card, and
+never counted toward the gate or the threshold. They never start a repair round, and they are kept
+out of everything the owning session or a Persona reads: the verdict, its summary, the check evidence,
+the repair packet, the command output tail, the retained output the session can read through
+`read_workflow_command_output` (see above), and the run detail it reads through `get_workflow_run` and
+`list_workflow_runs`, which omit the unverified count, titles and warning, and replace any incomplete
+diagnostic that speaks of unverified findings (a count that disagrees with the events, a rejected record)
+with "did not complete consistently; the cause is recorded for the operator", wherever it appears in
+the record. The same view applies to any
+request that cannot show it is the dashboard, on every `/api/workflow-runs` route and on retained output
+reads: only a same-origin browser request without the machine token or an agent credential is served the
+full record, so calling the API directly, with a token or with nothing at all, shows a session no more
+than the tools do. This is a context check, not authentication, and its limit is deliberate: the daemon
+has no operator credential for a page that refreshes, so a program on the same machine that forges a
+same-origin browser request is served the dashboard's view. The operator chose that over a desktop-shell
+credential (which would hide the findings from a plain browser) or never serving them. The private shell
+channel the daemon uses for decisions is single-use per click and does not fit a read. The guard on a CodeRabbit attempt's raw stdout does not depend on the parsed unverified
+count and reads the stream as JSON the way the parser does, failing closed: a stream is served to a
+session only when every line is a JSON record and none is an unverified finding, so a record Mission
+Control rejected, whatever its spelling, stays operator-only too. The
+dashboard and the raw stream stay intact for the operator.
+They are also not reused as a clean review on a later unchanged head. An unverified finding is
+accepted only in the documented shape: `verificationUnavailable: true`, a file, both ends of its line
+range and a comment, and no severity. A gate-incomplete completion must also report its verified `findings`
+count and list its `reviewedFiles`; without either it stays incomplete. The command output tail a session or
+Persona reads is projected onto approved fields of the two record types a repair needs (a finding's
+severity, file, lines, title, comment and instructions, and the completion's status and gate counts);
+unknown events, other properties, nested objects, `message` text and stderr are dropped by construction. A record missing a line, or carrying a severity, keeps the
+review incomplete with a diagnostic naming that defect. The review is accepted this way only when the
+completion is otherwise consistent: `completed` outcome, coverage agreeing with the pinned
+comparison, not reused, `unverifiedFindings` equal to the number of events, the gate threshold and
+blocking count matching the verified findings, no error, authentication, usage or rate-limit event,
+and an exit code the CLI defines (0, 1 or 2). Mission Control does not retain the CLI's exit code,
+so it could not be read from the operator's history. By operator decision the requirement is to handle
+the exit code without needing to know it, and a narrower rule would re-block the very review this accepts. Verified findings alone decide pass or fail, whatever the code was, and the
+observed code stays on the recorded outcome (`exit N` on the card) so a later look can settle it. A
+completion that fails any condition stays incomplete. The CLI reports coverage in one of two shapes: CLI 0.9.1 prints an unreviewed-file count,
 which must be zero, and later CLIs print the list of reviewed files instead. Mission Control never
 trusts that list on its own word. Before the review starts it lists the pinned comparison's changed
 files with `git diff --name-status --no-renames <merge-base> <head>`, and the list must name every
 path that exists at the head and nothing outside the comparison. A deleted path, or the old side of
 a rename, may appear but is never required. Missing completion or coverage, reused review,
-incomplete coverage, contradictory output, semantic limits or lost findings storage block. Raw-log truncation alone does not invalidate independently retained findings.
+incomplete coverage, contradictory output, semantic limits or lost findings storage block, and each
+says its own cause: no completion event (with the process exit code), a review the CLI reported
+as failed, N changed files left unreviewed, an earlier review reused, a gate that was incomplete
+for a reason other than unverified findings, an unverified count that disagrees with the events,
+a vendor rate limit, authentication, usage or credit, action-required, connection or other error event (each worded separately), a gate threshold, blocking count, findings count or exit code that disagrees with the parsed findings (each named separately), a no-change result that disagrees with the pinned comparison, or coverage that disagrees with the pinned comparison. These diagnostics carry numbers and fixed
+wording only, never the CLI's own message text. Raw-log truncation alone does not invalidate independently retained findings.
 Run detail shows comparison provenance, severity counts, remaining allowance and diagnostics.
 **Load findings** pages the complete retained normalized findings, including advisory severities;
 the attributed `read_workflow_command_output` tool uses the same bounded authorized reader.
@@ -4383,7 +5486,9 @@ Runs whose bound session is no longer available stay on the Runs page.
 
 ## Give a Persona read access to the submitted checkout
 
-Enable **Persona repository access** in Settings under Feature Flags. In Library, open the
+**Persona repository access** (`persona-repository-access`) is on by default; it is listed under
+**Settings > Feature flags > Advanced**. It grants nothing by itself: every Persona starts at **No
+repository access** until you choose otherwise. In Library, open the
 Persona, choose **Read-only repository access**, and save the setting. Publish your workflow
 and bind the new version to use it. New and duplicated Personas default to **No repository
 access**, including copies saved during an edit conflict. Grant read access to the copy if

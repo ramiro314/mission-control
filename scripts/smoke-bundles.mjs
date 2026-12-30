@@ -123,7 +123,11 @@ async function smokeDaemon() {
   const child = spawn(process.execPath, ["dist/server/index.mjs"], {
     env: { ...process.env, MISSION_HOME: home, MISSION_PORT: String(PORT),
       // Explicit, so an operator's MISSION_LOOP_STALL_MS=0 cannot turn the watchdog probe below off.
-      MISSION_LOOP_STALL_MS: "5000" },
+      MISSION_LOOP_STALL_MS: "5000",
+      // Copilot is on by default and its supervisor launches it at daemon start. This boot runs on
+      // the machine's real PATH and sign-ins, so without this a smoke run would start a real Copilot
+      // and spend tokens. The fresh state dir takes the seed (docs/configuration.md).
+      MISSION_FEATURE_FLAGS_SEED: JSON.stringify({ overrides: { copilot: false } }) },
     stdio: ["ignore", "pipe", "pipe"],
   });
 
@@ -182,6 +186,32 @@ async function smokeDaemon() {
           await new Promise((r) => setTimeout(r, POLL_MS));
         }
         console.log("[smoke] WAL checkpoint worker loads from the build");
+        // The workflow worker is lazy. Health alone cannot expose a missing bundle.
+        const page = await fetch(`http://127.0.0.1:${PORT}/api/workflow-runs?limit=1`, {
+          signal: AbortSignal.timeout(BOOT_TIMEOUT_MS),
+        }).catch(() => null);
+        if (!page?.ok || !Array.isArray((await page.json().catch(() => ({}))).items)) {
+          fail("the bundled workflow reader did not return a run page");
+          console.error(output.trimEnd());
+          return;
+        }
+        console.log("[smoke] read-only workflow worker serves a run page from the build");
+        // So is the cost dashboard's, behind a preview flag that a seed cannot switch on.
+        await fetch(`http://127.0.0.1:${PORT}/api/feature-flags`, {
+          method: "PUT", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ kind: "flag", id: "cost-dashboard", enabled: true }),
+          signal: AbortSignal.timeout(BOOT_TIMEOUT_MS),
+        }).catch(() => null);
+        const cost = await fetch(`http://127.0.0.1:${PORT}/api/cost/overview`, {
+          signal: AbortSignal.timeout(BOOT_TIMEOUT_MS),
+        }).catch(() => null);
+        const costBody = await cost?.text().catch(() => null);
+        if (!cost?.ok || !costBody?.includes('"perPr"')) {
+          fail(`the built cost reader did not serve the dashboard overview: ${cost?.status ?? "no answer"} ${costBody ?? ""}`);
+          console.error(output.trimEnd());
+          return;
+        }
+        console.log(`[smoke] cost reader answers GET /api/cost/overview from the build: ${cost.status} ${costBody}`);
         await smokeForeman(home);
         return;
       }
@@ -318,6 +348,41 @@ async function smokeDesktopBackgroundPaths() {
     return;
   }
   console.log("[smoke] Electron main bundle supervises the built Foreman worker");
+}
+
+/**
+ * Run the update helper's database step as it ships. The helper runs it before it installs this
+ * build, so a bundle that cannot load would roll back every update while the daemon looked healthy.
+ */
+async function smokeDatabasePreparation() {
+  const home = await mkdtemp(join(tmpdir(), "mc-smoke-"));
+  try {
+    const { DatabaseSync } = await import("node:sqlite");
+    const path = join(home, "harness.db");
+    const old = new DatabaseSync(path);
+    old.exec("CREATE TABLE kept (value TEXT); PRAGMA user_version = 187;");
+    old.close();
+    for (const mode of ["--check", "--prepare"]) {
+      const run = spawnSync(process.execPath, ["dist/server/prepare-database.mjs", mode], {
+        encoding: "utf8", timeout: BOOT_TIMEOUT_MS, env: { ...process.env, MISSION_HOME: home },
+      });
+      if (!run.stdout?.includes('"result":"ready"')) {
+        fail(`the database preparation bundle did not answer ${mode} (status ${run.status}):\n${run.stdout}${run.stderr}`);
+        return;
+      }
+    }
+    if (!existsSync(join(home, "database-prepared.json"))) {
+      fail("the database preparation bundle reported ready without recording a backup");
+      return;
+    }
+    const after = new DatabaseSync(path, { readOnly: true });
+    const version = after.prepare("PRAGMA user_version").get().user_version;
+    after.close();
+    if (version !== 187) fail(`the database preparation bundle migrated the database to ${version}`);
+    else console.log("[smoke] database preparation bundle backs up without migrating");
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
 }
 
 /**
@@ -566,7 +631,6 @@ async function smokeSatellitePaths() {
   const expected = [
     ["MCP server", "dist/mcp/server.mjs"],
     ["Codex hook bridge", "dist/satellites/codex-hook.mjs"],
-    ["Gemini hook bridge", "dist/satellites/gemini-hook.mjs"],
     ["Managed resume guard", "dist/satellites/resume-guard.mjs"],
     ["resident MCP scoped launcher", "dist/satellites/resident-mcp-launcher.mjs"],
     ["Pi extension", "dist/pi-integration/extension.js"],
@@ -1000,6 +1064,7 @@ await smokeNativeKeepAwake();
 await smokeNativeKeychain();
 await smokeDesktopBackgroundPaths();
 await smokeDaemon();
+await smokeDatabasePreparation();
 await smokeMcp();
 await smokeSatellitePaths();
 smokeModCalls();

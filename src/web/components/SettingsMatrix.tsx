@@ -281,7 +281,7 @@ export function modelSlotRow({
   runnerResolved,
   inheritedRunner,
   modelValue,
-  fixedModels,
+  originalProviderOnly = false,
   modelResolved,
   disabled,
   reset,
@@ -320,7 +320,8 @@ export function modelSlotRow({
   inheritedRunner: ResolvedLlmRunner | undefined;
   /** The stored model override, or "" for the ladder. */
   modelValue: string;
-  fixedModels?: Record<LlmRunnerId, string>;
+  /** When true, the job always runs on the subject's verified original provider (no provider override dropdown). */
+  originalProviderOnly?: boolean;
   modelResolved: (ResolvedModel & { unsupported?: string | null }) | undefined;
   disabled: boolean;
   /** What this row reset, and why - shown until the operator's next edit to it. */
@@ -346,7 +347,11 @@ export function modelSlotRow({
     blurb: spec.blurb,
     anchor,
     cells: {
-      provider: (
+      provider: originalProviderOnly ? (
+        <Tooltip label="This job always uses each conversation's verified original provider and falls back to the local preview when that provider cannot be verified.">
+          <span className="settings-hint">Original provider (verified)</span>
+        </Tooltip>
+      ) : (
         <ProviderSelect
           id={`${key}-provider`}
           name={`${name} provider`}
@@ -375,7 +380,7 @@ export function modelSlotRow({
           }}
         />
       ),
-      model: fixedModels ? <code>{fixedModels[runnerForCatalog]}</code> : (
+      model: (
         <ModelField
           id={`${key}-model`}
           anchor={null}
@@ -406,8 +411,14 @@ export function modelSlotRow({
             // offered is the fallback provider's, so a model-only patch would store a Gemini
             // row with a Claude model, which breaks the row the day the flag returns. The pick
             // is a choice of the provider it came from, so the pair is saved together.
+            //
+            // Original-provider-only jobs (such as `inbox-summary`) skip pinning `runner`
+            // because the daemon resolves their provider per conversation and rejects any
+            // stored `runners[job]` override.
             onCommit(
-              next.trim() && (!runnerValue.trim() || (ownRunner !== null && !ownRunnerHonoured))
+              !originalProviderOnly
+                && next.trim()
+                && (!runnerValue.trim() || (ownRunner !== null && !ownRunnerHonoured))
                 ? { model: next, runner: runnerForCatalog }
                 : { model: next },
             )

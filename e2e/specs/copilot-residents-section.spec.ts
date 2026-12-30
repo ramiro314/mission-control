@@ -71,6 +71,30 @@ async function setPlacement(page: Page, daemon: DaemonHandle, residentPlacement:
 
 const copilotEditor = (page: Page): Locator => page.getByRole("region", { name: "Resident profile Copilot" });
 
+test("Copilot's daily wake starts without active hours and a chosen schedule persists", async ({ dashboard: page, daemon }) => {
+  test.setTimeout(120_000);
+  await startCopilot(daemon);
+  await page.goto(`${daemon.baseURL}/#/residents/${encodeURIComponent(PROFILE_ID)}`);
+  const editor = copilotEditor(page);
+  const sources = editor.getByRole("region", { name: "MCP servers" });
+  await expect(sources.getByRole("radio", { name: "All native sources (not pinned)" })).toBeChecked();
+  await expect(sources.getByRole("checkbox", { name: "Disable claude.ai connectors" })).not.toBeChecked();
+  await capture(sources, "copilot-native-default");
+  await sources.getByRole("radio", { name: "Pinned at launch" }).check();
+  const hours = editor.getByRole("region", { name: "Active hours", exact: true });
+  const toggle = hours.getByRole("checkbox", { name: "Sleep outside active hours" });
+  await expect(toggle).not.toBeChecked();
+  await expect(hours.getByRole("status")).toHaveText(/^Always awake/);
+  await toggle.check();
+  await editor.getByRole("button", { name: "Save" }).click();
+  await expect.poll(async () => (await api<{ overrides: { schedule?: { enabled?: boolean } } }>(
+    daemon, `/api/residents/profiles/${encodeURIComponent(PROFILE_ID)}/overrides`,
+  )).overrides.schedule?.enabled).toBe(true);
+  await page.reload();
+  await expect(toggle).toBeChecked();
+  await expect(sources.getByRole("radio", { name: "Pinned at launch" })).toBeChecked();
+});
+
 test("the flag on starts Copilot, shown only in its own section of the Residents page", async ({ dashboard: page, daemon }) => {
   test.setTimeout(180_000);
   await page.setViewportSize({ width: 1500, height: 1100 });
@@ -144,8 +168,9 @@ test("the flag on starts Copilot, shown only in its own section of the Residents
   });
   expect(onCodex.status).toBe(400);
   expect(((await onCodex.json()) as { error: string }).error).toMatch(/built-in tools cannot be limited/);
-  // It has no model fallback either: a fallback runs on another harness, so the Advanced row is
-  // not drawn for it, while an ordinary resident's editor draws it, and the daemon refuses one.
+  // Its model fallback is not editable either: it ships with Mission Control (Phase 5), so the
+  // Advanced row is not drawn for it, while an ordinary resident's editor draws it, and the daemon
+  // refuses an override naming one.
   await api(daemon, "/api/feature-flags", { kind: "flag", id: "resident-model-fallback", enabled: true }, "PUT");
   await expect(rail.getByRole("button").filter({ hasText: "Agent Shepherd" })).toHaveCount(1);
   await rail.getByRole("button").filter({ hasText: "Agent Shepherd" }).click();
@@ -160,7 +185,7 @@ test("the flag on starts Copilot, shown only in its own section of the Residents
     body: JSON.stringify({ expectedRevision: overrides.revision, overrides: { execution: { fallback: { agent: "codex" } } } }),
   });
   expect(withFallback.status).toBe(400);
-  expect(((await withFallback.json()) as { error: string }).error).toMatch(/^the fallback: /);
+  expect(((await withFallback.json()) as { error: string }).error).toMatch(/model fallback ships with Mission Control and cannot be changed/);
   await expect(page.getByRole("region", { name: "Live run of Copilot" })).toContainText("Revision 1");
   await capture(page.locator("main.residents-page"), "03-copilot-section");
 

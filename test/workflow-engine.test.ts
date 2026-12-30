@@ -17,11 +17,14 @@ import type {
   PublishedWorkflowGraph,
   WorkflowCheckEvidence,
   WorkflowCheckSlot,
+  WorkflowBindingDefaults,
   WorkflowCommandOverride,
   WorkflowCommandView,
   WorkflowContextSnapshot,
+  WorkflowInspectorGateState,
 } from "../src/shared/workflow.ts";
-import { DEFAULT_WORKFLOW_POLICY, emptyWorkflowCommandView, WORKFLOW_EXECUTION_LIMITS } from "../src/shared/workflow.ts";
+import { DEFAULT_WORKFLOW_JUDGE_REPAIR_POLICY, DEFAULT_WORKFLOW_POLICY, emptyWorkflowCommandView, WORKFLOW_EXECUTION_LIMITS } from "../src/shared/workflow.ts";
+import { withInspectorGate, workflowInspectorGate } from "../src/shared/workflow-lifecycle.ts";
 import { PNG_IMAGE, STATIC_GIF_IMAGE, writeImageDescriptor } from "./helpers/llm-image-fixtures.ts";
 import { PERSONA_WORKLOAD_PROMPT_CHARS } from "../src/shared/repository-access.ts";
 import { REVIEW_LIMITS } from "../src/shared/review.ts";
@@ -32,25 +35,30 @@ import { deferred } from "./helpers/deferred.ts";
 import { settleRepositoryArtifacts } from "./helpers/repository-artifacts.ts";
 import { tempDir } from "./temp-root.mjs";
 import { withProcessEnv } from "./helpers/process-env.ts";
+import { classifyPersonaTransport } from "../src/server/workflows/persona-transport.ts";
+import { registerWorkflowMutationObserver } from "../src/server/workflows/mutations.ts";
+import { runNextMove } from "../src/shared/workflow-recovery-moves.ts";
+import { builtinWorkflowVersionId, NO_MISTAKES_REVIEW_WORKFLOW_SLUG } from "../src/shared/builtin-workflow.ts";
 
 const home = tempDir("mission-workflow-engine-");
 process.env.MISSION_HOME = home;
-after(async () => {
-  await settleRepositoryArtifacts();
-  rmSync(home, { recursive: true, force: true });
-});
 
 // A directory for the one test that needs a real one, kept OUTSIDE the state dir. The daemon
 // owns what lives under `MISSION_HOME` and sweeps parts of it at startup; a test's stand-in
 // worktree planted in there passes or fails depending on what ran before it.
 const checkTree = tempDir("mission-workflow-engine-tree-");
 after(() => rmSync(checkTree, { recursive: true, force: true }));
+after(async () => {
+  await settleRepositoryArtifacts();
+  closeDb();
+  rmSync(home, { recursive: true, force: true });
+});
 
-const { openDb } = await import("../src/server/db.ts");
+const { closeDb, openDb } = await import("../src/server/db.ts");
 const { Registry } = await import("../src/server/registry.ts");
-const { WorkflowStore, workflowJson } = await import("../src/server/workflows/store.ts");
+const { WorkflowStore, WorkflowRowError, parseWorkflowNodeAttemptRow, workflowJson } = await import("../src/server/workflows/store.ts");
 const { WorkflowEngine, reviewedCommit } = await import("../src/server/workflows/engine.ts");
-const { recordedRoutingLabel, verdictMeta } = await import("../src/web/workflows/run-model.ts");
+const { recordedRoutingLabel, runPosture, verdictMeta } = await import("../src/web/workflows/run-model.ts");
 const { evidenceTelemetryKey, guidanceDigest } = await import(
   "../src/server/workflows/test-evidence-audit.ts"
 );
@@ -58,6 +66,8 @@ const { BUILTIN_WORKFLOWS } = await import("../src/server/workflows/builtin-work
 const { personaReviewInput, personaReviewInputDigest } = await import("../src/server/workflows/persona-contract.ts");
 const { WorkflowManager } = await import("../src/server/workflows/manager.ts");
 const { runSupervisedCheck } = await import("../src/server/workflows/check-supervisor.ts");
+const { createCheckScheduler } = await import("../src/server/workflows/checks.ts");
+const { createReviewScheduler } = await import("../src/server/llm/review-scheduler.ts");
 const { liveCheckGroupCount } = await import("../src/server/workflows/check-group.ts");
 const { checkRuntimeSupport } = await import("../src/server/workflows/check-identity.ts");
 const { claudeRunner, configureClaudeRunnerTransport } = await import(
@@ -147,9 +157,13 @@ function seedVersion(): void {
   ).run(JSON.stringify(graph), defaults);
 }
 
-function seedNamedVersion(id: string, executionGraph: PublishedWorkflowGraph): void {
+function seedNamedVersion(
+  id: string,
+  executionGraph: PublishedWorkflowGraph,
+  bindingDefaults: WorkflowBindingDefaults = { triggerMode: "manual", deliveryMode: "preview", maxRepairRounds: 5 },
+): void {
   const db = openDb();
-  const defaults = JSON.stringify({ triggerMode: "manual", deliveryMode: "preview", maxRepairRounds: 5 });
+  const defaults = JSON.stringify(bindingDefaults);
   db.prepare(
     `INSERT INTO workflow_definitions (
        id, name, normalized_name, description, draft_graph_json, completion_policy_json,
@@ -166,15 +180,15 @@ function seedNamedVersion(id: string, executionGraph: PublishedWorkflowGraph): v
 
 function seedSubmission(
   id: string,
-  executionGraph: PublishedWorkflowGraph,
+  executionGraph: PublishedWorkflowGraph | string,
   captured: WorkflowContextSnapshot = context,
   repoRoot = "/repo",
 ): InstanceType<typeof WorkflowStore> {
-  seedNamedVersion(id, executionGraph);
+  if (typeof executionGraph !== "string") seedNamedVersion(id, executionGraph);
   const store = new WorkflowStore();
   const binding = store.insertBinding({
     id: `binding-${id}`,
-    workflowVersionId: `version-${id}`,
+    workflowVersionId: typeof executionGraph === "string" ? executionGraph : `version-${id}`,
     noteKey: `note-${id}`,
     sessionId: `session-${id}`,
     sessionAgent: "claude",
@@ -1121,6 +1135,164 @@ test("a turn-limited persona leaves its verdict absent and the round follows its
   }
 });
 
+for (const scenario of ["live", "legacy blocked", "fallback exhausted"] as const) {
+  test(`Claude weekly usage fallback: ${scenario}`, async (t) => {
+    const { applyFeatureFlagIntent } = await import("../src/server/feature-flags/index.ts");
+    const preview = (enabled: boolean) => applyFeatureFlagIntent({ kind: "flag", id: "workflow-persona-model-fallback", enabled });
+    preview(scenario !== "legacy blocked");
+    t.after(() => preview(false));
+    const id = "weekly-" + scenario;
+    const submissionId = "submission-" + id;
+    const artifact = { id: "txt_original_packet", ordinal: 0, displayName: "review.txt", caption: "Review evidence",
+      repositoryScope: "repo-01" as const, mimeType: "text/plain" as const, bytes: 2, content: "ok",
+      sha256: createHash("sha256").update("ok").digest("hex"), availability: "retained" as const, createdAt: 1, prunedAt: null };
+    const captured = { ...context, evidence: { ...context.evidence, artifacts: [artifact] } };
+    const store = seedSubmission(id, providerRetryGraph, captured);
+    seedPinnedTextArtifact(store, submissionId, artifact);
+    const prompts: string[] = [];
+    const launches: string[] = [];
+    const makeEngine = () => new WorkflowEngine(store, () => {}, {
+      runnerFor: (runner) => providerRetryRunner(async prompt => {
+        launches.push(runner);
+        prompts.push(prompt);
+        if (runner === "claude") {
+          const evidence = { ...captured.evidence, artifacts: [{ ...artifact, id: "txt_changed_packet" }] };
+          store.updateSubmissionCapture(submissionId, { evidence: workflowJson(evidence), context: workflowJson({ ...captured, evidence }) });
+        }
+        if (runner === "claude" || scenario === "fallback exhausted") throw new ProviderFailure("You've hit your weekly limit", "api_error");
+        return JSON.stringify({ verdict: "pass", summary: "Approved", confidence: 1,
+          approvalDetails: { reason: "Intent is met", evidence: [] } });
+      }),
+    });
+    let engine = makeEngine();
+    t.after(() => engine.stop());
+    engine.start();
+    engine.activateSubmission("submission-" + id);
+    if (scenario === "legacy blocked") {
+      await waitFor(() => store.getRun("run-" + id)?.status === "blocked");
+      await engine.stop();
+      const failed = store.latestAttemptForNode("submission-" + id, "p")!;
+      openDb().prepare("UPDATE workflow_llm_calls SET error_code='persona_provider_retryable' WHERE node_attempt_id=?").run(failed.id);
+      store.setRunState("run-" + id, "blocked", "infrastructure_error", { nodeId: "p", error: failed.error });
+      preview(true);
+      engine = makeEngine();
+      engine.start();
+    }
+    await waitFor(() => launches.length === 2 && store.getRun("run-" + id)?.status ===
+      (scenario === "fallback exhausted" ? "blocked" : "completed"));
+    assert.deepEqual(launches, ["claude", "codex"]);
+    for (const prompt of prompts) {
+      assert.match(prompt, /txt_original_packet/);
+      assert.doesNotMatch(prompt, /txt_changed_packet/);
+    }
+    const original = store.attemptForNode(submissionId, "p", 1)!;
+    const fallback = store.latestAttemptForNode(submissionId, "p")!;
+    assert.ok(original.reviewInput && fallback.reviewInput);
+    assert.notEqual(original.reviewInput.operationId, fallback.reviewInput.operationId);
+    assert.deepEqual(fallback.reviewInput.citationManifest, original.reviewInput.citationManifest);
+    assert.equal(fallback.runner, "codex");
+    assert.ok(fallback.model && !fallback.model.includes("claude"));
+  });
+}
+
+test("Claude weekly usage fallback from an automatic retry restores the correction budget", async (t) => {
+  const { applyFeatureFlagIntent } = await import("../src/server/feature-flags/index.ts");
+  const preview = (enabled: boolean) => applyFeatureFlagIntent({ kind: "flag", id: "workflow-persona-model-fallback", enabled });
+  preview(true);
+  t.after(() => preview(false));
+  const id = "weekly-auto-infra";
+  const store = seedSubmission(id, providerRetryGraph);
+  const runId = `run-${id}`;
+  const submissionId = `submission-${id}`;
+  let now = Date.now();
+  let claudeCalls = 0;
+  const codexPrompts: string[] = [];
+  const engine = new WorkflowEngine(store, () => {}, {
+    now: () => now,
+    hostSuspend: scriptedSuspend().clock,
+    infrastructureAutoRetry: () => true,
+    runnerFor: (runner) => providerRetryRunner(async (prompt) => {
+      if (runner === "claude") {
+        if (++claudeCalls <= 2) throw new Error("Claude Agent SDK one-shot timed out");
+        throw new ProviderFailure("You've hit your weekly limit", "api_error");
+      }
+      assert.equal(runner, "codex");
+      codexPrompts.push(prompt);
+      if (codexPrompts.length === 1) return "incomplete verdict";
+      return JSON.stringify({ verdict: "pass", summary: "Approved", confidence: 1,
+        approvalDetails: { reason: "Intent is met", evidence: [] } });
+    }),
+  });
+  try {
+    engine.start();
+    engine.activateSubmission(submissionId);
+    await waitFor(() => store.runSummary(runId)?.infrastructureFailure?.retryAt === now + 300_000);
+    now += 300_000;
+    engine.retryPausedInfrastructure();
+    await waitFor(() => store.getRun(runId)?.status === "completed");
+
+    const automatic = store.attemptForNode(submissionId, "p", 2)!;
+    const fallback = store.latestAttemptForNode(submissionId, "p")!;
+    assert.equal(automatic.reviewInput?.autoInfrastructureRetry, true);
+    assert.equal(automatic.runner, "claude");
+    assert.equal(fallback.runner, "codex");
+    assert.ok(fallback.reviewInput);
+    assert.equal(fallback.reviewInput.autoInfrastructureRetry, undefined);
+    assert.notEqual(fallback.reviewInput.operationId, automatic.reviewInput.operationId);
+    assert.equal(store.personaOperationCorrectionCalls(fallback.reviewInput.operationId), 2);
+    assert.equal(claudeCalls, 3);
+    assert.equal(codexPrompts.length, 2);
+    assert.match(codexPrompts[1]!, /Correction required:/);
+    assert.equal(store.latestSubmission(runId)?.id, submissionId);
+    assert.equal(store.infrastructureAutoRetries(runId, submissionId), 1);
+    assert.equal(store.listEvents(runId).filter(event => event.kind === "persona_model_fallback").length, 1);
+  } finally {
+    store.cancelRun(runId, "test_cleanup", now);
+    await engine.stop();
+  }
+});
+
+test("enabling workflow fallback resumes both quota-stopped judges at their existing join", async (t) => {
+  const { applyFeatureFlagIntent } = await import("../src/server/feature-flags/index.ts");
+  const preview = (enabled: boolean) => applyFeatureFlagIntent({ kind: "flag", id: "workflow-persona-model-fallback", enabled });
+  preview(false);
+  t.after(() => preview(false));
+  const store = seedSubmission("weekly-siblings", {
+    ...graph, nodes: graph.nodes.map(node => node.kind === "persona"
+      ? { ...node, persona: { ...node.persona, runner: "claude" } } : node),
+  });
+  const runId = "run-weekly-siblings";
+  const submissionId = "submission-weekly-siblings";
+  const engine = new WorkflowEngine(store, () => {}, {
+    runnerFor: (runner) => providerRetryRunner(async () => {
+      if (runner === "claude") throw new ProviderFailure("You've hit your weekly limit", "api_error");
+      return JSON.stringify({ verdict: "pass", summary: "Approved", confidence: 1,
+        approvalDetails: { reason: "Reviewed", evidence: [] } });
+    }),
+  });
+  t.after(() => engine.stop());
+  engine.activateSubmission(submissionId);
+  engine.start();
+  // Either judge can exhaust its quota first. The other is cancelled once the run is blocked.
+  await waitFor(() => {
+    const states = ["p1", "p2"].map(id => store.latestAttemptForNode(submissionId, id)?.state);
+    return states.includes("error") && states.includes("cancelled");
+  });
+  assert.equal(store.getRun(runId)?.status, "blocked");
+  preview(true);
+  await waitFor(() => store.getRun(runId)?.status === "completed");
+  for (const nodeId of ["p1", "p2"]) {
+    const attempt = store.latestAttemptForNode(submissionId, nodeId)!;
+    assert.equal(attempt.runner, "codex");
+    assert.equal(attempt.attempt, 2);
+    const original = store.attemptForNode(submissionId, nodeId, 1)!;
+    assert.ok(original.reviewInput && attempt.reviewInput);
+    assert.notEqual(attempt.reviewInput.operationId, original.reviewInput.operationId);
+    assert.deepEqual(attempt.reviewInput.citationManifest, original.reviewInput.citationManifest);
+  }
+  assert.equal(store.latestAttemptForNode(submissionId, "session")?.attempt, 1);
+});
+
 test("provider token exhaustion blocks immediately without scheduling a retry", async () => {
   const store = seedSubmission("provider-token", providerRetryGraph);
   let calls = 0;
@@ -1157,11 +1329,12 @@ function hostSuspendEngine(
   runner: LlmRunner,
   now: () => number,
   hostSuspend: ReturnType<typeof scriptedSuspend>["clock"],
+  infrastructureAutoRetry?: () => boolean,
 ): InstanceType<typeof WorkflowEngine> {
   return new WorkflowEngine(store, () => {}, {
-    runnerFor: () => runner, now, hostSuspend,
+    runnerFor: () => runner, now, hostSuspend, infrastructureAutoRetry,
     resolveExecution: () => ({
-      runner: { id: "claude", source: "config", unknown: null },
+      runner: { id: runner.id, source: "config", unknown: null },
       model: { id: "fake-model", source: "config" },
     }),
   });
@@ -1243,6 +1416,885 @@ test("the same failures with no host sleep still spend the budget and block the 
   assert.deepEqual(personaCallCodes("run-awake-timeout"), ["persona_infrastructure", "persona_infrastructure"]);
 });
 
+test("a paused Persona retries once per cool-off across restart and then asks for help", async () => {
+  const store = seedSubmission("auto-infra", providerRetryGraph);
+  const runId = "run-auto-infra";
+  const submissionId = "submission-auto-infra";
+  const suspend = scriptedSuspend();
+  let now = Date.now();
+  let calls = 0;
+  const runner = providerRetryRunner(async () => {
+    calls++;
+    throw new Error("codex exec timed out");
+  });
+  const createEngine = () => hostSuspendEngine(store, runner, () => now, suspend.clock, () => true);
+  let engine = createEngine();
+  engine.start();
+  try {
+    engine.activateSubmission(submissionId);
+    await waitFor(() => store.getRun(runId)?.currentPhase === "infrastructure_error");
+    assert.equal(calls, 2);
+    assert.equal(store.runSummary(runId)?.infrastructureFailure?.retryAt, now + 300_000);
+    await engine.stop();
+    now += 299_999;
+    engine = createEngine();
+    engine.start();
+    engine.retryPausedInfrastructure();
+    assert.equal(store.getRun(runId)?.status, "blocked");
+    assert.equal(calls, 2);
+
+    now++;
+    engine.retryPausedInfrastructure();
+    engine.retryPausedInfrastructure();
+    await waitFor(() => store.runSummary(runId)?.infrastructureFailure?.retryAt === now + 900_000);
+    assert.equal(calls, 3);
+
+    now += 899_999;
+    engine.retryPausedInfrastructure();
+    assert.equal(store.getRun(runId)?.status, "blocked");
+    assert.equal(calls, 3);
+    now++;
+    engine.retryPausedInfrastructure();
+    await waitFor(() => store.runSummary(runId)?.infrastructureFailure?.retryAt === null);
+    assert.equal(calls, 4);
+    assert.equal(store.getRun(runId)?.currentPhase, "infrastructure_error");
+    assert.equal(store.runSummary(runId)?.infrastructureFailure?.cause, "Provider timed out");
+    assert.equal(store.runSummary(runId)?.recovery?.primary, "retry");
+    assert.equal(store.listReceipts(submissionId).some(receipt => receipt.edgeId === "p-fail"), false);
+    assert.equal(store.listEvents(runId).filter(event => event.kind === "infrastructure_auto_retry").length, 2);
+    assert.equal(store.getSubmission(submissionId)?.round, 1);
+    now += 24 * 60 * 60_000;
+    engine.retryPausedInfrastructure();
+    assert.equal(store.getRun(runId)?.status, "blocked");
+    assert.equal(calls, 4);
+  } finally {
+    await engine.stop();
+  }
+});
+
+const autoRetryPass = JSON.stringify({
+  verdict: "pass", summary: "Approved", confidence: 0.9,
+  approvalDetails: { reason: "Intent is met", evidence: [] },
+});
+
+test("a restarted cool-off recovers an interrupted sibling without releasing the paused run early", async () => {
+  const id = "auto-infra-restart-sibling";
+  const store = seedSubmission(id, graph);
+  const runId = `run-${id}`;
+  const submissionId = `submission-${id}`;
+  let now = Date.now();
+  const calls: string[] = [];
+  const runner = providerRetryRunner(async prompt => {
+    calls.push(prompt.includes("PASS_PERSONA") ? "p1" : "p2");
+    return autoRetryPass;
+  });
+  const engine = hostSuspendEngine(store, runner, () => now, scriptedSuspend().clock, () => true);
+  engine.activateSubmission(submissionId);
+  const failed = store.latestAttemptForNode(submissionId, "p1")!;
+  const sibling = store.latestAttemptForNode(submissionId, "p2")!;
+  store.finishAttempt(failed.id, { state: "error", error: "codex exec timed out" }, now);
+  store.claimAttempt(sibling.id, "claude", "fake-model", now);
+  store.insertLlmCall({
+    id: randomUUID(), runId, submissionId, nodeAttemptId: sibling.id, purpose: "persona_review",
+    runner: "claude", model: "fake-model", attempt: 1, state: "running", startedAt: now,
+    finishedAt: null, durationMs: null, inputBytes: 0, outputBytes: 0, costUsd: null, errorCode: null,
+  });
+  store.setSubmissionState(submissionId, "failed", now);
+  const due = now + 300_000;
+  store.setRunState(runId, "blocked", "infrastructure_error", {
+    nodeId: failed.nodeId, failedAttemptId: failed.id, transport: "timeout", error: "codex exec timed out", retryAt: due,
+  }, now);
+  try {
+    now = due - 1;
+    engine.start();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(store.runSummary(runId)?.infrastructureFailure?.retryAt, due);
+    assert.equal(store.getAttempt(sibling.id)?.state, "error");
+    const waiting = store.latestAttemptForNode(submissionId, "p2")!;
+    assert.equal(waiting.state, "retry_wait");
+    assert.equal(waiting.reviewInput?.operationId, sibling.reviewInput?.operationId);
+    assert.deepEqual(calls, []);
+
+    now = due;
+    engine.retryPausedInfrastructure();
+    await waitFor(() => store.getRun(runId)?.status === "completed");
+    assert.deepEqual(calls.sort(), ["p1", "p2"]);
+    assert.equal(store.latestSubmission(runId)?.id, submissionId);
+    assert.equal(store.infrastructureAutoRetries(runId, submissionId), 1);
+  } finally {
+    await engine.stop();
+  }
+});
+
+for (const eligibleSibling of [true, false]) {
+  test(`a concurrent ${eligibleSibling ? "eligible" : "manual"} Persona failure preserves the correct cool-off recovery`, async () => {
+    const id = `auto-infra-sibling-${eligibleSibling ? "eligible" : "manual"}`;
+    const store = seedSubmission(id, graph);
+    const runId = `run-${id}`;
+    const submissionId = `submission-${id}`;
+    let now = Date.now();
+    let firstCalls = 0;
+    let siblingCalls = 0;
+    const firstCorrection = deferred();
+    const siblingCorrection = deferred();
+    const runner = providerRetryRunner(async prompt => {
+      if (prompt.includes("PASS_PERSONA")) {
+        if (++firstCalls > 2) return autoRetryPass;
+        if (firstCalls === 2) await firstCorrection.promise;
+        throw new Error("codex exec timed out");
+      }
+      if (++siblingCalls === 2) await siblingCorrection.promise;
+      if (eligibleSibling) throw Object.assign(new Error("read failed"), { code: "ECONNRESET" });
+      throw new Error("Invalid provider configuration");
+    });
+    const createEngine = () => hostSuspendEngine(store, runner, () => now, scriptedSuspend().clock, () => true);
+    let engine = createEngine();
+    try {
+      engine.start();
+      engine.activateSubmission(submissionId);
+      await waitFor(() => firstCalls === 2 && siblingCalls === 2);
+      firstCorrection.resolve();
+      const due = now + 300_000;
+      await waitFor(() => store.runSummary(runId)?.infrastructureFailure?.retryAt === due);
+      now = due;
+      engine.retryPausedInfrastructure();
+      assert.equal(store.getRun(runId)?.status, "blocked");
+      assert.equal(store.getSubmission(submissionId)?.status, "failed");
+      assert.equal(store.runSummary(runId)?.infrastructureFailure?.retryAt, due);
+      assert.equal(store.infrastructureAutoRetries(runId, submissionId), 0);
+      assert.equal(store.latestAttemptForNode(submissionId, "p2")?.state, "running");
+      siblingCorrection.resolve();
+      await waitFor(() => store.latestAttemptForNode(submissionId, "p2")?.state !== "running");
+      assert.equal(store.latestAttemptForNode(submissionId, "p2")?.state, "error");
+
+      engine.retryPausedInfrastructure();
+      if (eligibleSibling) {
+        // Restart after the first automatic attempt is queued, with a sibling still in error.
+        await engine.stop();
+        assert.equal(store.latestAttemptForNode(submissionId, "p1")?.state, "queued");
+        engine = createEngine();
+        engine.start();
+        await waitFor(() => store.runSummary(runId)?.infrastructureFailure?.retryAt === now + 900_000);
+        assert.equal(firstCalls, 3);
+        assert.equal(siblingCalls, 2);
+        now += 900_000;
+        engine.retryPausedInfrastructure();
+        await waitFor(() => store.runSummary(runId)?.infrastructureFailure?.retryAt === null);
+      }
+      assert.equal(store.getRun(runId)?.status, "blocked");
+      assert.equal(store.getSubmission(submissionId)?.status, "failed");
+      assert.equal(store.runSummary(runId)?.infrastructureFailure?.retryAt, null);
+      assert.equal(store.runSummary(runId)?.recovery?.primary, "retry");
+      const retries = store.listEvents(runId).filter(event => event.kind === "infrastructure_auto_retry");
+      assert.deepEqual(retries.map(event => (event.payload as { nodeId: string }).nodeId), eligibleSibling ? ["p1", "p2"] : []);
+      if (!eligibleSibling) {
+        const sibling = store.latestAttemptForNode(submissionId, "p2")!;
+        assert.match(store.runSummary(runId)?.infrastructureFailure?.cause ?? "",
+          /^Codex reviewer could not finish\..*Invalid provider configuration$/);
+        assert.deepEqual(runNextMove(store.runDetail(runId)!)?.body, { nodeAttemptId: sibling.id });
+      }
+      now += 900_001;
+      engine.retryPausedInfrastructure();
+      assert.equal(store.infrastructureAutoRetries(runId, submissionId), eligibleSibling ? 2 : 0);
+      assert.equal(firstCalls + siblingCalls, eligibleSibling ? 6 : 4);
+    } finally {
+      firstCorrection.resolve();
+      siblingCorrection.resolve();
+      store.cancelRun(runId, "test_cleanup", now);
+      await engine.stop();
+    }
+  });
+}
+
+test("an automatic retry that reaches End settles before parking an exhausted sibling", async () => {
+  const id = "auto-infra-sibling-end";
+  const store = seedSubmission(id, {
+    ...graph,
+    edges: graph.edges.map(edge => edge.id === "p1-fail" ? { ...edge, target: "end", targetPort: "terminal" } : edge),
+  });
+  const runId = `run-${id}`;
+  const submissionId = `submission-${id}`;
+  let now = Date.now();
+  let firstCalls = 0;
+  let siblingCalls = 0;
+  const timeout = deferred();
+  const siblingFailure = deferred();
+  const runner = providerRetryRunner(async prompt => {
+    if (prompt.includes("PASS_PERSONA")) {
+      if (++firstCalls === 3) {
+        return JSON.stringify({
+          verdict: "fail", summary: "Review rejected", confidence: 0.9,
+          requestedChanges: [{ basis: "substantive", title: "Missing verification", rationale: "The submission needs a focused check",
+            evidence: [{ kind: "goal", quote: "ONE IMMUTABLE SNAPSHOT" }] }],
+        });
+      }
+      if (firstCalls === 2) await timeout.promise;
+      throw new Error("codex exec timed out");
+    }
+    if (++siblingCalls === 2) await siblingFailure.promise;
+    throw new Error("connection reset: sibling");
+  });
+  const engine = hostSuspendEngine(store, runner, () => now, scriptedSuspend().clock, () => true);
+  try {
+    engine.start();
+    engine.activateSubmission(submissionId);
+    await waitFor(() => firstCalls === 2 && siblingCalls === 2);
+    timeout.resolve();
+    await waitFor(() => store.runSummary(runId)?.infrastructureFailure?.retryAt === now + 300_000);
+    siblingFailure.resolve();
+    await waitFor(() => store.latestAttemptForNode(submissionId, "p2")?.state === "error");
+    now += 300_000;
+    engine.retryPausedInfrastructure();
+    await waitFor(() => store.latestAttemptForNode(submissionId, "p1")?.state === "completed");
+    assert.equal(store.getRun(runId)?.currentPhase, "failed_outcome");
+    assert.equal(store.getRun(runId)?.status, "failed");
+    assert.equal(store.getSubmission(submissionId)?.status, "failed");
+    assert.equal(store.latestAttemptForNode(submissionId, "end")?.state, "completed");
+    assert.equal(store.infrastructureAutoRetries(runId, submissionId), 1);
+  } finally {
+    timeout.resolve();
+    siblingFailure.resolve();
+    store.cancelRun(runId, "test_cleanup", now);
+    await engine.stop();
+  }
+});
+
+test("an automatic provider refusal settles the attempt after a sibling stops the submission", async () => {
+  const id = "auto-infra-stopped-by-sibling";
+  const store = seedSubmission(id, graph);
+  const runId = `run-${id}`;
+  const submissionId = `submission-${id}`;
+  let now = Date.now();
+  let firstCalls = 0;
+  let siblingCalls = 0;
+  const automaticRefusal = deferred();
+  const siblingFailure = deferred();
+  const runner = providerRetryRunner(async prompt => {
+    if (prompt.includes("PASS_PERSONA")) {
+      if (++firstCalls <= 2) throw new Error("codex exec timed out");
+      await automaticRefusal.promise;
+      throw new ProviderFailure("Provider capacity temporarily unavailable", "api_error");
+    }
+    if (++siblingCalls === 1) await siblingFailure.promise;
+    throw new Error("Invalid sibling provider configuration");
+  });
+  const engine = hostSuspendEngine(store, runner, () => now, scriptedSuspend().clock, () => true);
+  try {
+    engine.activateSubmission(submissionId);
+    // This sibling is already in backoff when the timeout starts the cool-off.
+    const sibling = store.latestAttemptForNode(submissionId, "p2")!;
+    store.finishAttempt(sibling.id, { state: "retry_wait", retryAt: now + 300_000 }, now);
+    engine.start();
+    await waitFor(() => store.runSummary(runId)?.infrastructureFailure?.retryAt === now + 300_000);
+    now += 300_000;
+    engine.retryPausedInfrastructure();
+    await waitFor(() => firstCalls === 3 && siblingCalls === 1);
+    const automatic = store.latestAttemptForNode(submissionId, "p1")!;
+    assert.equal(automatic.reviewInput?.autoInfrastructureRetry, true);
+    siblingFailure.resolve();
+    await waitFor(() => store.getRun(runId)?.status === "blocked");
+    const siblingStop = store.getRun(runId)?.gateState;
+    assert.match(JSON.stringify(siblingStop), /Invalid sibling provider configuration/);
+    assert.equal(store.getAttempt(automatic.id)?.state, "running");
+
+    automaticRefusal.resolve();
+    await engine.stop();
+    assert.equal(store.getAttempt(automatic.id)?.state, "error");
+    assert.match(store.getAttempt(automatic.id)?.error ?? "", /Provider capacity temporarily unavailable/);
+    assert.deepEqual(store.getRun(runId)?.gateState, siblingStop);
+    assert.equal(store.getSubmission(submissionId)?.status, "failed");
+    assert.equal(store.infrastructureAutoRetries(runId, submissionId), 1);
+  } finally {
+    siblingFailure.resolve();
+    automaticRefusal.resolve();
+    store.cancelRun(runId, "test_cleanup", now);
+    await engine.stop();
+  }
+});
+
+test("a provider disconnect recovers on the first cool-off without changing the submission", async () => {
+  const store = seedSubmission("auto-infra-connection", providerRetryGraph);
+  const runId = "run-auto-infra-connection";
+  const submissionId = "submission-auto-infra-connection";
+  let now = Date.now();
+  let calls = 0;
+  const runner = providerRetryRunner(async () => {
+    if (++calls === 1) throw new ProviderFailure("stream disconnected before completion: upstream closed");
+    return JSON.stringify({
+      verdict: "pass", summary: "Approved", confidence: 0.9,
+      approvalDetails: { reason: "Intent is met", evidence: [] },
+    });
+  });
+  const engine = hostSuspendEngine(store, runner, () => now, scriptedSuspend().clock, () => true);
+  engine.start();
+  try {
+    engine.activateSubmission(submissionId);
+    await waitFor(() => store.latestAttemptForNode(submissionId, "p")?.state === "retry_wait");
+    now += 600_000;
+    engine.wake();
+    await waitFor(() => store.getRun(runId)?.currentPhase === "infrastructure_error");
+    const failed = store.latestAttemptForNode(submissionId, "p")!;
+    assert.equal(store.runSummary(runId)?.infrastructureFailure?.cause, "Provider lost its connection");
+    now += 300_000;
+    engine.retryPausedInfrastructure();
+    await waitFor(() => store.getRun(runId)?.status === "completed");
+    const passed = store.latestAttemptForNode(submissionId, "p")!;
+    assert.equal(passed.inputFingerprint, failed.inputFingerprint);
+    assert.equal(store.latestSubmission(runId)?.id, submissionId);
+    assert.equal(calls, 2);
+    assert.equal(store.listEvents(runId).filter(event => event.kind === "infrastructure_auto_retry").length, 1);
+  } finally {
+    await engine.stop();
+  }
+});
+
+for (const recover of [true, false]) {
+  test(`an automatic provider disconnect makes one call per cool-off and ${recover ? "recovers on the second deadline" : "exhausts both retries before manual recovery"}`, async () => {
+    const id = `auto-provider-${recover ? "pass" : "fail"}`;
+    const store = seedSubmission(id, providerRetryGraph);
+    const runId = `run-${id}`;
+    const submissionId = `submission-${id}`;
+    let now = Date.now();
+    let calls = 0;
+    const runner = providerRetryRunner(async () => {
+      if (++calls <= 2) throw new Error("codex exec timed out");
+      if (recover && calls === 4) return autoRetryPass;
+      if (calls === 5) throw new Error("codex exec timed out");
+      if (calls === 6) return autoRetryPass;
+      throw new ProviderFailure("stream disconnected before completion: upstream closed");
+    });
+    const engine = hostSuspendEngine(store, runner, () => now, scriptedSuspend().clock, () => true);
+    engine.start();
+    try {
+      engine.activateSubmission(submissionId);
+      await waitFor(() => store.runSummary(runId)?.infrastructureFailure?.retryAt === now + 300_000);
+      now += 300_000;
+      engine.retryPausedInfrastructure();
+      await waitFor(() => store.runSummary(runId)?.infrastructureFailure?.retryAt === now + 900_000);
+      assert.equal(calls, 3);
+      assert.deepEqual(personaCallCodes(runId), ["persona_transport_timeout", "persona_transport_timeout", "persona_provider_connection"]);
+      assert.equal(store.listEvents(runId).some(event => event.kind === "persona_retry_scheduled"), false);
+      now += 899_999;
+      engine.retryPausedInfrastructure();
+      assert.equal(store.getRun(runId)?.status, "blocked");
+      assert.equal(calls, 3);
+      now++;
+      engine.retryPausedInfrastructure();
+      await waitFor(() => recover ? store.getRun(runId)?.status === "completed"
+        : store.runSummary(runId)?.infrastructureFailure?.retryAt === null);
+      assert.equal(store.latestSubmission(runId)?.id, submissionId);
+      assert.equal(store.getRun(runId)?.status, recover ? "completed" : "blocked");
+      assert.equal(store.infrastructureAutoRetries(runId, submissionId), 2);
+      assert.equal(calls, 4);
+      if (!recover) {
+        const failed = store.latestAttemptForNode(submissionId, "p")!;
+        assert.equal(failed.reviewInput?.autoInfrastructureRetry, true);
+        const move = runNextMove(store.runDetail(runId)!);
+        assert.equal(move?.kind, "retry");
+        assert.deepEqual(move.body, { nodeAttemptId: failed.id });
+        const manager = new WorkflowManager(new Registry(), store);
+        assert.equal(manager.retry(runId, { ...move.body, requestId: id }, now).ok, true);
+        engine.wake();
+        await waitFor(() => store.getRun(runId)?.status === "completed");
+        assert.equal(store.latestSubmission(runId)?.id, submissionId);
+        assert.deepEqual(personaCallCodes(runId).slice(-2), ["persona_transport_timeout", null]);
+        assert.equal(calls, 6);
+        assert.equal(store.infrastructureAutoRetries(runId, submissionId), 2);
+      }
+    } finally {
+      await engine.stop();
+    }
+  });
+}
+
+for (const fixture of [
+  { id: "typed-timeout", error: Object.assign(new Error("request ended"), { name: "TimeoutError" }), transport: "timeout", phase: "infrastructure_error" },
+  { id: "typed-connection", error: new Error("fetch failed", { cause: Object.assign(new Error("read failed"), { code: "ECONNREFUSED" }) }), transport: "connection", phase: "infrastructure_error" },
+  { id: "infrastructure", error: new Error("review worker is unavailable"), transport: null, phase: "infrastructure_error" },
+  { id: "authentication", error: new ProviderFailure("connection refused: invalid API key", "unauthenticated"), transport: null, phase: "infrastructure_error" },
+  { id: "quota", error: new ProviderFailure("request timed out: insufficient_quota", "insufficient_quota"), transport: null, phase: "provider_token_exhausted" },
+  { id: "misleading-message", error: new Error("review could not parse the message 'connection refused'"), transport: null, phase: "infrastructure_error" },
+] as const) {
+  test(`Persona transport eligibility and scheduling for ${fixture.id}`, async () => {
+    assert.equal(classifyPersonaTransport(fixture.error), fixture.transport);
+    const id = `auto-infra-${fixture.id}`;
+    const store = seedSubmission(id, providerRetryGraph);
+    const runId = `run-${id}`;
+    const submissionId = `submission-${id}`;
+    const now = Date.now();
+    const runner = { ...providerRetryRunner(async () => { throw fixture.error; }), id: "codex" as const };
+    const engine = hostSuspendEngine(store, runner, () => now, scriptedSuspend().clock, () => true);
+    engine.start();
+    try {
+      engine.activateSubmission(submissionId);
+      await waitFor(() => store.getRun(runId)?.status === "blocked");
+      assert.equal(store.getRun(runId)?.currentPhase, fixture.phase);
+      assert.equal(store.runSummary(runId)?.infrastructureFailure?.retryAt, fixture.transport ? now + 300_000 : undefined);
+      assert.equal(store.infrastructureAutoRetries(runId, submissionId), 0);
+    } finally {
+      store.cancelRun(runId, "test_cleanup", now);
+      await engine.stop();
+    }
+  });
+}
+
+test("an eligible timeout stays manually recoverable with the preview initially disabled", async () => {
+  const id = "auto-infra-off";
+  const store = seedSubmission(id, providerRetryGraph);
+  const runId = `run-${id}`;
+  const submissionId = `submission-${id}`;
+  let now = Date.now();
+  let calls = 0;
+  const runner = providerRetryRunner(async () => {
+    calls++;
+    throw new Error("codex exec timed out");
+  });
+  const engine = hostSuspendEngine(store, runner, () => now, scriptedSuspend().clock, () => false);
+  engine.start();
+  try {
+    engine.activateSubmission(submissionId);
+    await waitFor(() => store.getRun(runId)?.currentPhase === "infrastructure_error");
+    now += 20 * 60_000 + 1;
+    engine.retryPausedInfrastructure();
+    assert.equal(store.getRun(runId)?.status, "blocked");
+    assert.equal(store.runSummary(runId)?.recovery?.primary, "retry");
+    assert.equal(store.runSummary(runId)?.infrastructureFailure, undefined);
+    assert.equal(store.infrastructureAutoRetries(runId, submissionId), 0);
+    assert.equal(calls, 2);
+  } finally {
+    await engine.stop();
+  }
+});
+
+test("a superseded Persona attempt cannot auto-retry and manual recovery targets the current failure", async () => {
+  const id = "auto-infra-stale-attempt";
+  const store = seedSubmission(id, providerRetryGraph);
+  const runId = `run-${id}`;
+  const submissionId = `submission-${id}`;
+  let now = Date.now();
+  const runner = providerRetryRunner(async () => { throw new Error("codex exec timed out"); });
+  const engine = hostSuspendEngine(store, runner, () => now, scriptedSuspend().clock, () => true);
+  engine.start();
+  try {
+    engine.activateSubmission(submissionId);
+    await waitFor(() => store.runSummary(runId)?.infrastructureFailure?.retryAt === now + 300_000);
+    const failed = store.latestAttemptForNode(submissionId, "p")!;
+    const replacement = store.insertAttempt({
+      id: randomUUID(), submissionId, nodeId: "p", attempt: failed.attempt + 1, state: "error", persona: failed.persona,
+      reviewInput: failed.reviewInput, inputFingerprint: failed.inputFingerprint, error: "Replacement attempt failed", now,
+    });
+    now += 300_000;
+    engine.retryPausedInfrastructure();
+    assert.equal(store.getRun(runId)?.status, "blocked");
+    assert.equal(store.getSubmission(submissionId)?.status, "failed");
+    assert.equal(store.latestAttemptForNode(submissionId, "p")?.id, replacement.id);
+    assert.equal(store.runSummary(runId)?.infrastructureFailure?.retryAt, null);
+    assert.equal(store.runSummary(runId)?.recovery?.primary, "retry");
+    assert.equal(store.infrastructureAutoRetries(runId, submissionId), 0);
+    assert.match(store.runSummary(runId)?.infrastructureFailure?.cause ?? "", /Provider.*Replacement attempt failed/);
+    const move = runNextMove(store.runDetail(runId)!);
+    assert.equal(move?.kind, "retry");
+    assert.deepEqual(move?.body, { nodeAttemptId: replacement.id });
+    const manager = new WorkflowManager(new Registry(), store);
+    assert.equal(manager.retry(runId, { ...move.body, requestId: id }, now).ok, true);
+    assert.equal(store.getSubmission(submissionId)?.status, "running");
+    const event = store.listEvents(runId).find(item => item.kind === "manual_infrastructure_retry");
+    assert.equal((event?.payload as { nodeAttemptId?: string })?.nodeAttemptId, replacement.id);
+  } finally {
+    store.cancelRun(runId, "test_cleanup", now);
+    await engine.stop();
+  }
+});
+
+test("an attempt row rejected during automatic retry leaves the saved failure available for manual Retry", async t => {
+  const id = "rejected-retry";
+  const store = seedSubmission(id, providerRetryGraph);
+  const runId = `run-${id}`;
+  const submissionId = `submission-${id}`;
+  let now = Date.now();
+  const runner = providerRetryRunner(async () => { throw new Error("codex exec timed out"); });
+  const engine = hostSuspendEngine(store, runner, () => now, scriptedSuspend().clock, () => true);
+  t.after(async () => {
+    openDb().exec("DROP TRIGGER IF EXISTS reject_retry");
+    store.cancelRun(runId, "test_cleanup", now);
+    await engine.stop();
+  });
+  engine.activateSubmission(submissionId);
+  engine.start();
+  await waitFor(() => store.runSummary(runId)?.infrastructureFailure?.retryAt === now + 300_000 && !engine.hasInFlightWork());
+  const failed = store.latestAttemptForNode(submissionId, "p")!;
+  openDb().exec(`CREATE TEMP TRIGGER reject_retry AFTER INSERT ON workflow_node_attempts
+    WHEN NEW.submission_id = 'submission-rejected-retry'
+    BEGIN UPDATE workflow_node_attempts SET check_evidence_json = '{' WHERE id = NEW.id; END`);
+  now += 300_000;
+  engine.retryPausedInfrastructure();
+  const detail = store.runDetail(runId)!;
+  assert.equal(detail.run.status, "blocked");
+  assert.equal(detail.run.currentPhase, "infrastructure_error");
+  assert.equal(detail.submissions[0]!.status, "failed");
+  assert.equal(detail.summary.infrastructureFailure?.retryAt, null);
+  assert.equal(detail.summary.recovery?.primary, "retry");
+  assert.deepEqual(runNextMove(detail)?.body, { nodeAttemptId: failed.id });
+  assert.equal(store.infrastructureAutoRetries(runId, submissionId), 0);
+  assert.equal(store.latestAttemptForNode(submissionId, "p")?.id, failed.id);
+});
+
+test("a due cool-off cannot retry an inactive binding", async () => {
+  const id = "auto-infra-inactive-binding";
+  const store = seedSubmission(id, providerRetryGraph);
+  const runId = `run-${id}`;
+  const submissionId = `submission-${id}`;
+  let now = Date.now();
+  let calls = 0;
+  const runner = providerRetryRunner(async () => {
+    calls++;
+    throw new Error("codex exec timed out");
+  });
+  const engine = hostSuspendEngine(store, runner, () => now, scriptedSuspend().clock, () => true);
+  try {
+    engine.start();
+    engine.activateSubmission(submissionId);
+    await waitFor(() => store.runSummary(runId)?.infrastructureFailure?.retryAt === now + 300_000);
+    const failed = store.latestAttemptForNode(submissionId, "p")!;
+    // Isolate the binding guard while the scheduled pause still exists.
+    openDb().prepare("UPDATE workflow_bindings SET state = 'orphaned' WHERE id = ?").run(`binding-${id}`);
+    now += 300_000;
+    engine.retryPausedInfrastructure();
+    assert.equal(store.getRun(runId)?.status, "blocked");
+    assert.equal(store.getSubmission(submissionId)?.status, "failed");
+    assert.equal(store.latestAttemptForNode(submissionId, "p")?.id, failed.id);
+    assert.equal(store.runSummary(runId)?.infrastructureFailure?.retryAt, null);
+    assert.equal(store.infrastructureAutoRetries(runId, submissionId), 0);
+    assert.equal(calls, 2);
+  } finally {
+    await engine.stop();
+  }
+});
+
+test("a provider refusal unrelated to transport ends automatic recovery after one call", async () => {
+  const id = "auto-infra-ineligible-refusal";
+  const store = seedSubmission(id, providerRetryGraph);
+  const runId = `run-${id}`;
+  const submissionId = `submission-${id}`;
+  let now = Date.now();
+  let calls = 0;
+  const runner = providerRetryRunner(async () => {
+    if (++calls <= 2) throw new Error("codex exec timed out");
+    throw new ProviderFailure("provider capacity temporarily unavailable", "api_error");
+  });
+  const engine = hostSuspendEngine(store, runner, () => now, scriptedSuspend().clock, () => true);
+  try {
+    engine.start();
+    engine.activateSubmission(submissionId);
+    await waitFor(() => store.runSummary(runId)?.infrastructureFailure?.retryAt === now + 300_000);
+    now += 300_000;
+    engine.retryPausedInfrastructure();
+    await waitFor(() => calls === 3 && store.getRun(runId)?.currentPhase === "infrastructure_error");
+    assert.equal(store.getSubmission(submissionId)?.status, "failed");
+    const failed = store.latestAttemptForNode(submissionId, "p")!;
+    const infrastructure = store.runSummary(runId)?.infrastructureFailure;
+    assert.match(infrastructure?.cause ?? "", /^Provider could not finish\..*provider capacity temporarily unavailable$/);
+    assert.equal(infrastructure?.retryAt, null);
+    assert.equal(store.runSummary(runId)?.recovery?.primary, "retry");
+    assert.deepEqual(runNextMove(store.runDetail(runId)!)?.body, { nodeAttemptId: failed.id });
+    assert.equal(store.listEvents(runId).some(event => event.kind === "persona_retry_scheduled"), false);
+    assert.equal(personaCallCodes(runId).at(-1), "persona_provider_retryable");
+    now += 900_000;
+    engine.retryPausedInfrastructure();
+    assert.equal(store.infrastructureAutoRetries(runId, submissionId), 1);
+    assert.equal(calls, 3);
+  } finally {
+    await engine.stop();
+  }
+});
+
+test("a live automatic Persona authentication failure saves its diagnostic before blocking", async () => {
+  const id = "auto-infra-live-authentication";
+  const store = seedSubmission(id, providerRetryGraph);
+  const runId = `run-${id}`;
+  const submissionId = `submission-${id}`;
+  const diagnostic = "Provider sign-in expired";
+  let now = Date.now();
+  let calls = 0;
+  const runner = providerRetryRunner(async () => {
+    if (++calls <= 2) throw new Error("codex exec timed out");
+    throw new ProviderFailure(diagnostic, "unauthenticated");
+  });
+  const settled: { attemptId: string; state: string; error: string | null }[] = [];
+  const detach = registerWorkflowMutationObserver({
+    observe(_db, view, mutation) {
+      if (mutation.kind !== "call") return;
+      const call = view.getLlmCall(mutation.id);
+      if (call?.runId !== runId || call.errorCode !== "provider_authentication_required" || !call.nodeAttemptId) return;
+      const attempt = view.getAttempt(call.nodeAttemptId);
+      if (attempt) settled.push({ attemptId: attempt.id, state: attempt.state, error: attempt.error });
+    },
+  });
+  const engine = hostSuspendEngine(store, runner, () => now, scriptedSuspend().clock, () => true);
+  try {
+    engine.start();
+    engine.activateSubmission(submissionId);
+    await waitFor(() => store.runSummary(runId)?.infrastructureFailure?.retryAt === now + 300_000);
+    now += 300_000;
+    engine.retryPausedInfrastructure();
+    await waitFor(() => store.getRun(runId)?.status === "blocked");
+    const automatic = store.latestAttemptForNode(submissionId, "p")!;
+    // Observe the ledger write before the later block could populate the attempt's reason.
+    assert.deepEqual(settled, [{ attemptId: automatic.id, state: "running", error: `ProviderFailure: ${diagnostic}` }]);
+    assert.equal(automatic.state, "error");
+    assert.equal(automatic.reviewInput?.autoInfrastructureRetry, true);
+    assert.equal(store.getRun(runId)?.currentPhase, "infrastructure_error");
+    assert.equal(store.getSubmission(submissionId)?.status, "failed");
+    const summary = store.runSummary(runId);
+    assert.match(summary?.infrastructureFailure?.cause ?? "", /^Provider could not finish\..*Provider sign-in expired$/);
+    assert.equal(summary?.infrastructureFailure?.retryAt, null);
+    assert.equal(summary?.recovery?.primary, null);
+    assert.ok(summary?.recovery?.operations.includes("retry"));
+    now += 900_001;
+    engine.retryPausedInfrastructure();
+    assert.equal(calls, 3);
+    assert.equal(store.infrastructureAutoRetries(runId, submissionId), 1);
+    assert.equal(store.listEvents(runId).some(event => event.kind === "persona_retry_scheduled"), false);
+  } finally {
+    detach();
+    store.cancelRun(runId, "test_cleanup", now);
+    await engine.stop();
+  }
+});
+
+test("a live automatic Persona turn limit takes the failure edge without a correction call", async () => {
+  const id = "auto-infra-live-turn-limit";
+  const store = seedSubmission(id, providerRetryGraph);
+  const runId = `run-${id}`;
+  const submissionId = `submission-${id}`;
+  const diagnostic = "Claude Agent SDK error_max_turns: Reached maximum number of turns (3)";
+  let now = Date.now();
+  let calls = 0;
+  const runner = providerRetryRunner(async () => {
+    if (++calls <= 2) throw new Error("codex exec timed out");
+    throw new ProviderFailure(diagnostic, null, "turn_limit");
+  });
+  const engine = hostSuspendEngine(store, runner, () => now, scriptedSuspend().clock, () => true);
+  try {
+    engine.start();
+    engine.activateSubmission(submissionId);
+    await waitFor(() => store.runSummary(runId)?.infrastructureFailure?.retryAt === now + 300_000);
+    now += 300_000;
+    engine.retryPausedInfrastructure();
+    await waitFor(() => store.getRun(runId)?.status === "waiting_for_session");
+    const automatic = store.latestAttemptForNode(submissionId, "p")!;
+    assert.equal(automatic.reviewInput?.autoInfrastructureRetry, true);
+    assert.equal(automatic.state, "completed");
+    assert.equal(automatic.verdict, null);
+    assert.match(automatic.error ?? "", /different persona model.*error_max_turns/);
+    assert.equal(store.getRun(runId)?.currentPhase, "persona_feedback");
+    assert.equal(store.latestSubmission(runId)?.id, submissionId);
+    assert.ok(store.listReceipts(submissionId).some(receipt => receipt.edgeId === "p-fail" && receipt.sourceAttemptId === automatic.id));
+    assert.deepEqual(personaCallCodes(runId), ["persona_transport_timeout", "persona_transport_timeout", "persona_turn_limit"]);
+    now += 900_001;
+    engine.retryPausedInfrastructure();
+    assert.equal(calls, 3);
+    assert.equal(store.infrastructureAutoRetries(runId, submissionId), 1);
+    assert.equal(store.runSummary(runId)?.infrastructureFailure, undefined);
+  } finally {
+    store.cancelRun(runId, "test_cleanup", now);
+    await engine.stop();
+  }
+});
+
+for (const fixture of [
+  { id: "connection", name: "connection failure", code: "persona_provider_connection", error: "stream disconnected before completion: upstream closed" },
+  { id: "manual", name: "unrelated provider refusal", code: "persona_provider_retryable", error: "Provider configuration is missing" },
+  { id: "authentication", name: "authentication failure", code: "provider_authentication_required", error: "Provider sign-in expired" },
+  { id: "turn-limit", name: "turn limit", code: "persona_turn_limit", error: "Claude Agent SDK error_max_turns: Reached maximum number of turns (3)" },
+] as const) {
+  test(`restart settles a recorded ${fixture.name} from an automatic call`, async () => {
+    const id = `auto-infra-restart-refusal-${fixture.id}`;
+    const store = seedSubmission(id, providerRetryGraph);
+    const runId = `run-${id}`;
+    const submissionId = `submission-${id}`;
+    let now = Date.now();
+    let calls = 0;
+    const runner = providerRetryRunner(async () => {
+      calls++;
+      throw new Error("codex exec timed out");
+    });
+    const createEngine = () => hostSuspendEngine(store, runner, () => now, scriptedSuspend().clock, () => true);
+    let engine = createEngine();
+    try {
+      engine.start();
+      engine.activateSubmission(submissionId);
+      await waitFor(() => store.runSummary(runId)?.infrastructureFailure?.retryAt === now + 300_000);
+      now += 300_000;
+      engine.retryPausedInfrastructure();
+      await engine.stop();
+      const automatic = store.latestAttemptForNode(submissionId, "p")!;
+      assert.equal(automatic.state, "queued");
+      assert.equal(automatic.reviewInput?.autoInfrastructureRetry, true);
+      assert.equal(calls, 2);
+
+      // The call settled durably just before the daemon could handle the result.
+      store.claimAttempt(automatic.id, "claude", "fake", now);
+      const callId = `${id}-call`;
+      store.insertLlmCall({ id: callId, runId, submissionId, nodeAttemptId: automatic.id,
+        purpose: "persona_review", runner: "claude", model: "fake", attempt: 1, state: "running",
+        startedAt: now, finishedAt: null, durationMs: null, inputBytes: 100, outputBytes: 0, costUsd: null, errorCode: null });
+      store.finishLlmCall(callId, "failed", 0, fixture.code, ++now, fixture.error);
+      assert.equal(store.getRun(runId)?.status, "running");
+      assert.equal(store.getAttempt(automatic.id)?.state, "running");
+      engine = createEngine();
+      engine.start();
+      const deadline = fixture.id === "connection" ? now + 900_000 : null;
+      if (fixture.id === "turn-limit") {
+        await waitFor(() => store.getRun(runId)?.status === "waiting_for_session");
+        const recovered = store.getAttempt(automatic.id)!;
+        assert.equal(recovered.state, "completed");
+        assert.equal(recovered.verdict, null);
+        assert.ok(recovered.error?.includes(fixture.error));
+        assert.equal(store.getRun(runId)?.currentPhase, "persona_feedback");
+        assert.equal(store.latestSubmission(runId)?.id, submissionId);
+        assert.ok(store.listReceipts(submissionId).some(receipt => receipt.edgeId === "p-fail" && receipt.sourceAttemptId === automatic.id));
+        assert.deepEqual(personaCallCodes(runId), ["persona_transport_timeout", "persona_transport_timeout", fixture.code]);
+        assert.equal(store.runSummary(runId)?.infrastructureFailure, undefined);
+      } else {
+        await waitFor(() => store.getRun(runId)?.currentPhase === "infrastructure_error");
+        const summary = store.runSummary(runId);
+        assert.deepEqual(summary?.infrastructureFailure, {
+          cause: fixture.id === "connection" ? "Provider lost its connection" : `Provider could not finish. ${fixture.error}`,
+          retryAt: deadline,
+        });
+        if (fixture.id === "authentication") {
+          assert.equal(store.getAttempt(automatic.id)?.error, fixture.error);
+          assert.equal(store.lastPersonaCallErrorCode(automatic.id), fixture.code);
+          assert.equal(summary?.recovery?.primary, null);
+          assert.ok(summary?.recovery?.operations.includes("retry"));
+        }
+        assert.equal(store.getSubmission(submissionId)?.status, "failed");
+      }
+      assert.equal(store.latestAttemptForNode(submissionId, "p")?.id, automatic.id);
+      assert.equal(store.listEvents(runId).some(event => event.kind === "persona_retry_scheduled"), false);
+      now = deadline === null ? now + 900_001 : deadline - 1;
+      engine.retryPausedInfrastructure();
+      assert.equal(calls, 2);
+      assert.equal(store.infrastructureAutoRetries(runId, submissionId), 1);
+    } finally {
+      store.cancelRun(runId, "test_cleanup", now);
+      await engine.stop();
+    }
+  });
+}
+
+for (const outcome of ["token exhaustion", "contract violation"] as const) {
+  test(`an automatic Persona call stops for ${outcome} without another retry`, async () => {
+    const id = `auto-infra-${outcome.replaceAll(" ", "-")}`;
+    const store = seedSubmission(id, providerRetryGraph);
+    const runId = `run-${id}`;
+    const submissionId = `submission-${id}`;
+    let now = Date.now();
+    let calls = 0;
+    const runner = providerRetryRunner(async () => {
+      if (++calls <= 2) throw new Error("codex exec timed out");
+      if (outcome === "token exhaustion") throw new ProviderFailure("prompt exceeds model token limit", "prompt_too_long");
+      return JSON.stringify({
+        verdict: "fail", summary: "Registration objection", confidence: 1,
+        requestedChanges: [{ basis: "coverage_registration", title: "Register coverage", rationale: "Missing coverage declaration",
+          evidence: [{ kind: "goal", quote: "coverage" }] }],
+      });
+    });
+    const engine = hostSuspendEngine(store, runner, () => now, scriptedSuspend().clock, () => true);
+    try {
+      engine.start();
+      engine.activateSubmission(submissionId);
+      await waitFor(() => store.runSummary(runId)?.infrastructureFailure?.retryAt === now + 300_000);
+      now += 300_000;
+      engine.retryPausedInfrastructure();
+      await waitFor(() => calls === 3 && store.getRun(runId)?.status === "blocked");
+      const automatic = store.latestAttemptForNode(submissionId, "p")!;
+      assert.equal(automatic.state, "error");
+      assert.equal(automatic.reviewInput?.autoInfrastructureRetry, true);
+      assert.equal(store.getSubmission(submissionId)?.status, "failed");
+      assert.equal(store.runSummary(runId)?.infrastructureFailure?.retryAt ?? null, null);
+      if (outcome === "token exhaustion") {
+        assert.equal(store.getRun(runId)?.currentPhase, "provider_token_exhausted");
+        assert.equal(store.lastPersonaCallErrorCode(automatic.id), "persona_token_exhausted");
+        assert.equal(store.runSummary(runId)?.recovery?.primary, null);
+      } else {
+        assert.equal(store.getRun(runId)?.currentPhase, "infrastructure_error");
+        assert.match(automatic.error ?? "", /Persona review contract error/);
+        assert.deepEqual(runNextMove(store.runDetail(runId)!)?.body, { nodeAttemptId: automatic.id });
+      }
+      now += 900_001;
+      engine.retryPausedInfrastructure();
+      assert.equal(calls, 3);
+      assert.equal(store.infrastructureAutoRetries(runId, submissionId), 1);
+      assert.equal(store.listEvents(runId).some(event => event.kind === "persona_retry_scheduled"), false);
+      assert.equal(store.listReceipts(submissionId).some(receipt => receipt.edgeId === "p-fail"), false);
+    } finally {
+      store.cancelRun(runId, "test_cleanup", now);
+      await engine.stop();
+    }
+  });
+}
+
+for (const outcome of ["operator retry", "cancel", "disable preview"] as const) {
+  test(`${outcome} supersedes a pending infrastructure cool-off`, async () => {
+    const id = `auto-infra-${outcome.replaceAll(" ", "-")}`;
+    const store = seedSubmission(id, providerRetryGraph);
+    const runId = `run-${id}`;
+    const submissionId = `submission-${id}`;
+    let now = Date.now();
+    let enabled = true;
+    let calls = 0;
+    const runner = providerRetryRunner(async () => {
+      calls++;
+      throw new Error("codex exec timed out");
+    });
+    const engine = hostSuspendEngine(store, runner, () => now, scriptedSuspend().clock, () => enabled);
+    engine.start();
+    try {
+      engine.activateSubmission(submissionId);
+      await waitFor(() => store.runSummary(runId)?.infrastructureFailure?.retryAt === now + 300_000);
+      const failed = store.latestAttemptForNode(submissionId, "p")!;
+      if (outcome === "operator retry") store.manualInfrastructureRetry(runId, submissionId, failed, id, `${id}-attempt`, now);
+      else if (outcome === "cancel") store.cancelRun(runId, "test_cancel", now);
+      else enabled = false;
+      now += 300_000;
+      engine.retryPausedInfrastructure(true);
+      assert.equal(calls, 2);
+      assert.equal(store.infrastructureAutoRetries(runId, submissionId), 0);
+      assert.equal(store.runSummary(runId)?.infrastructureFailure?.retryAt ?? null, null);
+    } finally {
+      store.cancelRun(runId, "test_cleanup", now);
+      await engine.stop();
+    }
+  });
+}
+
+test("a Persona contract violation remains manual even if the correction times out", async () => {
+  const id = "auto-infra-contract";
+  const store = seedSubmission(id, providerRetryGraph);
+  let calls = 0;
+  const runner = providerRetryRunner(async () => {
+    if (++calls === 2) throw new Error("codex exec timed out");
+    return JSON.stringify({
+      verdict: "fail", summary: "Registration objection", confidence: 1,
+      requestedChanges: [{ basis: "coverage_registration", title: "Register coverage", rationale: "Missing coverage declaration",
+        evidence: [{ kind: "goal", quote: "coverage" }] }],
+    });
+  });
+  const engine = hostSuspendEngine(store, runner, Date.now, scriptedSuspend().clock, () => true);
+  engine.start();
+  try {
+    engine.activateSubmission(`submission-${id}`);
+    await waitFor(() => store.getRun(`run-${id}`)?.currentPhase === "infrastructure_error");
+    assert.equal(calls, 2);
+    assert.equal(store.runSummary(`run-${id}`)?.infrastructureFailure, undefined);
+    assert.equal(store.runSummary(`run-${id}`)?.recovery?.primary, "retry");
+  } finally {
+    await engine.stop();
+  }
+});
+
 test("a token limit during a host sleep still blocks immediately", async () => {
   const store = seedSubmission("sleep-token", providerRetryGraph);
   const suspend = scriptedSuspend();
@@ -1252,7 +2304,7 @@ test("a token limit during a host sleep still blocks immediately", async () => {
     calls++;
     throw new ProviderFailure("prompt exceeds model token limit", "prompt_too_long");
   });
-  const engine = hostSuspendEngine(store, runner, Date.now, suspend.clock);
+  const engine = hostSuspendEngine(store, runner, Date.now, suspend.clock, () => true);
   engine.start();
   try {
     engine.activateSubmission("submission-sleep-token");
@@ -1852,6 +2904,74 @@ const checkGraph: PublishedWorkflowGraph = {
   ],
 };
 
+for (const heldLease of [false, true]) {
+  test(`a restarted cool-off recovers a Check sibling ${heldLease ? "only after its lease clears" : "when the submission revives"}`, async () => {
+    const id = `auto-infra-restart-check-${heldLease ? "held" : "clear"}`;
+    const store = seedSubmission(id, checkGraph);
+    const runId = `run-${id}`;
+    const submissionId = `submission-${id}`;
+    let now = Date.now();
+    let leaseUnresolved = heldLease;
+    let checkCalls = 0;
+    let personaCalls = 0;
+    const engine = new WorkflowEngine(store, () => {}, {
+      now: () => now,
+      retryBaseMs: 1,
+      infrastructureAutoRetry: () => true,
+      runnerFor: () => providerRetryRunner(async () => {
+        personaCalls++;
+        return autoRetryPass;
+      }),
+      resolveExecution: passingExecution,
+      workflowPolicy: () => checkPolicy(),
+      workflowCommand: checkCatalog({}, { test: ["npm", "test"] }),
+      unresolvedCheckLease: (submission, nodeId) => submission === submissionId && nodeId === "gate" && leaseUnresolved,
+      checkDeps: () => ({ execute: async () => {
+        checkCalls++;
+        return { kind: "exited", exitCode: 0, output: "check passed", truncatedBytes: 0 };
+      } }),
+    });
+    engine.activateSubmission(submissionId);
+    const failed = store.latestAttemptForNode(submissionId, "p1")!;
+    const check = store.latestAttemptForNode(submissionId, "gate")!;
+    store.finishAttempt(failed.id, { state: "error", error: "codex exec timed out" }, now);
+    store.claimAttempt(check.id, null, null, now);
+    store.setSubmissionState(submissionId, "failed", now);
+    const due = now + 300_000;
+    store.setRunState(runId, "blocked", "infrastructure_error", {
+      nodeId: failed.nodeId, failedAttemptId: failed.id, transport: "timeout", error: "codex exec timed out", retryAt: due,
+    }, now);
+    try {
+      now = due - 1;
+      engine.start();
+      assert.equal(store.runSummary(runId)?.infrastructureFailure?.retryAt, due);
+      assert.equal(store.getAttempt(check.id)?.state, "running");
+      now = due;
+      engine.retryPausedInfrastructure();
+      assert.equal(store.getAttempt(check.id)?.state, "error");
+      assert.equal(store.getAttempt(check.id)?.error, "Interrupted by daemon restart");
+      if (heldLease) {
+        assert.equal(store.getRun(runId)?.currentPhase, "check_cleanup_unresolved");
+        assert.equal(store.getSubmission(submissionId)?.status, "failed");
+        assert.equal(store.latestAttemptForNode(submissionId, "gate")?.id, check.id);
+        assert.equal(checkCalls + personaCalls, 0);
+        leaseUnresolved = false;
+        engine.resumeClearedCheckCleanup();
+        now = store.latestAttemptForNode(submissionId, "gate")!.retryAt!;
+        engine.wake();
+      }
+      await waitFor(() => store.getRun(runId)?.status === "completed");
+      assert.equal(store.latestSubmission(runId)?.id, submissionId);
+      assert.equal(store.latestAttemptForNode(submissionId, "gate")?.attempt, 2);
+      assert.equal(store.infrastructureAutoRetries(runId, submissionId), 1);
+      assert.equal(personaCalls, 1);
+      assert.equal(checkCalls, 1);
+    } finally {
+      await engine.stop();
+    }
+  });
+}
+
 const passingRunner = (id: LlmRunnerId): LlmRunner => ({
   id,
   label: id,
@@ -1883,6 +3003,7 @@ const passingExecution = (snapshot: { runner: LlmRunnerId | null; model: string 
 const checkPolicy = (over: Record<string, unknown> = {}) => ({
   skipPassedJudges: true,
   autoTrustRepos: false,
+  checkConcurrency: 2,
   liveEnabled: false,
   repoAllowlist: ["/repo"],
   kindWorkflowDefaults: { ship: null },
@@ -1908,6 +3029,108 @@ const checkCatalog = (
 
 /** The catalog a machine that has configured nothing projects: the empty built-in slots. */
 const emptyCatalog = () => checkCatalog({});
+
+test("the timed drain finishes a running Command and preserves the same queued attempt for the next daemon", async (t) => {
+  const { LiveRun, liveRun, watchLiveRun } = await import("../src/server/live-run.ts");
+  const duration = 30 * 60_000;
+  let now = 0;
+  let admission = new LiveRun(duration, () => now);
+  t.mock.method(liveRun, "allowsStart", () => admission.allowsStart());
+  t.mock.method(liveRun, "track", () => admission.track());
+  t.mock.timers.enable({ apis: ["setInterval"] });
+
+  const commandGraph: PublishedWorkflowGraph = {
+    nodes: checkGraph.nodes.filter(node => node.id === "session" || node.id === "gate" || node.id === "end"),
+    edges: [
+      { id: "submit", source: "session", sourcePort: "submitted", target: "gate", targetPort: "activate" },
+      { id: "pass", source: "gate", sourcePort: "pass", target: "end", targetPort: "terminal" },
+      { id: "fail", source: "gate", sourcePort: "fail", target: "session", targetPort: "return_for_changes" },
+    ],
+  };
+  const active = "duration-active-command";
+  const waiting = "duration-queued-command";
+  const store = new WorkflowStore();
+  const release = deferred();
+  const executed: string[] = [];
+  const makeEngine = (store: InstanceType<typeof WorkflowStore>) => new WorkflowEngine(store, () => {}, {
+    checkConcurrency: 1,
+    runnerFor: passingRunner,
+    resolveExecution: passingExecution,
+    workflowPolicy: () => checkPolicy(),
+    workflowCommand: checkCatalog(),
+    checkDeps: ({ runId, attemptId }) => ({
+      checkoutSubpath: async () => null,
+      execute: async () => {
+        executed.push(attemptId);
+        if (runId === `run-${active}`) await release.promise;
+        return { kind: "exited", exitCode: 0, output: "Command passed\n", truncatedBytes: 0 };
+      },
+    }),
+  });
+  const engine = makeEngine(store);
+  const restarted = makeEngine(new WorkflowStore());
+  t.after(async () => {
+    release.resolve();
+    await engine.stop();
+    await restarted.stop();
+    for (const id of [active, waiting]) store.cancelRun(`run-${id}`, "test_cleanup");
+  });
+  const shutdown = t.mock.fn();
+  const log = t.mock.fn();
+  const stopWatching = watchLiveRun(admission, () => engine.hasInFlightWork(), shutdown, log);
+  t.after(stopWatching);
+
+  // The fake executor is the only asynchronous work that needs an explicit release. An
+  // event-loop turn gives the scheduler's queued microtasks time to settle without a sleep.
+  const turn = () => new Promise<void>(resolve => setImmediate(resolve));
+  engine.start();
+  seedSubmission(active, commandGraph);
+  engine.activateSubmission(`submission-${active}`);
+  await turn();
+  const activeAttempt = store.latestAttemptForNode(`submission-${active}`, "gate");
+  assert.ok(activeAttempt);
+  assert.deepEqual(executed, [activeAttempt.id], "the first Command reached its executor before expiry");
+  seedSubmission(waiting, commandGraph);
+  engine.activateSubmission(`submission-${waiting}`);
+  await turn();
+  const queued = store.latestAttemptForNode(`submission-${waiting}`, "gate");
+  assert.ok(queued);
+  assert.equal(queued.state, "queued");
+  assert.equal(queued.startedAt, null);
+
+  now = duration - 1;
+  t.mock.timers.tick(100);
+  assert.equal(admission.state, "live");
+  assert.equal(log.mock.callCount(), 0);
+  now = duration;
+  t.mock.timers.tick(100);
+  assert.equal(admission.state, "draining");
+  assert.equal(log.mock.callCount(), 1);
+  assert.equal(shutdown.mock.callCount(), 0, "expiry must wait for the admitted Command");
+  assert.equal(store.getAttempt(activeAttempt.id)?.state, "running");
+
+  release.resolve();
+  await turn();
+  assert.equal(engine.hasInFlightWork(), false);
+  assert.equal(store.getRun(`run-${active}`)?.status, "completed");
+  assert.partialDeepStrictEqual(store.getAttempt(activeAttempt.id)?.output, { status: "passed", exitCode: 0 });
+  assert.deepEqual(executed, [activeAttempt.id], "a freed slot must not launch the queued Command during drain");
+  assert.deepEqual(store.getAttempt(queued.id), queued);
+  assert.equal(store.checkRunsSpent(`run-${waiting}`, "test", null), 0);
+  t.mock.timers.tick(500);
+  assert.equal(shutdown.mock.callCount(), 1);
+  await engine.stop();
+
+  admission = new LiveRun(duration, () => now);
+  restarted.start();
+  await turn();
+  assert.deepEqual(executed, [activeAttempt.id, queued.id]);
+  assert.equal(store.getRun(`run-${waiting}`)?.status, "completed");
+  assert.partialDeepStrictEqual(store.getAttempt(queued.id), {
+    state: "completed", output: { status: "passed", exitCode: 0 },
+  });
+  assert.equal(store.checkRunsSpent(`run-${waiting}`, "test", null), 1);
+});
 
 test("a passing check advances the graph and reaches the End through the Join", async () => {
   const store = seedSubmission("check-pass", checkGraph);
@@ -1948,6 +3171,136 @@ test("a passing check advances the graph and reaches the End through the Join", 
   assert.equal(receipts.filter((receipt) => receipt.edgeId === "gate-pass").length, 1);
   assert.equal(receipts.filter((receipt) => receipt.edgeId === "gate-fail").length, 0);
   assert.equal(store.getRun("run-check-pass")?.currentPhase, "complete");
+});
+
+for (const [policy, disabled] of [["reviewer-v1", false], ["reviewer-v1", true], ["automatic-v1", false]] as const) {
+  test(`No-Mistakes v24 queues ${disabled ? "disabled " : ""}Local Inspector after upstream Checks and Personas with ${policy}`, async t => {
+    const versionId = builtinWorkflowVersionId(NO_MISTAKES_REVIEW_WORKFLOW_SLUG, 24);
+    const id = `nmr-${policy}-${disabled ? "disabled" : "enabled"}`;
+    const store = seedSubmission(id, versionId, {
+      ...context, evidence: { ...context.evidence, localInspectorEnabled: true, localInspectorPolicy: policy },
+    });
+    const runId = `run-${id}`;
+    const submissionId = `submission-${id}`;
+    t.after(() => { store.cancelRun(runId, "test_cleanup"); });
+    const version = store.getWorkflowVersionById(versionId)!;
+    // Let the engine route every wave and join. Supply only the outcomes, without starting
+    // external commands or reviewers. A skipped CodeRabbit result still carries evidence.
+    const engine = new WorkflowEngine(store);
+    const inspector = "nmr-check-local-inspector";
+    if (disabled) store.setRunDisabledNodes(runId, [inspector]);
+    engine.activateSubmission(submissionId);
+    for (let wave = 0; wave < version.graph.nodes.length; wave++) {
+      const ready = store.listAttempts(submissionId).filter(a => a.state === "queued");
+      if (!ready.length || ready.some(a => a.nodeId === inspector)) break;
+      for (const attempt of ready) {
+        const node = version.graph.nodes.find(n => n.id === attempt.nodeId)!;
+        assert.ok(node.kind === "check" || node.kind === "persona");
+        const skipped = node.kind === "check" && node.slot === "coderabbit";
+        store.finishAttempt(attempt.id, {
+          state: "completed",
+          verdict: { verdict: "pass", summary: "Approved", confidence: 1, approvalDetails: { reason: "Verified", evidence: [] } },
+          output: node.kind === "persona" ? { outcome: "pass" } : {
+            slot: node.slot, status: skipped ? "skipped" : "passed", command: skipped ? null : ["fixture", node.slot],
+            exitCode: skipped ? null : 0, output: "fixture result", truncatedBytes: 0, note: "fixture",
+          },
+        });
+      }
+      engine.continueSubmission(store.getRun(runId)!, version);
+    }
+    const attempts = store.listAttempts(submissionId);
+    assert.equal(attempts.filter(a => a.persona && a.state === "completed").length, 8);
+    const checks = attempts.find(a => a.nodeId === "nmr-documentation")!.checkEvidence!;
+    assert.deepEqual(checks.map(c => c.slot), ["typecheck", "test", "lint", "coderabbit"]);
+    const queued = attempts.filter(a => a.state === "queued");
+    assert.deepEqual(queued.map(a => a.nodeId), [inspector]);
+    const attempt = queued[0]!;
+    assert.equal(attempt.persona, null);
+    assert.deepEqual(attempt.checkEvidence, policy === "reviewer-v1" ? checks : undefined);
+    if (disabled) {
+      // Even a pre-disabled Check needs a real, readable row before claim-time auto-pass.
+      engine.start();
+      try {
+        await waitFor(() => store.getAttempt(attempt.id)?.state === "completed");
+        assert.deepEqual(store.getAttempt(attempt.id)?.output, { outcome: "pass", disabled: true });
+      } finally {
+        await engine.stop();
+      }
+      return;
+    }
+    assert.deepEqual(store.claimAttempt(attempt.id, null, null)?.checkEvidence, attempt.checkEvidence);
+    assert.equal(store.runDetail(runId)?.summary.status, "running");
+    const copy = (nodeId: string) => store.insertAttempt({
+      id: randomUUID(), submissionId, nodeId, attempt: 2, state: "retry_wait", persona: null,
+      checkEvidence: checks, inputFingerprint: attempt.inputFingerprint, now: Date.now(),
+    });
+    for (const nodeId of ["nmr-check-test", "nmr-depth-join", "nmr-pull-request"]) {
+      assert.throws(() => copy(nodeId), WorkflowRowError);
+      assert.equal(store.attemptForNode(submissionId, nodeId, 2), null);
+    }
+    if (policy === "reviewer-v1") {
+      assert.deepEqual(copy(inspector).checkEvidence, checks);
+      const row = openDb().prepare("SELECT * FROM workflow_node_attempts WHERE id = ?").get(attempt.id);
+      assert.throws(() => parseWorkflowNodeAttemptRow({ ...row, node_id: "nmr-check-test" }), WorkflowRowError);
+      assert.throws(() => parseWorkflowNodeAttemptRow({ ...row, submission_id: "other-submission" }), WorkflowRowError);
+    } else assert.throws(() => copy(inspector), WorkflowRowError);
+  });
+}
+
+test("an attempt row rejected after a Persona verdict blocks advancement without losing that verdict", async t => {
+  const store = seedSubmission("bad-end", providerRetryGraph);
+  const runId = "run-bad-end";
+  const submissionId = "submission-bad-end";
+  // Corrupt the new row inside insertAttempt's transaction. Its readback must fail and roll back.
+  openDb().exec(`CREATE TEMP TRIGGER reject_end AFTER INSERT ON workflow_node_attempts
+    WHEN NEW.submission_id = 'submission-bad-end' AND NEW.node_id = 'end'
+    BEGIN UPDATE workflow_node_attempts SET operator_directive_json = '{}' WHERE id = NEW.id; END`);
+  t.after(() => { openDb().exec("DROP TRIGGER reject_end"); store.cancelRun(runId, "test_cleanup"); });
+  const logs: string[] = [];
+  t.mock.method(console, "error", (line: string) => logs.push(line));
+  const updates: string[] = [];
+  const engine = new WorkflowEngine(store, id => {
+    if (id === runId) updates.push(store.getRun(id)!.status);
+  }, { runnerFor: passingRunner, resolveExecution: passingExecution });
+  engine.activateSubmission(submissionId);
+  engine.start();
+  try {
+    await waitFor(() => store.latestAttemptForNode(submissionId, "p")?.state === "completed" && !engine.hasInFlightWork());
+    const detail = store.runDetail(runId)!;
+    assert.equal(detail.run.status, "blocked");
+    assert.equal(detail.run.currentPhase, "infrastructure_error");
+    assert.equal(detail.submissions[0]!.status, "failed");
+    assert.equal(detail.summary.recovery?.primary, "resubmit");
+    assert.ok(updates.includes("blocked"));
+    assert.equal(store.latestAttemptForNode(submissionId, "end"), null);
+    const diagnostic = /workflow_node_attempts row [a-f0-9-]+: only a Persona attempt may carry an operator directive/;
+    assert.match(JSON.stringify(detail.run.gateState), diagnostic);
+    assert.ok(logs.some(line => line.includes(runId) && line.includes("WorkflowRowError") && diagnostic.test(line)), logs.join("\n"));
+  } finally {
+    await engine.stop();
+  }
+});
+
+test("a SQLite advancement failure keeps a bounded, redacted reason in the log, run and banner", t => {
+  const store = seedSubmission("insert-aborted", providerRetryGraph);
+  const runId = "run-insert-aborted";
+  const logs: string[] = [];
+  t.mock.method(console, "error", (line: string) => logs.push(line));
+  openDb().exec(`CREATE TEMP TRIGGER abort_insert BEFORE INSERT ON workflow_node_attempts
+    WHEN NEW.submission_id = 'submission-insert-aborted' AND NEW.node_id = 'p'
+    BEGIN SELECT RAISE(ABORT, 'Attempt rejected\nBearer fixture-credential ${"x".repeat(550)}'); END`);
+  t.after(() => { openDb().exec("DROP TRIGGER abort_insert"); store.cancelRun(runId, "test_cleanup"); });
+  new WorkflowEngine(store).activateSubmission("submission-insert-aborted");
+  const detail = store.runDetail(runId)!;
+  assert.equal(detail.run.currentPhase, "infrastructure_error");
+  const reason = "Attempt rejected Bearer [redacted] " + "x".repeat(550);
+  const line = logs.find(entry => entry.includes("event=attempt_failed"))!;
+  assert.match(line, /error=ERR_SQLITE/);
+  assert.ok(line.endsWith(`message="${reason.slice(0, 200)}"`), line);
+  assert.deepEqual(detail.run.gateState, { advancementFailed: true, error: reason.slice(0, 500) });
+  assert.match(runPosture(detail)!.sentence, /Attempt rejected Bearer \[redacted\]/);
+  const event = store.listEvents(runId).find(item => item.kind === "workflow_advancement_failed")!;
+  assert.deepEqual(event.payload, { submissionId: "submission-insert-aborted", ...detail.run.gateState });
 });
 
 test("a downstream Persona receives frozen Check evidence in its prompt and input identity", async () => {
@@ -2172,9 +3525,11 @@ test("an uncommitted submission pins its Commands to the review snapshot, never 
   assert.deepEqual(pinned, [snapshot]);
 });
 
-test("reviewedCommit prefers an observed PR head, then the review snapshot, then the legacy HEAD", () => {
+test("reviewedCommit prefers the PR head, then the review snapshot, full HEAD and legacy abbreviation", () => {
   assert.equal(reviewedCommit("p".repeat(40), { headSha: "abc", reviewCommit: "d".repeat(40) }), "p".repeat(40));
   assert.equal(reviewedCommit(null, { headSha: "abc", reviewCommit: "d".repeat(40) }), "d".repeat(40));
+  assert.equal(reviewedCommit(null, { headSha: "abcdef1", headOid: "abcdef1" + "2".repeat(33) }), "abcdef1" + "2".repeat(33));
+  assert.equal(reviewedCommit(null, { headSha: "abc", headOid: null }), null);
   assert.equal(reviewedCommit(null, { headSha: "abc", reviewCommit: null }), "abc");
   assert.equal(reviewedCommit(null, { headSha: "abc" }), "abc");
 });
@@ -2873,6 +4228,712 @@ test("a disabled check auto-passes without reaching the execution runtime", asyn
   assert.deepEqual(gate.output, { outcome: "pass", disabled: true });
 });
 
+test("a pre-disabled check settles immediately while the only check slot is occupied", async () => {
+  const singleCheckGraph: PublishedWorkflowGraph = {
+    nodes: [
+      { id: "session", kind: "session", position: { x: 0, y: 0 } },
+      { id: "gate", kind: "check", slot: "test", position: { x: 100, y: 0 } },
+      { id: "end", kind: "end", outcome: "Complete", position: { x: 300, y: 0 } },
+    ],
+    edges: [
+      { id: "s-gate", source: "session", sourcePort: "submitted", target: "gate", targetPort: "activate" },
+      { id: "gate-pass", source: "gate", sourcePort: "pass", target: "end", targetPort: "terminal" },
+      { id: "gate-fail", source: "gate", sourcePort: "fail", target: "session", targetPort: "return_for_changes" },
+    ],
+  };
+  const schedule = createCheckScheduler(1);
+  const occupied = deferred();
+  const releaseSlot = deferred();
+  const occupant = schedule(async () => {
+    occupied.resolve();
+    await releaseSlot.promise;
+  });
+  await occupied.promise;
+
+  const store = seedSubmission("disable-check-occupied-pre", singleCheckGraph);
+  store.setRunDisabledNodes("run-disable-check-occupied-pre", ["gate"], [], 4);
+  const engine = new WorkflowEngine(store, () => {}, {
+    concurrency: 3,
+    checkSchedule: schedule,
+    runnerFor: passingRunner,
+    resolveExecution: passingExecution,
+    retryBaseMs: 1,
+    workflowPolicy: () => checkPolicy({ checkConcurrency: 1 }),
+    workflowCommand: checkCatalog(),
+    checkDeps: () => ({
+      execute: async () => {
+        throw new Error("a disabled check must never reach the execution runtime");
+      },
+    }),
+  });
+  engine.start();
+  try {
+    engine.activateSubmission("submission-disable-check-occupied-pre");
+    await waitFor(() => store.getRun("run-disable-check-occupied-pre")?.status === "completed");
+    const gate = store.listAttempts("submission-disable-check-occupied-pre")
+      .find((attempt) => attempt.nodeId === "gate")!;
+    assert.equal(gate.state, "completed");
+    assert.deepEqual(gate.output, { outcome: "pass", disabled: true });
+  } finally {
+    releaseSlot.resolve();
+    await occupant;
+    await engine.stop();
+  }
+});
+
+test("disabling an already-queued check settles it immediately while the only check slot is held", async () => {
+  const singleCheckGraph: PublishedWorkflowGraph = {
+    nodes: [
+      { id: "session", kind: "session", position: { x: 0, y: 0 } },
+      { id: "gate", kind: "check", slot: "test", position: { x: 100, y: 0 } },
+      { id: "end", kind: "end", outcome: "Complete", position: { x: 300, y: 0 } },
+    ],
+    edges: [
+      { id: "s-gate", source: "session", sourcePort: "submitted", target: "gate", targetPort: "activate" },
+      { id: "gate-pass", source: "gate", sourcePort: "pass", target: "end", targetPort: "terminal" },
+      { id: "gate-fail", source: "gate", sourcePort: "fail", target: "session", targetPort: "return_for_changes" },
+    ],
+  };
+  const schedule = createCheckScheduler(1);
+  const firstStarted = deferred();
+  const releaseFirst = deferred();
+  const executed: string[] = [];
+  const store = new WorkflowStore();
+  const engine = new WorkflowEngine(store, () => {}, {
+    concurrency: 3,
+    checkSchedule: schedule,
+    runnerFor: passingRunner,
+    resolveExecution: passingExecution,
+    retryBaseMs: 1,
+    workflowPolicy: () => checkPolicy({ checkConcurrency: 1 }),
+    workflowCommand: checkCatalog(),
+    checkDeps: ({ runId }) => ({
+      checkoutSubpath: async () => null,
+      execute: async () => {
+        executed.push(runId ?? "");
+        if (runId === "run-disable-check-queued-holder") {
+          firstStarted.resolve();
+          await releaseFirst.promise;
+        }
+        return { kind: "exited", exitCode: 0, output: "ok", truncatedBytes: 0 };
+      },
+    }),
+  });
+  engine.start();
+  try {
+    seedSubmission("disable-check-queued-holder", singleCheckGraph);
+    seedSubmission("disable-check-queued-waiter", singleCheckGraph);
+    engine.activateSubmission("submission-disable-check-queued-holder");
+    await firstStarted.promise;
+
+    engine.activateSubmission("submission-disable-check-queued-waiter");
+    await waitFor(() =>
+      store.latestAttemptForNode("submission-disable-check-queued-waiter", "gate")?.state === "queued");
+    // Give `pump()` a turn so the waiter is already parked inside `checkLimit`.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(
+      store.latestAttemptForNode("submission-disable-check-queued-waiter", "gate")?.state,
+      "queued",
+    );
+
+    // Simulate "Disable for this run" while the check is queued behind the held slot.
+    store.setRunDisabledNodes("run-disable-check-queued-waiter", ["gate"], [], 10);
+    engine.wake();
+
+    await waitFor(() => store.getRun("run-disable-check-queued-waiter")?.status === "completed");
+    const waiterGate = store.latestAttemptForNode("submission-disable-check-queued-waiter", "gate")!;
+    assert.equal(waiterGate.state, "completed");
+    assert.deepEqual(waiterGate.output, { outcome: "pass", disabled: true });
+    assert.deepEqual(executed, ["run-disable-check-queued-holder"]);
+    assert.equal(store.getRun("run-disable-check-queued-holder")?.status, "running");
+
+    releaseFirst.resolve();
+    await waitFor(() => store.getRun("run-disable-check-queued-holder")?.status === "completed");
+    await waitFor(() => !engine.hasInFlightWork());
+  } finally {
+    releaseFirst.resolve();
+    await engine.stop();
+  }
+});
+
+test("a disabled Local Inspector attempt with an existing reservation still waits for a check slot", async () => {
+  const inspectorGraph: PublishedWorkflowGraph = {
+    nodes: [
+      { id: "session", kind: "session", position: { x: 0, y: 0 } },
+      { id: "inspect", kind: "check", slot: "inspector", position: { x: 100, y: 0 } },
+      { id: "end", kind: "end", outcome: "Complete", position: { x: 300, y: 0 } },
+    ],
+    edges: [
+      { id: "s-inspect", source: "session", sourcePort: "submitted", target: "inspect", targetPort: "activate" },
+      { id: "inspect-pass", source: "inspect", sourcePort: "pass", target: "end", targetPort: "terminal" },
+      { id: "inspect-fail", source: "inspect", sourcePort: "fail", target: "session", targetPort: "return_for_changes" },
+    ],
+  };
+  const schedule = createCheckScheduler(1);
+  const occupied = deferred();
+  const releaseSlot = deferred();
+  const occupant = schedule(async () => {
+    occupied.resolve();
+    await releaseSlot.promise;
+  });
+  await occupied.promise;
+
+  const store = new WorkflowStore();
+  const engine = new WorkflowEngine(store, () => {}, {
+    concurrency: 3,
+    checkSchedule: schedule,
+    runnerFor: passingRunner,
+    resolveExecution: passingExecution,
+    retryBaseMs: 1,
+    workflowPolicy: () => checkPolicy({ checkConcurrency: 1 }),
+    workflowCommand: checkCatalog(),
+  });
+  engine.start();
+  try {
+    seedSubmission("disable-inspector-reserved", inspectorGraph);
+    store.setRunState("run-disable-inspector-reserved", "running", "persona_review", null, 3);
+    const attemptId = randomUUID();
+    store.insertAttempt({
+      id: attemptId,
+      submissionId: "submission-disable-inspector-reserved",
+      nodeId: "inspect",
+      attempt: 1,
+      state: "queued",
+      persona: null,
+      inputFingerprint: "fp-inspector-reserved",
+      now: 4,
+    });
+    // Record an existing Inspector reservation on this attempt (as an interrupted automatic review leaves).
+    openDb().prepare("UPDATE workflow_node_attempts SET check_run_slot = 'inspector' WHERE id = ?").run(attemptId);
+    store.setRunDisabledNodes("run-disable-inspector-reserved", ["inspect"], [], 5);
+    engine.wake();
+
+    await new Promise<void>((resolve) => setTimeout(resolve, 60));
+    // Must stay queued behind the held slot instead of bypassing `checkLimit` or auto-passing.
+    assert.equal(store.getAttempt(attemptId)?.state, "queued");
+  } finally {
+    releaseSlot.resolve();
+    await occupant;
+    await engine.stop();
+  }
+});
+
+test("a pre-disabled Persona settles immediately while the only review slot is occupied", async () => {
+  const singlePersonaGraph: PublishedWorkflowGraph = {
+    nodes: [
+      { id: "session", kind: "session", position: { x: 0, y: 0 } },
+      { id: "p1", kind: "persona", persona: persona("p1", "Reviewer", "claude", "PASS_PERSONA"), position: { x: 100, y: 0 } },
+      { id: "end", kind: "end", outcome: "Complete", position: { x: 300, y: 0 } },
+    ],
+    edges: [
+      { id: "s-p1", source: "session", sourcePort: "submitted", target: "p1", targetPort: "activate" },
+      { id: "p1-pass", source: "p1", sourcePort: "pass", target: "end", targetPort: "terminal" },
+      { id: "p1-fail", source: "p1", sourcePort: "fail", target: "session", targetPort: "return_for_changes" },
+    ],
+  };
+  const reviewSchedule = createReviewScheduler(1);
+  const occupied = deferred();
+  const releaseSlot = deferred();
+  const occupant = reviewSchedule(async () => {
+    occupied.resolve();
+    await releaseSlot.promise;
+  });
+  await occupied.promise;
+
+  const store = seedSubmission("disable-persona-occupied-pre", singlePersonaGraph);
+  store.setRunDisabledNodes("run-disable-persona-occupied-pre", ["p1"], [], 4);
+  const engine = new WorkflowEngine(store, () => {}, {
+    schedule: reviewSchedule,
+    runnerFor: (id) => ({
+      ...passingRunner(id),
+      async run() {
+        throw new Error("a disabled Persona must never reach the LLM runner");
+      },
+    }),
+    resolveExecution: passingExecution,
+    retryBaseMs: 1,
+  });
+  engine.start();
+  try {
+    engine.activateSubmission("submission-disable-persona-occupied-pre");
+    await waitFor(() => store.getRun("run-disable-persona-occupied-pre")?.status === "completed");
+    const skipped = store.latestAttemptForNode("submission-disable-persona-occupied-pre", "p1")!;
+    assert.equal(skipped.state, "completed");
+    assert.equal(skipped.runner, null);
+    assert.deepEqual(skipped.output, { outcome: "pass", disabled: true });
+  } finally {
+    releaseSlot.resolve();
+    await occupant;
+    await engine.stop();
+  }
+});
+
+test("disabling an already-queued Persona settles it immediately while the only review slot is held", async () => {
+  const singlePersonaGraph: PublishedWorkflowGraph = {
+    nodes: [
+      { id: "session", kind: "session", position: { x: 0, y: 0 } },
+      { id: "p1", kind: "persona", persona: persona("p1", "Reviewer", "claude", "PASS_PERSONA"), position: { x: 100, y: 0 } },
+      { id: "end", kind: "end", outcome: "Complete", position: { x: 300, y: 0 } },
+    ],
+    edges: [
+      { id: "s-p1", source: "session", sourcePort: "submitted", target: "p1", targetPort: "activate" },
+      { id: "p1-pass", source: "p1", sourcePort: "pass", target: "end", targetPort: "terminal" },
+      { id: "p1-fail", source: "p1", sourcePort: "fail", target: "session", targetPort: "return_for_changes" },
+    ],
+  };
+  const reviewSchedule = createReviewScheduler(1);
+  const firstStarted = deferred();
+  const releaseFirst = deferred();
+  let runnerCalls = 0;
+  const store = new WorkflowStore();
+  const engine = new WorkflowEngine(store, () => {}, {
+    schedule: reviewSchedule,
+    runnerFor: (id) => ({
+      ...passingRunner(id),
+      async run() {
+        runnerCalls += 1;
+        firstStarted.resolve();
+        await releaseFirst.promise;
+        return JSON.stringify({
+          verdict: "pass",
+          summary: "Approved",
+          approvalDetails: { reason: "Intent is met", evidence: [] },
+          confidence: 0.9,
+        });
+      },
+    }),
+    resolveExecution: passingExecution,
+    retryBaseMs: 1,
+  });
+  engine.start();
+  try {
+    seedSubmission("disable-persona-queued-holder", singlePersonaGraph);
+    seedSubmission("disable-persona-queued-waiter", singlePersonaGraph);
+    engine.activateSubmission("submission-disable-persona-queued-holder");
+    await firstStarted.promise;
+
+    engine.activateSubmission("submission-disable-persona-queued-waiter");
+    await waitFor(() =>
+      store.latestAttemptForNode("submission-disable-persona-queued-waiter", "p1")?.state === "queued");
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(
+      store.latestAttemptForNode("submission-disable-persona-queued-waiter", "p1")?.state,
+      "queued",
+    );
+
+    store.setRunDisabledNodes("run-disable-persona-queued-waiter", ["p1"], [], 10);
+    engine.wake();
+
+    await waitFor(() => store.getRun("run-disable-persona-queued-waiter")?.status === "completed");
+    const waiterAttempt = store.latestAttemptForNode("submission-disable-persona-queued-waiter", "p1")!;
+    assert.equal(waiterAttempt.state, "completed");
+    assert.equal(waiterAttempt.runner, null);
+    assert.deepEqual(waiterAttempt.output, { outcome: "pass", disabled: true });
+    assert.equal(runnerCalls, 1);
+    assert.equal(store.getRun("run-disable-persona-queued-holder")?.status, "running");
+
+    releaseFirst.resolve();
+    await waitFor(() => store.getRun("run-disable-persona-queued-holder")?.status === "completed");
+    await waitFor(() => !engine.hasInFlightWork());
+  } finally {
+    releaseFirst.resolve();
+    await engine.stop();
+  }
+});
+
+test("a Persona skipped by judge repair limit settles immediately while the only review slot is occupied", async () => {
+  const singlePersonaGraph: PublishedWorkflowGraph = {
+    nodes: [
+      { id: "session", kind: "session", position: { x: 0, y: 0 } },
+      { id: "p1", kind: "persona", persona: persona("p1", "Reviewer", "claude", "PASS_PERSONA"), position: { x: 100, y: 0 } },
+      { id: "end", kind: "end", outcome: "Complete", position: { x: 300, y: 0 } },
+    ],
+    edges: [
+      { id: "s-p1", source: "session", sourcePort: "submitted", target: "p1", targetPort: "activate" },
+      { id: "p1-pass", source: "p1", sourcePort: "pass", target: "end", targetPort: "terminal" },
+      { id: "p1-fail", source: "p1", sourcePort: "fail", target: "session", targetPort: "return_for_changes" },
+    ],
+  };
+  const reviewSchedule = createReviewScheduler(1);
+  const occupied = deferred();
+  const releaseSlot = deferred();
+  const occupant = reviewSchedule(async () => {
+    occupied.resolve();
+    await releaseSlot.promise;
+  });
+  await occupied.promise;
+
+  const store = seedSubmission("repair-limit-skip-occupied", singlePersonaGraph);
+  // Seed a prior completed attempt carrying `judgeRepairSkip` without disabling the node,
+  // isolating the `skippedJudgeRepairLimit` bypass path in `shouldSkipLimiter()` and `runAttempt()`.
+  const priorAttemptId = randomUUID();
+  store.insertAttempt({
+    id: priorAttemptId,
+    submissionId: "submission-repair-limit-skip-occupied",
+    nodeId: "p1",
+    attempt: 1,
+    state: "completed",
+    persona: null,
+    inputFingerprint: "fp-prior-skip",
+    now: 4,
+  });
+  store.finishAttempt(priorAttemptId, {
+    state: "completed",
+    verdict: { verdict: "pass", summary: "Skipped", approvalDetails: { reason: "Skipped", evidence: [] }, confidence: 1 },
+    output: { outcome: "pass", judgeRepairSkip: 1 },
+  }, 5);
+  assert.equal(store.skippedJudgeRepairLimit("run-repair-limit-skip-occupied", "p1"), 1);
+
+  const repair = store.createRepairSubmission({
+    id: "submission-repair-limit-skip-occupied-r2",
+    runId: "run-repair-limit-skip-occupied",
+    round: 2,
+    triggerSource: "manual",
+    triggerKey: "manual:repair-limit-skip-occupied:round-2",
+    context: {},
+    evidence: {},
+    now: 10,
+  });
+  store.updateSubmissionCapture(repair.submission.id, {
+    context: workflowJson(context),
+    evidence: workflowJson(context.evidence),
+    fingerprint: "fp-repair-limit-skip-occupied-r2",
+    status: "running",
+  }, 11);
+
+  const engine = new WorkflowEngine(store, () => {}, {
+    schedule: reviewSchedule,
+    runnerFor: (id) => ({
+      ...passingRunner(id),
+      async run() {
+        throw new Error("a repair-limit-skipped Persona must never reach the LLM runner");
+      },
+    }),
+    resolveExecution: passingExecution,
+    retryBaseMs: 1,
+  });
+  engine.start();
+  try {
+    engine.activateSubmission(repair.submission.id);
+    await waitFor(() => store.getRun("run-repair-limit-skip-occupied")?.status === "completed");
+    await waitFor(() => !engine.hasInFlightWork());
+    const skipped = store.latestAttemptForNode(repair.submission.id, "p1")!;
+    assert.equal(skipped.state, "completed");
+    assert.equal(skipped.runner, null);
+    assert.deepEqual(skipped.output, { outcome: "pass", judgeRepairSkip: 1 });
+  } finally {
+    releaseSlot.resolve();
+    await occupant;
+    await engine.stop();
+  }
+});
+
+test("pump() withdraws a queued check waiter when its run becomes non-runnable without recording a failure", async () => {
+  const singleCheckGraph: PublishedWorkflowGraph = {
+    nodes: [
+      { id: "session", kind: "session", position: { x: 0, y: 0 } },
+      { id: "gate", kind: "check", slot: "test", position: { x: 100, y: 0 } },
+      { id: "end", kind: "end", outcome: "Complete", position: { x: 300, y: 0 } },
+    ],
+    edges: [
+      { id: "s-gate", source: "session", sourcePort: "submitted", target: "gate", targetPort: "activate" },
+      { id: "gate-pass", source: "gate", sourcePort: "pass", target: "end", targetPort: "terminal" },
+      { id: "gate-fail", source: "gate", sourcePort: "fail", target: "session", targetPort: "return_for_changes" },
+    ],
+  };
+  const schedule = createCheckScheduler(1);
+  const occupied = deferred();
+  const releaseSlot = deferred();
+  const occupant = schedule(async () => {
+    occupied.resolve();
+    await releaseSlot.promise;
+  });
+  await occupied.promise;
+
+  let executed = 0;
+  const store = new WorkflowStore();
+  const engine = new WorkflowEngine(store, () => {}, {
+    concurrency: 3,
+    checkSchedule: schedule,
+    runnerFor: passingRunner,
+    resolveExecution: passingExecution,
+    retryBaseMs: 1,
+    workflowPolicy: () => checkPolicy({ checkConcurrency: 1 }),
+    workflowCommand: checkCatalog(),
+    checkDeps: () => ({
+      checkoutSubpath: async () => null,
+      execute: async () => {
+        executed += 1;
+        return { kind: "exited", exitCode: 0, output: "ok", truncatedBytes: 0 };
+      },
+    }),
+  });
+  engine.start();
+  try {
+    seedSubmission("withdraw-nonrunnable", singleCheckGraph);
+    engine.activateSubmission("submission-withdraw-nonrunnable");
+    await waitFor(() =>
+      store.latestAttemptForNode("submission-withdraw-nonrunnable", "gate")?.state === "queued");
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(engine.hasInFlightWork(), true);
+    assert.equal(engine.runWork("run-withdraw-nonrunnable")?.live, true);
+
+    // Make the queued waiter non-runnable while the external occupant still holds the only slot.
+    store.cancelRun("run-withdraw-nonrunnable", "operator_cancelled");
+    engine.wake();
+
+    await waitFor(() => !engine.hasInFlightWork());
+    assert.equal(engine.runWork("run-withdraw-nonrunnable")?.live, false);
+    assert.equal(executed, 0);
+    assert.equal(
+      store.listEvents("run-withdraw-nonrunnable").some((e) => e.kind === "workflow_advancement_failed"),
+      false,
+    );
+  } finally {
+    releaseSlot.resolve();
+    await occupant;
+    await engine.stop();
+  }
+});
+
+test("stop() withdraws a parked check waiter cleanly while the only check slot is externally held", async () => {
+  const singleCheckGraph: PublishedWorkflowGraph = {
+    nodes: [
+      { id: "session", kind: "session", position: { x: 0, y: 0 } },
+      { id: "gate", kind: "check", slot: "test", position: { x: 100, y: 0 } },
+      { id: "end", kind: "end", outcome: "Complete", position: { x: 300, y: 0 } },
+    ],
+    edges: [
+      { id: "s-gate", source: "session", sourcePort: "submitted", target: "gate", targetPort: "activate" },
+      { id: "gate-pass", source: "gate", sourcePort: "pass", target: "end", targetPort: "terminal" },
+      { id: "gate-fail", source: "gate", sourcePort: "fail", target: "session", targetPort: "return_for_changes" },
+    ],
+  };
+  const schedule = createCheckScheduler(1);
+  const occupied = deferred();
+  const releaseSlot = deferred();
+  const occupant = schedule(async () => {
+    occupied.resolve();
+    await releaseSlot.promise;
+  });
+  await occupied.promise;
+
+  let executed = 0;
+  const store = new WorkflowStore();
+  const engine = new WorkflowEngine(store, () => {}, {
+    concurrency: 3,
+    checkSchedule: schedule,
+    runnerFor: passingRunner,
+    resolveExecution: passingExecution,
+    retryBaseMs: 1,
+    workflowPolicy: () => checkPolicy({ checkConcurrency: 1 }),
+    workflowCommand: checkCatalog(),
+    checkDeps: () => ({
+      checkoutSubpath: async () => null,
+      execute: async () => {
+        executed += 1;
+        return { kind: "exited", exitCode: 0, output: "ok", truncatedBytes: 0 };
+      },
+    }),
+  });
+  engine.start();
+  try {
+    seedSubmission("withdraw-on-stop", singleCheckGraph);
+    engine.activateSubmission("submission-withdraw-on-stop");
+    await waitFor(() =>
+      store.latestAttemptForNode("submission-withdraw-on-stop", "gate")?.state === "queued");
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(engine.hasInFlightWork(), true);
+
+    // Stop while the external occupant still holds the slot: stop() must withdraw the waiter
+    // and settle cleanly without hanging or recording an advancement failure.
+    await engine.stop();
+    assert.equal(engine.hasInFlightWork(), false);
+    assert.equal(engine.runWork("run-withdraw-on-stop")?.live, false);
+    assert.equal(store.latestAttemptForNode("submission-withdraw-on-stop", "gate")?.state, "queued");
+    assert.equal(executed, 0);
+    assert.equal(
+      store.listEvents("run-withdraw-on-stop").some((e) => e.kind === "workflow_advancement_failed"),
+      false,
+    );
+  } finally {
+    store.cancelRun("run-withdraw-on-stop", "test_cleanup");
+    releaseSlot.resolve();
+    await occupant;
+    await engine.stop();
+  }
+});
+
+test("a parked check waiter whose run budget becomes spent is withdrawn and settles immediately", async () => {
+  const singleCheckGraph: PublishedWorkflowGraph = {
+    nodes: [
+      { id: "session", kind: "session", position: { x: 0, y: 0 } },
+      { id: "gate", kind: "check", slot: "test", position: { x: 100, y: 0 } },
+      { id: "end", kind: "end", outcome: "Complete", position: { x: 300, y: 0 } },
+    ],
+    edges: [
+      { id: "s-gate", source: "session", sourcePort: "submitted", target: "gate", targetPort: "activate" },
+      { id: "gate-pass", source: "gate", sourcePort: "pass", target: "end", targetPort: "terminal" },
+      { id: "gate-fail", source: "gate", sourcePort: "fail", target: "session", targetPort: "return_for_changes" },
+    ],
+  };
+  const schedule = createCheckScheduler(1);
+  const occupied = deferred();
+  const releaseSlot = deferred();
+  const occupant = schedule(async () => {
+    occupied.resolve();
+    await releaseSlot.promise;
+  });
+  await occupied.promise;
+
+  let maxRuns = 2;
+  let executed = 0;
+  const store = new WorkflowStore();
+  const engine = new WorkflowEngine(store, () => {}, {
+    concurrency: 3,
+    checkSchedule: schedule,
+    runnerFor: passingRunner,
+    resolveExecution: passingExecution,
+    retryBaseMs: 1,
+    workflowPolicy: () => checkPolicy({ checkConcurrency: 1 }),
+    workflowCommand: (slot) => ({
+      ...emptyWorkflowCommandView(slot),
+      maxRuns,
+      defaultCommand: null,
+      overrides: slot === "test" ? [{ repoRoot: "/repo", command: ["npm", "test"] }] : [],
+    }),
+    checkDeps: () => ({
+      checkoutSubpath: async () => null,
+      execute: async () => {
+        executed += 1;
+        return { kind: "exited", exitCode: 0, output: "ok", truncatedBytes: 0 };
+      },
+    }),
+  });
+  engine.start();
+  try {
+    seedSubmission("withdraw-budget-spent", singleCheckGraph);
+    // Record 1 prior spent run so with maxRuns = 2 the new round starts needing a check slot.
+    const priorAttemptId = randomUUID();
+    store.insertAttempt({
+      id: priorAttemptId,
+      submissionId: "submission-withdraw-budget-spent",
+      nodeId: "gate",
+      attempt: 1,
+      state: "completed",
+      persona: null,
+      inputFingerprint: "fp-prior-budget",
+      now: 4,
+    });
+    store.reserveCheckRun("run-withdraw-budget-spent", priorAttemptId, "test", 2, null);
+    const repair = store.createRepairSubmission({
+      id: "submission-withdraw-budget-spent-r2",
+      runId: "run-withdraw-budget-spent",
+      round: 2,
+      triggerSource: "manual",
+      triggerKey: "manual:withdraw-budget-spent:round-2",
+      context: {},
+      evidence: {},
+      now: 10,
+    });
+    store.updateSubmissionCapture(repair.submission.id, {
+      context: workflowJson(context),
+      evidence: workflowJson(context.evidence),
+      fingerprint: "fp-withdraw-budget-spent-r2",
+      status: "running",
+    }, 11);
+
+    engine.activateSubmission(repair.submission.id);
+    await waitFor(() => store.latestAttemptForNode(repair.submission.id, "gate")?.state === "queued");
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(store.latestAttemptForNode(repair.submission.id, "gate")?.state, "queued");
+
+    // Spend the remaining budget (by lowering maxRuns to 1) while the slot is still held.
+    maxRuns = 1;
+    engine.wake();
+
+    await waitFor(() => store.getRun("run-withdraw-budget-spent")?.status === "completed");
+    await waitFor(() => !engine.hasInFlightWork());
+    const gate = store.latestAttemptForNode(repair.submission.id, "gate")!;
+    assert.equal(gate.state, "completed");
+    assert.equal((gate.output as { status?: string }).status, "budget_spent");
+    assert.equal(executed, 0);
+  } finally {
+    releaseSlot.resolve();
+    await occupant;
+    await engine.stop();
+  }
+});
+
+test("reviewLimitHeld guard returns unclaimed and reschedules a Persona under the review limiter when a bypass hint goes stale", async (t) => {
+  const singlePersonaGraph: PublishedWorkflowGraph = {
+    nodes: [
+      { id: "session", kind: "session", position: { x: 0, y: 0 } },
+      { id: "p1", kind: "persona", persona: persona("p1", "Reviewer", "claude", "PASS_PERSONA"), position: { x: 100, y: 0 } },
+      { id: "end", kind: "end", outcome: "Complete", position: { x: 300, y: 0 } },
+    ],
+    edges: [
+      { id: "s-p1", source: "session", sourcePort: "submitted", target: "p1", targetPort: "activate" },
+      { id: "p1-pass", source: "p1", sourcePort: "pass", target: "end", targetPort: "terminal" },
+      { id: "p1-fail", source: "p1", sourcePort: "fail", target: "session", targetPort: "return_for_changes" },
+    ],
+  };
+  const reviewSchedule = createReviewScheduler(1);
+  const occupied = deferred();
+  const releaseSlot = deferred();
+  const occupant = reviewSchedule(async () => {
+    occupied.resolve();
+    await releaseSlot.promise;
+  });
+  await occupied.promise;
+
+  let runnerCalls = 0;
+  const store = new WorkflowStore();
+  // Return a skip hint on the first read (inside `pump()` -> `shouldSkipLimiter()`) so the
+  // attempt enters `runAttempt()` with `reviewLimitHeld = false`, then return `null` on every
+  // later read (inside `runAttempt()` and the subsequent `pump()`).
+  let skipReads = 0;
+  t.mock.method(store, "skippedJudgeRepairLimit", () => (++skipReads === 1 ? 1 : null));
+
+  const engine = new WorkflowEngine(store, () => {}, {
+    schedule: reviewSchedule,
+    runnerFor: (id) => ({
+      ...passingRunner(id),
+      async run() {
+        runnerCalls += 1;
+        return JSON.stringify({
+          verdict: "pass",
+          summary: "Approved",
+          approvalDetails: { reason: "Intent is met", evidence: [] },
+          confidence: 0.9,
+        });
+      },
+    }),
+    resolveExecution: passingExecution,
+    retryBaseMs: 1,
+  });
+  engine.start();
+  try {
+    seedSubmission("stale-persona-bypass", singlePersonaGraph);
+    engine.activateSubmission("submission-stale-persona-bypass");
+    // Wait until the stale bypass has been rejected and the attempt has been rescheduled under `this.limit`.
+    await waitFor(() => skipReads >= 3);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(runnerCalls, 0, "the Persona must not call the LLM runner while the only review slot is held");
+    assert.equal(store.latestAttemptForNode("submission-stale-persona-bypass", "p1")?.state, "queued");
+
+    // Once the held review slot opens, the rescheduled attempt runs and completes normally.
+    releaseSlot.resolve();
+    await occupant;
+    await waitFor(() => store.getRun("run-stale-persona-bypass")?.status === "completed");
+    assert.equal(runnerCalls, 1);
+  } finally {
+    releaseSlot.resolve();
+    await occupant;
+    await engine.stop();
+  }
+});
+
 /**
  * A daemon restart must not wait out somebody's test suite.
  *
@@ -2937,10 +4998,12 @@ test("stop() cancels a live check group instead of waiting out its command", {
 });
 
 // A pass is earned per node and run, and survives later evidence and daemon instances.
-for (const [skipPassedJudges, recheckAfterRepair] of [[true, false], [false, false], [true, true]] as const) {
-  const reuse = skipPassedJudges && !recheckAfterRepair;
-  test(`repair rounds ${reuse ? "reuse" : "repeat"} judges with machine reuse=${skipPassedJudges}, node recheck=${recheckAfterRepair}`, async () => {
-    const id = `judge-passes-${skipPassedJudges}-${recheckAfterRepair}`;
+for (const [skipPassedJudges, recheckAfterRepair, reattach] of [
+  [true, false, false], [false, false, false], [true, true, false], [true, false, true],
+] as const) {
+  const reuse = skipPassedJudges && !recheckAfterRepair && !reattach;
+  test(`repair rounds ${reuse ? "reuse" : "repeat"} judges with machine reuse=${skipPassedJudges}, node recheck=${recheckAfterRepair}, reattach=${reattach}`, async () => {
+    const id = `judge-passes-${skipPassedJudges}-${recheckAfterRepair}-${reattach}`;
     const graph = disableGraph();
     if (recheckAfterRepair) {
       graph.nodes = graph.nodes.map(node => node.kind === "persona" ? { ...node, recheckAfterRepair: true } : node);
@@ -2969,6 +5032,11 @@ for (const [skipPassedJudges, recheckAfterRepair] of [[true, false], [false, fal
       await waitFor(() => store.getRun(`run-${id}`)?.status === "waiting_for_session");
       const earned = store.latestAttemptForNode(`submission-${id}`, "p1")!;
       assert.equal(earned.state, "completed");
+      if (reattach) {
+        const binding = store.getBinding(`binding-${id}`)!;
+        assert.ok(store.reattachBinding(binding.id, { ...binding, sessionId: binding.sessionId! }));
+        assert.equal(store.priorPassedJudge(`run-${id}`, "p1", 2), null);
+      }
       for (const round of [2, 3]) {
         // Recovery starts with a fresh engine and uses only durable attempts.
         await engine.stop();
@@ -3004,6 +5072,321 @@ for (const [skipPassedJudges, recheckAfterRepair] of [[true, false], [false, fal
     }
   });
 }
+
+test("a legacy binding without a judge policy still requests repair past the shipped judge limit", async () => {
+  const id = "legacy-judge-repair-binding";
+  const runId = `run-${id}`;
+  const bindingDefaults = { triggerMode: "manual", deliveryMode: "preview", maxRepairRounds: 15 } as const;
+  const judgePolicy = DEFAULT_WORKFLOW_JUDGE_REPAIR_POLICY;
+  const thresholdRound = judgePolicy.maxRounds + 1;
+
+  seedNamedVersion(id, disableGraph(), { ...bindingDefaults, judgeRepairPolicy: judgePolicy });
+  const store = new WorkflowStore();
+  const binding = store.insertBinding({
+    id: `binding-${id}`, workflowVersionId: `version-${id}`, noteKey: `note-${id}`,
+    sessionId: `session-${id}`, sessionAgent: "claude", sessionName: "Review",
+    sessionCwd: "/repo", sessionRepoRoot: "/repo", ...bindingDefaults,
+    judgeRepairPolicy: null, now: 1,
+  });
+  assert.equal(binding.judgeRepairPolicy, undefined);
+
+  const reviewed: string[] = [];
+  const engine = new WorkflowEngine(store, () => {}, {
+    concurrency: 2, runnerFor: verdictRunner(reviewed), resolveExecution: passingExecution,
+  });
+  try {
+    assert.equal(store.getBinding(binding.id)?.judgeRepairPolicy, undefined);
+    engine.start();
+    for (let round = 1; round <= thresholdRound; round++) {
+      const submissionId = `${id}-round-${round}`;
+      const trigger = { triggerSource: "manual", triggerKey: `manual:${submissionId}`, now: Date.now() } as const;
+      const submission = { ...trigger, id: submissionId, context: {}, evidence: {} };
+      if (round === 1) {
+        store.createInitialSubmission({ ...trigger, id: runId, binding, intent: FIXTURE_RUN_INTENT }, submission);
+      } else {
+        store.createRepairSubmission({ ...submission, runId, round });
+      }
+      store.updateSubmissionCapture(submissionId, {
+        context: workflowJson(context), evidence: workflowJson(context.evidence),
+        fingerprint: submissionId, status: "running",
+      }, Date.now());
+      engine.activateSubmission(submissionId);
+      await waitFor(() => ["waiting_for_session", "completed", "blocked"].includes(store.getRun(runId)!.status));
+
+      const failed = store.latestAttemptForNode(submissionId, "p2")!;
+      assert.equal(failed.runner, "codex");
+      assert.partialDeepStrictEqual(failed.verdict, { verdict: "fail" });
+      assert.ok(failed.output && typeof failed.output === "object");
+      assert.ok(!Object.hasOwn(failed.output, "judgeRepairSkip"));
+      assert.ok(!Object.hasOwn(failed.output, "judgeRepairPause"));
+      const receipts = store.listReceipts(submissionId);
+      assert.deepEqual(receipts.filter(({ sourceAttemptId }) => sourceAttemptId === failed.id)
+        .map(({ edgeId }) => edgeId), ["p2-fail"]);
+      assert.ok(receipts.some(({ edgeId }) => edgeId === "join-fail"));
+      assert.partialDeepStrictEqual(store.getRun(runId), { status: "waiting_for_session", currentPhase: "persona_feedback" });
+    }
+    assert.equal(reviewed.filter((judge) => judge === "blocking").length, thresholdRound);
+  } finally {
+    await engine.stop();
+  }
+});
+
+test("a judge repair pause and operator skip preserve the Inspector gate on the resumed submission", async () => {
+  const id = "judge-pause-with-inspector";
+  const runId = `run-${id}`;
+  seedNamedVersion(id, {
+    nodes: graph.nodes.filter(({ id }) => id !== "join"),
+    edges: [
+      { id: "start", source: "session", sourcePort: "submitted", target: "p2", targetPort: "activate" },
+      { id: "p2-pass", source: "p2", sourcePort: "pass", target: "p1", targetPort: "activate" },
+      { id: "p2-fail", source: "p2", sourcePort: "fail", target: "session", targetPort: "return_for_changes" },
+      { id: "p1-pass", source: "p1", sourcePort: "pass", target: "end", targetPort: "terminal" },
+    ],
+  });
+  const store = new WorkflowStore();
+  const version = store.getWorkflowVersionById(`version-${id}`)!;
+  const binding = store.insertBinding({
+    id: `binding-${id}`, workflowVersionId: version.id, noteKey: `note-${id}`,
+    sessionId: `session-${id}`, sessionAgent: "claude", sessionName: "Review",
+    sessionCwd: "/repo", sessionRepoRoot: "/repo", triggerMode: "manual", deliveryMode: "preview",
+    maxRepairRounds: 5, judgeRepairPolicy: { maxRounds: 1, exhaustion: "pause" }, now: 1,
+  });
+  const gate: WorkflowInspectorGateState = {
+    prKey: "owner/repo#7", prUrl: "https://github.com/owner/repo/pull/7",
+    targetHeadSha: "a".repeat(40), failedHeadSha: "b".repeat(40), enteredAt: 2,
+    observedHeadSha: "a".repeat(40), lastObservedAt: 3, reviewPosture: null,
+    waitReason: "awaiting_fresh_observation", findingFingerprints: ["prior-finding"],
+  };
+  const finishDownstream = deferred();
+  let downstreamStarted = false;
+  const runnerFor = verdictRunner([]);
+  const manager = new WorkflowManager(new Registry(), store, {
+    engine: {
+      resolveExecution: passingExecution,
+      runnerFor: (runnerId) => {
+        const runner = runnerFor(runnerId);
+        return {
+          ...runner,
+          async run(prompt, options) {
+            if (runnerId === "claude") {
+              downstreamStarted = true;
+              await finishDownstream.promise;
+            }
+            return runner.run(prompt, options);
+          },
+        };
+      },
+    },
+  });
+  const capture = (submissionId: string) => store.updateSubmissionCapture(submissionId, {
+    context: workflowJson(context), evidence: workflowJson(context.evidence), fingerprint: submissionId, status: "running",
+  });
+  const persistedGate = () => {
+    const run = store.getRun(runId)!;
+    return workflowInspectorGate({ status: run.status, phase: run.currentPhase, gateState: run.gateState });
+  };
+
+  try {
+    manager.engine.start();
+    const initial = { id: `${id}-initial`, triggerSource: "manual", triggerKey: `manual:${id}:initial`, now: 4 } as const;
+    store.createInitialSubmission({ ...initial, id: runId, binding, intent: FIXTURE_RUN_INTENT }, {
+      ...initial, context: {}, evidence: {},
+    });
+    capture(initial.id);
+    manager.engine.activateSubmission(initial.id);
+    await waitFor(() => store.getRun(runId)?.status === "waiting_for_session");
+
+    const repair = store.createRepairSubmission({
+      id: `${id}-repair`, runId, round: 2, triggerSource: "manual", triggerKey: `manual:${id}:repair`,
+      context: {}, evidence: {}, now: Date.now(),
+    }).submission;
+    capture(repair.id);
+    const reviewing = store.setRunState(runId, "running", "persona_review", withInspectorGate({}, gate));
+    assert.deepEqual(persistedGate(), gate);
+    manager.engine.continueSubmission(reviewing, version);
+    await waitFor(() => store.getRun(runId)?.currentPhase === "judge_repair_limit");
+    assert.equal(store.getRun(runId)?.status, "blocked");
+    assert.deepEqual(persistedGate(), gate);
+    const paused = manager.run(runId);
+    assert.equal(paused.kind, "found");
+    const recovery = paused.detail.summary.recovery;
+    assert.ok(recovery?.phaseKnown);
+    assert.deepEqual(recovery.operations, ["cancel"]);
+    assert.equal(recovery.primary, null);
+    assert.equal(recovery.resubmit, null);
+    assert.equal(store.latestAttemptForNode(repair.id, "p1"), null);
+
+    assert.ok(manager.setNodesDisabled(runId, { requestId: "skip-paused-judge", nodeIds: ["p2"], disabled: true }).ok);
+    await waitFor(() => downstreamStarted);
+    assert.partialDeepStrictEqual(store.getRun(runId), { status: "running", currentPhase: "persona_review" });
+    assert.deepEqual(persistedGate(), gate);
+    assert.equal(store.latestAttemptForNode(repair.id, "p1")?.state, "running");
+    assert.partialDeepStrictEqual(store.latestAttemptForNode(repair.id, "p2")?.output, { judgeRepairSkip: 1 });
+    finishDownstream.resolve();
+    await waitFor(() => store.getRun(runId)?.status === "completed");
+  } finally {
+    finishDownstream.resolve();
+    await manager.stop();
+  }
+});
+
+for (const interruption of ["provider error", "second correction call"] as const)
+test(`restart preserves the judge pause before recovering a parallel judge's ${interruption}`, async () => {
+  const id = `parallel-judge-pause-${interruption.replaceAll(" ", "-")}`;
+  const runId = `run-${id}`;
+  const submissionId = `submission-${id}`;
+  const store = seedSubmission(id, disableGraph());
+  const inactive = new WorkflowEngine(store);
+  inactive.activateSubmission(submissionId);
+  const paused = store.latestAttemptForNode(submissionId, "p2")!;
+  const interrupted = store.latestAttemptForNode(submissionId, "p1")!;
+  store.claimAttempt(paused.id, "codex", "fake", 4);
+  store.claimAttempt(interrupted.id, "claude", "fake", 4);
+  store.finishAttemptWithReceipts(paused.id, {
+    verdict: { verdict: "fail", summary: "Needs repair", confidence: 1,
+      requestedChanges: [{ basis: "substantive", title: "Fix it", rationale: "Intent is not met",
+        evidence: [{ kind: "goal", quote: "ONE IMMUTABLE SNAPSHOT" }] }] },
+    output: { judgeRepairPause: 1 },
+    receipts: [],
+  }, 5);
+  store.insertLlmCall({
+    id: id, runId, submissionId, nodeAttemptId: interrupted.id,
+    purpose: "persona_review", runner: "claude", model: "fake", attempt: 1, state: "running",
+    startedAt: 4, finishedAt: null, durationMs: null, inputBytes: 30, outputBytes: 0, costUsd: null, errorCode: null,
+  });
+  const inSecondCorrection = interruption === "second correction call";
+  if (inSecondCorrection) {
+    store.finishLlmCall(id, "succeeded", 30, null, 5);
+    store.retainRejectedPersonaVerdict(interrupted.id, 1, "parse", "The first reply did not contain a verdict.");
+    store.insertLlmCall({
+      id: `${id}-correction`, runId, submissionId, nodeAttemptId: interrupted.id,
+      purpose: "persona_review", runner: "claude", model: "fake", attempt: 2, state: "running",
+      startedAt: 6, finishedAt: null, durationMs: null, inputBytes: 30, outputBytes: 0, costUsd: null, errorCode: null,
+    });
+    assert.ok(interrupted.reviewInput);
+    assert.equal(store.personaOperationCorrectionCalls(interrupted.reviewInput.operationId), 2);
+    store.blockForJudgeRepairLimit(store.getRun(runId)!, "p2", paused.persona!.name, 1, 7);
+  } else {
+    store.finishLlmCall(id, "failed", 0, "persona_token_exhausted", 5, "Model context limit reached");
+  }
+
+  const manager = new WorkflowManager(new Registry(), store);
+  manager.engine.start();
+  try {
+    assert.partialDeepStrictEqual(store.getRun(runId), {
+      status: "blocked", currentPhase: "judge_repair_limit", gateState: { nodeId: "p2", maxRounds: 1 },
+    });
+    assert.equal(store.getSubmission(submissionId)?.status, "running");
+    assert.equal(store.getAttempt(interrupted.id)?.state, "running");
+    const held = manager.run(runId);
+    assert.equal(held.kind, "found");
+    assert.deepEqual(held.detail.summary.recovery?.operations, ["cancel"]);
+    assert.ok(!store.listReceipts(submissionId).some(({ sourceAttemptId }) => sourceAttemptId === paused.id));
+
+    assert.ok(manager.setNodesDisabled(runId, { requestId: "skip-paused-judge", nodeIds: ["p2"], disabled: true }).ok);
+    assert.partialDeepStrictEqual(store.getAttempt(paused.id)?.output, { judgeRepairSkip: 1 });
+    assert.ok(store.listReceipts(submissionId).some(({ edgeId }) => edgeId === "p2-pass"));
+    assert.partialDeepStrictEqual(store.getRun(runId), {
+      status: "blocked",
+      currentPhase: inSecondCorrection ? "infrastructure_error" : "provider_token_exhausted",
+      gateState: { nodeId: "p1" },
+    });
+  } finally {
+    await manager.stop();
+  }
+});
+
+test("a fresh run does not inherit another run's judge failures or saved skip", async () => {
+  const version = "judge-repair-run-scope";
+  seedNamedVersion(version, graph);
+  const store = new WorkflowStore();
+  const binding = store.insertBinding({
+    id: `binding-${version}`, workflowVersionId: `version-${version}`, noteKey: `note-${version}`,
+    sessionId: `session-${version}`, sessionAgent: "claude", sessionName: "Review",
+    sessionCwd: "/repo", sessionRepoRoot: "/repo", triggerMode: "manual", deliveryMode: "preview",
+    maxRepairRounds: 5, judgeRepairPolicy: { maxRounds: 1, exhaustion: "skip" }, now: 1,
+  });
+  const priorRun = "judge-scope-prior-run";
+  const freshRun = "judge-scope-fresh-run";
+  const calls: LlmRunnerId[] = [];
+  let failingRunner: LlmRunnerId = "claude";
+  const engine = new WorkflowEngine(store, () => {}, {
+    concurrency: 2,
+    workflowPolicy: () => ({ ...checkPolicy(), skipPassedJudges: false }),
+    resolveExecution: passingExecution,
+    runnerFor: (id) => {
+      const runner = passingRunner(id);
+      return {
+        ...runner,
+        async run(prompt, options) {
+          calls.push(id);
+          if (id !== failingRunner) return runner.run(prompt, options);
+          return JSON.stringify({
+            verdict: "fail", summary: "Needs repair", confidence: 0.9,
+            requestedChanges: [{
+              basis: "substantive", title: "Fix it", rationale: "Intent is not met",
+              evidence: [{ kind: "goal", quote: "ONE IMMUTABLE SNAPSHOT" }],
+            }],
+          });
+        },
+      };
+    },
+  });
+
+  async function review(runId: string, round: 1 | 2) {
+    const id = `${runId}-round-${round}`;
+    const submission = { id, triggerSource: "manual", triggerKey: `manual:${id}`, context: {}, evidence: {}, now: Date.now() } as const;
+    if (round === 1) {
+      store.createInitialSubmission({
+        id: runId, binding, intent: FIXTURE_RUN_INTENT, triggerSource: "manual",
+        triggerKey: submission.triggerKey, now: submission.now,
+      }, submission);
+    } else {
+      store.createRepairSubmission({ ...submission, runId, round });
+    }
+    store.updateSubmissionCapture(id, {
+      context: workflowJson(context), evidence: workflowJson(context.evidence), fingerprint: id, status: "running",
+    }, Date.now());
+    engine.activateSubmission(id);
+    await waitFor(() => ["waiting_for_session", "completed"].includes(store.getRun(runId)!.status));
+    return id;
+  }
+
+  try {
+    engine.start();
+    const priorInitial = await review(priorRun, 1);
+    assert.partialDeepStrictEqual(store.latestAttemptForNode(priorInitial, "p1")?.verdict, { verdict: "fail" });
+    const priorRepair = await review(priorRun, 2);
+    assert.equal(store.getRun(priorRun)?.status, "completed");
+    assert.partialDeepStrictEqual(store.latestAttemptForNode(priorRepair, "p1")?.output, { judgeRepairSkip: 1 });
+
+    calls.length = 0;
+    // Let p2 request the first repair so p1's own first failure occurs in round 2.
+    // A history lookup missing the run filter would count p1's round 1 failure from the prior run.
+    failingRunner = "codex";
+    const freshInitial = await review(freshRun, 1);
+    assert.partialDeepStrictEqual(store.latestAttemptForNode(freshInitial, "p1")?.verdict, { verdict: "pass" });
+    assert.equal(calls.filter((id) => id === "claude").length, 1);
+    assert.equal(store.getRun(freshRun)?.currentPhase, "persona_feedback");
+
+    failingRunner = "claude";
+    const freshRepair = await review(freshRun, 2);
+    const failed = store.latestAttemptForNode(freshRepair, "p1")!;
+    assert.equal(calls.filter((id) => id === "claude").length, 2);
+    assert.equal(failed.runner, "claude");
+    assert.partialDeepStrictEqual(failed.verdict, { verdict: "fail" });
+    assert.ok(failed.output && typeof failed.output === "object");
+    assert.ok(!Object.hasOwn(failed.output, "judgeRepairSkip"));
+    assert.ok(!Object.hasOwn(failed.output, "judgeRepairPause"));
+    const receipts = store.listReceipts(freshRepair);
+    assert.deepEqual(receipts.filter((receipt) => receipt.sourceAttemptId === failed.id)
+      .map((receipt) => receipt.edgeId), ["p1-fail"]);
+    assert.ok(receipts.some((receipt) => receipt.edgeId === "join-fail"));
+    assert.equal(store.getRun(freshRun)?.currentPhase, "persona_feedback");
+  } finally {
+    await engine.stop();
+  }
+});
 
 test("an intent applied to the run makes every judge run again, and reuse resumes after it", async () => {
   // Editable intent, phase 3: a pass earned at or before the adoption's round never stands.
@@ -3221,21 +5604,29 @@ for (const change of ["added", "edited", "removed", "recreated"] as const) {
   });
 }
 
-test("cancelled, failed, disabled and unexecuted judges do not earn a reusable pass", () => {
+test("judge reuse classifies the newest completed execution without falling back to an older pass", () => {
   const store = seedSubmission("judge-pass-exclusions", disableGraph());
-  for (const [index, state] of ["cancelled", "error", "completed", "completed"].entries()) {
+  const cases = [
+    { label: "earned pass", state: "completed", runner: "claude", verdict: "pass", output: null, reusable: "pass-0" },
+    { label: "cancelled", state: "cancelled", runner: "claude", verdict: "pass", output: null, reusable: "pass-0" },
+    { label: "execution error", state: "error", runner: "claude", verdict: "pass", output: null, reusable: "pass-0" },
+    { label: "unexecuted", state: "completed", runner: null, verdict: "pass", output: { disabled: true }, reusable: "pass-0" },
+    { label: "adverse verdict", state: "completed", runner: "claude", verdict: "fail", output: null, reusable: undefined },
+    { label: "disabled result", state: "completed", runner: "claude", verdict: "pass", output: { disabled: true }, reusable: undefined },
+    { label: "repair-limit result", state: "completed", runner: "claude", verdict: "pass", output: { judgeRepairSkip: 1 }, reusable: undefined },
+    { label: "carried result", state: "completed", runner: "claude", verdict: "pass", output: { reusedPassAttemptId: "pass-0" }, reusable: undefined },
+    { label: "incomplete reuse marker", state: "completed", runner: "claude", verdict: "pass", output: { reusedPassAttemptId: null }, reusable: undefined },
+    { label: "fresh earned pass", state: "completed", runner: "claude", verdict: "pass", output: null, reusable: "pass-9" },
+  ] as const;
+  for (const [index, { label, state, runner, verdict, output, reusable }] of cases.entries()) {
     const attempt = store.insertAttempt({
-      id: `excluded-pass-${index}`, submissionId: "submission-judge-pass-exclusions",
+      id: `pass-${index}`, submissionId: "submission-judge-pass-exclusions",
       nodeId: "p1", attempt: index + 1, state: "queued", persona: persona("p1", "Judge", "claude", "review"),
       inputFingerprint: `exclusion-${index}`, now: 50 + index,
     });
-    store.claimAttempt(attempt.id, index < 3 ? "claude" : null, null, 60 + index);
-    store.finishAttempt(attempt.id, {
-      state: state as "cancelled" | "error" | "completed",
-      verdict: { verdict: index === 2 ? "fail" : "pass" },
-      output: index === 3 ? { outcome: "pass", disabled: true } : null,
-    }, 70 + index);
-    assert.equal(store.priorPassedJudge("run-judge-pass-exclusions", "p1", 2), null);
+    store.claimAttempt(attempt.id, runner, null, 60 + index);
+    store.finishAttempt(attempt.id, { state, verdict: { verdict }, output }, 70 + index);
+    assert.equal(store.priorPassedJudge("run-judge-pass-exclusions", "p1", 2)?.id, reusable, label);
   }
 });
 
@@ -5947,7 +8338,7 @@ for (const timing of ["before initial dispatch", "before provider retry", "durin
       assert.equal(openDb().prepare("SELECT id FROM workflow_repository_workloads WHERE attempt_id=?").get(attempt.id), undefined);
       assert.equal(attempt.state, "error");
       assert.equal(attempt.attempt, timing === "before provider retry" ? 2 : 1);
-      assert.match(attempt.error ?? "", /Persona repository access preview is off/);
+      assert.match(attempt.error ?? "", /Persona repository access is turned off in Settings > Feature flags/);
       assert.deepEqual(store.listReceipts(submissionId).map(receipt => receipt.edgeId), ["s-p"]);
     } finally {
       await engine.stop();
@@ -6400,6 +8791,239 @@ for (const { id, description, query, severity } of [
     assert.match(JSON.stringify(store.latestAttemptForNode(third, "inspect")?.output), /"status":"passed"/);
   });
 }
+
+test("live duration drains the running Persona, keeps its normal verdict and leaves queued work for restart", async (t) => {
+  const { liveRun } = await import("../src/server/live-run.ts");
+  let admitting = true;
+  t.mock.method(liveRun, "allowsStart", () => admitting);
+  const store = seedSubmission("duration-drain", graph);
+  const response = JSON.stringify({
+    verdict: "pass", summary: "Completed normally during drain",
+    approvalDetails: { reason: "Intent met", evidence: [] }, confidence: 0.9,
+  });
+  let finish!: (value: string) => void;
+  let calls = 0;
+  const result = new Promise<string>(resolve => { finish = resolve; });
+  const engine = new WorkflowEngine(store, () => {}, {
+    concurrency: 1,
+    runnerFor: () => ({ ...claudeRunner, run: async () => { calls++; return result; } }),
+    resolveExecution: () => ({
+      runner: { id: "claude", source: "config", unknown: null },
+      model: { id: "fake-model", source: "config" },
+    }),
+  });
+  t.after(async () => {
+    // Even a failed setup may leave the Persona waiting on this fake provider.
+    admitting = false;
+    finish(response);
+    await engine.stop();
+    // Expiry leaves queued work behind by design; cancel it so no later engine claims it.
+    store.cancelRun("run-duration-drain", "test_cleanup");
+  });
+  engine.start();
+  engine.activateSubmission("submission-duration-drain");
+  await waitFor(() => calls === 1);
+  admitting = false;
+  assert.equal(engine.hasInFlightWork(), true);
+  finish(response);
+  await waitFor(() => !engine.hasInFlightWork());
+  const attempts = store.listAttempts("submission-duration-drain").filter(attempt => attempt.nodeId === "p1" || attempt.nodeId === "p2");
+  assert.equal(calls, 1, "a scheduler slot released after expiry cannot start its queued sibling");
+  const completed = attempts.filter(attempt => attempt.state === "completed");
+  assert.equal(completed.length, 1);
+  assert.partialDeepStrictEqual(completed[0]?.verdict, { verdict: "pass" });
+  assert.equal(attempts.filter(attempt => attempt.state === "queued").length, 1);
+  assert.equal(Number((openDb().prepare("SELECT count(*) AS n FROM workflow_llm_calls WHERE run_id = ? AND state = ?").get("run-duration-drain", "succeeded") as { n: number }).n), 1);
+  // Restarting the worker reuses admission, rather than granting another live window.
+  await engine.stop();
+  engine.start();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(calls, 1);
+});
+
+test("a Persona claimed before expiry returns to its original queued state when preparation reaches the deadline", async (t) => {
+  const { liveRun } = await import("../src/server/live-run.ts");
+  let admitting = true;
+  let resolved = false;
+  t.mock.method(liveRun, "allowsStart", () => admitting);
+  const store = seedSubmission("duration-claimed", graph);
+  const engine = new WorkflowEngine(store, () => {}, {
+    concurrency: 1,
+    runnerFor: () => {
+      resolved = true;
+      admitting = false;
+      return { ...claudeRunner, run: async () => assert.fail("a deferred provider must never run") };
+    },
+    resolveExecution: () => ({
+      runner: { id: "claude", source: "config", unknown: null },
+      model: { id: "fake-model", source: "config" },
+    }),
+  });
+  t.after(() => engine.stop());
+  // Expiry leaves queued work behind by design; cancel it so no later engine claims it.
+  t.after(() => { store.cancelRun("run-duration-claimed", "test_cleanup"); });
+  engine.start();
+  engine.activateSubmission("submission-duration-claimed");
+  await waitFor(() => resolved && !engine.hasInFlightWork());
+  const attempts = store.listAttempts("submission-duration-claimed").filter(attempt => attempt.persona);
+  assert.equal(attempts.length, 2);
+  for (const attempt of attempts) {
+    assert.equal(attempt.state, "queued");
+    assert.equal(attempt.startedAt, null);
+    assert.equal(attempt.finishedAt, null);
+    assert.equal(attempt.runner, null);
+    assert.equal(attempt.model, null);
+    assert.equal(attempt.error, null);
+  }
+});
+
+test("a deferred legacy Persona correction keeps the directive used by the first execution", async (t) => {
+  const { liveRun } = await import("../src/server/live-run.ts");
+  let admitting = true;
+  t.mock.method(liveRun, "allowsStart", () => admitting);
+  const id = "duration-legacy-directive";
+  const runId = `run-${id}`;
+  const submissionId = `submission-${id}`;
+  const store = seedSubmission(id, providerRetryGraph);
+  const setDirective = (feedback: string, now: number) => store.setRunPersonaDirective(runId, "p", feedback,
+    { kind: "persona_directive_set", payload: { nodeId: "p" } }, now);
+  assert.ok(setDirective("Original drain directive", 4));
+  let calls = 0;
+  const engine = new WorkflowEngine(store, () => {}, {
+    concurrency: 1,
+    resolveExecution: passingExecution,
+    runnerFor: () => ({ ...claudeRunner, run: async (prompt) => {
+      calls++;
+      assert.match(prompt, /Original drain directive/);
+      admitting = false;
+      return "unparseable provider response";
+    } }),
+  });
+  t.after(() => engine.stop());
+  t.after(() => { store.cancelRun(runId, "test_cleanup"); });
+  engine.activateSubmission(submissionId);
+  const initial = store.latestAttemptForNode(submissionId, "p")!;
+  openDb().prepare("UPDATE workflow_node_attempts SET review_input_json = NULL WHERE id = ?").run(initial.id);
+  engine.start();
+  await waitFor(() => !admitting && !engine.hasInFlightWork());
+  assert.equal(calls, 1);
+  assert.equal(store.getAttempt(initial.id)?.state, "queued");
+  assert.ok(setDirective("Edited drain directive", 5));
+  assert.equal(store.claimAttempt(initial.id, "claude", "fake-model", 6)?.operatorDirective?.feedback,
+    "Original drain directive");
+});
+
+test("a deferred Persona correction preserves the absence of a directive across restart", async (t) => {
+  const { liveRun } = await import("../src/server/live-run.ts");
+  let admitting = true;
+  t.mock.method(liveRun, "allowsStart", () => admitting);
+  const id = "duration-no-directive";
+  const runId = `run-${id}`;
+  const submissionId = `submission-${id}`;
+  const store = seedSubmission(id, providerRetryGraph);
+  const requests: string[] = [];
+  const runner = providerRetryRunner(async prompt => {
+    requests.push(prompt);
+    if (requests.length === 1) {
+      admitting = false;
+      return "unparseable provider response";
+    }
+    return JSON.stringify({
+      verdict: "pass", summary: "Corrected the verdict", confidence: 0.9,
+      approvalDetails: { reason: "Intent is met", evidence: [] },
+    });
+  });
+  let engine = providerRetryEngine(store, runner, Date.now);
+  t.after(() => engine.stop());
+  t.after(() => { store.cancelRun(runId, "test_cleanup"); });
+  engine.start();
+  engine.activateSubmission(submissionId);
+  await waitFor(() => !admitting && !engine.hasInFlightWork());
+  const attempt = store.latestAttemptForNode(submissionId, "p")!;
+  assert.equal(attempt.state, "queued");
+  assert.equal(attempt.operatorDirective, null);
+  assert.equal(attempt.reviewRejections?.[0]?.basis, "parse");
+  assert.equal(store.personaOperationCorrectionCalls(attempt.reviewInput!.operationId), 1);
+  assert.equal(requests.length, 1);
+  await engine.stop();
+
+  const lateDirective = "Apply this directive only to a new Persona review";
+  assert.ok(store.setRunPersonaDirective(runId, "p", lateDirective,
+    { kind: "persona_directive_set", payload: { nodeId: "p" } }, Date.now()));
+  admitting = true;
+  engine = providerRetryEngine(new WorkflowStore(), runner, Date.now);
+  engine.start();
+  await waitFor(() => store.getRun(runId)?.status === "completed");
+  assert.equal(requests.length, 2);
+  assert.ok(requests[1]!.startsWith(requests[0]!));
+  assert.match(requests[1]!, /Correction required:/);
+  assert.equal(requests[1]!.includes(lateDirective), false);
+  assert.equal(store.getAttempt(attempt.id)?.operatorDirective, null);
+});
+
+test("a deferred Persona retry preserves a directive's absence after an uncounted provider refusal", async t => {
+  const { liveRun, LiveRunDraining } = await import("../src/server/live-run.ts");
+  let admitting = true;
+  t.mock.method(liveRun, "allowsStart", () => admitting);
+  const id = "duration-provider-retry-no-directive";
+  const runId = `run-${id}`, submissionId = `submission-${id}`;
+  const store = seedSubmission(id, providerRetryGraph);
+  let clock = Date.now(), calls = 0;
+  const runner = providerRetryRunner(async () => {
+    if (++calls === 1) throw new ProviderFailure("provider unavailable", "api_error");
+    admitting = false;
+    throw new LiveRunDraining();
+  });
+  const engine = providerRetryEngine(store, runner, () => clock);
+  t.after(() => engine.stop());
+  t.after(() => { store.cancelRun(runId, "test_cleanup"); });
+  engine.start();
+  engine.activateSubmission(submissionId);
+  await waitFor(() => store.latestAttemptForNode(submissionId, "p")?.state === "retry_wait");
+  const retry = store.latestAttemptForNode(submissionId, "p")!;
+  clock = retry.retryAt!;
+  assert.equal(store.personaOperationCorrectionCalls(retry.reviewInput!.operationId), 0);
+  engine.wake();
+  await waitFor(() => !admitting && !engine.hasInFlightWork());
+  assert.equal(calls, 2);
+  assert.equal(store.personaOperationCorrectionCalls(retry.reviewInput!.operationId), 0,
+    "the deferred provider refusal did not spend a correction");
+  assert.equal(store.getAttempt(retry.id)?.state, "retry_wait");
+  assert.ok(store.setRunPersonaDirective(runId, "p", "Not part of this operation",
+    { kind: "persona_directive_set", payload: { nodeId: "p" } }, clock));
+  const reclaimed = store.claimAttempt(retry.id, "claude", "fake-model", clock);
+  assert.ok(reclaimed);
+  assert.equal(reclaimed.operatorDirective, null);
+});
+
+test("a Persona refused after its call record was created is interrupted, not a failed execution", async (t) => {
+  const { liveRun, LiveRunDraining } = await import("../src/server/live-run.ts");
+  let admitting = true;
+  t.mock.method(liveRun, "allowsStart", () => admitting);
+  const submissionId = "submission-duration-call";
+  const store = seedSubmission("duration-call", graph);
+  const engine = new WorkflowEngine(store, () => {}, {
+    concurrency: 1,
+    runnerFor: () => ({ ...claudeRunner, run: async () => {
+      admitting = false;
+      throw new LiveRunDraining();
+    } }),
+    resolveExecution: () => ({
+      runner: { id: "claude", source: "config", unknown: null },
+      model: { id: "fake-model", source: "config", unknown: null },
+    }),
+  });
+  t.after(() => engine.stop());
+  // Expiry leaves queued work behind by design; cancel it so no later engine claims it.
+  t.after(() => { store.cancelRun("run-duration-call", "test_cleanup"); });
+  engine.start();
+  engine.activateSubmission(submissionId);
+  await waitFor(() => !admitting && !engine.hasInFlightWork());
+  const call = openDb().prepare("SELECT state, error_code FROM workflow_llm_calls WHERE submission_id = ?").get(submissionId);
+  assert.equal(call?.state, "interrupted");
+  assert.equal(call?.error_code, "live_run_draining");
+  assert.ok(store.listAttempts(submissionId).filter(attempt => attempt.persona).every(attempt => attempt.state === "queued"));
+});
 
 const LIVE_CODEX_SOL = "gpt-6.10-sol";
 

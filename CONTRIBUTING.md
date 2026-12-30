@@ -131,9 +131,10 @@ the FluidAudio download. Leave the `voice` preview off when working without voic
 | `npm run dev:desktop` | Daemon, dashboard, and Electron shell. |
 | `npm run dev:headless-mode` | Daemon, Foreman, and the v2 mod on scratch state beside the installed app, then the agent chosen by flag (`-- --claude`, the default) wired to them. See [Developing headless mode](docs/headless-mode.md#developing-headless-mode). |
 | `npm run build` | Production web, server, Electron, MCP, and hook bundles. |
-| `npm run typecheck` | TypeScript validation. |
+| `make check` / `npm run typecheck` | Whole-project TypeScript validation using tsrs. |
 | `npm run lint` | Oxlint correctness errors over source, hooks, tests, scripts, e2e, and integrations, plus repository policy rules, React/hooks rules, and JSX accessibility rules. |
 | `npm run konsistent` | Structural conventions from [konsistent.json](konsistent.json). Component export names are advisory. |
+| `make test` | Typecheck with tsrs, then run the full Node test suite. |
 | `npm test` | Full Node test suite, including Electron geometry checks on macOS and Linux. |
 | `npm run test:electron` | Focused Electron geometry checks. |
 | `npm run test:e2e` | Playwright browser tests against built application bundles. |
@@ -170,7 +171,10 @@ with `sync/upstream-`: an [upstream sync](docs/upstream-sync.md) brings in upstr
 and release changelog, which upstream's CI already checked. Every other pull request runs it.
 
 `make build`, `make check`, `make test`, `make lint`, and `make smoke` install or
-refresh dependencies through the repository's stamp file. `npm test` uses real
+refresh dependencies through the repository's stamp file. `make test` includes the
+`make check` gate before starting `npm test`. The compiler-enforcement probes in the
+suite also use tsrs. It is a pinned project dev dependency, so `npm install` and
+`npm ci` install the matching platform binary automatically. `npm test` uses real
 Electron geometry tests. On macOS, in the Codex Seatbelt sandbox, run Electron
 tests with the required scoped outside-sandbox approval; do not bypass the
 preflight or add Chromium flags. On Linux the Electron tests and specs pass

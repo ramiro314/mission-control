@@ -17,7 +17,7 @@
  * Every assertion here is the INVERSE of the stall this replaced: where a `manual` version
  * still waits (and must), that is asserted too.
  */
-import { after, test } from "node:test";
+import { after, test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -31,9 +31,13 @@ import type {
   WorkflowBindingDefaults,
   WorkflowCompletionPolicy,
   WorkflowContextSnapshot,
+  WorkflowRunDetail,
   WorkflowResumptionPolicy,
   WorkflowUploadEvidenceLocator,
 } from "../src/shared/workflow.ts";
+import { runNextMove } from "../src/shared/workflow-recovery-moves.ts";
+import { decodeWorkflowRunLifecycle, withInspectorGate } from "../src/shared/workflow-lifecycle.ts";
+import type { ResubmitWorkflow } from "../src/shared/protocol.ts";
 import {
   manualWorkflowTriggerKey,
   workflowRunResumesItself,
@@ -49,9 +53,13 @@ import { tempDir } from "./temp-root.mjs";
 // why every server import below is dynamic - a static import would be hoisted above this line.
 const home = tempDir("workflow-resumption-");
 process.env.MISSION_HOME = home;
-after(() => rmSync(home, { recursive: true, force: true }));
+after(() => {
+  closeDb();
+  rmSync(home, { recursive: true, force: true });
+});
 
 const {
+  closeDb,
   adoptInspectorPr,
   openDb,
   upgradeDatabaseToCurrentSchema,
@@ -78,6 +86,11 @@ const { WorkflowContextSnapshotSchema } = await import("../src/shared/protocol.t
 // different files is how they drift.
 const { runGrantNotice, runRefusedCompletionSentence } =
   await import("../src/web/workflows/run-model.ts");
+const { applyFeatureFlagIntent } = await import("../src/server/feature-flags/index.ts");
+const { PULL_REQUEST_WRITING_FLAG_ID } = await import("../src/shared/feature-flag-registry.ts");
+
+// Workflow resumption specs cover non-draft workflow progression unless a test enables pull-request-writing.
+applyFeatureFlagIntent({ kind: "flag", id: PULL_REQUEST_WRITING_FLAG_ID, enabled: false });
 
 const db = openDb();
 
@@ -213,7 +226,7 @@ interface Harness {
   head: { sha: string };
   probe: Probe;
   probedArtifacts: Array<readonly { path: string }[] | undefined>;
-  duringProbe: { fn: (() => void) | null };
+  duringProbe: { fn: (() => void | Promise<void>) | null };
   /**
    * The transcript anchor a CAPTURE would read. Deliberately not on `Probe`: the observer's
    * pre-filter is repository-only, and this exists so a test can move the transcript without
@@ -238,6 +251,8 @@ function harness(
   resumptionIntervalMs?: number,
   cwd = "/repo",
   parkedReminderMs?: number,
+  sourceBase?: string,
+  readBase?: () => Promise<void>,
 ): Harness {
   const registry = new Registry();
   registry.applyDiscovery([discovered({
@@ -255,7 +270,7 @@ function harness(
   const probe: Probe = { headSha: "head-1", workingTreeStatus: [], diffFingerprint: "content-1" };
   const probedArtifacts: Harness["probedArtifacts"] = [];
   /** Run once inside the next repository read. See `readEvidenceProbe` below. */
-  const duringProbe: { fn: (() => void) | null } = { fn: null };
+  const duringProbe: Harness["duringProbe"] = { fn: null };
   const transcript = { anchor: 0 };
   const checkLease: Harness["checkLease"] = { live: false, attention: null };
   const manager = new WorkflowManager(registry, store, {
@@ -282,7 +297,8 @@ function harness(
       // Fired INSIDE the read, which is the only place a test can stand in the window the
       // reminder's rechecks exist to cover: two git commands take long enough for a session
       // to pick up its turn, and every gate after this await is asked because of it.
-      duringProbe.fn?.();
+      const pending = duringProbe.fn?.();
+      if (pending) await pending;
       return {
         ...probe,
         headSha: head.sha,
@@ -291,6 +307,7 @@ function harness(
       };
     },
     readContextRaw: async (_registry, binding, _feedback, _anchors, frozenIntent) => {
+      await readBase?.();
       const raw = {
         // The run's frozen intent when it has one, as the real read does, so a round is judged
         // against the intent its run holds (an applied one included).
@@ -325,6 +342,7 @@ function harness(
       return {
         raw,
         context: fallbackWorkflowContext(raw, null),
+        ...(sourceBase && { repositoryCapture: { checkout: cwd, sourceBase } }),
         boundary: {
           noteKey: binding.noteKey,
           sessionId: binding.sessionId!,
@@ -338,6 +356,10 @@ function harness(
     boundaryChanged: async () => false,
     // This harness supplies synthetic commit IDs instead of a real repository.
     resolveCommit: async (_root, capturedHead) => capturedHead,
+    resolveCommitTree: async () => "a".repeat(40),
+    readPublishedCheckout: async () => ({
+      treeOid: "a".repeat(40), headOid: head.sha, publicationTreeOid: "a".repeat(40), unpublishedPaths: [],
+    }),
     compactContext: async (raw) => fallbackWorkflowContext(raw, null),
     engine: {
       runnerFor: () => failingRunner,
@@ -404,14 +426,14 @@ async function personaFeedbackRun(
   resumptionIntervalMs?: number,
   initialProbe?: Partial<Probe>,
   cwd = "/repo",
-  over?: { maxRepairRounds?: number; parkedReminderMs?: number },
+  over?: { maxRepairRounds?: number; parkedReminderMs?: number; readBase?: () => Promise<void> },
 ): Promise<Harness & { runId: string; bindingId: string; agentSessionId: string; paneId: string }> {
   seedVersion(versionId, PERSONA_GRAPH, { kind: "none" }, {
     triggerMode: "manual",
     deliveryMode: "live",
     maxRepairRounds: over?.maxRepairRounds ?? 5,
   }, resumptionPolicy);
-  const h = harness(sessionId, resumptionIntervalMs, cwd, over?.parkedReminderMs);
+  const h = harness(sessionId, resumptionIntervalMs, cwd, over?.parkedReminderMs, undefined, over?.readBase);
   Object.assign(h.probe, initialProbe);
   const paneId = `%${sessionId.length}`;
   const agentSessionId = `agent-${sessionId}`;
@@ -446,6 +468,66 @@ async function personaFeedbackRun(
   );
   return { ...h, runId, bindingId, agentSessionId, paneId };
 }
+
+test("Local Inspector capture preserves absent recovery policy on recapture and pins fresh opt-ins", async t => {
+  const { applyFeatureFlagIntent, featureEnabled } = await import("../src/server/feature-flags/index.ts");
+  const { getInspectorConfig } = await import("../src/server/inspector/config.ts");
+  const { graph, repository } = await import("./helpers/local-inspector-accounting-fixture.ts");
+  const source = repository();
+  const checkout = realpathSync(source.repo);
+  const { getWorkflowPolicy } = await import("../src/server/workflows/config.ts");
+  const policy = getWorkflowPolicy();
+  // The first capture pins consent without a repository claim while Commands is unavailable.
+  setWorkflowPolicy({ ...policy, checksEnabled: false, repoAllowlist: [checkout] });
+  t.after(() => { setWorkflowPolicy(policy); });
+  const local = "local-inspector-opt-in", recovery = "local-inspector-recovery";
+  const previousLocal = featureEnabled(local), previousRecovery = featureEnabled(recovery);
+  applyFeatureFlagIntent({ kind: "flag", id: local, enabled: true });
+  const previous = getInspectorConfig();
+  t.after(() => {
+    setInspectorConfig({ enabled: previous.enabled, localReview: previous.localReview });
+    applyFeatureFlagIntent({ kind: "flag", id: local, enabled: previousLocal });
+    applyFeatureFlagIntent({ kind: "flag", id: recovery, enabled: previousRecovery });
+  });
+  setInspectorConfig({ enabled: true, localReview: true });
+  applyFeatureFlagIntent({ kind: "flag", id: recovery, enabled: false });
+  // Keep the engine stopped so no provider can run between the two captures.
+  async function submit(sessionId: string) {
+    const workflowVersionId = "v-" + sessionId;
+    seedVersion(workflowVersionId, graph, { kind: "none" }, {
+      triggerMode: "manual", deliveryMode: "preview", maxRepairRounds: 5,
+    }, "manual");
+    const h = harness(sessionId, undefined, checkout, undefined, source.base);
+    h.head.sha = source.head;
+    t.after(() => h.manager.stop());
+    const binding = h.manager.createBinding({ workflowVersionId, sessionId });
+    assert.ok(binding.ok);
+    const result = await h.manager.submit(binding.value.id, { requestId: "first" });
+    assert.ok(result.ok, JSON.stringify(result));
+    const { run, submission } = result.value;
+    const evidence = () => WorkflowContextSnapshotSchema.parse(h.store.getSubmission(submission.id)!.context).evidence;
+    assert.equal(evidence().localInspectorEnabled, true);
+    return { ...h, run, submission, evidence };
+  }
+  const baseline = await submit("baseline-local-review");
+  assert.equal(baseline.evidence().localInspectorPolicy, undefined);
+  // Reproduce a retryable capture failure after saving the initial context.
+  baseline.store.setSubmissionState(baseline.submission.id, "failed");
+  baseline.store.setRunState(baseline.run.id, "blocked", "capture_error", { code: "ENOSPC", error: "Disk full" });
+  applyFeatureFlagIntent({ kind: "flag", id: recovery, enabled: true });
+  setWorkflowPolicy({ ...policy, checksEnabled: true, repoAllowlist: [checkout] });
+  const retry = await baseline.manager.resubmit(baseline.run.id, {
+    requestId: "capture-retry", captureSubmissionId: baseline.submission.id,
+  });
+  assert.ok(retry.ok, JSON.stringify(retry));
+  assert.equal(retry.value.submission.id, baseline.submission.id);
+  assert.ok(baseline.store.listEvents(baseline.run.id).some(event => event.kind === "capture_resumed"));
+  assert.equal(baseline.evidence().localInspectorPolicy, undefined);
+  const fresh = await submit("fresh-local-review");
+  assert.equal(fresh.evidence().localInspectorPolicy, "reviewer-v1");
+  const { WorkflowRepositoryArtifactService } = await import("../src/server/workflows/repository-artifact/service.ts");
+  await WorkflowRepositoryArtifactService.forRoot(fresh.store).settled();
+});
 
 test("replaying a superseded failed capture leaves the latest low-space submission blocked and preserves staged and reserved evidence", async t => {
   const checkout = realpathSync(tempDir("superseded-capture-"));
@@ -500,6 +582,43 @@ test("replaying a superseded failed capture leaves the latest low-space submissi
   assert.equal(run.currentPhase, "capture_error");
   assert.deepEqual(run.gateState, gate);
   assert.deepEqual(h.store.listEvents(h.runId).filter(e => e.kind === "capture_resumed"), []);
+});
+
+function postResubmit(h: Harness, runId: string, input: ResubmitWorkflow): Promise<Response> {
+  return Promise.resolve(h.app.request(`/api/workflow-runs/${runId}/resubmit`, {
+    method: "POST",
+    headers: { host: "127.0.0.1:7317", "content-type": "application/json", "sec-fetch-site": "same-origin" },
+    body: JSON.stringify(input),
+  }));
+}
+
+test("explicit capture retry rejects a fresh review's expected submission ID", async t => {
+  const name = "capture-retry-fresh-intent";
+  const h = await personaFeedbackRun(name, `v-${name}`, "manual");
+  t.after(() => h.manager.stop());
+  const { submission } = h.store.createRepairSubmission({
+    id: `${name}-2`, runId: h.runId, round: 2, triggerSource: "manual",
+    triggerKey: manualWorkflowTriggerKey(h.bindingId, "capture-2"),
+    context: {}, evidence: {}, allowUnchanged: true, now: Date.now(),
+  });
+  h.store.setSubmissionState(submission.id, "failed");
+  const blocked = h.store.setRunState(h.runId, "blocked", "capture_error", { code: "ENOSPC", error: "Disk full" });
+  const submissions = h.store.listSubmissions(h.runId);
+  assert.equal(submissions.length, 2);
+  assert.equal(h.store.runSummary(h.runId)?.recovery?.resubmit?.captureSubmissionId, submission.id);
+
+  const retry = { requestId: "retry-capture-2", captureSubmissionId: submission.id };
+  const conflicting = await postResubmit(h, h.runId, { ...retry, expectedSubmissionId: submission.id });
+  assert.equal(conflicting.status, 409);
+  assert.equal((await conflicting.json()).code, "workflow_conflict");
+  assert.deepEqual(h.store.getRun(h.runId), blocked);
+  assert.deepEqual(h.store.listSubmissions(h.runId), submissions);
+  assert.ok(!h.store.listEvents(h.runId).some(event => event.kind === "capture_resumed"));
+
+  const valid = await postResubmit(h, h.runId, retry);
+  assert.equal(valid.status, 200, await valid.clone().text());
+  assert.equal((await valid.json()).submission.id, submission.id);
+  assert.equal(h.store.listSubmissions(h.runId).length, 2);
 });
 
 test("explicit capture retry rejects the latest cancelled submission on an active binding", async t => {
@@ -678,12 +797,58 @@ test("auto: a parked persona_feedback round resumes itself once the agent settle
   assert.equal(submissions.length, 2, "the observer did not open round 2");
   assert.equal(submissions[1]!.round, 2);
   assert.equal(submissions[1]!.triggerSource, "session");
+  assert.equal(h.store.reviewStartRound(h.runId), 2, "a changed head opens a fresh review");
+  assert.equal(h.store.evidenceInheritanceSource(submissions[1]!), null);
   assert.equal(submissions[1]!.triggerKey, `resume:${h.runId}:${submissions[0]!.evidenceFingerprint}`);
   assert.equal(
     h.store.listEvents(h.runId).some((event) => event.kind === "resumption_started"),
     true,
   );
   await h.manager.stop();
+});
+
+test("automatic capture releases the resumption sweep during a GitHub quota wait", async t => {
+  const { StackDiffBaseError } = await import("../src/server/stacking/diff-base.ts");
+  let reads = 0;
+  const id = "auto-quota";
+  const h = await personaFeedbackRun(id, "v-auto-quota", "auto", undefined, undefined, "/repo", {
+    readBase: async () => {
+      if (++reads === 2) throw new StackDiffBaseError("rate limit", {
+        kind: "primary", retryAt: Date.now() + 1_000, skipped: false,
+      });
+    },
+  });
+  t.after(() => h.manager.stop());
+  h.head.sha = "head-2";
+  reportIdle(h, id, h.agentSessionId, h.paneId);
+  await h.manager.sweepResumptions(SETTLED());
+  const child = h.store.latestSubmission(h.runId)!;
+  assert.equal(child.round, 2);
+  assert.equal(child.status, "capturing", "the sweep must finish before the retry");
+  const pages = t.mock.method(h.store, "resumptionCandidatePages");
+  await h.manager.sweepResumptions(SETTLED());
+  assert.equal(pages.mock.callCount(), 1, "another sweep can process candidates during the wait");
+  assert.equal(reads, 2);
+  await h.manager.settleBackgroundWork();
+  assert.equal(reads, 3);
+  assert.notEqual(h.store.getSubmission(child.id)?.status, "capturing");
+  assert.equal(h.store.listEvents(h.runId).some(event => event.kind === "capture_error"), false);
+});
+
+test("auto: a changed tree after reattachment waits for explicit fresh review", async t => {
+  const id = "reattach-idle";
+  const h = await personaFeedbackRun(id, "v-reattach-idle", "auto");
+  t.after(() => h.manager.stop());
+  assert.ok(h.manager.reattach(h.bindingId, id).ok);
+  h.head.sha = "head-2";
+  reportIdle(h, id, h.agentSessionId, h.paneId);
+  await h.manager.sweepResumptions(SETTLED());
+  assert.equal(h.store.listSubmissions(h.runId).length, 1);
+  assert.equal(h.store.getRun(h.runId)?.currentPhase, "reattached_resubmit_required");
+  const result = await h.manager.resubmit(h.runId, { requestId: "explicit-fresh" });
+  assert.ok(result.ok);
+  assert.equal(h.store.getRun(h.runId)?.checkBudgetEpochRound, 2);
+  assert.equal(h.store.evidenceInheritanceSource(result.value.submission), null);
 });
 
 test("auto: an answer after delivered Persona feedback resumes the unchanged checkout", async t => {
@@ -702,7 +867,7 @@ test("auto: an answer after delivered Persona feedback resumes the unchanged che
   const review = new ReviewManager(h.registry).create(sessionId, "input", question, "", null,
     { workflowDecisionEligible: true });
   const resolved = await h.app.request(`/api/reviews/${review.id}/resolve`, {
-    method: "POST", headers: { host: "127.0.0.1:7317", "content-type": "application/json" },
+    method: "POST", headers: { host: "127.0.0.1:7317", "content-type": "application/json", "sec-fetch-site": "same-origin" },
     body: JSON.stringify({ action: "answer", by: "human", response,
       workflowDecisionRequestId: "a2345678-1234-4234-8234-123456789abc" }),
   });
@@ -1115,6 +1280,59 @@ test("an outstanding request_input question holds the next round, snoozed or not
   }
 });
 
+test("by default an open intent proposal holds a parked workflow until the operator keeps the intent", async t => {
+  const { seedGoal } = await import("./helpers/goal-seed.ts");
+  const { fileIntentProposal } = await import("../src/server/intent/proposals.ts");
+  const sessionId = "intent-hold";
+  const h = await personaFeedbackRun(sessionId, "v-intent-hold", "auto");
+  t.after(() => h.manager.stop());
+  h.head.sha = "head-2";
+  reportIdle(h, sessionId, h.agentSessionId, h.paneId);
+  seedGoal(h.registry, sessionId, {
+    objective: "Repair the parser", text: "Repair the parser", source: "model", relationship: "initial",
+    objectiveVersion: 1, promptRevision: 1, resolvedPromptRevision: 1, pendingPrompts: [],
+  });
+  const proposal = fileIntentProposal(h.registry, new ReviewManager(h.registry), {
+    sessionId, source: "session", proposed: "Repair the formatter too", instruction: "Shared grammar", objectiveVersion: 1,
+  });
+  assert.equal(proposal.kind, "filed");
+  await h.manager.sweepResumptions(SETTLED());
+  assert.equal(h.store.listSubmissions(h.runId).length, 1);
+  assert.equal(withheldReasons(h, h.runId).at(-1), "session_needs_you");
+
+  const kept = await h.app.request(`/api/reviews/${proposal.reviewId}/resolve`, {
+    method: "POST", headers: { host: "127.0.0.1:7317", "content-type": "application/json", "sec-fetch-site": "same-origin" },
+    body: JSON.stringify({ action: "dismiss", by: "human" }),
+  });
+  assert.equal(kept.status, 200);
+  assert.equal(h.registry.getGoal(sessionId)?.objective, "Repair the parser");
+  await h.manager.sweepResumptions(SETTLED());
+  assert.equal(h.store.listSubmissions(h.runId).length, 2);
+});
+
+test("a filed plan form the operator snoozed holds the next round until it is answered", async () => {
+  const h = await personaFeedbackRun("snoozed-plan-persona", "v-snoozed-plan-persona", "auto");
+  h.head.sha = "head-2";
+  reportIdle(h, "snoozed-plan-persona", h.agentSessionId, h.paneId);
+  try {
+    const reviews = new ReviewManager(h.registry);
+    const plan = reviews.create("snoozed-plan-persona", "plan-decisions", "Repair plan", "# Repair plan", [
+      { id: "q", question: "Which fix?", options: [{ id: "o0", label: "Retry" }, { id: "o1", label: "Rewrite" }] },
+    ], { waitMode: "message" });
+    reviews.snooze(plan.id, 60 * 60_000, { mode: "hold" });
+    assert.equal(h.registry.getSession("snoozed-plan-persona")?.pendingReviews, 0, "a snoozed plan is not amber");
+    await h.manager.sweepResumptions(SETTLED());
+    assert.equal(h.store.listSubmissions(h.runId).length, 1, "the run resumed around an unapproved snoozed plan");
+    assert.equal(withheldReasons(h, h.runId).at(-1), "session_needs_you");
+
+    reviews.resolve(plan.id, "answer", "→ Retry", "human", [{ decisionId: "q", selected: ["o0"], other: null }]);
+    await h.manager.sweepResumptions(SETTLED());
+    assert.equal(h.store.listSubmissions(h.runId).length, 2, "answering the plan did not release the round");
+  } finally {
+    await h.manager.stop();
+  }
+});
+
 test("a blocker reported while the repository is read holds the run, on the unchanged branch too", async () => {
   const h = await personaFeedbackRun("probe-blocked", "v-probe-blocked", "auto");
   reportIdle(h, "probe-blocked", h.agentSessionId, h.paneId);
@@ -1132,6 +1350,33 @@ test("a blocker reported while the repository is read holds the run, on the unch
   assert.equal(withheldReasons(h, h.runId).at(-1), "session_blocked");
   assert.ok(!withheldReasons(h, h.runId).includes("repository_unchanged"), "the unchanged branch ran for a blocked session");
   await h.manager.stop();
+});
+
+test("a plan form snoozed while the repository is read holds the run, on the unchanged branch too", async () => {
+  const h = await personaFeedbackRun("probe-snoozed-plan", "v-probe-snoozed-plan", "auto");
+  reportIdle(h, "probe-snoozed-plan", h.agentSessionId, h.paneId);
+  const reviews = new ReviewManager(h.registry);
+  let planId: string | null = null;
+  // Unheld when the sweep checks eligibility; the plan is filed and snoozed while git runs. A
+  // snoozed plan is not amber, so only the hold asked again after the probe can catch it.
+  h.duringProbe.fn = () => {
+    const plan = reviews.create("probe-snoozed-plan", "plan-decisions", "Repair plan", "# Repair plan", [
+      { id: "q", question: "Which fix?", options: [{ id: "a", label: "Retry" }, { id: "b", label: "Rewrite" }] },
+    ], { waitMode: "message" });
+    reviews.snooze(plan.id, 60 * 60_000, { mode: "hold" });
+    planId = plan.id;
+  };
+  try {
+    await h.manager.sweepResumptions(SETTLED());
+    h.duringProbe.fn = null;
+    assert.ok(planId, "the plan was snoozed during the probe");
+    assert.equal(h.registry.getSession("probe-snoozed-plan")?.pendingReviews, 0, "a snoozed plan is not amber");
+    assert.equal(h.store.listSubmissions(h.runId).length, 1, "the run resumed around a plan snoozed mid-probe");
+    assert.equal(withheldReasons(h, h.runId).at(-1), "session_needs_you");
+    assert.ok(!withheldReasons(h, h.runId).includes("repository_unchanged"), "the unchanged branch ran around an unapproved plan");
+  } finally {
+    await h.manager.stop();
+  }
 });
 
 test("an undelivered packet is not resumed past", async () => {
@@ -1267,34 +1512,34 @@ test("auto-resumed rounds surface the member that keeps rejecting the same work"
 // Phase 2: `pr_handoff`.
 // ---------------------------------------------------------------------------
 
-test("auto: a parked pr_handoff round resumes itself", async () => {
+async function parkedPrHandoff(t: TestContext, sessionId: string) {
+  const versionId = `v-${sessionId}`;
+  const agentSessionId = `agent-${sessionId}`;
   seedVersion(
-    "v-auto-prhandoff",
+    versionId,
     PASS_THROUGH_GRAPH,
     { kind: "inspector", onFindings: "restart_workflow", missingPrAction: "offer_prepare_pr" },
     { triggerMode: "manual", deliveryMode: "live", maxRepairRounds: 5 },
     "auto",
   );
-  const h = harness("auto-prhandoff");
-  const paneId = "%13";
+  const h = harness(sessionId);
+  t.after(() => h.manager.stop());
+  const paneId = `%${sessionId.length}`;
   h.registry.applyHook({
     agent: "claude",
     event: "PreToolUse",
-    sessionId: "agent-auto-prhandoff",
+    sessionId: agentSessionId,
     cwd: "/repo",
     transcriptPath: null,
     env: { tmuxPane: paneId },
     prCreated: false,
   });
   h.manager.start();
-  const bound = h.manager.createBinding({
-    workflowVersionId: "v-auto-prhandoff",
-    sessionId: "auto-prhandoff",
-  });
-  assert.equal(bound.ok, true);
-  const submitted = await h.manager.submit(bound.ok ? bound.value.id : "", { requestId: "pr-1" });
-  assert.equal(submitted.ok, true);
-  const runId = submitted.ok ? submitted.value.run.id : "";
+  const bound = h.manager.createBinding({ workflowVersionId: versionId, sessionId });
+  assert.ok(bound.ok);
+  const submitted = await h.manager.submit(bound.value.id, { requestId: "pr-1" });
+  assert.ok(submitted.ok);
+  const runId = submitted.value.run.id;
   await waitFor(
     () => h.store.getRun(runId)?.status === "waiting_for_pr",
     "the passed submission never reached waiting_for_pr",
@@ -1313,15 +1558,57 @@ test("auto: a parked pr_handoff round resumes itself", async () => {
   );
   assert.match(h.injected[0]!, /^\/mission-pull-request/);
   assert.doesNotMatch(h.injected[0]!, /signal completion/);
+  return { ...h, runId, paneId, agentSessionId };
+}
 
+test("auto: a parked pr_handoff round resumes itself", async t => {
+  const sessionId = "auto-prhandoff";
+  const h = await parkedPrHandoff(t, sessionId);
   h.head.sha = "head-2";
-  reportIdle(h, "auto-prhandoff", "agent-auto-prhandoff", paneId);
+  reportIdle(h, sessionId, h.agentSessionId, h.paneId);
   await h.manager.sweepResumptions(SETTLED());
-  const submissions = h.store.listSubmissions(runId);
+  const submissions = h.store.listSubmissions(h.runId);
   assert.equal(submissions.length, 2);
   assert.equal(submissions[1]!.round, 2);
   assert.equal(submissions[1]!.triggerSource, "session");
-  await h.manager.stop();
+});
+
+test("an unchanged PR handoff probe leaves the competing explicit review in control", async t => {
+  const sessionId = "unchanged-handoff-race";
+  const h = await parkedPrHandoff(t, sessionId);
+  const parent = h.store.latestSubmission(h.runId)!;
+  assert.ok(parent.repositoryFingerprint);
+  const parked = h.store.getRun(h.runId)!;
+  const { gate } = decodeWorkflowRunLifecycle({ status: parked.status, phase: parked.currentPhase, gateState: parked.gateState });
+  assert.ok(gate);
+  // Pin a PR on the parked gate to make the unchanged branch eligible to hand it to Inspector.
+  h.store.setRunState(h.runId, "waiting_for_session", "pr_handoff", withInspectorGate({}, {
+    ...gate, prKey: "owner/repo#973", prUrl: "https://github.com/owner/repo/pull/973",
+  }));
+  reportIdle(h, sessionId, h.agentSessionId, h.paneId);
+  const gateUpdates = t.mock.method(h.store, "updateInspectorGate");
+  const requests: Array<ReturnType<typeof h.manager.resubmit>> = [];
+  let reservedDuringProbe = false;
+  h.duringProbe.fn = () => {
+    h.duringProbe.fn = null;
+    requests.push(h.manager.resubmit(h.runId, {
+      requestId: "operator-round-2", resubmitUnchanged: true, expectedSubmissionId: parent.id,
+    }));
+    reservedDuringProbe = h.store.getRun(h.runId)?.status === "capturing";
+  };
+
+  await h.manager.sweepResumptions(SETTLED());
+  assert.ok(reservedDuringProbe, "the explicit review must reserve capture before the observer's probe returns");
+  assert.equal(requests.length, 1);
+  const accepted = await requests[0]!;
+  assert.ok(accepted.ok, JSON.stringify(accepted));
+  await waitFor(() => h.store.getRun(h.runId)?.status === "waiting_for_pr", "the new review did not reach its own PR gate");
+  const submissions = h.store.listSubmissions(h.runId);
+  assert.deepEqual(submissions.map(s => [s.round, s.triggerSource]), [[1, "manual"], [2, "manual"]]);
+  assert.equal(submissions[1]?.id, accepted.value.submission.id);
+  assert.equal(submissions[1]?.repositoryFingerprint, parent.repositoryFingerprint);
+  assert.ok(!gateUpdates.mock.calls.some(({ arguments: [input] }) => input.expectedState.prKey === "owner/repo#973"));
+  assert.ok(!withheldReasons(h, h.runId).includes("repository_unchanged"));
 });
 
 // ---------------------------------------------------------------------------
@@ -2412,6 +2699,114 @@ test("a manual round refuses work that has not moved, and spends nothing", async
   await h.manager.stop();
 });
 
+for (const sameRequestId of [true, false]) {
+  const outcome = sameRequestId ? "replays the winning request" : "rejects the stale request";
+  test(`a freshness-dependent resubmission ${outcome} after its probe`, async t => {
+    const name = sameRequestId ? "probe-replay" : "probe-conflict";
+    const h = await personaFeedbackRun(name, `v-${name}`, "manual");
+    t.after(() => h.manager.stop());
+    const parent = h.store.latestSubmission(h.runId)!;
+    const waitingRequestId = sameRequestId ? "operator-round-2" : "delayed-round-2";
+    const requests: Array<Promise<Response>> = [];
+    h.duringProbe.fn = async () => {
+      h.duringProbe.fn = null;
+      const winningRequest = postResubmit(h, h.runId, {
+        requestId: "operator-round-2", resubmitUnchanged: true, expectedSubmissionId: parent.id,
+      }).then(async response => {
+        assert.equal(response.status, 200, await response.clone().text());
+        // Let the winner reach the original parked phase. Only its submission identity has moved.
+        await waitFor(() => h.store.getRun(h.runId)?.currentPhase === "persona_feedback", "round 2 did not park");
+        return response;
+      });
+      requests.push(winningRequest);
+      await winningRequest;
+    };
+
+    const delayed = await postResubmit(h, h.runId, { requestId: waitingRequestId });
+    assert.equal(requests.length, 1);
+    const winner = await (await requests[0]!).json() as { submission: { id: string; round: number }; idempotent: boolean };
+    assert.equal(winner.idempotent, false);
+    assert.equal(winner.submission.round, 2);
+    if (sameRequestId) {
+      assert.equal(delayed.status, 200, await delayed.clone().text());
+      const replay = await delayed.json() as typeof winner;
+      assert.equal(replay.idempotent, true);
+      assert.equal(replay.submission.id, winner.submission.id);
+    } else {
+      assert.equal(delayed.status, 409, await delayed.clone().text());
+      assert.equal((await delayed.json()).code, "workflow_conflict");
+    }
+    assert.equal(h.store.getRun(h.runId)?.currentPhase, "persona_feedback");
+    assert.deepEqual(h.store.listSubmissions(h.runId).map(s => s.id), [parent.id, winner.submission.id]);
+    assert.equal(h.store.listAttempts(winner.submission.id).filter(a => a.nodeId === "persona").length, 1);
+    assert.ok(!h.store.listEvents(h.runId).some(event => event.kind === "resubmit_refused_unchanged_repository"));
+  });
+}
+
+for (const changedHead of [false, true]) {
+  test(`an explicit review starts once with ${changedHead ? "a changed" : "the same"} head`, async (t) => {
+    const name = changedHead ? "explicit-new-head" : "explicit-same-head";
+    const h = await personaFeedbackRun(name, `v-${name}`, "auto");
+    t.after(() => h.manager.stop());
+    const path = `/api/workflow-runs/${h.runId}`;
+    const response = await h.app.request(path, { headers: { host: "127.0.0.1:7317" } });
+    assert.equal(response.status, 200, await response.clone().text());
+    const detail = await response.json() as WorkflowRunDetail;
+    const move = runNextMove(detail);
+    assert.equal(move?.kind, "resubmit");
+    const send = (requestId: string) => h.app.request(`${path}/resubmit`, {
+      method: "POST",
+      headers: { host: "127.0.0.1:7317", "content-type": "application/json", "sec-fetch-site": "same-origin" },
+      body: JSON.stringify({ requestId, ...move.body }),
+    });
+    if (changedHead) h.head.sha = "head-2";
+    const [first, replay] = await Promise.all([send("explicit-review"), send("explicit-review")]);
+    assert.equal(first.status, 200, await first.clone().text());
+    assert.equal(replay.status, 200, await replay.clone().text());
+    const accepted = await first.json() as { submission: { id: string; round: number }; idempotent: boolean };
+    const repeated = await replay.json() as typeof accepted;
+    assert.equal(accepted.submission.round, 2);
+    assert.equal(repeated.submission.id, accepted.submission.id);
+    assert.equal(Number(accepted.idempotent) + Number(repeated.idempotent), 1);
+    const [original, next] = h.store.listSubmissions(h.runId);
+    assert.ok(original?.repositoryFingerprint && next?.repositoryFingerprint);
+    assert.equal(original.repositoryFingerprint === next.repositoryFingerprint, !changedHead);
+    await waitFor(() => h.store.getRun(h.runId)?.status === "waiting_for_session", "round 2 did not park");
+
+    const delayedReplay = await send("explicit-review");
+    assert.equal(delayedReplay.status, 200);
+    const delayed = await delayedReplay.json() as typeof accepted;
+    assert.equal(delayed.idempotent, true);
+    assert.equal(delayed.submission.id, accepted.submission.id);
+
+    // Another window can deliver the same observed action with a different request ID.
+    const stale = await send("another-window");
+    assert.equal(stale.status, 409);
+    assert.equal(h.store.listSubmissions(h.runId).length, 2);
+    assert.equal(h.store.listAttempts(accepted.submission.id).filter(a => a.nodeId === "persona").length, 1);
+  });
+}
+
+test("an observer and an explicit review racing for a changed head start only one round", async (t) => {
+  const name = "explicit-review-race";
+  const h = await personaFeedbackRun(name, `v-${name}`, "auto");
+  t.after(() => h.manager.stop());
+  const parent = h.store.latestSubmission(h.runId)!;
+  h.head.sha = "head-2";
+  reportIdle(h, name, h.agentSessionId, h.paneId);
+  const requests: Array<ReturnType<typeof h.manager.resubmit>> = [];
+  h.duringProbe.fn = () => {
+    h.duringProbe.fn = null;
+    requests.push(h.manager.resubmit(h.runId, {
+      requestId: "operator-round-2", resubmitUnchanged: true, expectedSubmissionId: parent.id,
+    }));
+  };
+  await h.manager.sweepResumptions(SETTLED());
+  assert.equal(requests.length, 1);
+  assert.equal((await requests[0]!).ok, true);
+  assert.deepEqual(h.store.listSubmissions(h.runId).map(s => [s.round, s.triggerSource]), [[1, "manual"], [2, "manual"]]);
+});
+
 /**
  * A run blocked because a check's worktree could not be handed back never asked for a repair:
  * the check passed and its result was withheld. Resubmitting the same repository is the whole
@@ -2478,6 +2873,38 @@ test("a resubmission waits while the blocked check's worktree lease is still liv
   const accepted = await h.manager.resubmit(h.runId, { requestId: "cleanup-live-3", evidence: [] });
   assert.equal(accepted.ok, true, accepted.ok === false ? accepted.message : "");
   assert.equal(h.store.latestSubmission(h.runId)?.round, 2);
+  // The accepted resubmission starts a round in the background. Stop the manager so that work has
+  // settled before the file closes the database, as every sibling test here does.
+  await h.manager.stop();
+});
+
+test("an Inbox resubmit revalidates coverage after its repository probe", async (t) => {
+  const { overrideFeatureFlag } = await import("./helpers/feature-flag-override.ts");
+  overrideFeatureFlag(t, "workflow-inbox-cards", true);
+  overrideFeatureFlag(t, "workflow-inbox-stage-ledger", true);
+  const h = await personaFeedbackRun("inbox-probe", "v-inbox-probe", "manual");
+  t.after(() => h.manager.stop());
+  reportIdle(h, "inbox-probe", h.agentSessionId, h.paneId);
+  const expectations = () => {
+    const run = h.manager.runs().find(({ id }) => id === h.runId);
+    assert.ok(run?.attention);
+    return { expectedInboxStopKey: run.attention.stopKey, expectedInboxRevision: run.updatedAt };
+  };
+  const before = expectations();
+  h.head.sha = "head-with-repair";
+  h.duringProbe.fn = () => {
+    h.duringProbe.fn = null;
+    assert.ok(h.manager.setNodesDisabled(h.runId, {
+      requestId: "disable-during-probe", nodeIds: ["persona"], disabled: true,
+    }, before.expectedInboxRevision + 1).ok);
+  };
+  const refusal = await h.manager.resubmit(h.runId, { requestId: "stale-inbox-resubmit", ...before });
+  assert.equal(!refusal.ok && refusal.reason, "conflict");
+  assert.equal(h.store.listSubmissions(h.runId).length, 1);
+
+  const accepted = await h.manager.resubmit(h.runId, { requestId: "fresh-inbox-resubmit", ...expectations() });
+  assert.ok(accepted.ok);
+  assert.equal(h.store.listSubmissions(h.runId).length, 2);
 });
 
 /**
@@ -3641,4 +4068,82 @@ test("the streak survives writes that keep the run parked, and ends with any wri
   h.store.setRunState(h.runId, "blocked", "capture_interrupted", { error: "interrupted" });
   assert.equal(h.store.resumptionFailureStreak(h.runId)?.kind, "evidence_readiness_resumption_failed");
   await h.manager.stop();
+});
+
+for (const scenario of ["reset", "network", "branch transport", "persistent"] as const) test(
+  `GitHub quota during stacked capture: ${scenario === "persistent" ? "a known pause costs no attempt, then three refusals block" : scenario + " waits and recovers in the same submission"}`,
+  async t => {
+  const persist = scenario === "persistent";
+  const { resolveStackDiffBase } = await import("../src/server/stacking/diff-base.ts");
+  const { seedGitRepo } = await import("./helpers/git-fixture.ts");
+  const { mkTask } = await import("./helpers/session-fixture.ts");
+  const { readFileSync } = await import("node:fs");
+  const cwd = realpathSync(tempDir("stack-capture-"));
+  // The real branch probe fetches and checks the tip against a local origin.
+  const sha = seedGitRepo(cwd, { branch: "parent", config: {
+    "remote.origin.url": ".", "remote.origin.uploadpack": "./serve-parent",
+  } });
+  writeFileSync(join(cwd, "serve-parent"), `#!/bin/sh
+if [ ${scenario === "branch transport" ? 1 : 0} = 1 ] && [ ! -f interrupted ]; then
+  touch interrupted
+  echo 'fatal: Connection reset by peer' >&2
+  exit 128
+fi
+exec git upload-pack "$@"
+`, { mode: 0o755 });
+  const previous = process.env.MISSION_GH_BIN;
+  t.after(() => {
+    if (previous === undefined) delete process.env.MISSION_GH_BIN;
+    else process.env.MISSION_GH_BIN = previous;
+  });
+  process.env.MISSION_GH_BIN = join(cwd, "fake-gh");
+  writeFileSync(process.env.MISSION_GH_BIN, `#!/bin/sh
+echo called >> calls
+if [ ${persist ? 1 : 0} = 1 ] || [ "$(wc -l < calls)" -lt ${scenario === "branch transport" ? 1 : 2} ]; then
+  if [ ${scenario === "network" ? 1 : 0} = 1 ]; then
+    echo 'gh: TLS handshake timeout' >&2
+    exit 1
+  fi
+  printf 'HTTP/2.0 429 Too Many Requests\\nRetry-After: 1\\n\\n'
+  echo 'gh: API rate limit already exceeded (HTTP 429)' >&2
+  exit 1
+fi
+echo '{"data":{"repository":{"pullRequest":{"state":"OPEN","headRefOid":"abc","isDraft":false,"headRefName":"parent"}}}}'
+`, { mode: 0o755 });
+  const sessionId = "stack-quota-" + scenario;
+  const workflowVersionId = "v-" + sessionId;
+  seedVersion(workflowVersionId, PERSONA_GRAPH, { kind: "none" }, {
+    triggerMode: "manual", deliveryMode: "preview", maxRepairRounds: 5,
+  }, "manual");
+  const task = mkTask({ repoRoot: cwd, stackParentTaskId: "parent", stackBaseBranch: "parent",
+    stackPrUrl: "https://github.com/acme/repo/pull/77" });
+  const h = harness(sessionId, undefined, cwd, undefined, undefined, async () => {
+    const base = await resolveStackDiffBase({ taskForSession: () => task, workEpisodeForSession: () => null },
+      { id: sessionId, cwd }, cwd);
+    assert.equal(base?.branch, "parent");
+    assert.equal(base.sha, sha);
+  });
+  t.after(() => h.manager.stop());
+  const binding = h.manager.createBinding({ workflowVersionId, sessionId });
+  assert.ok(binding.ok);
+  if (persist) {
+    const { gitHubQuota } = await import("../src/server/github/quota.ts");
+    const rateLimit = { code: 1, stderr: "HTTP 429", stdout: "HTTP/2.0 429 Too Many Requests\nRetry-After: 1\n\n" };
+    await gitHubQuota.execute("cost", ["api", "graphql"], process.env, async () => rateLimit, () => assert.fail("unexpected pause"));
+  }
+  const start = Date.now();
+  const result = await h.manager.submit(binding.value.id, { requestId: "first" });
+  const run = h.store.latestRunForBinding(binding.value.id)!;
+  assert.equal(readFileSync(join(cwd, "calls"), "utf8").trim().split("\n").length, persist ? 3 : 2);
+  assert.ok(Date.now() - start >= (scenario === "network" || scenario === "branch transport" ? 5000 : 1000));
+  assert.equal(result.ok, !persist, JSON.stringify(result));
+  assert.equal(h.store.listEvents(run.id).filter(e => e.kind === "capture_error").length, persist ? 1 : 0);
+  if (persist) {
+    assert.equal(run.currentPhase, "capture_error");
+    const { runRefusedSentence } = await import("../src/web/workflows/run-model.ts");
+    assert.match(runRefusedSentence(h.store.runDetail(run.id)!) ?? "", /3 attempts.*rate limit/i);
+  } else {
+    assert.notEqual(run.status, "blocked");
+    assert.equal(h.store.latestSubmission(run.id)?.round, 1);
+  }
 });

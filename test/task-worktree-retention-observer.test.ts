@@ -19,7 +19,11 @@ const {
   RETENTION_NUDGE_DELAY_MS,
 } = await import("../src/server/task-worktree-retention.ts");
 
-after(() => rmSync(home, { recursive: true, force: true }));
+const { closeDb } = await import("../src/server/db.ts");
+after(() => {
+  closeDb();
+  rmSync(home, { recursive: true, force: true });
+});
 
 const DAY = 24 * 60 * 60 * 1000;
 const NOW = 1_800_000_000_000;
@@ -536,4 +540,32 @@ test("repo-less residents never enter retention observation or cleanup, even wit
   assert.equal(result.observed, 0);
   assert.deepEqual(state.probes, []);
   assert.equal(getTaskWorktreeRetention(task.id), null);
+});
+
+test("bounded ordinary wake shares the observation queue and rearms just the next deadline", async () => {
+  const { observer, state } = harness();
+  let due: number | null = NOW + 30_000;
+  let calls = 0;
+  observer.attachRetries({
+    connectRetries: arm => arm(),
+    nextRetry: () => due,
+    async runDueRetries() {
+      calls++;
+      due = calls === 1 ? NOW + 120_000 : null;
+    },
+  });
+  assert.equal(state.scheduled.length, 0);
+  observer.start();
+  await tick();
+  state.now = NOW + 30_000;
+  state.scheduled.find(timer => timer.ms === 30_000)!.fn();
+  await tick();
+  assert.equal(calls, 1);
+  assert.equal(state.scheduled.filter(timer => timer.ms === 90_000).length, 1);
+  state.now = NOW + 120_000;
+  state.scheduled.find(timer => timer.ms === 90_000)!.fn();
+  await tick();
+  assert.equal(calls, 2);
+  assert.equal(state.scheduled.length, 3);
+  await observer.stop();
 });

@@ -5,6 +5,7 @@ import {
   EXECUTABLE_IDS,
   type ExecutableId,
 } from "@shared/executables.ts";
+import { MACOS_TASKPOLICY_PATH } from "../platform/background-qos.ts";
 import { executableEnvironmentFor } from "../platform/executable-environment.ts";
 
 export interface ExecutableCandidateContext {
@@ -27,6 +28,8 @@ export interface ExecutableSpec {
   candidates: (context: ExecutableCandidateContext) => readonly string[];
   /** Whether the command name is eligible for PATH lookup after absolute candidates. */
   searchPath: (platform: NodeJS.Platform) => boolean;
+  /** Prefer the login shell's command selection after explicit operator configuration. */
+  preferLoginShellPath?: boolean;
   /** Variables removed from children of this executable. */
   dropEnv: readonly string[];
 }
@@ -47,6 +50,7 @@ function spec(
     candidates?: ExecutableSpec["candidates"];
     dropEnv?: readonly string[];
     searchPath?: ExecutableSpec["searchPath"];
+    preferLoginShellPath?: boolean;
   } = {},
 ): ExecutableSpec {
   return {
@@ -57,6 +61,7 @@ function spec(
     legacyEnv: options.legacyEnv ?? [],
     candidates: options.candidates ?? none,
     searchPath: options.searchPath ?? (() => true),
+    preferLoginShellPath: options.preferLoginShellPath,
     dropEnv: options.dropEnv ?? [],
   };
 }
@@ -67,7 +72,7 @@ function spec(
  * Fixed OS utilities are intentionally absent and declared below. Operator-authored
  * Workflow commands are resolved inside the same environment but are not built-in ids.
  */
-export const EXECUTABLE_SPECS: Record<ExecutableId, ExecutableSpec> = {
+export const EXECUTABLE_SPECS = {
   acli: spec("acli", "Atlassian CLI", "acli", "ACLI_BIN"),
   coderabbit: spec("coderabbit", "CodeRabbit", "coderabbit", "CODERABBIT_BIN", {
     candidates: ({ home }) => [join(home, ".local/bin/coderabbit"), join(home, ".coderabbit/bin/coderabbit")],
@@ -77,7 +82,7 @@ export const EXECUTABLE_SPECS: Record<ExecutableId, ExecutableSpec> = {
   }),
   codex: spec("codex", "Codex", "codex", "CODEX_BIN"),
   pi: spec("pi", "Pi", "pi", "PI_BIN"),
-  gemini: spec("gemini", "Gemini CLI", "gemini", "GEMINI_BIN"),
+  gemini: null, // Retired after sessions and offline jobs both moved to agy.
   // Google's Antigravity CLI. Its installer puts the binary in ~/.local/bin, which a desktop
   // launch's PATH often lacks.
   agy: spec("agy", "Antigravity CLI", "agy", "AGY_BIN", {
@@ -86,7 +91,8 @@ export const EXECUTABLE_SPECS: Record<ExecutableId, ExecutableSpec> = {
   droid: spec("droid", "Factory Droid", "droid", "DROID_BIN", {
     candidates: ({ home }) => [join(home, ".local/bin/droid")],
   }),
-  gh: spec("gh", "GitHub CLI", "gh", "GH_BIN"),
+  // A discovered shim can shadow the GitHub CLI that the operator actually uses.
+  gh: spec("gh", "GitHub CLI", "gh", "GH_BIN", { preferLoginShellPath: true }),
   git: spec("git", "Git", "git", "GIT_BIN"),
   node: spec("node", "Node.js", "node", "NODE_BIN"),
   npm: spec("npm", "npm", "npm", "NPM_BIN"),
@@ -102,6 +108,23 @@ export const EXECUTABLE_SPECS: Record<ExecutableId, ExecutableSpec> = {
       "HERDR_TAB_ID",
       "HERDR_PANE_ID",
     ],
+  }),
+  // Herdr Desktop's window CLI. The app links it into ~/.local/bin, which a daemon launched
+  // from the Dock does not have on PATH. A daemon started inside one of its terminals inherits
+  // that terminal's identity, and keeping it would make every request on that terminal's behalf.
+  "herdr-app": spec("herdr-app", "Herdr Desktop", "herdr-app", "HERDR_APP_BIN", {
+    candidates: (context) => [
+      join(context.home, ".local/bin/herdr-app"),
+      ...appCandidates("Herdr.app", "Contents/MacOS/Herdr")(context),
+    ],
+    dropEnv: ["HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "HC_SCOPE"],
+  }),
+  "herdr-core": spec("herdr-core", "herdr-core", "hc", "HERDR_CORE_BIN", {
+    candidates: ({ home }) => [
+      join(home, ".local/bin/hc"),
+      join(home, ".local/share/herdr-core/current/Contents/MacOS/herdr-core"),
+    ],
+    dropEnv: ["HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "HC_SCOPE"],
   }),
   cmux: spec("cmux", "cmux", "cmux", "CMUX_BIN", {
     legacyEnv: ["CMUX_BIN"],
@@ -169,7 +192,7 @@ export const EXECUTABLE_SPECS: Record<ExecutableId, ExecutableSpec> = {
   // util-linux. Puts an SDK agent session at a raised `oom_score_adj`, inside or without its
   // session scope (`platform/session-scope.ts`). Not operator-facing, so it has no Setup row.
   choom: spec("choom", "OOM score adjuster", "choom", "CHOOM_BIN"),
-};
+} satisfies Record<ExecutableId, ExecutableSpec | null>;
 
 /** Truly fixed OS utilities. They are never searched and must be invoked by this path. */
 export const FIXED_OS_EXECUTABLES = {
@@ -203,17 +226,27 @@ export const FIXED_OS_EXECUTABLES = {
   // Spotlight, asked once where a moved app is (`main/mctl-shim.ts`). Pinned because it is the OS's own
   // tool and there is nothing to select between; its absence just means no extra place is tried.
   mdfind: "/usr/bin/mdfind",
+  // `mctl open` asks whether the desktop app is running, and hands a link to the default browser
+  // on Linux. Both are the OS's own tools at their fixed paths; a missing one means "not running"
+  // or "no way to open", and the link is printed instead.
+  pgrep: "/usr/bin/pgrep",
+  xdgOpen: "/usr/bin/xdg-open",
+  // LaunchServices' own listing of running apps and the coalition each one started. The OS's tool at its
+  // fixed path, so nothing selects between candidates; a missing or failing one means "unknown", never "empty".
+  lsappinfo: "/usr/bin/lsappinfo",
+  // macOS utility clamp for SDK sessions and checks, background priority for Git readers.
+  taskpolicy: MACOS_TASKPOLICY_PATH,
 } as const;
 
 export type FixedOsExecutableId = keyof typeof FIXED_OS_EXECUTABLES;
 
-export function executableSpec(id: ExecutableId): ExecutableSpec {
+export function executableSpec<Id extends ExecutableId>(id: Id): (typeof EXECUTABLE_SPECS)[Id] {
   return EXECUTABLE_SPECS[id];
 }
 
 export function executableSpecForCommand(command: string): ExecutableSpec | null {
   return EXECUTABLE_IDS.map((id) => EXECUTABLE_SPECS[id])
-    .find((candidate) => candidate.command === command) ?? null;
+    .find((candidate) => candidate?.command === command) ?? null;
 }
 
 export function executableCandidateContext(

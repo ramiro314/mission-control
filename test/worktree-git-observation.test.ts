@@ -123,7 +123,7 @@ test("every observation argv puts --no-optional-locks before the subcommand, and
   // Return's fetch and the pool reset and removal write, and keep taking their locks.
   const fetched = await argvOf(async () => assert.equal((await git.fetchDefaultSha(identity)).ok, true));
   assertMutationsUnflagged(fetched, "fetchDefaultSha", "fetch");
-  const reset = await argvOf(async () => assert.equal((await git.reset(slot, base)).ok, true));
+  const reset = await argvOf(async () => assert.equal((await git.reset(slot, base, { savedPaths: [], beforeCheckout: async () => null, checkRetention: () => null })).ok, true));
   assertMutationsUnflagged(reset, "reset", "checkout");
   // The reset's own verification is still a read.
   assertObservation(reset.filter((args) => !isMutation(args)), "reset verification");
@@ -146,7 +146,7 @@ test("a failing post-checkout hook cannot fail a slot's add, reset or checkout",
 
   const added = await git.add(identity, slot, base);
   assert.equal(added.ok, true, added.ok ? "" : added.reason);
-  const reset = await git.reset(slot, base);
+  const reset = await git.reset(slot, base, { savedPaths: [], beforeCheckout: async () => null, checkRetention: () => null });
   assert.equal(reset.ok, true, reset.ok ? "" : reset.reason);
   const attached = await git.checkoutBranch(slot, "main", "detach");
   assert.equal(attached.ok, true, attached.ok ? "" : attached.reason);

@@ -1,11 +1,16 @@
 import { ATTENTION_SNOOZE_RULES, type AttentionSnooze } from "@shared/protocol.ts";
+import { workflowItemId, workflowSnoozePrefix } from "@shared/inbox/workflow-keys.ts";
+import { systemAlertItemId } from "@shared/system-notifications.ts";
 import { stallRuleDismissalPrefix } from "@shared/inbox/index.ts";
 import { reviewSnoozeDelay, type ReviewSnoozeDelayId } from "@shared/review-snooze.ts";
+import { cleanupCaseItemId, CLEANUP_CARD_ITEM_ID, CLEANUP_SNOOZE_DELAYS, type CleanupSnoozeDelayId } from "@shared/worktree-automatic-cleanup.ts";
 import { envVar } from "./config.ts";
 import { inTransaction, openDb } from "./db.ts";
+import { stopRetries } from "./worktrees/cleanup-receipts.ts";
 
 /**
- * Stuck rows the operator asked to be reminded about later, under the `inbox-title-bar` preview.
+ * Stuck rows the operator asked to be reminded about later, under the `inbox-title-bar` flag, and
+ * worktree cleanup dismissed for a period, under `worktree-cleanup-recovery`.
  *
  * Like `attention-dismissals.ts`, the daemon stores the decision and nothing else: which rows
  * exist is the fold's call (`@shared/inbox`). A snooze is the one decision that needs a return
@@ -84,6 +89,33 @@ export function forgetSessionAttention(sessionId: string, announce: () => void):
   return deleted;
 }
 
+/** An ended or evicted run can never return to a dismissed or snoozed stop. */
+export function forgetWorkflowAttention(runId: string, announce: () => void): void {
+  const id = workflowItemId(runId);
+  const db = openDb();
+  const count = inTransaction(() =>
+    Number(db.prepare("DELETE FROM attention_dismissals WHERE item_id = ?").run(id).changes)
+    + Number(db.prepare("DELETE FROM attention_snoozes WHERE rule = 'workflow-run' AND instr(item_id, ?) = 1")
+      .run(workflowSnoozePrefix(runId)).changes));
+  if (count) announce();
+}
+
+/** Delete any active snooze or dismissal rows for a system notification inside an active DB transaction. */
+export function deleteSystemNotificationAttentionRows(notificationId: string): number {
+  const itemId = systemAlertItemId(notificationId);
+  const db = openDb();
+  return (
+    Number(db.prepare("DELETE FROM attention_snoozes WHERE item_id = ?").run(itemId).changes) +
+    Number(db.prepare("DELETE FROM attention_dismissals WHERE item_id = ?").run(itemId).changes)
+  );
+}
+
+/** Clear any active snooze or dismissal for a system notification (on resolve, acknowledge, or reopen). */
+export function forgetSystemNotificationAttention(notificationId: string, announce: () => void): void {
+  const count = inTransaction(() => deleteSystemNotificationAttentionRows(notificationId));
+  if (count > 0) announce();
+}
+
 /** A positive whole number of milliseconds, or null for anything else. */
 function positiveMs(value: string | undefined): number | null {
   if (value === undefined || value.trim() === "") return null;
@@ -112,9 +144,33 @@ export function attentionSnoozeLengthMs(
   return override ?? reviewSnoozeDelay(delay).ms;
 }
 
+/** How long a timed worktree cleanup dismissal lasts, under the same launch override. */
+export function cleanupSnoozeLengthMs(
+  delay: CleanupSnoozeDelayId,
+  override: number | null = ATTENTION_SNOOZE_DELAY_OVERRIDE_MS,
+): number {
+  return override ?? CLEANUP_SNOOZE_DELAYS.find(d => d.id === delay)!.ms;
+}
+
 /** `MISSION_ATTENTION_SNOOZE_DELAY_MS` as launch read it: null when unset or not a positive number. */
 export function attentionSnoozeDelayOverride(env: Readonly<Record<string, string | undefined>> = process.env): number | null {
   return positiveMs(envVar("ATTENTION_SNOOZE_DELAY_MS", env));
+}
+
+/**
+ * Hold the worktree cleanup card, or these cases, back for `delay`, or bring them back with null.
+ * Like the dismissal that lasts until something changes, it stops the scheduled checks of what it
+ * hides. One transaction, so a selection is never left half hidden.
+ */
+export function snoozeCleanup(target: "card" | readonly string[], delay: CleanupSnoozeDelayId | null, now: number): void {
+  const itemIds = target === "card" ? [CLEANUP_CARD_ITEM_ID] : target.map(cleanupCaseItemId);
+  inTransaction(() => {
+    for (const itemId of itemIds) {
+      if (delay) snoozeAttentionItem({ itemId, rule: "worktree-cleanup", until: now + cleanupSnoozeLengthMs(delay), snoozedAt: now });
+      else openDb().prepare("DELETE FROM attention_snoozes WHERE item_id = ?").run(itemId);
+    }
+    if (delay) stopRetries(row => target === "card" || target.includes(row.target.caseId), "dismissed");
+  });
 }
 
 /** Read once, at daemon launch, and never from a request. */

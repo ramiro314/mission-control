@@ -3,10 +3,14 @@
 // Browser-safe and React-free, so the daemon can fold the same inputs the dashboard does and the
 // two can never disagree about what is owed. `src/web/lib/attention.ts` re-exports these names.
 
+import { workflowItemId, workflowSnoozeId } from "./workflow-keys.ts";
+import type { WorkflowRunSummary } from "../workflow.ts";
+import { liveWorkflowAttention } from "../workflow-attention.ts";
+import { workflowAttentionMoves } from "../workflow-recovery-moves.ts";
 import { RESIDENT_NEEDS_YOU_PAUSE_REASON, RESIDENT_OPERATOR_PAUSE_REASON, type ResidentRunSummary } from "../residents.ts";
 import type { EnsembleSummary, TaskEnsembleLink } from "../ensemble.ts";
 import type { CommandDocumentProposal } from "../command-document.ts";
-import type { BlockedPr, ReviewItem, Session, SessionControlRequestView, Task } from "../types.ts";
+import type { BlockedPr, PaneDialog, ReviewItem, Session, SessionContextNotice, SessionControlRequestView, Task } from "../types.ts";
 import {
   pipelineCommissionAttention,
   pipelineCommissionAttentionEntries,
@@ -17,15 +21,22 @@ import {
   type PipelineCommission,
   type PipelineCommissionAttention,
 } from "../pipeline.ts";
-import { activePaneDialog } from "../session.ts";
+import { activePaneDialog, isSettling } from "../session.ts";
 import type { AttentionDismissalKey } from "../protocol.ts";
 import { reportAuthorLabel, reportToRead, type ReportItem } from "../reports.ts";
 import type { VoiceReplyItem } from "../voice-replies.ts";
 import { legacyStallFingerprint, type ObservedStall, type Stall } from "../stall.ts";
 import { openLaunchFailureGroups, type LaunchFailureGroup } from "../launch-failure.ts";
+import {
+  caseDismissed, CLEANUP_CARD_ITEM_ID, cleanupCaseKey, cleanupSnoozedUntil, type WorktreeCleanupAttentionState,
+} from "../worktree-automatic-cleanup.ts";
+import { systemAlertItemId, type SystemNotification } from "../system-notifications.ts";
 import { stateDisplay, type StateDisplay } from "./tone.ts";
 import { asQuestionAgent, pausedResidentSessionIds, stoppedOnQuestions } from "./questions.ts";
 import { inboxCategoryOn, type InboxCategories, type InboxCategory } from "./categories.ts";
+import { filterVisibleReplies, projectVisibleReplyGroups } from "./reply-groups.ts";
+import { projectReportReplyPairs, standaloneReplyMembershipRevision } from "./report-pairs.ts";
+import { isWorkflowAuthoringCard } from "../workflow-authoring-cards.ts";
 
 /**
  * The one display rule for a session correlated with a Pipeline commission.
@@ -52,16 +63,6 @@ export function pipelineSessionDisplay(
 }
 
 /**
- * A session on its way out, whose questions can no longer be delivered.
- *
- * The same two states `stateDisplay` returns on ABOVE its `pendingReviews` check, named once
- * so the fold and the pulse cannot drift apart on what "settling" means.
- */
-function isSettling(session: Session): boolean {
-  return session.state === "exited" || session.state === "stopping";
-}
-
-/**
  * Everything that is waiting on the operator, folded into ONE ordered queue.
  *
  * The topbar used to carry a "N reviews" chip that opened the FIRST answerable review's
@@ -80,8 +81,19 @@ function isSettling(session: Session): boolean {
  * repo's DOM-less test runner.
  */
 
+export interface WorkflowRunRow {
+  kind: "workflow_run";
+  id: string;
+  run: WorkflowRunSummary;
+  session: Session;
+  attention: NonNullable<WorkflowRunSummary["attention"]>;
+  // The list and daemon count summaries. Only the open pane loads detail for its controls.
+  moves: typeof workflowAttentionMoves;
+}
+
 /** One thing to act on. Ordered by SECTION first (see `foldAttention`), never interleaved. */
 export type AttentionItem =
+  | WorkflowRunRow
   | { kind: "session_control_request"; id: string; session: Session; request: SessionControlRequestView }
   | {
       kind: "pipeline_commission";
@@ -118,11 +130,31 @@ export type AttentionItem =
       residentPaused: boolean;
     }
   | {
+      /**
+       * A workflow authoring card (`docs/workflows.md`) whose requesting session is settling or
+       * gone. Section (2) groups questions under a live session and drops the rest, but a card
+       * outlives its requester (it is exempt from orphaning) and an approved write still applies,
+       * so it is listed here, answerable in place, until the operator answers it. A card whose
+       * requester is live stays in its session's group. Not behind the authoring flag: a card
+       * raised while it was on still needs an answer after it is turned off.
+       */
+      kind: "authoring_card";
+      /** `authoring-card:<review id>`. */
+      id: string;
+      review: ReviewItem;
+      /**
+       * The requester as the fleet still shows it while it settles, or null once it has gone. Not
+       * `session`: a row with a `session` is one the list groups and focuses under a live session.
+       */
+      requester: Session | null;
+    }
+  | {
       kind: "session_dialog";
       id: string;
       session: Session;
       /** The run clause when the session is an ensemble member, null for an ordinary one. */
       context: string | null;
+      policy: ReturnType<typeof dialogPolicy>;
       /** The question the menu answers, when the parse found one above the rows. */
       prompt: string | null;
     }
@@ -213,6 +245,20 @@ export type AttentionItem =
       context: string | null;
     }
   | {
+      /**
+       * A session whose last turn the provider refused as larger than its model's context window
+       * (`Session.contextNotice`, `turn_overflow`). One row per session, replaced by each refused
+       * turn and gone once a turn fits, carrying Mission Control's plain explanation rather than
+       * the provider's bare "Prompt is too long". Claims its session from the backstop, so a
+       * resident whose loop paused for it is not drawn again under Waiting on you.
+       */
+      kind: "session_context";
+      id: string;
+      session: Session;
+      notice: SessionContextNotice;
+      context: string | null;
+    }
+  | {
       kind: "parked_finalization";
       id: string;
       runId: string;
@@ -221,8 +267,31 @@ export type AttentionItem =
     }
   | {
       /**
+       * Worktrees automatic cleanup left alone because only the operator can decide. One
+       * consolidated item in To answer (counted as 1 in `total`) while at least one issue is
+       * flagged and no Q&A investigation is in flight (`pendingQuestion === null`). Claims no
+       * session.
+       */
+      kind: "worktree_cleanup";
+      id: "worktree-cleanup";
+      state: WorktreeCleanupAttentionState;
+    }
+  | {
+      /**
+       * An open alert Mission Control raised about itself (`system-notifications`): a background
+       * service that failed or needs the operator. One row per alert, counted as 1 in `total`
+       * until it is acknowledged or its service recovers. Claims no session, even once an agent
+       * is fixing it: that session has its own rows.
+       */
+      kind: "system_alert";
+      /** `system-alert:<notification id>` (`systemAlertItemId`), also the item id its snooze is stored under. */
+      id: string;
+      notification: SystemNotification;
+    }
+  | {
+      /**
        * A dispatch that did not start: one open launch-failure group (`openLaunchFailureGroups`),
-       * under the `inbox-launch-failures` preview. Claims no session and is never in `total`: the
+       * under the `inbox-launch-failures` flag. Claims no session and is never in `total`: the
        * top bar already counts it as `did not start`, and an answer is not what it is owed.
        */
       kind: "launch_failure";
@@ -238,12 +307,18 @@ export type AttentionItem =
        * a Reply copies at filing so the row reads after its session has gone.
        */
       kind: "voice_replies";
-      /** `voice-replies:<speakerKey>`. */
+      /** `voice-replies:<speakerKey>` in legacy mode, or `voice-reply-group:<groupKey>` under Focused Inbox. */
       id: string;
       speakerKey: string;
       authorName: string;
-      /** This speaker's Replies, oldest filed first. */
+      /** Ordered Replies, oldest filed first (`filedAt`, tie-broken by `id`). */
       replies: VoiceReplyItem[];
+      /** Set under `focused-inbox`: opaque conversation key (`conv:<hash>` or isolated `reply:<id>`). */
+      groupKey?: string;
+      /** Set under `focused-inbox`: marks this row as one conversation summary counted once in `toRead`. */
+      conversationGrouped?: boolean;
+      /** Set under `focused-inbox`: bounded snapshot token over the currently visible members. */
+      snapshotToken?: string;
     }
   | {
       /**
@@ -262,6 +337,11 @@ export type AttentionItem =
       authorName: string;
       /** This author's reports waiting to be read, each chain at its first report's place. */
       reports: ReportItem[];
+      /**
+       * Focused Inbox Phase 4: verified visible unread Replies paired with reports in this row,
+       * keyed by `report.id`. Omitted when `focusedInbox` is off or no report in this row is paired.
+       */
+      pairedReplies?: Readonly<Record<string, VoiceReplyItem>>;
     };
 
 /**
@@ -270,13 +350,15 @@ export type AttentionItem =
  * so the fold builds its rows in whatever order it must and then sorts them by this.
  *
  * A later section is inserted at its fixed place, never appended by push order: Stuck goes
- * directly after Waiting on you, Did not start directly after Stuck finalizations, and Reports
- * after it as the final entry. Snoozed is not a fold kind: the inbox draws it after every fold section, so Reports
+ * directly after Waiting on you, System alerts directly after Worktree cleanup, Did not start
+ * directly after them, and Reports after it as the final entry. Snoozed is not a fold kind: the inbox draws it after every fold section, so Reports
  * always sits immediately before it.
  */
 export const INBOX_SECTION_ORDER = [
   "ensemble_decision",
   "session_reviews",
+  "authoring_card",
+  "workflow_run",
   "session_control_request",
   "session_dialog",
   "pipeline_commission",
@@ -285,7 +367,10 @@ export const INBOX_SECTION_ORDER = [
   "command_document_proposal",
   "session_blocked",
   "session_stuck",
+  "session_context",
   "parked_finalization",
+  "worktree_cleanup",
+  "system_alert",
   "launch_failure",
   "voice_replies",
   "agent_reports",
@@ -311,21 +396,44 @@ export const INBOX_CATEGORY_OF_KIND = {
   parked_finalization: "ensembleGates",
   pipeline_commission: "pipelines",
   pipeline_halt: "pipelines",
+  workflow_run: "workflowRuns",
   session_stuck: "stuck",
   session_blocked: "waitingOnYou",
+  worktree_cleanup: "worktreeCleanup",
+  system_alert: "systemAlerts",
   voice_replies: "replies",
   agent_reports: "reports",
   session_reviews: null,
+  // An approval only the operator can give, like an agent's question.
+  authoring_card: null,
   launch_failure: null,
   blocked_pr: null,
   command_document_proposal: null,
+  // A session that cannot take another turn until someone changes what it sends: never hidden.
+  session_context: null,
 } as const satisfies Record<AttentionItem["kind"], InboxCategory | null>;
+
+export type SnoozedWorkflowRow = Pick<WorkflowRunRow, "kind" | "id" | "session" | "run" | "attention"> & { until: number };
+
+/**
+ * A system alert a "Remind me later" is holding back: listed on the Snoozed tab with its return
+ * time, never in `items` or `total`. The one reminder with no session behind it.
+ */
+export type SnoozedSystemAlertRow = Pick<Extract<AttentionItem, { kind: "system_alert" }>, "kind" | "id" | "notification"> & {
+  /** When the snooze ends, by the daemon's clock. */
+  until: number;
+};
+
+export type SnoozedReminder = SnoozedStuckRow | SnoozedWorkflowRow | SnoozedSystemAlertRow;
+
+export { workflowItemId, workflowSnoozeId };
 
 /**
  * A Stuck row a "Remind me later" is holding back (`AttentionInput.snoozes`): listed on the
  * Snoozed tab with its return time, never in `items` or `total`.
  */
 export interface SnoozedStuckRow {
+  kind: "session_stuck";
   /** The Stuck row's id, `stuck:<sessionId>`: the item id its snooze is stored under. */
   id: string;
   session: Session;
@@ -364,12 +472,24 @@ export interface AttentionFold {
    * answer it - so a report never adds to `total` and never claims a session.
    */
   toRead: number;
+  snoozedWorkflowRuns?: SnoozedWorkflowRow[];
+  /**
+   * The system alerts a snooze is holding back, soonest back first. Absent when there are none,
+   * which includes every fold with the System alerts category off.
+   */
+  snoozedSystemAlerts?: SnoozedSystemAlertRow[];
   /**
    * The Stuck rows a snooze is holding back, soonest back first. Present only on a fold built
    * with `inboxRules`, so every other fold is exactly the one it always was. Empty while the
    * Stuck category is off: those snoozes are kept, but nothing lists or counts them.
    */
   snoozedStuck?: SnoozedStuckRow[];
+  /**
+   * Focused Inbox Phase 4/5: bounded revision digest over post-association standalone Reply groups
+   * and paired Reply IDs. Present when `focusedInbox` is enabled; updates on every pairing or
+   * unpairing change so downstream enrichment invalidates cleanly.
+   */
+  replyMembershipRevision?: string;
 }
 
 /**
@@ -394,15 +514,12 @@ export function ensembleRunContext(
 }
 
 export interface AttentionInput {
+  workflowRuns?: readonly WorkflowRunSummary[];
   residentRuns?: readonly ResidentRunSummary[];
   sessions: readonly Session[];
-  /**
-   * Pending reviews NARROWED to live sessions (App's `answerableReviews`).
-   *
-   * Deliberately the narrow list: a row is a thing you can act on, and a review whose agent
-   * is gone has nothing to answer. Passing the whole pending list would put rows in the inbox
-   * that resolve into a void.
-   */
+  /** Live session lookup for reviews and required dialogs when the caller keeps system residents out of fleet rows. */
+  reviewSessions?: readonly Session[];
+  /** Reviews from the daemon. Only pending reviews with a live, non-settling session are listed. */
   reviews: readonly ReviewItem[];
   ensembles: readonly EnsembleSummary[];
   /**
@@ -458,10 +575,21 @@ export interface AttentionInput {
    */
   stalls?: readonly Stall[];
   /**
-   * The `inbox-launch-failures` preview: one Did not start row per open launch-failure group in
+   * The `inbox-launch-failures` flag: one Did not start row per open launch-failure group in
    * `tasks`. Absent, the fold has no such rows and is the fold every other caller already gets.
    */
   launchFailures?: boolean;
+  /**
+   * Live automatic worktree cleanup attention state (`WorktreeSweep.attentionState()`). Absent, or
+   * with no flagged issues or a question currently in flight, the fold emits no `worktree_cleanup`
+   * item.
+   */
+  worktreeCleanupAttention?: WorktreeCleanupAttentionState;
+  /**
+   * Mission Control's open system alerts. Optional, and absent means no System alerts section:
+   * the caller passes them only while `system-notifications` is on.
+   */
+  systemNotifications?: readonly SystemNotification[];
   /**
    * The inbox categories the operator turned off (`InboxCategories`). A missing key, or no
    * record at all, means on. A category set to `false` leaves its rows out of the list, `total`
@@ -474,7 +602,7 @@ export interface AttentionInput {
    */
   categories?: InboxCategories;
   /**
-   * The `inbox-title-bar` preview's rules. On, a Stuck row set aside by a snooze or a dismissal
+   * The `inbox-title-bar` flag's rules. On, a Stuck row set aside by a snooze or a dismissal
    * still claims its session, whatever its tone, so the Waiting on you backstop never redraws it,
    * and `snoozes` apply. Off (absent), a dismissed Stuck row on an amber session lapses to the
    * backstop as it always did, and no snooze hides anything.
@@ -483,9 +611,24 @@ export interface AttentionInput {
   /**
    * Active Stuck snoozes by item id (`stuck:<sessionId>`), read under `inboxRules` only. A Stuck
    * row is held back while its stall's rule equals the snoozed `rule` and `now < until`; a stall
-   * under any other rule shows the row at once.
+   * under any other rule shows the row at once. Worktree cleanup dismissed for a period
+   * (`cleanupSnoozedUntil`) and a snoozed system alert are held back here too, with or without
+   * `inboxRules`.
    */
   snoozes?: ReadonlyMap<string, { rule: string; until: number }>;
+  /**
+   * The `focused-inbox` preview flag: groups visible standalone unread voice Replies by verified
+   * opaque conversation key (isolating uncertain history per request), counts each conversation
+   * group once in `toRead`, and exposes stable group keys and snapshot tokens.
+   */
+  focusedInbox?: boolean;
+  /**
+   * Phase 4 seam: Reply IDs paired with visible Reports are excluded from standalone grouping
+   * before partitioning. Absent in Phase 3.
+   */
+  pairedReplyIds?: ReadonlySet<string>;
+  /** Optional expiry cutoff timestamp (`filedAt <= replyExpiresBefore` is excluded before grouping). */
+  replyExpiresBefore?: number;
   /**
    * The clock `until` is compared with. Absent, every snooze passed in counts as active: the
    * daemon's sweep deletes a snooze once it is due, and its broadcast is what brings the row
@@ -517,16 +660,22 @@ export interface AttentionInput {
  */
 export function attentionDismissalKeys(item: AttentionItem): AttentionDismissalKey[] {
   switch (item.kind) {
+    case "workflow_run":
+      return [{ itemId: item.id, occurrence: item.attention.stopKey }];
     case "session_reviews":
       return item.reviews.map((review) => ({ itemId: reviewDismissalId(review.id), occurrence: questionOccurrence(review) }));
+    case "authoring_card":
+      // The question's own key, so a card dismissed while its requester was live stays dismissed.
+      return [{ itemId: reviewDismissalId(item.review.id), occurrence: questionOccurrence(item.review) }];
     case "ensemble_decision":
       return [{ itemId: item.id, occurrence: "" }];
     case "session_dialog": {
+      const dialog = activePaneDialog(item.session);
+      if (item.policy !== "optional") return [];
       // Each option's number with its label, as `dialogIdentity` reads a menu: the same labels
       // renumbered pick different rows, so that is a different menu. Not `dialogIdentity`
       // itself, which also counts a driver dialog's request id - a new id for the same
       // question asked again would bring back a menu the operator dismissed.
-      const dialog = activePaneDialog(item.session);
       return [{
         itemId: item.id,
         occurrence: occurrenceOf(
@@ -549,6 +698,19 @@ export function attentionDismissalKeys(item: AttentionItem): AttentionDismissalK
       return [{ itemId: item.id, occurrence: occurrenceOf(item.session.state, item.activity) }];
     case "parked_finalization":
       return [{ itemId: item.id, occurrence: occurrenceOf(item.error) }];
+    case "worktree_cleanup": {
+      if (item.state.capability === "inspect") {
+        return item.state.issues.flatMap(issue => issue.recovery ? [cleanupCaseKey(issue.recovery)] : []);
+      }
+      const sorted = [...item.state.issues]
+        .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+        .flatMap((issue) => [issue.id, issue.reason, issue.cleanable ? "1" : "0"]);
+      return [{ itemId: item.id, occurrence: occurrenceOf(String(item.state.resurfaceRevision), ...sorted) }];
+    }
+    case "system_alert":
+      // The inbox's own way out is Acknowledge, which the daemon records on the alert. The occurrence
+      // is the alert's revision, so a row dismissed by key returns when its problem changes.
+      return [{ itemId: item.id, occurrence: String(item.notification.occurrenceRevision) }];
     case "session_control_request":
       // The inbox is the only answer surface. Decline settles the waiting MCP call.
       return [];
@@ -562,6 +724,9 @@ export function attentionDismissalKeys(item: AttentionItem): AttentionDismissalK
       return [];
     case "session_stuck":
       return [stallDismissalKey(item.session.id, item.stall)];
+    case "session_context":
+      // Each refused turn is a new occurrence, so a dismissed row comes back on the next one.
+      return [{ itemId: item.id, occurrence: occurrenceOf(String(item.notice.at), item.notice.message) }];
   }
 }
 
@@ -588,7 +753,7 @@ export function stallDismissalKey(
 export const FOREVER_OCCURRENCE = "forever";
 
 /**
- * The key a Stuck row's Dismiss writes under the `inbox-title-bar` preview: this session and
+ * The key a Stuck row's Dismiss writes under the `inbox-title-bar` flag: this session and
  * this rule, for good. One row per session and rule, so dismissing a second rule never
  * overwrites the first (`attention_dismissals.item_id` is unique).
  */
@@ -615,7 +780,47 @@ export function isReportDismissed(report: Pick<ReportItem, "rootId">, dismissed:
 }
 
 /**
- * Whether a stall is dismissed: under the `inbox-title-bar` preview (`rules`), for its rule on its
+ * Facts that govern whether a waiting Report is currently visible in the Inbox.
+ * Passed to `isReportVisibleInInbox` by the shared fold, the daemon report/reply owners,
+ * and singular voice targeting so every surface applies the exact same visibility rules.
+ */
+export interface ReportInboxVisibilityContext {
+  /** Whether the `inbox-title-bar` / Inbox Rules model is enabled. */
+  inboxRules?: boolean;
+  /** Category visibility toggles (`ui.inbox.categories`). */
+  categories?: InboxCategories;
+  /** Legacy reports-in-inbox toggle (`ui.alerts.reportsInInbox`, honored when `inboxRules` is off). */
+  reportsInInbox?: boolean;
+  /** Active dismissals map (`itemId -> occurrence`), honored when `inboxRules` is on. */
+  dismissed?: ReadonlyMap<string, string> | null;
+  /** Muted report author keys, honored for Inbox visibility when `inboxRules` is off. */
+  mutedAuthors?: ReadonlySet<string> | null;
+}
+
+/**
+ * Single source of truth for whether a Report is visible in the Inbox.
+ *
+ * Under `inboxRules`, visibility follows the Reports category toggle and chain-root dismissals
+ * (report mutes silence notifications/announcements only). Outside `inboxRules`, visibility
+ * follows `reportsInInbox`, the Reports category toggle, and legacy `mutedAuthors`.
+ */
+export function isReportVisibleInInbox(
+  report: Pick<ReportItem, "rootId" | "author" | "readAt" | "supersededBy">,
+  context: ReportInboxVisibilityContext,
+): boolean {
+  if (!reportToRead(report)) return false;
+  if (context.inboxRules) {
+    if (!inboxCategoryOn(context.categories, "reports")) return false;
+    return !isReportDismissed(report, context.dismissed ?? null);
+  }
+  if (context.reportsInInbox === false) return false;
+  if (!inboxCategoryOn(context.categories, "reports")) return false;
+  if (context.mutedAuthors?.has(report.author.key)) return false;
+  return true;
+}
+
+/**
+ * Whether a stall is dismissed: under the `inbox-title-bar` flag (`rules`), for its rule on its
  * session (`stallRuleDismissalKey`); and always by the legacy `stuck:<sessionId>` row at its kind
  * and fingerprint, so a dismissal stored before the preview keeps working. Without the preview a
  * rule row is not read, so turning the flag off restores today's kind-plus-fingerprint rule. Pre-upgrade reason hashes are read only for stalls that arrived without
@@ -647,7 +852,7 @@ export function legacyStallDismissalUpgrade(stall: ObservedStall, stored: Readon
 }
 
 /** A question's own dismissal key, separate from its session's row so each is dismissed alone. */
-function reviewDismissalId(reviewId: string): string {
+export function reviewDismissalId(reviewId: string): string {
   return `review:${reviewId}`;
 }
 
@@ -659,9 +864,21 @@ const QUESTION_OCCURRENCE = "";
  * asked for that reminder, so a question they had hidden from the inbox shows again when it
  * returns - and again on each later return, which is a new reminder each time.
  */
-function questionOccurrence(review: ReviewItem): string {
+export function questionOccurrence(review: Pick<ReviewItem, "snooze">): string {
   const reminded = review.snooze?.remindedAt;
   return reminded == null ? QUESTION_OCCURRENCE : occurrenceOf("reminder", String(reminded));
+}
+
+/**
+ * Whether a pending question is currently dismissed at its active occurrence. Shared by the Inbox
+ * fold, the daemon's session counts, and the session page so every surface agrees on which
+ * questions still require operator attention and which are reopened by a later reminder.
+ */
+export function isReviewDismissed(
+  review: Pick<ReviewItem, "id" | "snooze">,
+  dismissed: ReadonlyMap<string, string> | null | undefined,
+): boolean {
+  return !!dismissed && dismissed.get(reviewDismissalId(review.id)) === questionOccurrence(review);
 }
 
 /**
@@ -687,6 +904,44 @@ function isDismissed(item: AttentionItem, dismissed: ReadonlyMap<string, string>
   if (item.kind === "session_stuck") return isStallDismissed(item.stall, dismissed, rules);
   const keys = attentionDismissalKeys(item);
   return keys.length > 0 && keys.every((key) => dismissed.get(key.itemId) === key.occurrence);
+}
+
+/** Also supplies Idle's links before the board order decides which stalls the Inbox keeps. */
+export function workflowInboxRows(
+  input: Pick<AttentionInput, "workflowRuns" | "categories" | "dismissed" | "snoozes" | "now">,
+  reviewSessionById: ReadonlyMap<string, Session>,
+) {
+  const claimedSessions = new Set<string>();
+  const snoozedWorkflowRuns: SnoozedWorkflowRow[] = [];
+  const workflowRows: WorkflowRunRow[] = [];
+  const claimedRuns = new Set<string>();
+  for (const run of input.workflowRuns ?? []) {
+    const { sessionId } = run;
+    const session = sessionId && reviewSessionById.get(sessionId);
+    if (!session || claimedRuns.has(run.id)) continue;
+    const attention = liveWorkflowAttention(run, session, input.now);
+    if (!attention) continue;
+    // A hidden or deferred stop must not resurface as a parked stall or session backstop.
+    claimedRuns.add(run.id);
+    claimedSessions.add(session.id);
+    if (!inboxCategoryOn(input.categories, "workflowRuns")) continue;
+    const id = workflowItemId(run.id);
+    if (input.dismissed?.get(id) === attention.stopKey) continue;
+    const snoozeId = workflowSnoozeId(run.id, attention.stopKey);
+    const snooze = input.snoozes?.get(snoozeId);
+    if (snooze?.rule === "workflow-run" && (input.now === undefined || input.now < snooze.until)) {
+      snoozedWorkflowRuns.push({ kind: "workflow_run", id: snoozeId, session, run, attention, until: snooze.until });
+      continue;
+    }
+    workflowRows.push({
+      id, kind: "workflow_run", run, session, attention,
+      moves: workflowAttentionMoves,
+    });
+  }
+  workflowRows.sort((a, b) =>
+    Number(a.attention.need === "stall") - Number(b.attention.need === "stall")
+    || a.attention.since - b.attention.since || a.id.localeCompare(b.id));
+  return { workflowRows, snoozedWorkflowRuns, claimedRuns, claimedSessions };
 }
 
 /**
@@ -728,6 +983,10 @@ export function foldAttention(input: AttentionInput): AttentionFold {
   const items: AttentionItem[] = [];
   const dismissed = input.dismissed ?? NOTHING_DISMISSED;
   const sessionById = new Map(input.sessions.map((s) => [s.id, s]));
+  const reviewSessions = input.reviewSessions ?? input.sessions;
+  const reviewSessionById = reviewSessions === input.sessions
+    ? sessionById
+    : new Map(reviewSessions.map((session) => [session.id, session]));
   const summaryByRun = new Map(input.ensembles.map((e) => [e.id, e]));
   /** Sessions that already own a row, so the section (6) backstop cannot double-count them. */
   const represented = new Set<string>();
@@ -763,10 +1022,18 @@ export function foldAttention(input: AttentionInput): AttentionFold {
   // every question was dismissed is amber, and leaving it unclaimed would let the backstop in
   // section (6) redraw it as "Waiting on you" - the dismissed row popping back under a new name.
   const bySession = new Map<string, ReviewItem[]>();
+  const strandedCards: AttentionItem[] = [];
   for (const review of input.reviews) {
-    const session = sessionById.get(review.sessionId);
-    if (!session || isSettling(session)) continue;
-    if (dismissed.get(reviewDismissalId(review.id)) === questionOccurrence(review)) {
+    if (review.status !== "pending") continue;
+    const session = reviewSessionById.get(review.sessionId);
+    if (!session || isSettling(session)) {
+      // A workflow authoring card outlives its requester: its own row, so it stays answerable.
+      if (isWorkflowAuthoringCard(review) && !isReviewDismissed(review, dismissed)) {
+        strandedCards.push({ kind: "authoring_card", id: `authoring-card:${review.id}`, review, requester: session ?? null });
+      }
+      continue;
+    }
+    if (isReviewDismissed(review, dismissed)) {
       represented.add(session.id);
       continue;
     }
@@ -777,9 +1044,9 @@ export function foldAttention(input: AttentionInput): AttentionFold {
   // Sessions that have stopped on their questions lead, then oldest question first. A row of
   // message-mode questions whose agent is still working past them waits below
   // every stopped one: it is owed an answer, but nothing has stopped for it yet.
-  const pausedResidents = pausedResidentSessionIds(input.residentRuns, input.sessions);
+  const pausedResidents = pausedResidentSessionIds(input.residentRuns, reviewSessions);
   const groups = [...bySession.entries()].map(([sessionId, reviews]) => {
-    const session = sessionById.get(sessionId)!;
+    const session = reviewSessionById.get(sessionId)!;
     const residentPaused = pausedResidents.has(sessionId);
     return {
       session,
@@ -806,35 +1073,27 @@ export function foldAttention(input: AttentionInput): AttentionFold {
     });
   }
 
+  // Oldest card first. They claim no session: a settling requester has no fleet amber to claim.
+  strandedCards.sort((a, b) => {
+    const left = (a as Extract<AttentionItem, { kind: "authoring_card" }>).review;
+    const right = (b as Extract<AttentionItem, { kind: "authoring_card" }>).review;
+    return left.createdAt - right.createdAt || (left.id < right.id ? -1 : 1);
+  });
+  items.push(...strandedCards);
+
+  const { workflowRows, snoozedWorkflowRuns, claimedRuns, claimedSessions } = workflowInboxRows(input, reviewSessionById);
+  for (const sessionId of claimedSessions) represented.add(sessionId);
+  items.push(...workflowRows);
+
   for (const item of controlRequestItems(input.sessions)) {
     represented.add(item.session.id);
     items.push(item);
   }
 
-  // (3) Any session parked on a TUI/driver menu. A deep link, not an answer surface: a pane
-  // dialog and a review are two wire protocols, and only the review's is session-agnostic
-  // today. NOT deduplicated against section 2 - a session can hold both, and answering one
-  // does not clear the other.
-  //
-  // This used to be `s.task?.ensemble && activePaneDialog(s)`, on the reasoning that an
-  // ordinary session parked on a menu "is already amber on the fleet and is not duplicated
-  // here" (phase-4 dossier 5.1(c)). That reasoning assumed the two pulse segments were meant
-  // to describe different sets. They are meant to describe different UNITS of the same set,
-  // and under the narrow filter a lone session sitting on a permission prompt - the most
-  // definitively blocked thing the board can show - produced `1 need you` beside an inbox
-  // that opened empty.
-  const dialogs = input.sessions
-    .filter((s) => activePaneDialog(s))
-    .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : a.id < b.id ? -1 : 1));
-  for (const session of dialogs) {
-    represented.add(session.id);
-    items.push({
-      kind: "session_dialog",
-      id: `dialog:${session.id}`,
-      session,
-      context: contextFor(session),
-      prompt: activePaneDialog(session)?.prompt ?? null,
-    });
+  // (3) A review and a live menu can coexist. Each needs its own answer.
+  for (const item of dialogItems(reviewSessions, contextFor, sessionById)) {
+    represented.add(item.session.id);
+    items.push(item);
   }
 
   // (4) and (5) Pipelines whose lifecycle or engine stopped for a person.
@@ -906,13 +1165,15 @@ export function foldAttention(input: AttentionInput): AttentionFold {
   // BEFORE the backstop for the reason the pipeline sections are: the backstop claims what
   // nothing else did, and a stuck session it had already drawn as "Waiting on you" would be one
   // problem shown twice. A session with questions keeps its question row; only the backstop
-  // yields. A stall for a session the fleet no longer holds, or one on its way out, is dropped:
-  // there is nothing left to nudge. Longest stuck leads; ties break on the session id.
+  // yields. A stall for a session the fleet no longer holds, one on its way out, or one currently
+  // working is dropped: nudges are withdrawn as soon as a session enters `working` and never
+  // surfaced in the Inbox while `working`. Longest stuck leads; ties break on the session id.
   for (const stall of [...(input.stalls ?? [])].sort(
     (a, b) => b.forMs - a.forMs || (a.sessionId < b.sessionId ? -1 : 1),
   )) {
+    if (stall.kind === "workflow-parked" && stall.workflowRunId && claimedRuns.has(stall.workflowRunId)) continue;
     const session = sessionById.get(stall.sessionId);
-    if (!session || isSettling(session)) continue;
+    if (!session || isSettling(session) || session.state === "working" || session.state === "starting") continue;
     const item: AttentionItem = {
       kind: "session_stuck",
       id: stallDismissalKey(session.id, stall).itemId,
@@ -940,12 +1201,30 @@ export function foldAttention(input: AttentionInput): AttentionFold {
     if (snooze && snooze.rule === stall.kind && (input.now === undefined || input.now < snooze.until)) {
       represented.add(session.id);
       if (inboxCategoryOn(input.categories, "stuck")) {
-        snoozedStuck.push({ id: item.id, session, stall, until: snooze.until });
+        snoozedStuck.push({ kind: "session_stuck", id: item.id, session, stall, until: snooze.until });
       }
       continue;
     }
     represented.add(session.id);
     items.push(item);
+  }
+
+  // (7b) Sessions whose last turn did not fit their model's context window. Before the backstop,
+  // which would otherwise draw a resident paused for it as "Waiting on you" with no explanation.
+  // Newest refusal first; ties break on the session id. From every live session, system residents
+  // included: a refused Copilot turn has a row too, which opens its console.
+  for (const session of reviewSessions
+    .filter((s) => s.contextNotice?.kind === "turn_overflow" && !isSettling(s))
+    .sort((a, b) => b.contextNotice!.at - a.contextNotice!.at || (a.id < b.id ? -1 : 1))) {
+    const item: AttentionItem = {
+      kind: "session_context",
+      id: `context:${session.id}`,
+      session,
+      notice: session.contextNotice!,
+      context: contextFor(session),
+    };
+    represented.add(session.id);
+    if (!isDismissed(item, dismissed)) items.push(item);
   }
 
   // (6) The backstop: sessions the fleet paints amber that nothing above accounts for. See
@@ -965,7 +1244,7 @@ export function foldAttention(input: AttentionInput): AttentionFold {
   for (const session of blocked) {
     items.push({
       kind: "session_blocked",
-      id: `blocked:${session.id}`,
+      id: blockedSessionItemId(session.id),
       session,
       context: contextFor(session),
       activity: (session.task && residentPauses.get(session.task.id)) || session.activity,
@@ -986,6 +1265,41 @@ export function foldAttention(input: AttentionInput): AttentionFold {
     });
   }
 
+  // (8b) Worktrees automatic cleanup left alone because only the operator can decide. One
+  // consolidated row while at least one issue is flagged and no Q&A investigation is in flight.
+  const cleanup = input.worktreeCleanupAttention;
+  const worktreeCleanup = cleanup?.capability === "inspect"
+    ? { ...cleanup, issues: cleanup.issues.filter(issue => issue.recovery && !caseDismissed(issue.recovery, dismissed) &&
+        cleanupSnoozedUntil(cleanupCaseKey(issue.recovery).itemId, input.snoozes, input.now) === null) }
+    : cleanup;
+  // Dismissed for a period, the card stays away for all of it, whatever is flagged meanwhile.
+  const cardSnoozed = cleanup?.capability === "inspect" &&
+    cleanupSnoozedUntil(CLEANUP_CARD_ITEM_ID, input.snoozes, input.now) !== null;
+  if (!cardSnoozed && worktreeCleanup && worktreeCleanup.issues.length > 0 && worktreeCleanup.pendingQuestion === null) {
+    items.push({
+      kind: "worktree_cleanup",
+      id: CLEANUP_CARD_ITEM_ID,
+      state: worktreeCleanup,
+    });
+  }
+
+  // (8c) Mission Control's own open alerts, longest open first. A snooze moves one to the Snoozed
+  // tab whichever flags are on; the daemon drops that snooze when the alert's problem changes.
+  const snoozedSystemAlerts: SnoozedSystemAlertRow[] = [];
+  if (inboxCategoryOn(input.categories, "systemAlerts")) {
+    for (const notification of [...(input.systemNotifications ?? [])]
+      .sort((a, b) => a.firstSeenAt - b.firstSeenAt || (a.id < b.id ? -1 : 1))) {
+      const id = systemAlertItemId(notification.id);
+      const snooze = input.snoozes?.get(id);
+      if (snooze?.rule === "system-alert" && (input.now === undefined || input.now < snooze.until)) {
+        snoozedSystemAlerts.push({ kind: "system_alert", id, notification, until: snooze.until });
+      } else {
+        items.push({ kind: "system_alert", id, notification });
+      }
+    }
+    snoozedSystemAlerts.sort((a, b) => a.until - b.until || (a.id < b.id ? -1 : 1));
+  }
+
   // (9) Dispatches that did not start, oldest failure first like every other section.
   if (input.launchFailures) {
     for (const group of openLaunchFailureGroups(input.tasks ?? []).reverse()) {
@@ -993,32 +1307,78 @@ export function foldAttention(input: AttentionInput): AttentionFold {
     }
   }
 
-  // (10) Filed voice Replies, one row per speaker, speakers ordered by their oldest Reply.
-  const repliesBySpeaker = new Map<string, VoiceReplyItem[]>();
-  for (const reply of input.voiceReplies ?? []) {
-    if (input.mutedReplySpeakers?.has(reply.author.key)) continue;
-    const group = repliesBySpeaker.get(reply.author.key);
-    if (group) group.push(reply);
-    else repliesBySpeaker.set(reply.author.key, [reply]);
-  }
-  const byFiling = (a: VoiceReplyItem, b: VoiceReplyItem) => a.filedAt - b.filedAt || (a.id < b.id ? -1 : 1);
-  for (const [speakerKey, replies] of [...repliesBySpeaker.entries()]
-    .map(([key, group]) => [key, [...group].sort(byFiling)] as const)
-    .sort(([keyA, a], [keyB, b]) => byFiling(a[0]!, b[0]!) || (keyA < keyB ? -1 : 1))) {
-    const newest = replies.at(-1)!;
-    items.push({ kind: "voice_replies", id: "voice-replies:" + speakerKey, speakerKey, authorName: reportAuthorLabel(newest.author), replies });
+  // (10) & (11) Filter visible Reports and Replies FIRST using the shared visibility predicate,
+  // pair verified matches under `focused-inbox`, then group remaining standalone Replies so pairing
+  // removes attached extras before partitioning and counts each visible pair once under Reports.
+  const reportVisibility: ReportInboxVisibilityContext = {
+    inboxRules: input.inboxRules,
+    categories: input.categories,
+    dismissed: input.dismissed ?? null,
+    mutedAuthors: input.mutedAuthors ?? null,
+  };
+  const visibleReports = (input.reports ?? []).filter((report) =>
+    isReportVisibleInInbox(report, reportVisibility),
+  );
+
+  let pairedReplyByReportId: ReadonlyMap<string, VoiceReplyItem> | null = null;
+  let replyMembershipRevision: string | undefined;
+
+  if (input.focusedInbox) {
+    const visibleReplies = filterVisibleReplies({
+      voiceReplies: input.voiceReplies,
+      mutedReplySpeakers: input.mutedReplySpeakers,
+      categories: input.categories,
+      replyExpiresBefore: input.replyExpiresBefore,
+    });
+
+    const pairProjection = projectReportReplyPairs({ visibleReports, visibleReplies });
+    pairedReplyByReportId = pairProjection.pairedReplyByReportId;
+    let effectivePairedReplyIds: ReadonlySet<string> = pairProjection.pairedReplyIds;
+    if (input.pairedReplyIds && input.pairedReplyIds.size > 0) {
+      const merged = new Set(pairProjection.pairedReplyIds);
+      for (const id of input.pairedReplyIds) merged.add(id);
+      effectivePairedReplyIds = merged;
+    }
+
+    const replyGroups = projectVisibleReplyGroups({
+      voiceReplies: visibleReplies,
+      pairedReplyIds: effectivePairedReplyIds,
+    });
+    replyMembershipRevision = standaloneReplyMembershipRevision(replyGroups, effectivePairedReplyIds);
+    for (const group of replyGroups) {
+      items.push({
+        kind: "voice_replies",
+        id: group.cardKey,
+        speakerKey: group.speakerKey,
+        authorName: group.authorName,
+        replies: [...group.replies],
+        groupKey: group.groupKey,
+        conversationGrouped: true,
+        snapshotToken: group.snapshotToken,
+      });
+    }
+  } else {
+    const repliesBySpeaker = new Map<string, VoiceReplyItem[]>();
+    for (const reply of input.voiceReplies ?? []) {
+      if (input.mutedReplySpeakers?.has(reply.author.key)) continue;
+      const group = repliesBySpeaker.get(reply.author.key);
+      if (group) group.push(reply);
+      else repliesBySpeaker.set(reply.author.key, [reply]);
+    }
+    const byFiling = (a: VoiceReplyItem, b: VoiceReplyItem) => a.filedAt - b.filedAt || (a.id < b.id ? -1 : 1);
+    for (const [speakerKey, replies] of [...repliesBySpeaker.entries()]
+      .map(([key, group]) => [key, [...group].sort(byFiling)] as const)
+      .sort(([keyA, a], [keyB, b]) => byFiling(a[0]!, b[0]!) || (keyA < keyB ? -1 : 1))) {
+      const newest = replies.at(-1)!;
+      items.push({ kind: "voice_replies", id: "voice-replies:" + speakerKey, speakerKey, authorName: reportAuthorLabel(newest.author), replies });
+    }
   }
 
   // (11) Agent reports waiting to be read, one row per author. A report that replaced another keeps
   // the place of the first report of its chain (`rootCreatedAt`), so an update does not jump the
   // queue; authors are ordered by their oldest report, so the longest wait still leads.
   const reportsByAuthor = new Map<string, ReportItem[]>();
-  for (const report of input.reports ?? []) {
-    if (!reportToRead(report) || input.mutedAuthors?.has(report.author.key)) continue;
-    // Under the preview, a report dismissed by its chain's root stays out, and so does every later
-    // version of it. It is not marked read: its conversation entry is unchanged. With the preview
-    // off a stored report dismissal is ignored, so turning the flag off restores the legacy list.
-    if (input.inboxRules && isReportDismissed(report, input.dismissed ?? null)) continue;
+  for (const report of visibleReports) {
     const group = reportsByAuthor.get(report.author.key);
     if (group) group.push(report);
     else reportsByAuthor.set(report.author.key, [report]);
@@ -1029,7 +1389,24 @@ export function foldAttention(input: AttentionInput): AttentionFold {
     .map(([key, group]) => [key, [...group].sort(byQueuePlace)] as const)
     .sort(([keyA, a], [keyB, b]) => byQueuePlace(a[0]!, b[0]!) || (keyA < keyB ? -1 : 1))) {
     const newest = reports.reduce((latest, report) => (report.createdAt > latest.createdAt ? report : latest));
-    items.push({ kind: "agent_reports", id: `agent-reports:${authorKey}`, authorKey, authorName: reportAuthorLabel(newest.author), reports });
+    let pairedReplies: Record<string, VoiceReplyItem> | undefined;
+    if (pairedReplyByReportId && pairedReplyByReportId.size > 0) {
+      for (const report of reports) {
+        const paired = pairedReplyByReportId.get(report.id);
+        if (paired) {
+          pairedReplies ??= {};
+          pairedReplies[report.id] = paired;
+        }
+      }
+    }
+    items.push({
+      kind: "agent_reports",
+      id: `agent-reports:${authorKey}`,
+      authorKey,
+      authorName: reportAuthorLabel(newest.author),
+      reports,
+      ...(pairedReplies ? { pairedReplies } : {}),
+    });
   }
 
   // Every other dismissed row leaves LAST, after every section has claimed its sessions, for
@@ -1044,6 +1421,7 @@ export function foldAttention(input: AttentionInput): AttentionFold {
   const categories = input.categories;
   const listed = categories && Object.values(categories).includes(false)
     ? items.filter((item) => {
+        if (item.kind === "session_dialog" && item.policy !== "optional") return true;
         const category = INBOX_CATEGORY_OF_KIND[item.kind];
         return category === null || inboxCategoryOn(categories, category);
       })
@@ -1053,19 +1431,73 @@ export function foldAttention(input: AttentionInput): AttentionFold {
       ? listed
       // Report rows are never dismissed: Mark read is how a report leaves, and their empty key
       // list must never be read as "every key dismissed" by a later change to `isDismissed`.
-      : listed.filter((item) => item.kind === "session_reviews" || item.kind === "agent_reports" || item.kind === "voice_replies" ||
+      : listed.filter((item) => item.kind === "session_reviews" || item.kind === "authoring_card" || item.kind === "agent_reports" || item.kind === "voice_replies" ||
         item.kind === "launch_failure" || !isDismissed(item, dismissed, input.inboxRules));
   let total = 0;
   let toRead = 0;
   for (const item of visible) {
     if (item.kind === "agent_reports") toRead += item.reports.length;
-    else if (item.kind === "voice_replies") toRead += item.replies.length;
+    else if (item.kind === "voice_replies") toRead += item.conversationGrouped ? 1 : item.replies.length;
     // Counted by the top bar's own `did not start` figure, never as an answer owed.
     else if (item.kind !== "launch_failure") total += item.kind === "session_reviews" ? item.reviews.length : 1;
   }
-  if (!input.inboxRules) return { items: visible, total, toRead };
+  const extra = {
+    ...(replyMembershipRevision !== undefined ? { replyMembershipRevision } : {}),
+    ...(snoozedWorkflowRuns.length ? { snoozedWorkflowRuns } : {}),
+    ...(snoozedSystemAlerts.length ? { snoozedSystemAlerts } : {}),
+  };
+  if (!input.inboxRules) return { items: visible, total, toRead, ...extra };
   snoozedStuck.sort((a, b) => a.until - b.until || (a.id < b.id ? -1 : 1));
-  return { items: visible, total, toRead, snoozedStuck };
+  return { items: visible, total, toRead, snoozedStuck, ...extra };
+}
+
+/**
+ * An approval must stay reachable until answered or withdrawn. A terminal exposes no
+ * reliable kind, so keep every single-choice menu with actual options. Never infer an
+ * approval (or a safe answer) from an agent's wording.
+ */
+function dialogPolicy(dialog: PaneDialog): "permission" | "required" | "optional" {
+  switch (dialog.kind) {
+    case "permission":
+    case "approval":
+    case "trust":
+      return "permission";
+    case "plan":
+      return "required";
+    case "question":
+      return dialog.operatorInboxOnly ? "required" : "optional";
+    case undefined:
+      return dialog.operatorInboxOnly || (!dialog.multiSelect && dialog.options.length > 0) ? "required" : "optional";
+  }
+}
+
+/** Without a fleet lookup only required dialogs can be shown, even during dismissal recovery. */
+function dialogItems(
+  sessions: readonly Session[],
+  contextFor: (session: Session) => string | null,
+  fleet?: ReadonlyMap<string, Session>,
+) {
+  return sessions.flatMap(session => {
+    const dialog = activePaneDialog(session);
+    if (!dialog) return [];
+    const policy = dialogPolicy(dialog);
+    if (policy === "optional" && !fleet?.has(session.id)) return [];
+    return [{
+      kind: "session_dialog" as const,
+      id: `dialog:${session.id}`,
+      policy,
+      session,
+      context: contextFor(session),
+      prompt: dialog.prompt ?? null,
+    }];
+  }).sort((a, b) =>
+    Number(b.policy === "permission") - Number(a.policy === "permission") ||
+    (a.session.name < b.session.name ? -1 : a.session.name > b.session.name ? 1 : a.id < b.id ? -1 : 1));
+}
+
+/** A hook can announce a wait before the session supplies its answerable menu. */
+export function blockedSessionItemId(sessionId: string): string {
+  return `blocked:${sessionId}`;
 }
 
 function controlRequestItems(sessions: readonly Session[]) {
@@ -1086,13 +1518,13 @@ const NOTHING_DISMISSED: ReadonlyMap<string, string> = new Map();
 /**
  * The fold while the operator's dismissals are unknown: still loading, or unreadable for as long
  * as the read keeps failing. Every row that can be dismissed is held back, because drawing one
- * over "nothing dismissed" would bring back rows the operator hid. Session control requests and reports have their
+ * over "nothing dismissed" would bring back rows the operator hid. Required dialogs, session control requests and reports have their
  * own resolution actions and stay available while dismissals load.
  *
- * `rules` is the `inbox-title-bar` preview's: its `categories` leave out a category that is off,
+ * `rules` is the `inbox-title-bar` flag's: its `categories` leave out a category that is off,
  * as the full fold does, and with `inboxRules` a report can be dismissed by its root, so reports
  * are held back with every other dismissible row. Without `rules` the result is unchanged.
- * `launchFailureTasks`, under the `inbox-launch-failures` preview, keeps the Did not start rows:
+ * `launchFailureTasks`, under the `inbox-launch-failures` flag, keeps the Did not start rows:
  * their dismissal is the failure's own, so nothing about them is unknown. `voiceReplies` keeps the
  * Replies rows for the same reason: Mark read is their only way out, so no dismissal can hide one.
  */
@@ -1101,8 +1533,10 @@ export function foldWhileDismissalsUnknown(
   controlRequestSessions: readonly Session[] = [],
   mutedAuthors?: ReadonlySet<string>,
   rules?: {
+    reviewSessions?: readonly Session[];
     categories?: InboxCategories; inboxRules?: boolean; launchFailureTasks?: readonly Task[];
     voiceReplies?: readonly VoiceReplyItem[]; mutedReplySpeakers?: ReadonlySet<string>;
+    focusedInbox?: boolean; pairedReplyIds?: ReadonlySet<string>; replyExpiresBefore?: number;
   },
 ): AttentionFold {
   const heldReports = rules?.inboxRules || !inboxCategoryOn(rules?.categories, "reports") ? undefined : reports;
@@ -1115,8 +1549,13 @@ export function foldWhileDismissalsUnknown(
     ...(mutedAuthors ? { mutedAuthors } : {}),
     ...(rules?.launchFailureTasks ? { tasks: rules.launchFailureTasks, launchFailures: true } : {}),
     ...(heldReplies ? { voiceReplies: heldReplies, ...(rules?.mutedReplySpeakers ? { mutedReplySpeakers: rules.mutedReplySpeakers } : {}) } : {}),
+    ...(rules?.focusedInbox ? { focusedInbox: true } : {}),
+    ...(rules?.pairedReplyIds ? { pairedReplyIds: rules.pairedReplyIds } : {}),
+    ...(rules?.replyExpiresBefore !== undefined ? { replyExpiresBefore: rules.replyExpiresBefore } : {}),
   });
   const requests = inboxCategoryOn(rules?.categories, "sessionControl") ? controlRequestItems(controlRequestSessions) : [];
-  const held = { ...reportFold, items: [...requests, ...reportFold.items], total: requests.length };
+  const dialogs = dialogItems(rules?.reviewSessions ?? controlRequestSessions, session =>
+    session.task?.ensemble ? ensembleRunContext(session.task.ensemble, null) : null);
+  const held = { ...reportFold, items: [...requests, ...dialogs, ...reportFold.items], total: requests.length + dialogs.length };
   return rules?.inboxRules ? { ...held, snoozedStuck: [] } : held;
 }

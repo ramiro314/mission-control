@@ -73,6 +73,15 @@ test("the scrub keeps the run's own temp root, and only those exact names", () =
   }
 });
 
+// `playwright.config.ts` pins `MISSION_LAUNCHCTL_BIN` to a failing fake so nothing the suite
+// starts reaches the real launchd. The scrub keeps that exact name and no sibling.
+test("the scrub keeps the suite's launchctl pin, and only that exact name", () => {
+  assert.equal(isLauncherSessionVariable("MISSION_LAUNCHCTL_BIN"), false);
+  for (const name of ["MISSION_LAUNCHCTL_BIN_EXTRA", "MISSION_GH_BIN", "FLEET_LAUNCHCTL_BIN"]) {
+    assert.equal(isLauncherSessionVariable(name), true, name);
+  }
+});
+
 // The wiring: Playwright forks its workers from the runner's `process.env` after global
 // setup, so the scrub only protects the daemons if global setup applies it there, and applies
 // it before anything in setup can stop. An over-limit worker count is refused before the host

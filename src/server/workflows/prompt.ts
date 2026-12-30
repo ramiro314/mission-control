@@ -66,8 +66,9 @@ export function buildPersonaPrompt(
   reviewInput?: WorkflowPersonaReviewInput,
   citations = frozenPersonaCitations(context.evidence),
   evidenceNotes: "full" | "brief" = "full",
+  omissions: readonly { id: string; name: string }[] = [],
 ): string {
-  const render = (compact: boolean) => renderPersonaPrompt(persona, context, operatorDirective, checkEvidence, reviewInput, citations, compact, evidenceNotes);
+  const render = (compact: boolean) => renderPersonaPrompt(persona, context, operatorDirective, checkEvidence, reviewInput, citations, compact, evidenceNotes, omissions);
   if (evidenceNotes === "brief") return render(true);
   const prompt = render(false);
   // A UTF-8 correction uses at most one UTF-16 code unit per byte. Keep the full
@@ -80,6 +81,7 @@ function renderPersonaPrompt(
   persona: PersonaSnapshot, context: WorkflowContextSnapshot, operatorDirective: WorkflowPersonaDirectiveSnapshot | null,
   checkEvidence: readonly WorkflowCheckEvidence[], reviewInput: WorkflowPersonaReviewInput | undefined,
   citations: PersonaCitations, compact: boolean, evidenceNotes: "full" | "brief",
+  omissions: readonly { id: string; name: string }[],
 ): string {
   // JSON escapes line breaks inside strings. Even a bounded prefix of pretty JSON
   // cannot put a closing Markdown fence on its own line.
@@ -123,6 +125,11 @@ function renderPersonaPrompt(
       evidenceLabel: "diff, transcript, Check, text artifact, image, and standards content",
     }),
     "",
+    ...(omissions.length ? [
+      "The workflow operator excluded these review members. Their routing results provide no proof.",
+      ...jsonBlock("omitted-workflow-members", omissions),
+      "",
+    ] : []),
     "# Original human intent",
     "Review contract (durable objective; historical runs retain their captured goal):",
     boundedSection(context.primaryGoal.rawPrompt),
@@ -173,9 +180,9 @@ function renderPersonaPrompt(
     "Judge the evidence available at this Persona stage. Pull-request checks, remote CI, and Inspector findings may be later workflow stages, so their absence is not a failure unless the original human intent, operator directive, or published Persona guidance explicitly requires them now.",
     "A criterion marked deferredToAction=pull_request in the daemon result remains owed by the workflow publication action. Do not require its PR URL or publication proof before that action. Implementation and verification evidence are still required now."
       + explanation(" This deferral is not satisfaction or permission to skip publication."),
-    "Before the Pull Request action, review the work and locally inspectable deliverables. Review draft PR title and body content, including required deviation notes, against the human requirements."
-      + explanation(" Do not demand a published PR URL, remotely published title/body, or confirmation that notes were posted for a criterion the daemon marks deferredToAction=pull_request before that action can run, including on later repair rounds. The Pull Request action verifies publication when it creates or updates the PR; a request to open a PR does not move that obligation ahead of review.")
-      + " This does not waive draft content, implementation, tests, or other substantive checks, including tests of PR-handling behavior. After publication, judge any supplied publication evidence normally.",
+    "Review implementation, plans, documentation and local evidence, including tests of PR behavior. Do not require a PR candidate by default. Review proposed PR wording when explicitly required at this stage. Defer only criteria marked deferredToAction=pull_request by the daemon. The publishing session writes and verifies required notes and attachments at publication. After publication, judge supplied evidence normally."
+      + explanation(" A session can demonstrate an implementation with focused test output before it has a PR description. Check that the supplied proof covers the requested behavior, including negative cases. For publication requirements, distinguish a missing local deliverable from a later GitHub operation. For example, review a required screenshot now and leave verification of its upload to the publishing session."),
+    ...(context.pullRequestBase ? untrustedBlock("reviewed-pull-request-base", JSON.stringify(context.pullRequestBase), Infinity, compact) : []),
     "Coverage registration belongs to Mission Control. Only the following daemon result establishes this submission's structural status. Ready establishes structural completeness, not substantive sufficiency. Advisory, off, overridden, unavailable, not_evaluated, and unknown are not enforced approval. Judge whether the delivered evidence proves the behavior, relevance, measurement and freshness requested by the human.",
     ...((reviewInput?.criteria ?? []).some((row) => row.deferredToAction) ? [
       "Publication criteria deferred to the pending Pull Request action:",

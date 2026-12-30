@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { chmodSync, mkdirSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { APP_CONFIG_ENTRIES } from "../src/shared/app-config-entries.ts";
+import { SESSION_SCOPED_SKILLS_FLAG_ID } from "../src/shared/feature-flag-registry.ts";
 import { tempDir } from "./temp-root.mjs";
 
 // The generation watermark and the apply transaction. Real db, real filesystem: the
@@ -27,14 +28,19 @@ process.env.PI_SKILLS_DIR = piSkills;
 process.env.GEMINI_SKILLS_DIR = geminiSkills;
 process.env.FLEET_SKILLS_DIR = catalogDir;
 
-const { openDb, setAppConfig } = await import("../src/server/db.ts");
-const { applySkillsConfig, getSkillsConfig, reconcileSkills, skillsConfigProblem } = await import(
+const { closeDb, openDb, setAppConfig } = await import("../src/server/db.ts");
+const { applyFeatureFlagIntent } = await import("../src/server/feature-flags/index.ts");
+const { applySkillsConfig, getSkillsConfig, readPullRequestWritingConfig, readSkillsDeliveryConfig, reconcileSkills, skillsConfigProblem } = await import(
   "../src/server/skills/config.ts"
 );
+const { skillInvocationForAgent } = await import("../src/server/skills/invoke.ts");
 const { skillDrift } = await import("../src/server/skills/reconcile.ts");
 const { readCatalog } = await import("../src/server/skills/catalog.ts");
 
-after(() => rmSync(home, { recursive: true, force: true }));
+after(() => {
+  closeDb();
+  rmSync(home, { recursive: true, force: true });
+});
 
 const NOW = 5_000_000;
 
@@ -48,6 +54,8 @@ function writeSkill(id: string): void {
 
 beforeEach(() => {
   openDb().exec("DELETE FROM app_config");
+  // These cases exercise global link reconciliation and its reload generation.
+  assert.equal(applyFeatureFlagIntent({ kind: "flag", id: SESSION_SCOPED_SKILLS_FLAG_ID, enabled: false }).ok, true);
   // Most existing cases exercise a saved legacy configuration. Fresh installs remove
   // this row explicitly, so default-on does not rewrite the meaning of these cases.
   setAppConfig(APP_CONFIG_ENTRIES.skills, { enabled: false, skills: {}, generation: 0, generationAt: 0 });
@@ -61,6 +69,25 @@ beforeEach(() => {
 });
 
 const links = (): string[] => readdirSync(claudeSkills).sort();
+
+test("a corrupt PR override preserves unrelated skill choices and delivery after preview rollback", () => {
+  assert.equal(applyFeatureFlagIntent({ kind: "flag", id: "pull-request-writing", enabled: true }).ok, true);
+  const saved = applySkillsConfig({ enabled: true, globalInstall: true, skills: { alpha: true, beta: false } }, NOW).config;
+  const corrupt = JSON.stringify({ ...saved, pullRequestSkillMarkdown: "\0" });
+  openDb().prepare("UPDATE app_config SET value = ? WHERE key = 'skills'").run(corrupt);
+  assert.equal(applyFeatureFlagIntent({ kind: "flag", id: "pull-request-writing", enabled: false }).ok, true);
+  const { pullRequestSkillMarkdown: _markdown, alwaysDraftPr: _draft, ...delivery } = saved;
+  assert.deepEqual(readSkillsDeliveryConfig(), { config: delivery, problem: null });
+  openDb().prepare("UPDATE app_config SET value = ? WHERE key = 'skills'").run(JSON.stringify({ ...saved, alwaysDraftPr: "invalid" }));
+  assert.deepEqual(readSkillsDeliveryConfig(), { config: delivery, problem: null });
+  openDb().prepare("UPDATE app_config SET value = ? WHERE key = 'skills'").run(corrupt);
+  assert.deepEqual(links(), ["mission-alpha"]);
+  assert.equal(skillInvocationForAgent("claude", "alpha").ok, true);
+  assert.equal(skillInvocationForAgent("claude", "beta").ok, false);
+  assert.ok("error" in readPullRequestWritingConfig());
+  assert.equal(applySkillsConfig({ skills: { beta: true } }).refused.length, 1);
+  assert.equal(openDb().prepare("SELECT value FROM app_config WHERE key = 'skills'").get()?.value, corrupt);
+});
 
 test("draft PR preference defaults off, persists both values, and never changes skill links or reload generation", () => {
   assert.equal(getSkillsConfig().alwaysDraftPr, false, "legacy settings keep normal creation");
@@ -89,7 +116,7 @@ test("new and upgraded settings exclude HTML; changing the preference never reco
   assert.equal(Object.hasOwn(JSON.parse(stored.value), "commitPlanHtml"), false, "the saved legacy record lacks the new preference");
   const before = getSkillsConfig();
   assert.equal(skillsConfigProblem(), null);
-  assert.deepEqual(before, { ...legacy, defaultSkillEnabled: false, alwaysDraftPr: false, commitPlanHtml: false, planStorage: "repository", grillFirstKinds: [], globalInstall: false }, "parsing defaults the new preference and preserves legacy values");
+  assert.deepEqual(before, { ...legacy, defaultSkillEnabled: false, alwaysDraftPr: false, pullRequestSkillMarkdown: null, commitPlanHtml: false, planStorage: "repository", grillFirstKinds: [], globalInstall: false }, "parsing defaults the new preference and preserves legacy values");
   const changed = applySkillsConfig({ commitPlanHtml: true }, NOW);
   assert.equal(changed.config.commitPlanHtml, true);
   assert.equal(changed.changed, false);
@@ -119,7 +146,7 @@ test("Grill me first is a live preference: toggling it never reconciles skill li
 
 test("migration's daemon request passes the real patch schema and preserves disabled skill configuration", async () => {
   const {createMigrationIntegrationPorts} = await import('../src/main/migration-integration-ports.ts');
-  const {SkillsConfigPatchSchema} = await import('../src/shared/protocol.ts');
+  const {SkillsConfigPatchSchema} = await import('../src/shared/skills-config.ts');
   setSkillsConfigForTest();
   const before = getSkillsConfig();
   let requests = 0;

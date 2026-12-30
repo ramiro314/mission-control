@@ -41,7 +41,7 @@ if (process.env.CODEX_HOME?.endsWith("/credentials") && process.env.CODEX_HOME.i
  * Every notification is matched on `params.threadId` (`isCurrentThread`), so all of them
  * carry it.
  */
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -66,15 +66,8 @@ const HELD_TURN_MS = Number(process.env.MC_E2E_CODEX_HELD_TURN_MS ?? 5_000);
 /** A longer hold, for a spec that queues two messages behind a busy turn. */
 const REVIEW_HELD_TURN = "hold the current turn open for queued review setup";
 const REVIEW_HELD_TURN_MS = 15_000;
-/**
- * Hold only the native resume handshake, so a restart spec can observe the daemon while
- * the driver is genuinely not yet adoptable. The default is zero and leaves every other
- * spec byte-for-byte on the existing timing path.
- */
-const RESUME_DELAY_MS = Math.max(
-  0,
-  Number(process.env.MC_E2E_CODEX_RESUME_DELAY_MS ?? 0) || 0,
-);
+/** A restart spec can hold thread/resume until it creates this file. Unset, resume is immediate. */
+const RESUME_RELEASE_FILE = process.env.MC_E2E_CODEX_RESUME_RELEASE_FILE;
 /**
  * The reasoning effort this Codex records in its rollout, or unset for the default fake.
  *
@@ -195,6 +188,7 @@ const CATALOG_ROWS = [
     ? [["gpt-e2e-unpriced-live", "Unpriced live model", "Discovered test model.", false]]
     : []),
   ["gpt-6-astra", "GPT-6-Astra", "Our most capable model for complex, demanding work.", false],
+  ["gpt-6.1-terra", "GPT-6.1 Terra", "Balanced agentic work.", false],
   ["gpt-6-sol", "GPT-6-Sol", "Strong model for complex coding and agentic workflows.", false],
   ["gpt-6-luna", "GPT-6-Luna", "Efficient model for focused tasks.", false],
   ["gpt-5.6-sol", "GPT-5.6-Sol", "Reliable agentic workhorse for everyday tasks.", false],
@@ -321,6 +315,7 @@ function codexWorkflowAnswer(prompt) {
       verdict: "fail",
       summary: "Deterministic Codex e2e objection",
       requestedChanges: [{
+        basis: "substantive",
         title: "E2E Codex requested change",
         rationale: "This Codex reviewer is scripted to object",
         evidence: [{ kind: "goal", quote: "deterministic e2e evidence" }],
@@ -339,6 +334,30 @@ function codexWorkflowAnswer(prompt) {
   return "E2E Codex Mock";
 }
 
+/**
+ * `codex login status`, which the daemon runs before a resident launch on Codex. With the spec's
+ * `codex-logged-out` marker in the record dir it answers as the real CLI does when signed out.
+ * Without it the fake keeps its old answer (an unexpected-arguments failure below), which the
+ * daemon reads as "cannot tell" and never as signed out, so no other spec changes.
+ */
+if (process.argv[2] === "login" && process.argv[3] === "status"
+    && recordDir !== undefined && existsSync(join(recordDir, "codex-logged-out"))) {
+  process.stderr.write("Not logged in\n");
+  process.exit(1);
+}
+
+// One opt-in private form fallback. All other specs keep the usual failed probe.
+if (existsSync(join(homedir(), "form-fallback"))) {
+  if (process.argv[2] === "login" && process.argv[3] === "status") {
+    process.stdout.write("Logged in using ChatGPT\n");
+    process.exit(0);
+  }
+  if (process.argv.slice(2).join(" ") === "debug models --bundled") {
+    process.stdout.write(JSON.stringify({ models: [{ slug: "gpt-6-luna" }] }));
+    process.exit(0);
+  }
+}
+
 /** The workflow provider path is `codex exec --image ... -`, not the live app-server wire. */
 if (process.argv[2] === "exec") {
   await new Promise((done) => {
@@ -350,8 +369,27 @@ if (process.argv[2] === "exec") {
     }
     const chunks = [];
     process.stdin.on("data", (chunk) => chunks.push(chunk));
-    process.stdin.on("end", () => {
+    process.stdin.on("end", async () => {
       const prompt = Buffer.concat(chunks).toString("utf8");
+      if (prompt.includes("E2E_PERSONA_CONNECTION_LOST")) {
+        process.stdout.write(JSON.stringify({ type: "turn.failed", error: { message: "Connection reset: fixture provider" } }) + "\n");
+        process.exitCode = 1;
+        done();
+        return;
+      }
+      if (prompt.includes("fallback fixture") && existsSync(join(homedir(), "form-fallback"))) {
+        writeFileSync(join(homedir(), "form-codex-turn"), prompt);
+        while (!existsSync(join(homedir(), "form-release"))) await new Promise(resolve => setTimeout(resolve, 25));
+        const text = JSON.stringify({ set: { intent: "Old draft", labels: "auth" }, unsure: [],
+          submitIntent: { wants: false, confidence: 0 } });
+        for (const frame of [{ type: "thread.started", thread_id: THREAD_ID },
+          { type: "item.completed", item: { type: "agent_message", text } },
+          { type: "turn.completed", usage: { input_tokens: 12, output_tokens: 7 } }]) {
+          process.stdout.write(JSON.stringify(frame) + "\n");
+        }
+        done();
+        return;
+      }
       const manifest = workflowImageManifest(prompt);
       const observed = imagePaths.map((path) => {
         const bytes = readFileSync(path);
@@ -400,6 +438,32 @@ if (process.env.MC_E2E_CODEX_OAUTH_MCP === "1" && process.argv.slice(2).join(" "
 
 // `spawnAppServer` is the only caller and it always leads with this word. Failing loudly
 // here is what stops a future launch-path change from being absorbed as a silent no-op.
+/**
+ * The `features.<name>` and `web_search` launch flags, as the real app-server reports them in its
+ * effective configuration: a system resident's sandboxed fallback checks they took hold.
+ */
+function sessionFlagConfig() {
+  const features = {};
+  const tools = {};
+  let webSearch;
+  const argv = process.argv.slice(2);
+  for (let index = 0; index < argv.length - 1; index++) {
+    if (argv[index] !== "-c") continue;
+    const flag = argv[index + 1];
+    const feature = /^features\.([A-Za-z0-9_]+)=(true|false)$/.exec(flag);
+    if (feature) features[feature[1]] = feature[2] === "true";
+    const approval = /^mcp_servers\.mission-control\.tools\.(\w+)\.approval_mode="approve"$/.exec(flag);
+    if (approval) tools[approval[1]] = { approval_mode: "approve" };
+    const search = /^web_search="([a-z]+)"$/.exec(flag);
+    if (search) webSearch = search[1];
+  }
+  return {
+    ...(Object.keys(features).length > 0 ? { features } : {}),
+    ...(Object.keys(tools).length ? { mcp_servers: { "mission-control": { tools } } } : {}),
+    ...(webSearch ? { web_search: webSearch } : {}),
+  };
+}
+
 if (process.argv[2] !== "app-server") {
   process.stderr.write(`fake-codex: expected "app-server", got ${JSON.stringify(process.argv.slice(2))}\n`);
   process.exit(1);
@@ -574,6 +638,22 @@ const notify = (method, params) => write({ jsonrpc: "2.0", method, params });
 /** A Turn, in the shape `TurnStartedNotification` and `TurnCompletedNotification` carry. */
 const turnOf = (id, status) => ({ id, items: [], itemsView: "full", status });
 
+/**
+ * The sandbox policy a thread reports for the mode it was opened with, as the real app-server
+ * answers: a `read-only` thread reports no network, and a thread opened with no mode the
+ * operator's default (`workspaceWrite` here). Copilot's fallback refuses any other answer.
+ */
+function reportedSandbox(mode) {
+  if (mode === "read-only") return { type: "readOnly", networkAccess: false };
+  if (mode === "danger-full-access") return { type: "dangerFullAccess" };
+  if (mode === "workspace-write") {
+    const key = "sandbox_workspace_write.writable_roots=";
+    const roots = process.argv.find(arg => arg.startsWith(key))?.slice(key.length);
+    return { type: "workspaceWrite", networkAccess: false, writableRoots: JSON.parse(roots ?? "[]") };
+  }
+  return { type: "workspaceWrite" };
+}
+
 function thread(status) {
   return {
     id: THREAD_ID,
@@ -677,6 +757,23 @@ function runTurn(turnId, input, effort, model) {
     // `finishTurn` is idempotent.
     notify("thread/status/changed", { threadId: THREAD_ID, status: { type: "idle" } });
   };
+  // Use the actual launch registration and stdio server, never a direct daemon request.
+  if (prompt.startsWith("E2E_COPILOT_CALL ")) {
+    void (async () => {
+      const { codexDescriptor, stdioBridge } = await import("./spoken-reply-probe.mjs");
+      const { name, arguments: args } = JSON.parse(prompt.slice("E2E_COPILOT_CALL ".length));
+      const descriptor = codexDescriptor();
+      if (descriptor.tools?.[name]?.approval_mode !== "approve") throw Error("Missing per-tool approval");
+      const bridge = await stdioBridge(descriptor, name)();
+      try {
+        const result = JSON.parse(await bridge.call(args));
+        appendRollout("agent_message", `Filed ${result.title} in the ${result.status}.`);
+      } finally {
+        await bridge.close();
+      }
+    })().catch(error => appendRollout("agent_message", "MCP call failed: " + error.message)).finally(() => finish([]));
+    return;
+  }
   const probeReply = (words, waitForInput) => {
     void (async () => {
       const { probeFinal, stdioBridge, codexDescriptor } = await import("./spoken-reply-probe.mjs");
@@ -691,7 +788,11 @@ function runTurn(turnId, input, effort, model) {
     const buffered = prompt.includes("with the next steer buffered");
     openTurn = { prompts: [], probeReply: buffered ? undefined : () => input.resolve() };
     probeReply(prompt, async instruction => {
-      writeFileSync(join(recordDir, "codex", "before-late-steer.txt"), instruction);
+      // The spec waits for this file to exist and reads it at once. Rename a finished file into
+      // place so it never sees the empty file a plain write creates before its content lands.
+      const recorded = join(recordDir, "codex", "before-late-steer.txt");
+      writeFileSync(recorded + ".tmp", instruction);
+      renameSync(recorded + ".tmp", recorded);
       if (buffered) {
         // The app-server records and acknowledges turn/steer normally. This inference
         // finishes using only its original input once the test observes that delivery.
@@ -978,7 +1079,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       // usable. An empty `{}` reads as an UNUSABLE channel, which would push every launch's
       // decision routing into turn one and change prompts the fake matches exactly.
       if (!params?.includeLayers || appClientName === "mission_control_dispatch") {
-        respond(id, { config: { developer_instructions: null, mcp_servers: { "mission-control": { default_tools_approval_mode: "approve" } } }, origins: {}, layers: params?.includeLayers ? [] : null });
+        respond(id, { config: { developer_instructions: null, mcp_servers: { "mission-control": { default_tools_approval_mode: "approve" } }, ...sessionFlagConfig() }, origins: {}, layers: params?.includeLayers ? [] : null });
         return;
       }
       const file = join(process.env.CODEX_HOME || join(process.env.HOME, ".codex"), "config.toml");
@@ -1063,7 +1164,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
         instructionSources: [],
         approvalPolicy: params?.approvalPolicy ?? "onRequest",
         approvalsReviewer: params?.approvalsReviewer ?? "user",
-        sandbox: { type: "workspaceWrite" },
+        sandbox: reportedSandbox(params?.sandbox),
         reasoningEffort: RECORDED_EFFORT,
       });
       return;
@@ -1080,13 +1181,22 @@ createInterface({ input: process.stdin }).on("line", (line) => {
           instructionSources: [],
           approvalPolicy: params?.approvalPolicy ?? "onRequest",
           approvalsReviewer: params?.approvalsReviewer ?? "user",
-          sandbox: { type: "workspaceWrite" },
+          sandbox: reportedSandbox(params?.sandbox),
           reasoningEffort: RECORDED_EFFORT,
         });
         recordResumePhase("completed");
       };
-      if (RESUME_DELAY_MS > 0) setTimeout(finishResume, RESUME_DELAY_MS);
-      else finishResume();
+      if (!RESUME_RELEASE_FILE) {
+        finishResume();
+        return;
+      }
+      const poll = setInterval(() => {
+        if (!existsSync(RESUME_RELEASE_FILE)) return;
+        clearInterval(poll);
+        finishResume();
+      }, 25);
+      // If the daemon closes stdin during teardown, the gate must not keep the fake alive.
+      poll.unref();
       return;
     }
     case "turn/start": {

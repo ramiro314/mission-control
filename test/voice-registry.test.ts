@@ -26,11 +26,34 @@ const { VoiceStateStore } = await import("../src/server/voice/state.ts");
 const { Registry } = await import("../src/server/registry.ts");
 const flags = await import("../src/server/feature-flags/index.ts");
 const { VOICE_CONFIG_DEFAULTS } = await import("../src/shared/voice.ts");
-const { loadFinishedTasksWithCallSign, taskNameRetirement, upsertTask, deleteTask, getTask: getStoredTask } = await import("../src/server/db.ts");
+const { closeDb, loadFinishedTasksWithCallSign, taskNameRetirement, upsertTask, deleteTask, getTask: getStoredTask } = await import("../src/server/db.ts");
 
-after(() => rmSync(home, { recursive: true, force: true }));
+after(() => {
+  closeDb();
+  rmSync(home, { recursive: true, force: true });
+});
 
 const HOUR = 60 * 60 * 1000;
+
+test("legacy Inbox names stay out of the roster and a resident falls back to its profile name", () => {
+  const { names } = harness({ seed(sources) {
+    sources.profiles.set("reference", profile("reference", { name: "Release Captain", referenceName: "INBOX" }));
+    sources.profiles.set("profile", profile("profile", { name: "Inbox" }));
+    sources.tasks.set("call-sign", callSignTask("call-sign", "iNbOx"));
+  } });
+  assert.deepEqual(names.roster().map(entry => [entry.name, entry.isReferenceName]), [["Release Captain", undefined]]);
+  names.stop();
+});
+
+test("a resident with the profile name Inbox appears under its valid reference name", () => {
+  const { names } = harness({ seed(sources) {
+    sources.profiles.set("profile", profile("profile", { name: "Inbox", referenceName: "Scout" }));
+  } });
+  assert.deepEqual(names.roster().map(({ key, name, isReferenceName }) => ({ key, name, isReferenceName })), [
+    { key: "resident:profile", name: "Scout", isReferenceName: true },
+  ]);
+  names.stop();
+});
 
 function profile(id: string, identity: { name: string; description?: string; referenceName?: string }, colorId = "teal"): ResidentProfile {
   const settings = ResidentProfileRevisionSchema.parse({

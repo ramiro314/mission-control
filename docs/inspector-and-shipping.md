@@ -21,30 +21,126 @@ head saying the pull request is safe to merge.
 
 ### Completion and status
 
-An Inspector completion gate waits for the exact commit the workflow reviewed and every
-Inspector finding to be resolved. Captured short commit IDs are resolved in the bound repository
-before comparison with GitHub's full ID. A genuinely different PR head requires a fresh workflow
-submission; the gate shows both expected and observed commits instead of implying a review is
-still running. Existing waiting gates use the same normalization after restart.
+The Pull Request action and the Inspector gate answer different questions. A final action
+verifies that the right PR published the reviewed work. Inspector checks the **current
+head**. The gate can recover the same open PR in the same repository from its adoption ledger
+if the session loses its PR association. A stacked base is eligible.
 
-If the session has lost its PR association, the gate and **Check again** use the completed
-Pull Request action's recorded PR. The gate pins it when the Inspector ledger still shows
-it open in the same repository at the exact submitted commit. A stacked base is eligible.
-The gate then waits for a fresh Inspector observation and the required review.
+With `inspector_only`, the opening can contain changes after a [proven reviewed
+commit](workflows.md#repairs-pushed-after-review). Inspector reviews those changes just as
+it reviews later pushes. The gate follows later pushes even while a review
+or repair round is in progress. The gate checks the current PR, source repository, head, tree
+and intended base branch. A new commit on that base branch is allowed. If reads disagree
+or the base commit moves during verification, the gate waits for fresh proof. Runs keeps
+showing an Inspector error or retry backoff for the current head during that wait.
 
-When a PR action publishes repairs made after review, the gate reports `reviewed_tree_changed`
-if the published tree matches the captured shipping result but differs from the reviewed tree.
-It shows the reviewed and published commits and trees. **Review pushed head** captures the
-current checkout and starts a fresh full review, spending one repair round. It does not require
-another edit or push, and passes earned before this review cannot be reused. Missing publication
-proof, unpublished deliverables, and missing retained artifact evidence still hold publication.
-The fresh-review requirement survives disabling Inspector or exhausting the repair budget.
-The earlier review never approves the changed tree. If Inspector has reviewed that published
-head and has unresolved posted findings, the gate prepares its repair packet and Live delivery sends
-it to the owning session even while full review is still owed. The packet asks the agent to
-address the GitHub threads, including evidence-only replies. This case always returns through
-full workflow review, including under an Inspector-only findings policy. Resolving a thread
-without changing the head does not waive that review, and earlier passes cannot be reused.
+When a stack parent merges, the gate can update the saved base branch and commit for the
+unchanged child head and reviewed tree. The stack record must confirm a successful move
+from that parent branch to the default branch, and GitHub must confirm the new base.
+Inspector must review the child against that base before the gate clears. Any other
+confirmed change to the pinned branch blocks the run. Open **Runs** and submit a fresh
+review against the intended base.
+
+The gate records the opening and the current head separately in `postReviewRepair`. **Runs**
+and the [PR note](workflows.md#repairs-pushed-after-review) identify changes after the
+reviewed commit as unreviewed by Personas, including any in the opening push. A merge of main, review fix or test change needs no explanation from
+CI or a posted finding. The same rule applies to larger changes. Local Inspector cannot clear
+a changed tree. GitHub Inspector findings remain actionable throughout the wait.
+
+For these changes, the gate requires all of the following before completion.
+
+- The pinned PR is still open at the verified head and current base.
+- GitHub CI is passing on that head.
+- Inspector has reviewed that head. All pages of GitHub review threads have been checked
+  and every Inspector finding is resolved. Live mode also requires a confirmed clean review.
+  A human can resolve individual threads on GitHub while other findings remain open.
+
+The explicit `restart_workflow` policy retains its fresh-review requirement for changed content.
+With no completion policy the workflow ends at publication. Shipping still considers the live PR.
+
+**When attribution is still required.** Downstream workflow stages consume the published head.
+Gates without a verified final publication also retain the earlier repair checks. Captured
+short commit IDs are resolved in the bound repository before comparison with GitHub's full ID.
+For an Inspector-only repair on this path, remote evidence must establish each of the following.
+
+- the first PR push for that review matched the original Persona-reviewed tree (for a newly opened
+  PR, proving the reviewed head was still current when the PR opened);
+- every subsequent push up to the current head is attributable to a real GitHub CI failure
+  with a proven start time strictly after the superseded push's 1-second timestamp window and
+  completion strictly before the repair push, choosing the proof rule by workflow event first:
+  for PR-scoped workflow events, both an unambiguous, non-truncated single-PR association in the
+  pinned PR repository across `OPEN`, `CLOSED`, and `MERGED` matching pull requests and verified
+  originating workflow-run pull request identity from GitHub's workflow-run endpoint (excluding
+  foreign-PR, closed-competing-PR, and ambiguous multi-PR runs); the exact source push repository
+  (`checkSuite.push.repository`), branch, and ref update (`before -> after`, allowing a null or
+  all-zero `before` SHA when the superseded update was branch creation) for branch-triggered `push`
+  events even when `matchingPullRequests` lists the pinned PR (excluding foreign-branch, wrong-repo,
+  and mismatched-transition runs); and, for check runs with no workflow event (such as non-Actions
+  checks), the exact source push rule whenever any push linkage is present or the unambiguous
+  single-PR association in the pinned repository otherwise (while always rejecting other workflow
+  events as well as cancelled, stale, legacy `StatusContext`, missing-start, or earlier historical
+  runs on a re-pushed commit, and paginating commit check contexts with truncated context pages held
+  as missing proof); or a posted GitHub Inspector finding bound to that exact superseded
+  commit SHA and originating GitHub comment URL (so one open finding cannot excuse additional
+  unexplained pushes on later heads, and a recurring fingerprint cannot transfer witnesses across
+  different comments); and
+- the pinned PR is open on the verified expected source repository (holding as missing proof if the
+  source repository cannot be resolved), branch, head, and unchanged base (checking both
+  base branch name and base commit OID across publication snapshots, the initial readback
+  observation, any moved-head readback retry, and repair-proof reads, carrying the verified base
+  commit from publication into the final gate for both unchanged and repaired handoffs, and
+  preserving `verifiedBaseSha` across attempts and temporary proof outages).
+
+These older repairs still require passing CI, verified threads and current-head Inspector
+review before the run completes.
+
+For Inspector finding attribution, Mission Control stores monotonic per-posting witness timestamps
+(`first_resolved_at`, `open_verified_until`, and `witness_comment_url`) in its Inspector ledger.
+Any resolution observed before the end of the push's 1-second timestamp window permanently blocks
+attribution even if the thread is later reopened. Positive attribution requires a finding posted
+before the push whose observed open witness (`open_verified_until`, recorded when Inspector sees
+the thread open on GitHub during a poll or before resolving it) falls at or after the end of the
+push's 1-second timestamp window, with no earlier observed resolution or clean review before that
+window ends. Neither a first-observed external resolution (`first_resolved_at` without a post-push
+open witness), bare GitHub `isResolved: false` readbacks, local-only closures without a GitHub
+thread operation, workflow `inspector_gate_clean` events, nor clean reviews posted after a push can
+manufacture an attribution witness. When a human resolves a thread externally before Mission
+Control observes it after a push, the gate still reconciles the finding as resolved, while holding
+the push unless independent attribution (such as a CI failure or an observed post-push open
+witness) is available. Because GitHub's `PullRequestReviewThread` API exposes only current
+`isResolved` state with no resolve/unresolve event history, this implementation cannot distinguish
+an unobserved external resolve-then-reopen between polls from a continuously open thread at the
+next poll.
+
+Without a verified final publication, unproven initial matches,
+unexplained edits, `restart_workflow` policies, and missing or stale attribution proof hold as
+`reviewed_tree_changed`. Once a repair head has already been verified (`postReviewRepair` is
+recorded), a proof outage (`stale_or_missing_proof`) or transient base, CI, thread, or readback
+mismatch while rechecking that verified head preserves the verified repair provenance (including
+its pinned `verifiedBaseSha`) and keeps the gate waiting for fresh readback
+(`awaiting_fresh_observation`) rather than collapsing into `reviewed_tree_changed`, so fresh green
+proof can resume and complete the gate without **Review pushed head**. If the observed PR head
+moves away from the currently verified head and attribution proof is still pending or temporarily
+unavailable (`stale_or_missing_proof`, including when GitHub branch activity lags behind the newly
+observed head, when check-context or workflow-run attribution reads are incomplete, or when GitHub
+shows the exact open Inspector thread before the Inspector worker records its post-push open-thread
+observation), the gate preserves any
+existing provenance and waits for fresh readback (`awaiting_fresh_observation`) until proof arrives;
+other unattributed head moves without a definitive rejection remain in a `head_mismatch` wait until
+reconciled. A later `unexplained_edit` or `unproven_initial_match` drops that repair provenance and
+holds as `reviewed_tree_changed`. When held as
+`reviewed_tree_changed`, the gate shows the reviewed and published commits and trees.
+**Review pushed head** captures the current checkout and starts a fresh full review,
+spending one repair round. It does not require another edit or push, and passes earned before this
+review cannot be reused. Missing publication proof, unpublished deliverables, and missing retained
+artifact evidence still hold publication. The fresh-review requirement survives disabling Inspector
+or exhausting the repair budget. The earlier review never approves an unattributed changed tree. If
+Inspector has reviewed that published head and has unresolved posted findings, the gate prepares its
+repair packet and Live delivery sends it to the owning session even while full review is still owed.
+The packet asks the agent to address the GitHub threads, including evidence-only replies. That held
+case returns through full workflow review, including under an Inspector-only findings policy.
+Resolving a thread without changing the head does not waive that review, and earlier passes cannot
+be reused.
 
 If an older binding lacks a repository root, normalization uses the pinned adopted PR's
 repository provenance. Missing provenance still blocks the gate.
@@ -79,11 +175,13 @@ Fresh installations start with the GitHub Inspector **enabled** in **Live** mode
 or select Dry run. Saved settings carry forward on upgrade. Existing installations that never
 saved Inspector settings keep the prior defaults: off and Dry run.
 
-### Recover an exhausted review allowance (preview)
+### Recover an exhausted review allowance
 
 Inspector stops starting new full reviews after **100 completed reviews per pull request**.
-Enable **Inspector review recovery** in **Settings → Feature flags** to grant an exhausted PR
-**1–10 more completed reviews**, once in that PR's lifetime. Enable all leaves this preview off.
+With **Inspector review recovery** (`inspector-review-recovery`) on, the operator can grant an exhausted PR
+**1–10 more completed reviews**, once in that PR's lifetime. It is on by default; switch it off
+under **Settings → Feature flags → Advanced** to refuse grants. It was an opt-in preview before,
+so an operator who had never chosen gets it, and one who had switched it off keeps it off.
 The existing review count and finding history carry forward. Reply limits, finding adjudication,
 and workflow repair allowances are independent.
 
@@ -196,13 +294,9 @@ Five things stand in the way of that:
 5. **A secret scrubber** on every outbound string, including the review summary, which is
    the one output rule 4 does not constrain.
 
-**On Codex there is no grant at all, and the GitHub Inspector says so rather than pretending.**
-The five constraints above are enforced by the provider, not asked for in the prompt, and
-`codex exec` cannot express this exact per-tool deny list. Rather than accept a weaker
-grant under the same name, the runner declares it can sandbox none, and the GitHub Inspector hands
-it no tools: a Codex review reads the diff in the prompt and nothing else. That is a
-narrower review - it cannot go and check the caller three files away - and it is the
-honest version of the trade, which is why the panel prints it beside the provider picker.
+**Codex and Gemini GitHub reviews use the supplied diff only.** They receive no repository
+tools and cannot check a caller in another file. The separate [Local Inspector](#local-inspector-preview)
+can use read-only repository tools before the pull request opens.
 
 It never approves or requests changes; it comments. It does not chase comments to
 resolution - it surfaces issues and resolves what later pushes fix.
@@ -357,10 +451,58 @@ and the review timeout is 1200 seconds to allow for it.
 Inspector answers waiting follow-ups in order before reviewing the PR. A failed reply ends
 work on that PR for the sweep, so Inspector can observe and process the next PR. Unanswered
 questions stay pending, and the retry wait starts when the failure occurs. Inspector keeps
-observing the PR during backoff, including checking whether a new head can end the wait.
+observing the PR during persistent backoff, including checking whether a new head can end the wait.
 Waiting questions and pending thread resolutions share one queue. Work carried over from the
 previous sweep runs before newly discovered work. A failed operation moves behind the other
 queued work.
+
+### GitHub retries and quota logs
+
+A GitHub rate limit, network timeout, connection reset or server error records a
+`transient` Inspector failure. The PR keeps its previous failure count. Its next
+attempt is due within 90 seconds or at the reset if sooner. The next eligible
+sweep checks the live head again. Permission and SSO refusals still use the
+persistent ladder, which doubles up to six hours. The CLI adapter never replays
+a write. Existing publication and unknown-outcome checks still apply.
+
+The daemon shares GitHub pauses across [workflow capture](workflows.md),
+Inspector, stacking, PR polling, cost tracking, task sources and other GitHub
+adapters. A primary refusal pauses the affected host, credential and API
+resource. A secondary refusal pauses both GraphQL and REST for that credential
+on that host. Mission Control uses GitHub's `Retry-After` or applicable
+`X-RateLimit-Reset` header and waits one minute when no usable time is available.
+A 403 needs evidence of rate limiting. A network failure affects only the
+operation that failed. Stacking schedules a fresh read at reset. Other pollers
+resume on their normal schedule. These pauses are in memory. The desktop updater
+uses the same rules in its own process.
+
+Look for `[github]` in `daemon.log`. At most once a minute during activity, the
+summary groups `calls` by host, credential, resource and component and gives
+`pausedUntil` deadlines in UTC. Credentials appear as the active configured
+login, a token variable name with a short fingerprint, or a configuration
+directory fingerprint if the login is unavailable. No token value is logged.
+Counts cover CLI invocations admitted during the window, including failures.
+A skipped call costs nothing. A single invocation can paginate or use several
+GraphQL points, so the counts do not measure exact point spend or include
+calls made independently by agents or other clients.
+
+### When GitHub Inspector gets no answer
+
+Gemini headless reviews run in an empty workspace. The prompt asks for a verdict from the
+supplied diff and context alone. A request to use a tool can end the turn without a message
+when the runner denies permission. Inspector keeps that denial in place and retries an empty
+answer once in a fresh session. Both calls can consume quota. Two empty answers count as one
+failed attempt. The wait starts at one poll interval (normally 90 seconds), doubles up to 15
+minutes, and ends when Inspector observes a new head. A missing checkout or a GitHub
+permission refusal keeps the usual backoff up to six hours.
+
+**Runs** shows the failure, count and next retry time. **Retry now** makes this head due
+on the next Inspector poll. It leaves the review requirement in force. **Settings → GitHub
+Inspector** shows the same failure in the ledger. Each failed attempt writes one line to
+`daemon.log` with the PR key, count, next attempt time and reason. For an empty agy turn,
+the diagnostic includes the stop reason, thought and tool activity, permission denial, prompt
+size in bytes, model and effort. It omits the prompt, reply, tool arguments and raw stderr.
+An explicit quota or account refusal calls for waiting for quota or restoring access.
 
 ### Whether a finding reached GitHub
 
@@ -534,6 +676,27 @@ Inspector must be on. Both Dry run and Live support local review. Findings go to
 session, and enabled reviews require a verified read-only workload on the submitted checkout.
 Tune the blocking severity, timeout and allowance in **Library > Commands > Local Inspector**.
 
+For [Gemini setup](configuration.md#gemini-local-inspector), use **Open it in Models** on
+the Local review card. Both Settings pages show the same checks without spending tokens.
+
+- A missing or outdated `agy` or missing SDK credentials block local review. Fix the
+  prerequisite or change the transport or provider. Inspector keeps your selection.
+- With `headless`, an empty model cache means account availability is unknown. When the
+  configured model is unavailable, Antigravity uses the account default. Check `agy models`
+  or choose the SDK for an API model ID.
+- An unverified sign-in allows a review. If the last review rejected the login, run
+  `agy acp --login` for headless or update the SDK credentials, then retry in Runs.
+  The warning allows a retry and clears automatically on success. A separate fallback
+  notice can remain.
+- For exhausted quota, check the reset time in Runs and `agy usage` or the API billing
+  limits. Wait for quota or select another model or provider before resubmitting.
+
+The separate [automatic recovery preview](workflows.md#automatic-local-inspector-recovery)
+can use multiple paid calls. Waiting, partial receipts and unresolved evidence all
+keep the workflow merge veto. No extra GitHub review substitutes for missing local proof.
+See [Checkpoints](repository-review-workloads.md#checkpoints) for the serial
+review publication requirements.
+
 With Local review on, a workflow that runs the Local Inspector last before its Pull Request
 action (No-Mistakes Review version 24) skips the GitHub review round only for a pushed head that
 matches a passed Local Inspector attempt. A skipped or failed attempt and a head whose content or
@@ -554,6 +717,15 @@ session chip shows a check mark and says the head was reviewed locally. Existing
 threads on the pull request are left as they are. See
 [Local review replaces the GitHub round](workflows.md#local-review-replaces-the-github-round)
 for the fallbacks.
+
+When the publishing turn announces a new pull request before its workflow can verify
+publication, the Inspector keeps observing it. If that active Pull Request action's
+Local Inspector pass matches the observed tree and base, the worker waits for the
+action's verification before starting a GitHub review. For an attached repository,
+this uses the workflow binding's checkout and branch. If the adoption still names
+the primary checkout, the attached checkout must confirm the pull request's origin.
+If the action stops waiting
+without taking ownership, the next sweep can review the pull request on GitHub.
 
 Shipping accepts a matched head recorded `local` as merge provenance, in a repository holding the
 **merge grant** as anywhere else. See
@@ -832,19 +1004,40 @@ pull request with stack lineage or a known base other than the default branch.
 Workflow Personas and the CodeRabbit merge base use the same base for a stacked task: the
 pull request's current base, read from GitHub for each review rather than taken from the last
 poll (a pull request adopted moments ago has not been polled yet). Before a child pull request
-exists, each capture reads the parent's current state: its head branch while open, or the
-repository's current default branch once merged or closed. A parent squash merge with branch
+exists, each capture reads the parent's current state. It uses the head branch while open,
+or the current default branch after a merge into default or a close without merging.
+A parent squash merge into default with branch
 deletion therefore does not strand capture or its resubmit probe, even before the dependency
 watcher records satisfaction. The dispatch-time stack fields remain as lineage provenance.
-When no parent PR URL has been recorded yet, capture uses the recorded parent branch and
-still refreshes and verifies its remote tip. A recorded PR that cannot be read remains an
-error rather than taking this branch-only path.
-If the selected base branch is confirmed absent by a successful remote listing, capture
-instead fetches and verifies the current default branch, including while the parent still
-appears open or an adopted child PR still names the deleted base. Network failures, denied
-access, timeouts and unverifiable defaults remain errors; they do not establish deletion.
-Capture does not restack the child's work; after a squash merge, the session still needs to
-merge the default branch in to remove the parent's changes from the review diff.
+
+Without a parent PR URL, capture refreshes and verifies the recorded parent branch.
+If that branch is missing, capture fails. An unreadable recorded PR also blocks capture.
+
+Capture can fall back to the default branch reported by GitHub if a successful remote
+listing confirms that the open parent's head branch or the adopted child's base branch
+is missing. Capture must still fetch and verify the default branch. Network failures,
+denied access and timeouts do not establish deletion.
+
+**When the parent merged into another stack branch**, capture before a child PR exists
+follows the Inspector's recorded parent links, up to the stack depth limit. It reads each
+PR from GitHub and verifies that the receiving PR's head branch in the same repository
+matches the merge target and that its head contains the merge commit. An open receiving
+PR supplies the review branch. For a merged one, the merge times must be known and in
+order (ties require the same ancestry proof). Capture follows that PR's own merge commit
+to the next head. This works across squash merges because only the last merge commit
+must be in the current default branch. The fetched tip must match GitHub's verified tip.
+
+Missing or cyclic lineage, a closed or missing receiving branch, a merge into an unrelated
+branch, an unavailable comparison, a changed tip or multiple merge bases block capture.
+Deleting a receiving branch cannot prove a landing. Once a receiving PR has merged,
+its branch can disappear because the check uses the merged head commit.
+This rule applies to review evidence and resubmission probes only. It never retargets a
+PR, releases a stack hold, completes a task or edits the checkout.
+
+After a squash, the review can still include earlier phases until the owning session
+restacks. Preserve staged, unstaged and untracked work before reconciling with the
+default branch. A successful capture does not establish a conflict-free restack.
+
 Because the base keeps moving after dispatch, every review diff first
 fetches that branch at the repository root and checks the fetched commit against what origin
 advertises. The child's head is read from the repository root too (`git worktree list`), the

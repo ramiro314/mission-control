@@ -136,13 +136,9 @@ test("a filed question lets the agent keep working, turns it amber only once it 
   await inbox.getByRole("radio", { name: /eslint/ }).check();
   await capture(inbox, "inbox-answer", page);
   await inbox.getByRole("button", { name: /^Submit/ }).click();
-  // Fork: a submit that leaves nothing at all closes the inbox (#2064's InboxSplitView). The
-  // fork applies the answered question and its session's update in one render, so it usually
-  // closes; upstream's run can still list the session for one render as Waiting on you and stay
-  // open on "Nothing to answer". Either way nothing is left to answer, and the inbox is closed.
-  await expect(page.locator("button.pulse-seg", { hasText: "to answer" })).toHaveCount(0);
-  if (await inbox.isVisible()) await page.keyboard.press("Escape");
+  // Submitting the last item closes the inbox. Escape here can clear the session selection.
   await expect(inbox).toBeHidden();
+  await expect(page.locator("button.pulse-seg", { hasText: "to answer" })).toHaveCount(0);
 
   // The answer reaches the agent as a message, which starts its next turn.
   // The message opens with the review marker line, then exactly the answer text.

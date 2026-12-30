@@ -28,6 +28,7 @@ import {
 } from "../src/shared/inbox.ts";
 import type { ReviewItem } from "../src/shared/types.ts";
 import { ResidentNamesContext, VoiceHintsContext } from "../src/web/lib/agent-names.ts";
+import { FeatureFlagsContext } from "../src/web/useFeatureFlag.ts";
 import { AgentNameWithCallSign, InboxActionButton, SpokenHint } from "../src/web/components/AgentName.tsx";
 import { VoiceAnswersContext } from "../src/web/lib/voice-open-cards.ts";
 import { VoiceRosterContext } from "../src/web/lib/voice-roster.ts";
@@ -187,7 +188,11 @@ const withOptions: ReviewItem = {
   decisions: [{ id: "q", question: question.title, options: [{ id: "o0", label: "biome" }, { id: "o1", label: "eslint" }] }],
 };
 
-function card(review: ReviewItem, flags: { voice?: boolean; resident?: boolean; namesAsker?: boolean } = {}): string {
+/**
+ * The question card. Voice card fill is on by default and drops the call sign from the hints; these
+ * tests are about the named hints, so the card renders with it switched off unless `cardFill` is set.
+ */
+function card(review: ReviewItem, flags: { voice?: boolean; resident?: boolean; namesAsker?: boolean; cardFill?: boolean; directAnswers?: boolean } = {}): string {
   const session = mkSession({ id: "s1", name: "lint-session", task: mkTaskSummary({ id: "t1", title: "Add a linter" }) });
   const runs = flags.resident
     ? [{ taskId: "t1", settings: { identity: { name: "Linter watcher" }, board: { colorId: "violet" } } }]
@@ -196,9 +201,12 @@ function card(review: ReviewItem, flags: { voice?: boolean; resident?: boolean; 
     role: "Watch the linter", colorId: "violet", state: "running", sessionId: review.sessionId, taskId: "t1", agent: "claude" }] : [];
   const questionCard = createElement(VoiceRosterContext.Provider, { value: roster },
     createElement(VoiceAnswersContext.Provider, { value: flags.voice ? { answers: new Map() } : null }, createElement(ReviewCard, { review, session, namesAsker: flags.namesAsker })));
+  const overrides: Record<string, boolean> = { "voice-card-fill": flags.cardFill ?? false };
+  if (flags.directAnswers !== undefined) overrides["inbox-direct-answers"] = flags.directAnswers;
   return renderToStaticMarkup(
-    createElement(ResidentNamesContext.Provider, { value: runs },
-      voice(flags.voice ?? false, questionCard)),
+    createElement(FeatureFlagsContext.Provider, { value: { enableAll: false, overrides } },
+      createElement(ResidentNamesContext.Provider, { value: runs },
+        voice(flags.voice ?? false, questionCard))),
   );
 }
 
@@ -226,12 +234,18 @@ test("a question card's spoken hints address the agent, and stay hidden until vo
   for (const review of [question, withOptions]) assert.doesNotMatch(card(review), /vh-foot|av-key/);
   const open = card(question, { voice: true, resident: true });
   assert.match(open, /Say <q>Linter watcher, my answer is …<\/q> to answer in your own words/);
+  assert.doesNotMatch(card(question, { voice: true, resident: true, cardFill: true }), /Linter watcher, my answer is/,
+    "with card fill on, as it is by default, the hint drops the call sign");
   const options = card(withOptions, { voice: true, resident: true });
-  assert.match(options, /Say <q>Linter watcher, option B<\/q> to select an option/);
-  assert.doesNotMatch(options, /in your own words/);
+  assert.match(options, /Say <q>Linter watcher, pick A<\/q> or <q>Linter watcher, select A<\/q>\. Focus the answer field to dictate your answer\./);
+  const optionsDirectOff = card(withOptions, { voice: true, resident: true, directAnswers: false });
+  assert.match(optionsDirectOff, /Say <q>Linter watcher, pick A<\/q> or <q>Linter watcher, select A<\/q>/);
+  assert.doesNotMatch(optionsDirectOff, /in your own words|dictate your answer/);
   const other = { ...withOptions, decisions: withOptions.decisions!.map(d => ({ ...d, allowOther: true })) };
-  assert.match(card(other, { voice: true, resident: true }), /option B<\/q> to answer, or <q>Linter watcher, my answer is …/);
-  assert.match(card(withOptions, { voice: true }), /with this card open, say <q>reply, option A<\/q>/);
+  const withOther = card(other, { voice: true, resident: true, directAnswers: false });
+  assert.match(withOther, /<q>Linter watcher, select A<\/q>\. Focus the Other field to dictate your answer\./);
+  assert.doesNotMatch(card(other), /dictate your answer/);
+  assert.match(card(withOptions, { voice: true }), /With this card open, say <q>reply, pick A<\/q> or <q>reply, select A<\/q>/);
 });
 
 // ---- card files: every control is a declared action ----
@@ -281,8 +295,9 @@ test("reply and follow-up are declared with their spoken forms", () => {
   assert.deepEqual(inboxAction("follow-up").spoken, { named: "{name}, follow up, ...", whileOpen: "reply, ..." });
   assert.equal(inboxAction("follow-up").label, "Start a follow-up task");
   assert.equal(inboxAction("follow-up").clickOnly, null);
-  // Retry is the follow-up action under another label, never an action of its own.
-  assert.equal(actions.some((action) => action.id === "retry" || action.label === "Retry"), false);
+  // A report's Retry is the follow-up action under another label, never an action of its own. The
+  // one declared Retry is a system alert's, which asks the daemon to run a failed operation again.
+  assert.deepEqual(actions.filter((action) => action.id === "retry" || action.label === "Retry").map((action) => action.id), ["retry-system-alert"]);
 });
 
 async function drawCard(
@@ -311,11 +326,17 @@ test("Mark read is a report card's dialog default, and the reply box names Send 
     assert.match(html, /<button[^>]*class="btn btn-primary"[^>]*data-dialog-default="true"[^>]*data-inbox-action="mark-read"/);
     assert.equal(html.match(/data-dialog-default="true"/g)?.length, 1, `${target.kind}: one dialog default`);
     assert.ok(html.indexOf('data-inbox-action="mark-read"') < html.indexOf(`data-inbox-action="${target.kind === "live" ? "reply" : "follow-up"}"`));
-    // The box's button is never the dialog default; the box names it by id instead.
-    const owner = /<textarea[^>]*data-dialog-default-button="([^"]+)"/.exec(html)?.[1];
-    assert.ok(owner, `${target.kind}: the box names its button`);
+    // While the box is empty it names no button, so Cmd+Enter in it presses the card's default.
+    assert.doesNotMatch(html, /<textarea[^>]*data-dialog-default-button=/, `${target.kind}: an empty box names no button`);
+    // Once it holds words, the box names its button by id (never the dialog default itself).
+    const { setReportDraft } = await import("../src/web/lib/reportDrafts.ts");
+    setReportDraft("r-1", "Looking now.");
+    const drafting = await drawCard(target);
+    setReportDraft("r-1", "");
+    const owner = /<textarea[^>]*data-dialog-default-button="([^"]+)"/.exec(drafting)?.[1];
+    assert.ok(owner, `${target.kind}: a box with words names its button`);
     const send = new RegExp(`<button[^>]*id="${owner.replace(/[^\w-]/g, "\\$&")}"[^>]*data-inbox-action="(reply|follow-up)"`);
-    assert.match(html, send);
+    assert.match(drafting, send);
     // The row is drawn once: Mark read, Mute and the answer's button share one actions row.
     assert.equal(html.match(/class="agent-report-actions"/g)?.length, 1, `${target.kind}: one action row`);
   }
@@ -458,10 +479,19 @@ test("a report card offers Open report and Publish as scout only for a report wi
   const { ReportCard } = await import("../src/web/components/ReportCard.tsx");
   const { mkReport, reportCardProps } = await import("./helpers/report-fixture.ts");
   const author = { key: "resident:steve", name: "Steve", residentProfileId: "steve" };
-  const draw = (over: Partial<import("../src/shared/reports.ts").ReportItem>) =>
-    renderToStaticMarkup(voice(true, createElement(ReportCard, {
+  const { FeatureFlagsContext } = await import("../src/web/useFeatureFlag.ts");
+  const card = (over: Partial<import("../src/shared/reports.ts").ReportItem>) =>
+    voice(true, createElement(ReportCard, {
       report: mkReport({ id: "r-7", author, ...over }), open: true, ...reportCardProps(), now: 1,
-    })));
+    }));
+  // Scout reports in Inbox is on by default: the document previews inline and the button expands it.
+  const inline = renderToStaticMarkup(card({ document: { name: "findings.html", kind: "html" } }));
+  assert.match(inline, /data-inbox-action="open-report"[^>]*>Expand report<\/button>/);
+  assert.match(inline, /class="report-inline"/);
+
+  const draw = (over: Partial<import("../src/shared/reports.ts").ReportItem>) =>
+    renderToStaticMarkup(createElement(FeatureFlagsContext.Provider,
+      { value: { enableAll: false, overrides: { "inbox-scout-reports": false } } }, card(over)));
   const bare = draw({});
   assert.doesNotMatch(bare, /data-inbox-action="open-report"/);
   assert.doesNotMatch(bare, /data-inbox-action="publish-scout"/);
@@ -479,6 +509,10 @@ test("a report card offers Open report and Publish as scout only for a report wi
   assert.match(published, /data-inbox-action="open-archive"[^>]*>Open archive<\/button>/);
   assert.doesNotMatch(published, /data-inbox-action="publish-scout"/);
   assert.doesNotMatch(published, /data-spoken-action="open-archive"/, "navigation is never spoken");
+
+  const scout = draw({ document: null, publishedArchiveKey: "a~b" });
+  assert.match(scout, /data-inbox-action="open-archive"[^>]*>Open archive<\/button>/);
+  assert.doesNotMatch(scout, /data-inbox-action="(?:open-report|publish-scout)"|report-inline/);
 });
 
 test("a conversation entry offers Open report for a report with a document, and never Publish as scout", async () => {

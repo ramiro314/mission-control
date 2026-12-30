@@ -3,6 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { mkTask } from "./helpers/session-fixture.ts";
 import {
   home,
   Registry,
@@ -284,7 +285,6 @@ for (const { parentProof, childProof, changed, number, disableInspector = false,
 for (const changed of [false, true]) {
   test(`a plan's previously merged PR ${changed ? "does not cover new work" : "satisfies a later Pull Request action"}`, async () => {
     const { adoptInspectorPr } = await import("../src/server/db.ts");
-    const { mkTask } = await import("./helpers/session-fixture.ts");
     const h = await harness(`old-merge-${changed}`, { pullRequest: true, realLedger: true });
     try {
       h.repository.root = `/repo/old-merge-${changed}`;
@@ -374,7 +374,6 @@ for (const repeatPacket of [false, true]) test(`workflow delivery owns only its 
 for (const restart of [false, true]) for (const humanFollowUp of [false, true]) {
   test(`cancelled workflow settles only its own post-merge turn: restart=${restart}, human follow-up=${humanFollowUp}`, async () => {
     const { TaskManager } = await import("./helpers/task-manager-fixture.ts");
-    const { mkTask } = await import("./helpers/session-fixture.ts");
     const { setShippingConfig } = await import("../src/server/shipping/config.ts");
     setShippingConfig({ closeSessionAfterMerge: false });
     const h = await harness(`settle-receipt-${restart}-${humanFollowUp}`, { pullRequest: true });
@@ -556,7 +555,7 @@ test("missing publication cooldown survives more candidates than the successful-
   } finally { await h.stop(); }
 });
 
-test("overlapping sweep and Inspector observations share a pending publication-tree lookup", async (t) => {
+test("Inspector signals during a sweep leave one publication lookup and one continuation", async (t) => {
   const { adoptInspectorPr } = await import("../src/server/db.ts");
   const candidate = "b".repeat(40);
   const root = "/repo/pending-publication";
@@ -591,9 +590,9 @@ test("overlapping sweep and Inspector observations share a pending publication-t
     const sweep = h.manager.sweepSessionActions(SETTLED());
     await waitFor(() => treeReads === 1, "the periodic sweep did not start its lookup");
     h.registry.inspectionUpdated(key, candidate, "MERGED");
-    await waitFor(() => identityReads >= 2, "the background observation did not reach publication proof");
     for (let i = 0; i < 5; i++) await new Promise<void>(resolve => setImmediate(resolve));
-    assert.equal(treeReads, 1, "the second observation must await the first lookup");
+    assert.equal(identityReads, 1, "the Inspector signal must leave the active sweep in charge");
+    assert.equal(treeReads, 1);
     const attempt = waitingAttempt(h, runId)!;
     options.beforeReadContext = async () => {
       // Also observe after reservation, while the sweep still holds the capture lock.
@@ -603,7 +602,7 @@ test("overlapping sweep and Inspector observations share a pending publication-t
     release();
     await sweep;
     await h.settle();
-    await waitFor(() => h.store.getRun(runId)?.status === "completed", "shared proof did not complete the action");
+    await waitFor(() => h.store.getRun(runId)?.status === "completed", "publication proof did not complete the action");
     assert.equal(h.store.getAttempt(attempt.id)?.state, "completed");
     const submissions = h.store.listSubmissions(runId);
     assert.equal(submissions.length, 2);
@@ -615,7 +614,7 @@ test("overlapping sweep and Inspector observations share a pending publication-t
   } finally { release(); await h.stop(); }
 });
 
-test("a shared capture rejection releases the reserved child for retry on the same manager", async (t) => {
+test("a capture rejection during an Inspector signal releases the reserved child for retry", async (t) => {
   const { adoptInspectorPr } = await import("../src/server/db.ts");
   const options: HarnessOptions = { pullRequest: true, realLedger: true, resumptionSettleMs: 0 };
   const h = await harness("shared-capture-retry", options);
@@ -639,9 +638,8 @@ test("a shared capture rejection releases the reserved child for retry on the sa
       observedHeadSha: head, adoptedAt: now, observedAt: now });
     h.runActionTurn();
 
-    // Both observers need the reserved capture's result. Lose access to the run while
-    // reading evidence, so even the capture error handler cannot read its durable status.
-    // This rejects the shared promise instead of returning a classified capture result.
+    // Lose access to the run while reading evidence, including in the capture error handler.
+    // The overlapping Inspector signal should leave one failed capture to retry.
     const reservations = t.mock.method(h.store, "reserveSessionActionContinuation");
     options.beforeReadContext = async () => {
       h.registry.inspectionUpdated(key, head, "OPEN");
@@ -652,11 +650,11 @@ test("a shared capture rejection releases the reserved child for retry on the sa
     };
     await h.manager.sweepSessionActions(SETTLED());
     await h.settle();
-    assert.equal(reservations.mock.callCount(), 1, "the observers must share one capture");
+    assert.equal(reservations.mock.callCount(), 1);
     const observerErrors = errors.mock.calls.filter(c => c.arguments.join(" ").includes(
       `event=session_action_observe_failed call=${attempt.id} error=NotReadableError`,
     ));
-    assert.equal(observerErrors.length, 2, "both observers must report the rejected capture");
+    assert.equal(observerErrors.length, 1, "the sole observer must report the rejected capture");
 
     t.mock.restoreAll();
     delete options.beforeReadContext;
@@ -719,16 +717,63 @@ test("cancelling a session action during continuation capture reports the confli
   } finally { await h.stop(); }
 });
 
+for (const timing of ["before settlement", "during readback", "during capture"] as const) {
+  test(`a required evidence blocker ${timing} holds the same PR action until verification`, async t => {
+    const options: HarnessOptions = { pullRequest: true };
+    const h = await harness(`publication-blocker-${timing.replaceAll(" ", "-")}`, options);
+    t.after(() => h.stop());
+    const runId = await runToAction(h);
+    await waitFor(() => h.store.listDeliveries(runId).some(d => d.state === "delivered"), "action not sent");
+    const report = () => {
+      assert.ok(h.registry.reportBlocker(h.sessionId, { kind: "dependency", reason: "Required attachment upload failed",
+        waitingOn: "GitHub", resumeWhen: "Rendered proof verified", referenceUrl: null, details: null }).ok);
+    };
+    h.runActionTurn();
+    h.adoptPr();
+    if (timing === "before settlement") report();
+    if (timing === "during readback") {
+      const read = h.manager.pullRequestWriting.readback;
+      t.mock.method(h.manager.pullRequestWriting, "readback", async (...args: Parameters<typeof read>) => {
+        report();
+        return read(...args);
+      }, { times: 1 });
+    }
+    if (timing === "during capture") options.beforeReadContext = report;
+    await h.manager.sweepSessionActions(SETTLED());
+    assert.equal(h.store.getRun(runId)?.status, "waiting_for_action");
+    assert.ok(!h.store.listEvents(runId).some(e => e.kind === "session_action_completed"));
+    delete options.beforeReadContext;
+    assert.ok(h.registry.clearBlocker(h.sessionId, "operator"));
+    await h.manager.sweepSessionActions(SETTLED());
+    await waitFor(() => h.store.getRun(runId)?.status === "completed", "verified PR did not resume");
+    assert.equal(h.injected.length, 1);
+    assert.equal(h.store.listSubmissions(runId).length, 2);
+  });
+}
+
 for (const proof of ["verified", "missing-base", "missing-tree"] as const) test(`an unchanged PR action releases sibling feedback with ${proof} proof`, async () => {
-  const h = await harness(`no-change-queue-${proof}`, { pullRequest: true, unchangedRepository: true,
-    omitContentTree: proof === "missing-tree",
-    unchangedRepositoryProblem: proof === "missing-base" ? "The default base could not be resolved." : undefined });
+  const options: HarnessOptions = { pullRequest: true, unchangedRepository: true,
+    unchangedRepositoryProblem: proof === "missing-base" ? "The default base could not be resolved." : undefined };
+  const h = await harness(`no-change-queue-${proof}`, options);
   try {
+    h.registry.upsertTask(mkTask({ id: h.sessionId, sessionId: h.sessionId, status: "running",
+      repoRoot: "/repo", worktreePath: "/repo", branch: "feature", provider: "git",
+      extraRepos: [{ repoRoot: "/sibling", worktreePath: "/sibling", branch: "feature", provider: "git",
+        worktreeLeaseId: null, baseSha: h.full("base"), prUrl: null, prState: null, mergedAt: null }] }));
+    h.registry.bindTaskToWorkEpisode(h.sessionId, h.sessionId);
+    // The sibling's own review starts only after the primary is waiting for publication.
+    h.registry.recordWorktreeHeads(new Map([["/repo", h.full(h.head.sha)], ["/sibling", h.full("base")]]));
+    h.captureHead.sha = h.full(h.head.sha);
     h.repository.branch = null;
     const runId = await runToAction(h);
     await waitFor(() => h.store.listDeliveries(runId).some(d => d.state === "delivered"), "action not sent");
     const attempt = waitingAttempt(h, runId)!;
     const parent = h.store.latestSubmission(runId)!;
+    if (proof === "missing-tree") {
+      // Simulate a historical capture that omitted accepted-tree proof.
+      const { openDb } = await import("../src/server/db.ts");
+      openDb().prepare("UPDATE workflow_submissions SET context_json = json_remove(context_json, '$.evidence.contentTreeOid') WHERE id = ?").run(parent.id);
+    }
     const binding = h.store.getBinding(h.store.getRun(runId)!.bindingId)!;
     const sibling = h.store.insertBinding({ ...binding, id: `no-change-sibling-${proof}`, sessionId: h.sessionId, repoRoot: "/sibling",
       sessionCwd: "/sibling", sessionRepoRoot: "/sibling", now: Date.now() });
@@ -821,12 +866,14 @@ test("known changed detached work completes after adoption arrives on a later sw
 });
 
 for (const changed of [false, true]) test(`missing accepted-tree proof allows late adoption with known changed work=${changed}`, async () => {
-  const h = await harness(`missing-accepted-tree-adoption-${changed}`, { pullRequest: true, omitContentTree: true, unchangedRepository: !changed });
+  const options: HarnessOptions = { pullRequest: true, omitContentTree: true };
+  const h = await harness(`missing-accepted-tree-adoption-${changed}`, options);
   try {
     h.repository.branch = null;
     h.head.sha = "detached-ahead";
     const runId = await runToAction(h);
     await waitFor(() => h.store.listDeliveries(runId).some(d => d.state === "delivered"), "action not sent");
+    options.unchangedRepository = !changed;
     h.runActionTurn();
     const now = SETTLED();
     await h.manager.sweepSessionActions(now);
@@ -842,12 +889,14 @@ for (const changed of [false, true]) test(`missing accepted-tree proof allows la
 });
 
 test("clean checkout returned to base completes when adoption arrives on a later sweep", async () => {
-  const h = await harness("returned-to-base-adoption", { pullRequest: true, unchangedRepository: true });
+  const options: HarnessOptions = { pullRequest: true };
+  const h = await harness("returned-to-base-adoption", options);
   try {
     const runId = await runToAction(h);
     await waitFor(() => h.store.listDeliveries(runId).some(d => d.state === "delivered"), "action not sent");
     // Publication can finish before its adoption hook arrives, with the checkout back on main.
     h.repository.branch = "main";
+    options.unchangedRepository = true;
     h.head.sha = "base-head";
     h.contentTree.oid = h.full("base-tree");
     h.runActionTurn();
@@ -900,6 +949,7 @@ test("a short active turn between sweeps resets proof retry without replacing pi
 for (const publication of ["none", "adopted", "candidate"]) test(`Inspector completion policy handles no-change continuation with PR=${publication}`, async () => {
   const h = await harness(`no-change-inspector-${publication}`, { pullRequest: true, unchangedRepository: true, inspector: true });
   try {
+    h.captureHead.sha = h.full(h.head.sha);
     const runId = await runToAction(h);
     await waitFor(() => h.store.listDeliveries(runId).some(d => d.state === "delivered"), "action not sent");
     h.runActionTurn();
@@ -913,8 +963,15 @@ for (const publication of ["none", "adopted", "candidate"]) test(`Inspector comp
     }
     await h.manager.sweepSessionActions(SETTLED());
     await h.settle();
-    assert.equal(h.store.getRun(runId)?.status, publication === "none" ? "completed" : "waiting_for_pr");
-    assert.equal(h.store.listEvents(runId).some(e => e.kind === "inspector_gate_entered"), publication !== "none");
+    if (publication === "adopted") {
+      assert.equal(h.store.getRun(runId)?.status, "blocked");
+      assert.equal(h.store.listSubmissions(runId).length, 1);
+      assert.equal(h.store.listEvents(runId).some(e => e.kind === "inspector_gate_entered"), false);
+      return;
+    }
+    // A session URL alone cannot turn a verified unchanged checkout into a publication.
+    assert.equal(h.store.getRun(runId)?.status, "completed");
+    assert.equal(h.store.listEvents(runId).some(e => e.kind === "inspector_gate_entered"), false);
     assert.equal(h.store.listSubmissions(runId).length, 2);
   } finally { await h.stop(); }
 });
@@ -961,7 +1018,22 @@ for (const retryAge of [null, 5_000, 60_000]) test(`activity during proof read d
   } finally { release?.(); await pending; await h.stop(); }
 });
 
-for (const prompt of ["pane", "review"] as const) for (const outcome of ["complete", "block"] as const) {
+/**
+ * A filed plan form the operator snoozed: in neither session count, so the session is idle and not
+ * needs-you, but its agent is stopped on an unapproved plan, so the action waits for the operator.
+ * Withdrawn, the hold goes with it.
+ */
+async function snoozePlanForm(registry: unknown, sessionId: string): Promise<() => void> {
+  const { ReviewManager } = await import("../src/server/reviews.ts");
+  const reviews = new ReviewManager(registry as ConstructorParameters<typeof ReviewManager>[0]);
+  const plan = reviews.create(sessionId, "plan-decisions", "Repair plan", "# Repair plan", [
+    { id: "q", question: "Which fix?", options: [{ id: "a", label: "Retry" }, { id: "b", label: "Rewrite" }] },
+  ], { waitMode: "message" });
+  reviews.snooze(plan.id, 60 * 60_000, { mode: "hold" });
+  return () => { reviews.withdrawQuestion(sessionId, plan.id, "The scope changed."); };
+}
+
+for (const prompt of ["pane", "review", "snoozed-plan"] as const) for (const outcome of ["complete", "block"] as const) {
   test(`${prompt} prompt during proof read prevents ${outcome} until the operator answers`, async () => {
     let hold: { started: () => void; released: Promise<void> } | null = null;
     let release: (() => void) | undefined;
@@ -972,7 +1044,13 @@ for (const prompt of ["pane", "review"] as const) for (const outcome of ["comple
         if (outcome === "block") throw new Error("Git timed out");
         return null;
       } });
-    const setPrompt = (open: boolean) => {
+    let takeBack: (() => void) | null = null;
+    const setPrompt = async (open: boolean) => {
+      if (prompt === "snoozed-plan") {
+        if (open) takeBack = await snoozePlanForm(h.registry, h.sessionId);
+        else takeBack?.();
+        return;
+      }
       if (prompt === "pane") {
         h.registry.applyDiscovery([{ ...discovered(h.sessionId), paneDialog: open ? {
           prompt: "Continue?", options: [{ number: 1, label: "Yes" }], highlighted: 1,
@@ -997,7 +1075,7 @@ for (const prompt of ["pane", "review"] as const) for (const outcome of ["comple
       hold = { started, released: new Promise<void>(resolve => { release = resolve; }) };
       pending = h.manager.sweepSessionActions(first + 60_000);
       await reading;
-      setPrompt(true);
+      await setPrompt(true);
       const asking = h.registry.getSession(h.sessionId)!;
       assert.equal(asking.state, before.state);
       assert.equal(asking.lastActivity, before.lastActivity, "operator gates can change without lifecycle activity");
@@ -1007,7 +1085,7 @@ for (const prompt of ["pane", "review"] as const) for (const outcome of ["comple
       assert.equal(h.store.sessionActionState(h.store.getAttempt(attemptId)!)?.wait, "needs_operator");
       assert.equal(h.store.listSubmissions(runId).length, 1, "no continuation can capture through the operator gate");
       hold = null;
-      setPrompt(false);
+      await setPrompt(false);
       h.adoptPr();
       await h.manager.sweepSessionActions(first + 60_001);
       await waitFor(() => h.store.getRun(runId)?.status === "completed", "answering the prompt should allow publication to complete");
@@ -1015,6 +1093,143 @@ for (const prompt of ["pane", "review"] as const) for (const outcome of ["comple
     } finally { release?.(); await pending; await h.stop(); }
   });
 }
+
+test("an Inbox-dismissed pending question keeps a session action waiting on needs_operator before and during proof recheck", async () => {
+  const { dismissAttentionItems } = await import("../src/server/attention-dismissals.ts");
+  const { questionOccurrence, reviewDismissalId } = await import("../src/shared/inbox/index.ts");
+  const { reportBucket } = await import("../src/shared/session.ts");
+  let hold: { started: () => void; released: Promise<void> } | null = null;
+  let release: (() => void) | undefined;
+  let pending: Promise<void> | undefined;
+  let probeCalls = 0;
+  let onBeforeReadContext: (() => Promise<void>) | null = null;
+  const h = await harness("proof-prompt-dismissed-question", {
+    pullRequest: true,
+    readUnchangedRepository: async () => {
+      probeCalls += 1;
+      if (hold) { hold.started(); await hold.released; }
+      return null;
+    },
+    beforeReadContext: async () => {
+      if (onBeforeReadContext) await onBeforeReadContext();
+    },
+  });
+  const asked = (id: string) => ({
+    id,
+    sessionId: h.sessionId,
+    kind: "input" as const,
+    title: "Confirm PR base?",
+    body: "Confirm PR base?",
+    status: "pending" as const,
+    response: null,
+    snoozable: true,
+    waitMode: "message" as const,
+    snooze: null,
+    createdAt: 1,
+    resolvedAt: null,
+  });
+  const dismissInInbox = (review: ReturnType<typeof asked>) => {
+    h.registry.upsertReview(review);
+    assert.equal(h.registry.getSession(h.sessionId)?.openQuestions, 1);
+    assert.equal(
+      dismissAttentionItems([{ itemId: reviewDismissalId(review.id), occurrence: questionOccurrence(review), basis: 0 }], Date.now()).stored,
+      true,
+    );
+    h.registry.emitAttentionDismissalsChanged();
+    assert.equal(h.registry.getSession(h.sessionId)?.openQuestions, 0);
+    assert.equal(reportBucket(h.registry.getSession(h.sessionId)!), "idle");
+  };
+  try {
+    const runId = await runToAction(h);
+    await waitFor(() => h.store.listDeliveries(runId).some(d => d.state === "delivered"), "action not sent");
+    h.runActionTurn();
+    h.adoptPr();
+    const first = SETTLED();
+    const attemptId = waitingAttempt(h, runId)!.id;
+
+    // (1) Dismissed pending question present before observeSessionAction checks the session.
+    const q1 = asked(`dismissed-before-${h.sessionId}`);
+    dismissInInbox(q1);
+    probeCalls = 0;
+    await h.manager.sweepSessionActions(first);
+    assert.equal(probeCalls, 0, "pre-probe guard must return before invoking the repository probe");
+    assert.equal(h.store.getRun(runId)?.status, "waiting_for_action");
+    assert.equal(h.store.sessionActionState(h.store.getAttempt(attemptId)!)?.wait, "needs_operator");
+    assert.equal(h.store.listSubmissions(runId).length, 1);
+
+    // (2) Dismissed pending question arrives while the async proof read is in flight (final recheck).
+    h.registry.upsertReview({ ...q1, status: "answered", response: "main", resolvedAt: 2, resolvedBy: "human" });
+    const q2 = asked(`dismissed-mid-${h.sessionId}`);
+    let started!: () => void;
+    const reading = new Promise<void>(resolve => { started = resolve; });
+    hold = { started, released: new Promise<void>(resolve => { release = resolve; }) };
+    pending = h.manager.sweepSessionActions(first + 60_000);
+    await reading;
+    dismissInInbox(q2);
+    release!();
+    await pending;
+    assert.equal(probeCalls, 1, "second sweep entered the repository probe and was caught by the post-probe recheck");
+    assert.equal(h.store.getRun(runId)?.status, "waiting_for_action");
+    assert.equal(h.store.sessionActionState(h.store.getAttempt(attemptId)!)?.wait, "needs_operator");
+    assert.equal(h.store.listSubmissions(runId).length, 1, "no continuation can capture while dismissed question is pending");
+
+    // (3) Dismissed pending question arrives during continuation capture before sealing.
+    hold = null;
+    h.registry.upsertReview({ ...q2, status: "answered", response: "main", resolvedAt: 3, resolvedBy: "human" });
+    const q3 = asked(`dismissed-capture-${h.sessionId}`);
+    let injectedDuringCapture = false;
+    onBeforeReadContext = async () => {
+      if (injectedDuringCapture) return;
+      injectedDuringCapture = true;
+      dismissInInbox(q3);
+    };
+    await h.manager.sweepSessionActions(first + 60_001);
+    assert.equal(injectedDuringCapture, true, "continuation capture ran before the seal guard");
+    assert.equal(h.store.getRun(runId)?.status, "waiting_for_action", "pre-seal guard must hold the action instead of activating");
+    assert.equal(h.store.sessionActionState(h.store.getAttempt(attemptId)!)?.wait, "needs_operator");
+    assert.equal(h.store.getAttempt(attemptId)?.state, "waiting");
+
+    // Answering q3 lifts the hold and lets the reserved continuation re-enter capture and seal,
+    // including when the reserved child submission remained in `capturing` across the hold.
+    const reservedChildId = h.store.sessionActionState(h.store.getAttempt(attemptId)!)?.continuationSubmissionId;
+    assert.ok(reservedChildId, "hold kept the reserved continuation submission");
+    h.store.setSubmissionState(reservedChildId, "capturing", first + 60_001);
+    onBeforeReadContext = null;
+    h.registry.upsertReview({ ...q3, status: "answered", response: "main", resolvedAt: 4, resolvedBy: "human" });
+    await h.manager.sweepSessionActions(first + 60_002);
+    await waitFor(() => h.store.getRun(runId)?.status === "completed", "answering the question should allow publication to re-enter capture and complete");
+  } finally { release?.(); await pending; await h.stop(); }
+});
+
+test("a plan form snoozed before the sweep holds a settled action for the operator without reading the repository; taken back, it completes", async () => {
+  let reads = 0;
+  const h = await harness("action-snoozed-plan-before", { pullRequest: true, readUnchangedRepository: async () => { reads++; return null; } });
+  try {
+    const runId = await runToAction(h);
+    await waitFor(() => h.store.listDeliveries(runId).some(d => d.state === "delivered"), "action not sent");
+    h.runActionTurn();
+    h.adoptPr();
+    const takeBack = await snoozePlanForm(h.registry, h.sessionId);
+    const held = h.registry.getSession(h.sessionId)!;
+    assert.equal(held.pendingReviews, 0, "a snoozed plan is not amber");
+    assert.equal(held.snoozedPlanForms, 1);
+    const first = SETTLED();
+    const readsBefore = reads;
+    await h.manager.sweepSessionActions(first);
+    const attemptId = waitingAttempt(h, runId)!.id;
+    assert.equal(h.store.getRun(runId)?.status, "waiting_for_action");
+    assert.equal(h.store.sessionActionState(h.store.getAttempt(attemptId)!)?.wait, "needs_operator");
+    // Held at the first check: the action stops before any proof is read off the checkout.
+    assert.equal(reads, readsBefore, "the held action read the repository");
+    assert.equal(h.store.listSubmissions(runId).length, 1, "no continuation is captured around the unapproved plan");
+
+    // Control: the same settled action, with the plan taken back, goes on to complete.
+    takeBack();
+    assert.equal(h.registry.getSession(h.sessionId)?.snoozedPlanForms, 0);
+    await h.manager.sweepSessionActions(first + 60_000);
+    await waitFor(() => h.store.getRun(runId)?.status === "completed", "the unheld action should complete");
+  } finally { await h.stop(); }
+});
 
 // ---- a pull request that merged before its publication reached the Inspector gate ------------
 //

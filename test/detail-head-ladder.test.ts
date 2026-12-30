@@ -41,6 +41,9 @@ import { renderToStaticMarkup } from "react-dom/server";
 
 import { DETAIL_HEAD_RUNGS } from "../src/web/detailHeadLadder.ts";
 import { ConsoleDetail } from "../src/web/components/layouts/ConsoleDetail.tsx";
+import { RemoteControlTerminalButton, type RemoteControlController } from "../src/web/components/RemoteControl.tsx";
+import { updateUiConfig } from "../src/web/lib/uiConfig.ts";
+import { UI_CONFIG_DEFAULTS } from "../src/shared/protocol.ts";
 import { meta, mkSession } from "./helpers/session-fixture.ts";
 import { mkSessionView } from "./helpers/session-view.ts";
 
@@ -420,6 +423,9 @@ test("the deepest rung is an allowlist, so a chip added later cannot reopen the 
     ["badge", "the REVIEW BUTTON, which no rung may ever hide"],
     ["workflow-bind-chip", "the bind offer, which no other surface in the app makes"],
     ["si-session-chip", "the standing-instructions mark, a fixed 14px"],
+    ["shaping-head-mark", "the degraded task-shaping mark, a fixed 14px that is the header's way to the card"],
+    ["rc-switch", "the Remote Control switch at \"Remote\", the only surface that turns it on"],
+    ["rc-send", "Send /remote-control at its glyph, the only surface that types the command"],
     ["detail-head-spacer", "the zero-width spacer that holds the cluster's edge"],
     [
       "tt-desc",
@@ -442,6 +448,9 @@ test("the deepest rung is an allowlist, so a chip added later cannot reopen the 
       "badge",
       "detail-head-spacer",
       "detail-title",
+      "rc-send",
+      "rc-switch",
+      "shaping-head-mark",
       "si-session-chip",
       "tk-tile",
       "workflow-bind-chip",
@@ -449,6 +458,19 @@ test("the deepest rung is an allowlist, so a chip added later cannot reopen the 
     "the allowlist grew an entry. Anything kept here is width the deepest header carries on " +
       "some sessions and not others, which is what this rung exists to remove.",
   );
+});
+
+test("the deepest rung keeps a busy terminal's disabled Send /remote-control, and no other Tooltip anchor", () => {
+  // A disabled trigger is not a direct child: `Tooltip` wraps it in a `.tt-anchor`, which the
+  // `:not(.rc-send)` entry never reaches.
+  const busy = mkSession({ id: "t1", agent: "claude", runtime: "terminal", state: "working" });
+  const rc = { terminalCommand: "/remote-control" } as RemoteControlController;
+  const html = renderToStaticMarkup(createElement(RemoteControlTerminalButton, { session: busy, rc }));
+  assert.match(html, /^<span class="tt-anchor"[^>]*><button[^>]*class="btn rc-send"[^>]*disabled=""/, html);
+  const hiding = (LADDER.get(DETAIL_HEAD_RUNGS) ?? []).filter(([, body]) => /display:\s*none/.test(body));
+  const selector = hiding[0]?.[0] ?? "";
+  const anchors = [...selector.matchAll(/:not\(\.tt-anchor([^)]*\)?)\)/g)].map((m) => m[1]);
+  assert.deepEqual(anchors, [":has(> .rc-send)"], `rung ${DETAIL_HEAD_RUNGS} keeps exactly the anchor that holds Send: ${selector}`);
 });
 
 test("the pickers only go once the readouts have, and they go last", () => {
@@ -476,11 +498,30 @@ test("the pickers only go once the readouts have, and they go last", () => {
   }
 });
 
-test("every control the ladder strips to a mark still draws one, and still says what it is", () => {
+test("every control the ladder strips to a mark still draws one, and still says what it is", async () => {
   // The visually-hidden word covers it only if a MARK is left behind to click, and only if the
   // control still names itself. Each of these is inside a `Tooltip`, which always renders its
   // sentence into a hidden `aria-describedby` node.
-  const html = head();
+  // Opt into `detailMode` (hidden by default) so the header exercises the mode picker that rung 6 sheds.
+  const prevFetch = globalThis.fetch;
+  Object.defineProperty(globalThis, "fetch", {
+    configurable: true,
+    value: async () =>
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+  });
+  let html: string;
+  try {
+    await updateUiConfig({
+      hiddenDisplayItems: UI_CONFIG_DEFAULTS.hiddenDisplayItems.filter((id) => id !== "detailMode"),
+    });
+    html = head();
+  } finally {
+    await updateUiConfig({ hiddenDisplayItems: [...UI_CONFIG_DEFAULTS.hiddenDisplayItems] });
+    Object.defineProperty(globalThis, "fetch", { configurable: true, value: prevFetch });
+  }
   for (const [mark, word, what] of [
     ["runtime-glyph", "runtime-name", "the runtime chip"],
     ["rt-think-glyph", "rt-think-word", "the effort picker"],

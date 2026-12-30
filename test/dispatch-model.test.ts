@@ -16,7 +16,7 @@ const home = tempDir("mission-dispatch-model-");
 // Set before importing anything that resolves the state dir.
 process.env.HARNESS_HOME = join(home, "state");
 
-const { openDb } = await import("../src/server/db.ts");
+const { closeDb, openDb } = await import("../src/server/db.ts");
 const { getHarnessesConfig, setHarnessesConfig, resolveDispatchModel, resolveDispatchEffort } = await import(
   "../src/server/harnesses.ts"
 );
@@ -24,7 +24,10 @@ const { DispatchSchema, HarnessesConfigPatchSchema, ModelIdSchema, UpdateTaskSch
   await import("@shared/protocol.ts");
 const { modelChoicesFor, MODEL_CATALOG } = await import("@shared/model.ts");
 
-after(() => rmSync(home, { recursive: true, force: true }));
+after(() => {
+  closeDb();
+  rmSync(home, { recursive: true, force: true });
+});
 
 beforeEach(() => {
   openDb().exec("DELETE FROM app_config");
@@ -40,13 +43,13 @@ test("ships with no default model, so installing this changes nothing about how 
   assert.equal(cfg.defaultModel.claude, null);
   assert.equal(cfg.defaultModel.codex, null);
   assert.equal(cfg.defaultModel.gemini, null);
-  assert.deepEqual(cfg.defaultEffort, { claude: null, codex: null, pi: null, gemini: null });
+  assert.deepEqual(cfg.defaultEffort, { claude: null, codex: null, pi: null, gemini: null, factory: null });
 });
 
 test("effort defaults merge per harness and resolve behind a task override", () => {
   setHarnessesConfig({ defaultEffort: { codex: "high" } });
   const cfg = setHarnessesConfig({ defaultEffort: { claude: "medium" } });
-  assert.deepEqual(cfg.defaultEffort, { claude: "medium", codex: "high", pi: null, gemini: null });
+  assert.deepEqual(cfg.defaultEffort, { claude: "medium", codex: "high", pi: null, gemini: null, factory: null });
   assert.equal(resolveDispatchEffort("claude", null), "medium");
   assert.equal(resolveDispatchEffort("codex", "xhigh"), "xhigh");
 });
@@ -97,7 +100,7 @@ test("a config stored before default models existed reads as no default, not a c
     .run("harnesses", JSON.stringify({ autoModeOnDispatch: true }));
   const cfg = getHarnessesConfig();
   assert.equal(cfg.autoModeOnDispatch, true);
-  assert.deepEqual(cfg.defaultModel, { claude: null, codex: null, pi: null, gemini: null });
+  assert.deepEqual(cfg.defaultModel, { claude: null, codex: null, pi: null, gemini: null, factory: null });
 });
 
 // ---- resolution at dispatch time ----

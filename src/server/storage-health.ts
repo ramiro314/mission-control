@@ -1,11 +1,12 @@
 import { APP_CONFIG_ENTRIES } from "@shared/app-config-entries.ts";
 import { defaultStoragePacing, type StoragePacing } from "./storage-pacing.ts";
-import { databaseBackupStatusFrom, type DatabaseBackupStatus } from "@shared/database-backups.ts";
+import { databaseBackupStatusFrom, DEFAULT_DATABASE_BACKUPS_CONFIG, type DatabaseBackupStatus } from "@shared/database-backups.ts";
 import {
   backupFailedProblems,
   STORAGE_PROBLEM_KINDS,
   stuckReturnProblems,
   StorageFirstSeenSchema,
+  type RemovedWorktrees,
   storageAlertConditions,
   storageAlertProblems,
   type StorageBackupCopy,
@@ -103,6 +104,7 @@ interface StorageHealthDeps {
   pacing?: StoragePacing;
   backups: {
     status(): DatabaseBackupStatus;
+    intervalHours?(): number;
     keptCopies(): StorageBackupCopy[];
     /**
      * The kept copies' allocated bytes, the basis the walk measured in. Absent: their file sizes,
@@ -116,6 +118,8 @@ interface StorageHealthDeps {
     usage(): StorageUsage;
     volume(): StorageVolume | null;
   };
+  /** What automatic cleanup holds, or null while its category is not shown or not read yet. */
+  removedWorktrees?: () => RemovedWorktrees | null;
   /** The saved limits. Absent: the shipped defaults. */
   limits?: () => StorageLimitsConfig;
   /** Where each warning's occurrence start is kept across restarts. Absent: memory only. */
@@ -194,9 +198,10 @@ export class StorageHealthService {
    * warning again under a new id, re-showing a dismissed banner and repeating the notification.
    */
   private alertState: StorageAlertState | null = null;
-  /** The last write of `alertState` failed, so it is written again on the next recompute. */
   private clearTimer?: NodeJS.Timeout;
+  private overdueTimer?: NodeJS.Timeout;
   private clearSince: number | null = null;
+  /** The last write of `alertState` failed, so it is written again on the next recompute. */
   private alertsUnsaved = false;
   /**
    * The kept copies' on-disk bytes when this service first saw the current walk: the baseline a
@@ -242,7 +247,7 @@ export class StorageHealthService {
     const alerts = this.advanceAlerts(storageAlertConditions({ limits, unconfirmedUnits: usage.tracking?.unconfirmedUnits, totalBytes: usage.totalBytes, volume }), ledger);
 
     const problems: StorageProblem[] = [
-      ...backupFailedProblems(status),
+      ...backupFailedProblems(status, this.overdueSchedule(status)),
       ...storageAlertProblems({ limits, unconfirmedUnits: usage.tracking?.unconfirmedUnits, totalBytes: usage.totalBytes, volume, alerts }),
     ];
 
@@ -258,12 +263,15 @@ export class StorageHealthService {
     problems.sort((left, right) =>
       KIND_ORDER.get(left.kind)! - KIND_ORDER.get(right.kind)! || left.id.localeCompare(right.id));
 
+    const removedWorktrees = this.attempt("removed worktrees", () => this.deps.removedWorktrees?.() ?? null, null);
+
     const health: StorageHealth = {
       backups: { status, copies, totalBytes: backupBytes },
       usage,
       volume,
       limits: { ...limits },
       problems,
+      ...(removedWorktrees && { removedWorktrees }),
     };
     const serialized = JSON.stringify(health);
     if (serialized !== this.last?.serialized) {
@@ -284,6 +292,19 @@ export class StorageHealthService {
       this.attempt("first-seen record", () => this.writeFirstSeen(after), undefined);
     }
     return observed.map((each) => each.problem(after[each.subject]!.firstSeenAt));
+  }
+
+  /** Wake an open dashboard at the boundary even if no capture or volume change occurs. */
+  private overdueSchedule(status: DatabaseBackupStatus) {
+    clearTimeout(this.overdueTimer);
+    const since = status.scheduled.lastSuccessAt ?? status.scheduledSince ?? status.scheduled.failingSince;
+    if (since === null) return;
+    const hours = 2 * (this.deps.backups.intervalHours?.() ?? DEFAULT_DATABASE_BACKUPS_CONFIG.intervalHours);
+    const now = this.deps.now?.() ?? Date.now();
+    const deadline = Math.min(since, now) + hours * 3600_000;
+    if (now > deadline) return { hours, deadline };
+    this.overdueTimer = setTimeout(() => this.recompute(), deadline - now + 1);
+    this.overdueTimer.unref();
   }
 
   /**

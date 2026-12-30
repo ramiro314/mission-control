@@ -1,4 +1,4 @@
-import { run } from "../util/exec.ts";
+import { run, runUnanswered } from "../util/exec.ts";
 
 /**
  * Turning a captured commit identifier into one this repository can be held to.
@@ -30,12 +30,31 @@ import { run } from "../util/exec.ts";
  * producer narrower than the schema it feeds is a contract that lies about what it can carry.
  */
 export const FULL_SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+
+type CapturedHead = { headSha: string | null; headOid?: string | null };
+
+/** Historical captures only recorded headSha, sometimes already a full commit ID. */
+export function capturedHead(evidence: CapturedHead): string | null {
+  return evidence.headOid === undefined ? evidence.headSha : evidence.headOid;
+}
+
+/** Only legacy evidence without a full ID needs the display abbreviation for comparison. */
+export function matchesCapturedHead(previous: CapturedHead, current: CapturedHead): boolean {
+  if (previous.headOid === undefined && previous.headSha && !FULL_SHA.test(previous.headSha)) {
+    return previous.headSha === current.headSha;
+  }
+  return capturedHead(previous) === capturedHead(current);
+}
+
 /**
  * An abbreviated object id and nothing else. Four is git's own floor for an abbreviation, and
  * lowercase-only keeps ONE spelling rule across this file and `verifyPinnedBase`. The ceiling
  * is the longer full width for `FULL_SHA`'s reason.
  */
 const ABBREVIATED_SHA = /^[0-9a-f]{4,64}$/;
+
+/** Git ruled out a unique captured commit, as opposed to failing to read it. */
+export class InvalidCapturedCommit extends Error {}
 
 /**
  * Turn the capture's commit identifier into the full object id a pin requires.
@@ -116,7 +135,7 @@ export async function resolveCapturedCommit(repoRoot: string, headSha: string): 
   // Full for THIS repository, not merely full-looking. See `fullIdWidth`.
   if (FULL_SHA.test(headSha) && headSha.length === await fullIdWidth(repoRoot)) return headSha;
   if (!ABBREVIATED_SHA.test(headSha)) {
-    throw new Error(
+    throw new InvalidCapturedCommit(
       `the captured commit ${JSON.stringify(headSha)} is not a commit id - a check is pinned to `
         + "the exact commit a submission captured, and a revision expression would resolve to "
         + "whatever it happens to name when the check runs",
@@ -131,18 +150,22 @@ export async function resolveCapturedCommit(repoRoot: string, headSha: string): 
   // required to answer with the id itself - that keeps commits while dropping blobs, trees, and
   // an annotated tag that would peel to some other commit.
   const commits: string[] = [];
+  let lookupFailed = runUnanswered(listed) || listed.code !== 0;
   for (const id of candidates) {
     const r = await run("git", ["-C", repoRoot, "rev-parse", "--verify", "--quiet", `${id}^{commit}`]);
+    // --quiet exits 1 for a candidate that is not a commit.
+    if (runUnanswered(r) || (r.code !== 0 && r.code !== 1)) lookupFailed = true;
     if (r.code === 0 && r.stdout.trim() === id) commits.push(id);
   }
   if (commits.length === 1) return commits[0]!;
   if (commits.length === 0) {
-    throw new Error(
+    const Failure = lookupFailed ? Error : InvalidCapturedCommit;
+    throw new Failure(
       `the captured commit ${headSha} names no commit in ${repoRoot}` +
         (listed.stderr.trim() ? ` - git said: ${listed.stderr.trim()}` : ""),
     );
   }
-  throw new Error(
+  throw new InvalidCapturedCommit(
     `the captured commit ${headSha} is ambiguous in ${repoRoot}: it names ${commits.length} `
       + `commits (${commits.map((id) => id.slice(0, 12)).join(", ")}), so which one this `
       + "submission captured cannot be established",

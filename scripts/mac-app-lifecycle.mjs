@@ -8,6 +8,7 @@ import { processIdentity } from "./update-lock.mjs";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { CHECK_SUPERVISOR_MARKER, OPERATOR_SATELLITES } from "../src/shared/owned-runtime.mjs";
+import { SERVICE_LABELS, SERVICE_MARKER_KEY } from "./launchd-service.mjs";
 
 export const APP_ID = "com.mission-control.app";
 export const LAUNCH_TIMEOUT_MS = 25_000;
@@ -29,6 +30,12 @@ export const COMMAND_TIMEOUT_MS = 15_000;
 export const LAUNCH_INSPECTION_TIMEOUT_MS = 60_000;
 const LSREGISTER = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
 const POLL_MS = 250;
+/**
+ * A probe handed less than this is starved by its deadline: a healthy `lsappinfo` or `ps` answers
+ * in well under it, so running out of such a sliver says nothing about the Mac. A probe that had
+ * at least this long and still ran out is a real hang (see `poll`).
+ */
+const STARVED_PROBE_MS = 4 * POLL_MS;
 export const launchAckPath = (directory, nonce) => join(directory, `update-launch-${nonce}.json`);
 export function updateProgressRequestPath(directory, nonce) {
   if (!/^[a-f0-9]{64}$/.test(nonce)) throw new Error('Invalid update progress identity');
@@ -50,7 +57,10 @@ export function realMacAppOps(directory) {
           // Name the executable, never its arguments: `launchctl print gui/<uid>/<label>` and
           // `lsregister -f <bundle>` carry a job label and a bundle path, and this message is
           // written to update.log. The name is what tells one probe's timeout from another's.
-          reject(new Error(`Could not inspect macOS launch state within the time limit (${basename(command)}).`));
+          // `timedOut` marks a command killed for running past its budget, and `budget` is the
+          // budget it was killed for: a wait may read only a starved one as "still not settled"
+          // (see `poll`); any other failure is reported.
+          reject(Object.assign(new Error(`Could not inspect macOS launch state within the time limit (${basename(command)}).`), {timedOut: error.killed === true, budget: timeout}));
         } else resolve({code: error?.code ?? 0, stdout});
       });
     }),
@@ -155,9 +165,10 @@ const registered = (rows, bundle, pid) => rows.some((row) => row.id === APP_ID &
  * this only when such a process exists (see `inspectAppLaunches` for why that budget matters).
  *
  * The environment can hold credentials (a dispatched MCP server's carries its daemon bearer).
- * It is tested for the one flag and discarded, never stored, returned, logged or put in an error.
+ * It is tested for the one flag and for the background service's ownership marker (`SERVICE_MARKER_KEY`) and
+ * discarded, never stored, returned, logged or put in an error: only two booleans leave.
  *
- * Returns pid -> {nodeMode, argv}. A pid missing from the map was no longer running; one whose
+ * Returns pid -> {nodeMode, argv, service}. A pid missing from the map was no longer running; one whose
  * arguments could not be read is not Node mode, which keeps it the caller's conservative answer.
  */
 function readProcessModes(ops, pids) {
@@ -166,7 +177,9 @@ function readProcessModes(ops, pids) {
     const record = ops.processArguments ? ops.processArguments(pid) : null;
     if (record === undefined) continue;
     const flag = record?.env.find((entry) => entry.startsWith("ELECTRON_RUN_AS_NODE="));
-    modes.set(pid, {nodeMode: Boolean(flag && flag.length > "ELECTRON_RUN_AS_NODE=".length), argv: record?.argv ?? []});
+    // Like the flag, the background service's ownership marker is tested for and discarded: only the boolean leaves.
+    const service = Boolean(record?.env.some((entry) => entry.startsWith(`${SERVICE_MARKER_KEY}=`)));
+    modes.set(pid, {nodeMode: Boolean(flag && flag.length > "ELECTRON_RUN_AS_NODE=".length), argv: record?.argv ?? [], service});
   }
   return modes;
 }
@@ -556,6 +569,9 @@ export async function inspectAppLaunches(
     // Read once per job; only the bundle comparison below differs between bundles.
     const pid = Number(/^\s*pid = (\d+)\s*$/m.exec(text)?.[1]);
     const managed = /^\s*managed_by = com\.apple\.runningboard\s*$/m.test(text);
+    // The opt-in background service runs this bundle as Node under launchd, and the updater suspends it
+    // around the swap, so its own two jobs are not a launch conflict. Any other job still is.
+    if (isOwnServiceJob(label, text)) return;
     for (const [index, bundle] of bundles.entries()) {
       if (!jobLaunchesBundle(text, bundle)) continue;
       if (managed && registered(registrations, bundle, pid)) continue;
@@ -580,6 +596,11 @@ export async function inspectAppLaunches(
     jobs: jobs[index].sort(),
     unregistered: candidates[index].filter(appInstance).map((row) => row.pid),
   }));
+}
+
+/** One of the two jobs `mctl service install` writes: our label and the ownership marker in its environment. */
+export function isOwnServiceJob(label, text) {
+  return SERVICE_LABELS.includes(label) && text.includes(SERVICE_MARKER_KEY);
 }
 
 const quote = (value) => `'${value.replace(/'/g, "'\\''")}'`;
@@ -622,16 +643,45 @@ export async function assertSafeAppLaunches(
   }
 }
 
-async function poll(ops, timeout, check, message) {
+async function poll(ops, timeout, check, message, {starvedProbeHolds = false} = {}) {
   const deadline = ops.now() + timeout;
+  let answered = false;
   do {
+    let done;
     // The rest of the deadline, for the reason `inspectAppLaunch` gives.
-    if (await check(Math.max(1, deadline - ops.now()))) return;
+    const budget = Math.max(1, deadline - ops.now());
+    try { done = await check(budget); }
+    catch (error) {
+      // Only the LaunchServices wait asks for this (`starvedProbeHolds`); every other wait reports
+      // a probe's failure as it always did.
+      //
+      // The last probe can get only the sliver of the deadline left after the final sleep - often
+      // less than a healthy `lsappinfo` takes - and a probe out of time rejects. Once an earlier
+      // probe has answered, that one rejection means only that the condition still held at the
+      // deadline, so the wait's own message, which says what held, is the one reported. What
+      // counts is the budget of the command that ran out: a probe runs several in turn, each on
+      // what the one before left, so a probe that began with time to spare can still starve its
+      // last command. A command that had a fair budget and still ran out hung, which says nothing
+      // about what an earlier probe saw, and is reported as itself, as is any other failure.
+      const starvedOf = Number.isFinite(error?.budget) ? error.budget : budget;
+      if (starvedProbeHolds && error?.timedOut === true && answered && starvedOf < STARVED_PROBE_MS) break;
+      throw error;
+    }
+    if (done) return;
+    answered = true;
     const remaining = deadline - ops.now();
     if (remaining <= 0) break;
     await ops.sleep(Math.min(POLL_MS, remaining));
   } while (ops.now() < deadline);
   throw new Error(typeof message === "function" ? message() : message);
+}
+
+/** Which of the service's two jobs a Node-mode process is, from the script it runs; null for anything else. */
+function serviceRole(argv) {
+  const script = basename(argv[1] ?? "");
+  if (script === "index.mjs") return "daemon";
+  if (script === "foreman-worker.mjs") return "Foreman worker";
+  return null;
 }
 
 /**
@@ -647,11 +697,15 @@ async function describeBundleHolder(row, bundle, ops, mode, parent) {
     if (result.code === 0) args = result.stdout;
   } catch { /* The executable still identifies a helper below. */ }
   const orphaned = row.ppid === 1 ? " whose parent already exited" : "";
+  // The service's own jobs are what launchd keeps alive inside the bundle, and launchd is their parent (pid 1), so
+  // "whose parent already exited" would hide the one fact a person can act on. The marker identifies them.
+  const role = mode?.nodeMode && mode.service ? serviceRole(mode.argv) : null;
+  if (role) return `pid ${row.pid} (the background service ${role} running under launchd is still running; turn the service off, retry the update, then turn it back on)`;
   if (args.includes(CHECK_SUPERVISOR_MARKER)) return `pid ${row.pid} (a workflow check${orphaned} is still running)`;
   // Name who started it, which is what a person can act on: the terminal session or tool that
   // runs a script on this app's runtime, not the app itself.
-  if (mode?.nodeMode) return orphaned || !parent
-    ? `pid ${row.pid} (a script on Mission Control's bundled Node${orphaned || " whose parent could not be identified"} is still running)`
+  if (mode?.nodeMode) return row.ppid === 1 || !parent
+    ? `pid ${row.pid} (a script on Mission Control's bundled Node${row.ppid === 1 ? " whose parent is launchd" : " whose parent could not be identified"} is still running)`
     : `pid ${row.pid} (a script ${basename(parent.executable)} runs on Mission Control's bundled Node is still running)`;
   return `pid ${row.pid} (${basename(row.executable)}${orphaned} is still running)`;
 }
@@ -686,6 +740,9 @@ export async function waitForBundleExit(bundle, ops, timeout = 120_000, onWaitin
     return candidates.find((owner) => owner.fingerprint === fingerprint);
   };
   const describe = (row) => `${row.pid} (${row.executable}; ${row.work}; parent ${row.ppid}; state ${row.state})`;
+  // No scheduler state: it flips between polls, every text change closes and reopens the native dialog, and a
+  // person cannot act on it.
+  const describeWaiting = (row) => `${row.pid} (${row.executable}; ${row.work}; parent ${row.ppid})`;
   let timedOut = false;
   try {
     await poll(ops, timeout, async (budget) => {
@@ -714,7 +771,7 @@ export async function waitForBundleExit(bundle, ops, timeout = 120_000, onWaitin
           signalled.set(signalKey, {signal, at: ops.now()});
         } catch { /* Reinspect exit/identity on the next poll; report a persistent blocker. */ }
       }
-      if (remaining.length) onWaiting?.(`Waiting for background work to stop: ${remaining.map(describe).join(", ")}. Mission Control is cleaning up owned work and will reopen automatically.`);
+      if (remaining.length) onWaiting?.(`Waiting for background work to stop: ${remaining.map(describeWaiting).join(", ")}. Mission Control is cleaning up owned work and will reopen automatically.`);
       return remaining.length === 0;
     }, () => { timedOut = true; return "Mission Control bundle processes did not exit."; });
   } catch (error) {
@@ -723,18 +780,167 @@ export async function waitForBundleExit(bundle, ops, timeout = 120_000, onWaitin
     const holders = await Promise.all(named.map((row) => ownerOf(row)
       ? `pid ${describe(row)}` : describeBundleHolder(row, bundle, ops, modes.get(row.pid), snapshot.find((parent) => parent.pid === row.ppid))));
     const more = remaining.length - named.length;
-    const unverified = named.some((row) => !ownerOf(row)) ? "; work ownership could not be verified" : "";
+    // A service job is identified by its marker, so it is never reported as unverified.
+    const identified = (row) => ownerOf(row) || (modes.get(row.pid)?.nodeMode && modes.get(row.pid).service && serviceRole(modes.get(row.pid).argv));
+    const unverified = named.some((row) => !identified(row)) ? "; work ownership could not be verified" : "";
     throw new Error(`Mission Control bundle processes did not exit: ${holders.join("; ")}${more ? `; and ${more} more` : ""}${unverified}. Mission Control will reopen the previous build automatically.`);
   }
+}
+
+/**
+ * Wait for the person to quit the app itself: every process in the bundle that is not a Node-mode script (the
+ * windowed main process and its Electron helpers). Background service jobs are Node-mode, so they are not waited on
+ * here. The CLI installer waits on this before it stops the service, so a still-open app is never left running
+ * without its daemon.
+ */
+export async function waitForAppExit(bundle, ops, timeout = 120_000) {
+  await poll(ops, timeout, async (budget) => {
+    const rows = (await processes(ops, budget)).filter((row) => inBundle(row.executable, bundle));
+    const modes = readProcessModes(ops, rows.map((row) => row.pid));
+    return !rows.some((row) => !modes.get(row.pid)?.nodeMode);
+  }, () => "The Mission Control app is still open. Quit it, then run the installer again.");
 }
 
 /** How many blocking processes a bundle-exit timeout describes by name. */
 export const BUNDLE_HOLDERS_NAMED = 3;
 
-export async function prepareAppLaunch(bundle, ops, timeout = LAUNCH_TIMEOUT_MS) {
+/**
+ * The LaunchServices registrations of `bundle` whose process is still running from it.
+ *
+ * Any other row naming the bundle is stale and cannot conflict with a launch. macOS keeps a quit
+ * app's Foreground row, with its exited pid, for as long as any process in the app's coalition is
+ * alive, however long ago its parent exited and whatever session it moved to. On 2026-12-21 that was
+ * 26 dev servers, test runs and browsers that Mission Control's agent sessions had started, which
+ * outlived Quit because nothing stopped them (`sdk/session-leftovers.ts` now does). `open` starts a
+ * fresh instance while such a row remains, and LaunchServices then replaces it with the new pid
+ * (observed on macOS 27.3 with a throwaway app whose setsid'd child outlived it). A row whose pid now
+ * runs another program (a reused pid) is stale for the same reason. A zombie has exited.
+ */
+export async function runningRegistrations(bundle, ops, timeout = COMMAND_TIMEOUT_MS) {
+  const deadline = ops.now() + timeout;
+  const budget = () => Math.max(1, deadline - ops.now());
+  const rows = (await apps(ops, budget())).filter((row) => canonical(row.bundle) === canonical(bundle));
+  if (!rows.length) return [];
+  const running = await processes(ops, budget());
+  return rows.flatMap((row) => {
+    const entry = running.find((candidate) => candidate.pid === row.pid);
+    // `main`: the process is the bundle's own app executable, not a helper or tool inside it.
+    return entry && !entry.state.startsWith("Z") && inBundle(entry.executable, bundle)
+      ? [{...row, state: entry.state, main: isMain(entry.executable, bundle)}] : [];
+  });
+}
+
+/**
+ * Register `bundle` and wait until no registration of it is still running, so `open` starts a
+ * fresh instance. Every launch waits this way: an in-place update, the binary installer's first
+ * launch and its rollback reopen, a protocol-1 relocation and an app-name migration.
+ *
+ * Only a registration whose process still runs from the bundle is waited out (`runningRegistrations`).
+ * The row of a quit app is stepped past, because macOS keeps it for as long as anything the app
+ * started is alive: its coalition outlives it, and that is true of processes an agent session
+ * started, which reparent to launchd and keep running after Quit. `open` starts a fresh instance
+ * while such a row remains and LaunchServices replaces the row with the new pid (observed on
+ * macOS 27.3 with a throwaway app whose setsid'd child outlived it). A dead row therefore cannot
+ * make `open` re-activate anything, and it cannot fake a launch either: `verifyAppLaunch` and the
+ * migration's readiness check both require the new pid to be registered as a Foreground app.
+ *
+ * The original wait, which refused any row naming the bundle, stalled the in-place update, the
+ * installer and every recovery for 25 seconds on that row and then failed them.
+ *
+ * `accept` lets a caller that wants the app open end the wait early: a registration it accepts
+ * (the app it was about to reopen, opened meanwhile by someone else) resolves true, and waiting
+ * for that registration to disappear would refuse a healthy app.
+ */
+export async function prepareAppLaunch(bundle, ops, timeout = LAUNCH_TIMEOUT_MS, {accept} = {}) {
   await read(ops, LSREGISTER, ["-f", bundle], timeout);
-  await poll(ops, timeout, async (budget) => !(await apps(ops, budget)).some((row) => canonical(row.bundle) === canonical(bundle)),
-    "LaunchServices still lists an old instance. The app was not relaunched. Restart macOS if Finder and other apps also cannot open.");
+  let open = [];
+  let accepted = false;
+  await poll(ops, timeout, async (budget) => {
+    open = await runningRegistrations(bundle, ops, budget);
+    accepted = Boolean(accept) && open.some(accept);
+    return accepted || open.length === 0;
+  }, () => `LaunchServices still lists an old instance that is still running (pid ${[...new Set(open.map((row) => row.pid))].join(", ")}). The app was not relaunched. Quit that instance, then open Mission Control.`, {starvedProbeHolds: true});
+  return accepted;
+}
+
+/**
+ * True only when `ps` names an owner of `pid` other than this account, in the same read that shows
+ * the pid still names the process `identity` describes. A pid handed to another process since says
+ * nothing about the one that held it, and an owner that cannot be read is not another account.
+ */
+async function ownedByAnotherAccount(ops, pid, identity, timeout) {
+  try {
+    const result = await ops.run("/bin/ps", ["-ww", "-o", "uid=,lstart=,command=", "-p", String(pid)], timeout);
+    const match = result.code === 0 ? /^\s*(\d+)\s+([\s\S]*?)\s*$/.exec(result.stdout) : null;
+    if (!match || match[2].replace(/\s+/g, " ") !== identity) return false;
+    return Number(match[1]) !== ops.uid;
+  } catch { return false; }
+}
+
+/**
+ * One process snapshot that also records when each process started, as `ps` prints `lstart`, so a
+ * later read of a pid can tell whether it still names the process this snapshot saw.
+ */
+async function processStarts(ops, timeout) {
+  const rows = (await read(ops, "/bin/ps", ["-axww", "-o", "pid=,stat=,lstart=,comm="], timeout)).split("\n").flatMap((line) => {
+    if (!line.trim()) return [];
+    const match = /^\s*(\d+)\s+(\S+)\s+(\S+\s+\S+\s+\d+\s+\d+:\d+:\d+\s+\d+)\s+(.+?)\s*$/.exec(line);
+    if (!match) throw new Error("Could not inspect macOS bundle processes: incomplete process snapshot.");
+    return [{pid: Number(match[1]), state: match[2], start: match[3].replace(/\s+/g, " "), executable: match[4]}];
+  });
+  if (!rows.length) throw new Error("Could not inspect macOS bundle processes.");
+  return rows;
+}
+
+/** Whether a start identity (`processIdentity`: `lstart` then the command) names a process that started at `start`. */
+const startedAt = (identity, start) => identity !== null && identity !== undefined && (identity === start || identity.startsWith(`${start} `));
+
+/**
+ * One look for processes that carry this migration attempt's launch argument,
+ * `--mission-migration <nonce>`: the new build `open` started (`kind: "target"`), or an `open` still
+ * delivering it (`kind: "open"`). They are what recovery must stop, or wait out, before it may treat
+ * a launch that recorded no process as one that never happened. Argv comes from the kernel's
+ * record (`readProcessModes`); an argument passed further along under another name does not count.
+ *
+ * Every read of a pid is tied to the process the snapshot saw. The snapshot records when each
+ * process started, and the start identity read before its argv must name that same start; the one
+ * read after must match it; an owner read must come with that identity too. So a pid that changed
+ * owners at any point - an `open` that delivered the target and exited, its pid reused - never
+ * vouches for anything, and a nonce is never paired with another process's identity: a signal
+ * authorized by that identity reaches only the process the nonce came from. `unsettled` says this
+ * look cannot be the last, because a process changed, exited or could not be verified since the
+ * snapshot, which may therefore predate a target. The caller looks again. A launch is reported only
+ * with that verified identity, so the caller always has one to authorize its signal with.
+ *
+ * A process running the bundle's main executable whose arguments cannot be read could be exactly
+ * that launch, so it refuses the proof rather than being skipped. An `open` whose arguments cannot
+ * be read is skipped only once `ps` shows it belongs to another account, whose `open` cannot
+ * launch into this session. One of this account, or of an owner `ps` cannot show, could be
+ * delivering the launch, so this look is `unsettled`: recovery waits for it to exit.
+ */
+export async function findMigrationLaunches(bundle, nonce, ops, timeout = COMMAND_TIMEOUT_MS) {
+  if (!/^[a-f0-9]{64}$/.test(nonce)) throw new Error("Invalid migration launch identity.");
+  const rows = (await processStarts(ops, timeout)).filter((row) => !row.state.startsWith("Z")
+    && (isMain(row.executable, bundle) || canonical(row.executable) === canonical("/usr/bin/open")));
+  const launches = [];
+  let unsettled = false;
+  for (const row of rows) {
+    const before = ops.identity(row.pid);
+    if (!startedAt(before, row.start)) { unsettled = true; continue; }
+    const record = ops.processArguments ? ops.processArguments(row.pid) : null;
+    const after = ops.identity(row.pid);
+    if (record === undefined || before !== after) { unsettled = true; continue; }
+    if (record === null) {
+      if (isMain(row.executable, bundle)) throw new Error(`The arguments of Mission Control process ${row.pid} could not be read, so recovery cannot prove that this update's new build never started. No process was signalled.`);
+      if (!(await ownedByAnotherAccount(ops, row.pid, before, timeout))) unsettled = true;
+      continue;
+    }
+    const {argv} = record;
+    if (argv.some((argument, index) => argument === "--mission-migration" && argv[index + 1] === nonce)) {
+      launches.push({pid: row.pid, identity: before, kind: isMain(row.executable, bundle) ? "target" : "open"});
+    }
+  }
+  return {launches, unsettled};
 }
 
 export async function verifyAppLaunch(bundle, nonce, ops, timeout = LAUNCH_TIMEOUT_MS) {

@@ -32,6 +32,8 @@ import {
 } from "@shared/history.ts";
 import { AGENT_TYPES, type AgentType } from "@shared/types.ts";
 import { isKnownUnlockKey } from "@shared/achievements.ts";
+import { openTargetHash } from "@shared/home-dispatch-open.ts";
+import { costViewParams, parseCostView, type CostView } from "../lib/cost-view.ts";
 
 // The one mission router, despite the name it was born with: every full-screen page the
 // dashboard has - fleet, Library, Runs, Ensembles, Settings - is a variant of `MissionRoute`
@@ -256,7 +258,15 @@ function parseHistoryFilters(params: URLSearchParams): HistoryFilters | undefine
 }
 
 export type MissionRoute =
-  | { page: "fleet" }
+  | {
+      page: "fleet";
+      /** Active Work stream filter for this window: `"default"` or a `ws_...` id. Absent is All streams. */
+      stream?: string;
+      /** A session to select on arrival (`mctl open`); consumed once, then the address is plain `#/fleet`. */
+      session?: string;
+      /** A task whose editor opens over the fleet on arrival (`mctl open`); consumed the same way. */
+      task?: string;
+    }
   | { page: "voice-card"; placement: "pill" | "popover" }
   /** Voice practice: the hands-on voice tour, run by its own page rather than spotlight stops. */
   | { page: "voice-practice" }
@@ -355,6 +365,12 @@ export type MissionRoute =
        * belongs to the category (`<category>/<name>`).
        */
       anchor?: string;
+      /**
+       * What Settings > Cost shows, `#/settings/cost?period=90d&model=<id>`, so a view of the cost
+       * dashboard can be linked. Kept whatever its `cost-dashboard` flag says, because the flags are
+       * not known until the first snapshot. Absent for the default view.
+       */
+      cost?: CostView;
     }
   | {
       /**
@@ -384,6 +400,17 @@ export type MissionRoute =
       profileId?: string;
       /** A new profile is being authored. Never set together with `profileId`. */
       creating?: true;
+    }
+  | {
+      /**
+       * Work streams management page (View 14 Option D): single scrolling view with Default
+       * summary, paged Open streams, and collapsible Completed history. Reached from the Fleet
+       * left rail, filtered Board strip, invalid-filter notice, and command palette; not a
+       * top-bar page segment.
+       */
+      page: "work-streams";
+      /** Scroll to and expand the Completed section on arrival (`View in Completed` link). */
+      section?: "completed";
     };
 
 /**
@@ -407,6 +434,12 @@ export function pageShortcutRoute(state: {
 }): MissionRoute | null {
   if (!state.target || state.typing || state.renaming || state.overlayOpen) return null;
   return { page: state.target };
+}
+
+/** The cost dashboard's view, or nothing when the address asks for the default one. */
+function costViewOf(params: URLSearchParams): { cost?: CostView } {
+  const cost = parseCostView(params);
+  return costViewParams(cost) ? { cost } : {};
 }
 
 /**
@@ -507,6 +540,24 @@ export function parseMissionRoute(hash: string): MissionRoute {
     return agent && id && (AGENT_TYPES as readonly string[]).includes(agent) && isHistorySessionId(id)
       ? { page: "history", session: { agent: agent as AgentType, id }, ...withFilters }
       : { page: "history", ...withFilters };
+  }
+  if (path === "/fleet") {
+    // `mctl open` links here. At most one of `session`/`task` names an item, and the session
+    // wins, so the address is never a link to two things. `stream` scopes the Fleet view to
+    // `"default"` or one work stream id (validated in App so deleted/archived links show the
+    // fallback notice before rewriting to `#/fleet`).
+    const rawStream = params.get("stream")?.trim() ?? "";
+    const stream = rawStream.length > 0 ? rawStream : undefined;
+    const session = params.get("session");
+    const task = params.get("task");
+    if (session) return { page: "fleet", ...(stream ? { stream } : {}), session };
+    if (task) return { page: "fleet", ...(stream ? { stream } : {}), task };
+    return stream ? { page: "fleet", stream } : { page: "fleet" };
+  }
+  if (path === "/work-streams") {
+    return params.get("section") === "completed"
+      ? { page: "work-streams", section: "completed" }
+      : { page: "work-streams" };
   }
   if (path === "/voice/pill" || path === "/voice/popover") return { page: "voice-card", placement: path === "/voice/pill" ? "pill" : "popover" };
   if (path === "/voice/practice") return { page: "voice-practice" };
@@ -646,6 +697,7 @@ export function parseMissionRoute(hash: string): MissionRoute {
       page: "settings",
       category,
       ...(anchor && anchor.startsWith(`${category}/`) ? { anchor } : {}),
+      ...(category === "cost" ? costViewOf(params) : {}),
     };
   }
   return { page: "fleet" };
@@ -654,10 +706,27 @@ export function parseMissionRoute(hash: string): MissionRoute {
 export function missionRouteHash(route: MissionRoute): string {
   if (route.page === "voice-card") return `#/voice/${route.placement}`;
   if (route.page === "voice-practice") return "#/voice/practice";
-  if (route.page === "fleet") return "#/fleet";
+  if (route.page === "fleet") {
+    const stream = route.stream?.trim();
+    if (!stream) {
+      if (route.session) return openTargetHash("session", route.session);
+      if (route.task) return openTargetHash("task", route.task);
+      return "#/fleet";
+    }
+    const params = new URLSearchParams();
+    params.set("stream", stream);
+    if (route.session) params.set("session", route.session);
+    else if (route.task) params.set("task", route.task);
+    return `#/fleet?${params.toString()}`;
+  }
+  if (route.page === "work-streams") {
+    return route.section === "completed" ? "#/work-streams?section=completed" : "#/work-streams";
+  }
   // Always spelled out with its category, so every settings link is a deep link and
   // back/forward steps between categories rather than collapsing them into one entry.
   if (route.page === "settings") {
+    const cost = route.cost && !route.anchor ? costViewParams(route.cost) : "";
+    if (cost) return `#/settings/${route.category}?${cost}`;
     return route.anchor
       ? `#/settings/${route.category}?anchor=${encodeURIComponent(route.anchor)}`
       : `#/settings/${route.category}`;

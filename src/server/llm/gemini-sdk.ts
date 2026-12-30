@@ -5,6 +5,7 @@ import { normalizeGeminiTokenUsage } from "@shared/gemini-pricing.ts";
 import type { LlmSpendModelUsage } from "@shared/llm-spend.ts";
 import { executableChildEnv } from "../executables/locator.ts";
 import { setAwakeTimeout } from "../host-suspend.ts";
+import { liveRun } from "../live-run.ts";
 import { validateLlmImages } from "./images.ts";
 import { ProviderFailure } from "./provider-failure.ts";
 
@@ -76,7 +77,7 @@ export interface GeminiSdkResult {
 
 /** The sentence an operator reads when the transport has no credential to use. */
 export const GEMINI_SDK_NO_CREDENTIAL =
-  "The Gemini SDK transport needs GEMINI_API_KEY (or Vertex AI configuration) in Mission Control's environment. Set one, or switch the Gemini transport to headless to use the gemini CLI's own sign-in.";
+  "The Gemini SDK transport needs GEMINI_API_KEY (or Vertex AI configuration) in Mission Control's environment. Set one, or switch the Gemini transport to headless to use the Antigravity CLI's own sign-in.";
 
 const DEFAULT_TIMEOUT_MS = Number(process.env.MISSION_GEMINI_TIMEOUT_MS || 120_000);
 
@@ -258,10 +259,15 @@ export async function runGeminiSdkOneShot(
       },
     };
     let response: GeminiGenAiResponse;
+    liveRun.assertCanStart();
     try {
       response = await untilAborted(client.models.generateContent(request), controller.signal);
     } catch (error) {
       if (timedOut) throw new Error("gemini sdk run timed out");
+      if (opts.isolated) {
+        if (controller.signal.aborted) throw new Error("gemini sdk run aborted");
+        throw new Error("gemini sdk isolated request failed");
+      }
       throw geminiSdkError(error, controller.signal.aborted);
     }
     if (timedOut) throw new Error("gemini sdk run timed out");

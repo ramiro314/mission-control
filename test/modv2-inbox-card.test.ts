@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { spansText } from "../src/mod/pane/roles.ts";
 import type { HomeDispatchStage } from "../src/shared/home-dispatch.ts";
-import { backlogCard, cardColumns, needsYouCard, nextRunLabel, prFailuresLine, residentCard, residentStatus, roundsLine, sessionCard, shortFailureName, stageBar, type InboxCard } from "../src/modv2/hooks/inbox-card.ts";
+import type { WorkflowStageLedger } from "../src/shared/workflow-stage-ledger.ts";
+import { backlogCard, cardColumns, historyLine, needsYouCard, nextRunLabel, prFailuresLine, residentCard, residentStatus, roundsLine, sessionCard, shortFailureName, stageBar, type InboxCard } from "../src/modv2/hooks/inbox-card.ts";
 import { item, resident, run } from "./helpers/modv2-inbox-fixtures.ts";
 
 /** A card as a person reads it: the heading, then each line. */
@@ -80,7 +81,65 @@ test("Too narrow for both, the bar keeps a column a stage and the caption gives 
 test("Repair rounds fill one dot per round spent, and say so when none are left", () => {
   assert.equal(roundsLine({ step: null, of: null }), null, "a run that allows no repairs has no rounds line");
   assert.equal(spansText(roundsLine({ step: null, of: 3 })!), "rounds ○○○ R0/3");
-  assert.equal(spansText(roundsLine({ step: 3, of: 3 })!), "rounds ●●● R3/3 · no repairs left");
+  // A spent budget is a warning only when the card has a fix the person can run.
+  const grant = { id: "grant-rounds", role: "primary" as const, label: "Grant 2 more rounds", explanation: "x", confirmation: null, runnable: true, requestId: "r" };
+  const spent = roundsLine({ step: 3, of: 3, fixes: [grant] }, true)!;
+  assert.equal(spansText(spent), "rounds ●●● R3/3 · no repairs left");
+  assert.ok(spent.some((part) => part.text.includes("no repairs left") && part.role === "waiting"));
+  assert.equal(spansText(roundsLine({ step: 3, of: 3 }, true)!), "rounds ●●● R3/3", "no fix to run: nothing to warn about");
+  assert.equal(spansText(roundsLine({ step: 3, of: 3, fixes: [{ ...grant, runnable: false, requestId: undefined, reason: "needs the dashboard" }] }, true)!), "rounds ●●● R3/3", "a dashboard-only fix is no runnable fix");
+  assert.equal(spansText(roundsLine({ step: 3, of: 3, status: "cancelled" }, true)!), "rounds ●●● R3/3 · cancelled", "an ended run shows its result");
+  assert.equal(spansText(roundsLine({ step: 3, of: 3, status: "completed", fixes: [] }, true)!), "rounds ●●● R3/3 · completed");
+});
+
+test("Rounds drawn from the daemon's figures match the dashboard's count and add no arithmetic of the pane's own", () => {
+  const figures = (used: number, allowed: number, actionable = false) =>
+    ({ used, allowed, left: Math.max(0, allowed + 1 - used), spent: used > allowed, actionable: used > allowed && actionable });
+  // Round 16 of 15 is the spent run: the dashboard reads R16/15, and so does the card (not R15/15).
+  assert.equal(spansText(roundsLine({ step: 15, of: 15, status: "blocked", rounds: figures(16, 15, true) })!), "rounds R16/15 · no repairs left");
+  assert.equal(spansText(roundsLine({ step: 3, of: 3, status: "blocked", rounds: figures(4, 3, true) })!), "rounds ●●● R4/3 · no repairs left");
+  // Round 15 of 15 still has one repair left: it is not the warning the old clamp made of it.
+  assert.equal(spansText(roundsLine({ step: 15, of: 15, status: "running", rounds: figures(15, 15) })!), "rounds R15/15");
+  assert.equal(spansText(roundsLine({ step: 2, of: 3, status: "running", rounds: figures(2, 3) })!), "rounds ●●○ R2/3");
+  // Spent but nothing to run here, so nothing to warn about; an ended run says how it ended.
+  assert.equal(spansText(roundsLine({ step: 3, of: 3, status: "blocked", rounds: figures(4, 3) })!), "rounds ●●● R4/3");
+  assert.equal(spansText(roundsLine({ step: 3, of: 3, status: "cancelled", rounds: figures(4, 3) })!), "rounds ●●● R4/3 · cancelled");
+  // A long budget is a number, a short one dots.
+  assert.equal(spansText(roundsLine({ step: 9, of: 8, status: "running", rounds: figures(3, 8) })!), "rounds ●●●○○○○○ R3/8");
+  assert.equal(spansText(roundsLine({ step: 9, of: 9, status: "running", rounds: figures(3, 9) })!), "rounds R3/9");
+});
+
+test("A task whose new workflow has not started says so, and the replaced one is a single history line", () => {
+  const card = sessionCard(
+    item({
+      taskId: "t", title: "fix-auth-bug",
+      workflow: { workflowId: "w2", slug: "general-review", version: 1, state: "waiting" },
+      history: { slug: "no-mistakes-review", version: 3, outcome: "replaced", round: 15, checks: [{ name: "lint", state: "passed" }, { name: "types", state: "failed" }] },
+    }),
+    80,
+  );
+  const lines = read(card);
+  assert.deepEqual(lines.slice(1), [
+    "ship · Claude Code",
+    "general-review · waiting to start",
+    "Replaced no-mistakes-review after round 15 · checks 1 passed, 1 failed",
+  ]);
+  assert.equal(card.attention, false);
+  assert.equal(lines.filter((line) => /Replaced|Completed|Failed|Cancelled/.test(line)).length, 1);
+});
+
+test("Completed, failed, cancelled and replaced each read differently", () => {
+  const words = (outcome: "completed" | "failed" | "cancelled" | "replaced") =>
+    read(sessionCard(item({ taskId: "t", history: { slug: "review", version: 1, outcome, round: 4, checks: [] } }), 80)).pop();
+  assert.deepEqual(
+    [words("completed"), words("failed"), words("cancelled"), words("replaced")],
+    ["Completed review after round 4", "Failed review in round 4", "Cancelled review in round 4", "Replaced review after round 4"],
+  );
+});
+
+test("Without a bound workflow or history the card is unchanged", () => {
+  const lines = read(sessionCard(item({ taskId: "t" }), 60));
+  assert.deepEqual(lines, ["● Task t", "ship · Claude Code"]);
 });
 
 test("Without a stage list a card names its workflow and where it is, and a blocked run reads as blocked", () => {
@@ -88,6 +147,14 @@ test("Without a stage list a card names its workflow and where it is, and a bloc
   const workflow = card.lines[1]!;
   assert.equal(spansText(workflow), "ship · round_limit");
   assert.equal(workflow[0]?.role, "blocked");
+});
+
+test("A wait that clears by itself is not drawn as a blocker, and one only a person can clear still is", () => {
+  const wait = sessionCard(item({ taskId: "t", run: run({ slug: "ship", status: "waiting_for_action", phase: "pull_request", blockedReason: null }) }), 60);
+  assert.equal(spansText(wait.lines[1]!), "ship · pull_request");
+  assert.equal(wait.lines[1]![0]?.role, "workflow", "not the blocked colour");
+  const stuck = sessionCard(item({ taskId: "t", run: run({ slug: "ship", status: "waiting_for_action", phase: "pull_request", blockedReason: "pull_request_wrong_branch" }) }), 60);
+  assert.equal(stuck.lines[1]![0]?.role, "blocked");
 });
 
 const reviewer = (name: string, state: "passed" | "failed" | "running") =>
@@ -175,6 +242,59 @@ test("A Needs you card says how long it has waited, on what, and quotes the ques
   assert.equal(card.attention, true, "drawn in the warning colour");
 });
 
+test("A stopped Needs you card renders stage progress, failure evidence, and carried pass provenance", () => {
+  const stop = { need: "hard" as const, stopKey: "stop-2", since: 1_000, cause: "Review stopped" };
+  const phase = "failed_outcome";
+  const stoppedRun = run({ status: "failed", phase, step: 2, of: 3, attention: stop });
+  const row = item({ taskId: "failed", title: "Review checkout", state: "failed", run: stoppedRun });
+  const carried = {
+    nodeId: "types", name: "Typecheck", slot: "typecheck", workingDirectory: null,
+    status: "Carried pass", tone: "passed" as const, attempt: null, carriedFrom: "Round 1",
+    sourceSubmissionId: "round-1", skipReason: null, failure: null,
+  };
+  const stageLedger: WorkflowStageLedger = {
+    stopKey: stop.stopKey, revision: 3, phase, cause: "Checks need attention", repository: null,
+    progress: { completed: 1, current: 1, total: 2 },
+    stages: [
+      { name: "Types", status: "Carried pass", members: [carried] },
+      { name: "Tests", status: "Blocked", members: [{
+        nodeId: "tests", name: "Unit tests", slot: "test", workingDirectory: null,
+        status: "Failed", tone: "failed", attempt: { id: "attempt-2", number: 2 }, carriedFrom: null,
+        sourceSubmissionId: "round-2", skipReason: null,
+        failure: {
+          reason: "command_failed", attribution: "current_attempt", description: "The command exited with status 1.",
+          timeoutMs: null, nextStep: "Inspect the failed assertion.", exitCode: 1, verdict: null,
+          evidence: { state: "available", excerpt: "Assertion failed at [path]", truncated: true },
+          artifacts: [{ kind: "stdout", state: "stale", id: null }, { kind: "stderr", state: "empty", id: null }],
+        },
+      }] },
+    ],
+    unplaced: [], exclusions: [],
+  };
+  const withLedger = { ...row, run: { ...stoppedRun, stageLedger } };
+
+  assert.deepEqual(read(needsYouCard(withLedger, 80, 10_000, true)), [
+    "▲ Review checkout",
+    "Checks need attention",
+    "1 of 2 stages complete · Stage 2 of 2",
+    "Typecheck · Carried pass · Round 1",
+    "Unit tests · Failed · Attempt 2 · Exit status 1",
+    "The command exited with status 1.",
+    "Assertion failed at [path]",
+    "Excerpt truncated.",
+    "stdout · No longer current",
+    "stderr · Empty",
+    "Inspect the failed assertion.",
+    "rounds ●●○ R2/3",
+  ]);
+  assert.deepEqual(read(needsYouCard(row, 80, 10_000, true)), [
+    "▲ Review checkout", "Review stopped", "rounds ●●○ R2/3",
+  ]);
+  assert.deepEqual(read(needsYouCard({ ...row, run: { ...stoppedRun, stageLedgerState: "corrupt" } }, 80, 10_000, true)), [
+    "▲ Review checkout", "Review stopped", "Stage evidence · Unreadable", "rounds ●●○ R2/3",
+  ]);
+});
+
 test("A resident card reads loop state · model · context, then when it runs next", () => {
   const card = residentCard(resident({ runId: "r1", name: "Librarian", loopState: "waiting", model: "Haiku 4.5", contextPercent: 41.6, nextWakeAt: 10 * 60_000 }), 60, 0);
   assert.deepEqual(read(card), ["◌ Librarian", "waiting · Haiku 4.5 · ctx 42%", "next run in 10m"]);
@@ -229,4 +349,103 @@ test("A resident's detail card leads with its status and says its state once", (
   const card = residentCard(resident({ runId: "r1", name: "Librarian", loopState: "waiting", model: "Haiku 4.5", contextPercent: 41.6, nextWakeAt: 90_000 }), 60, 0, "detail");
   assert.deepEqual(read(card), ["◌ Librarian", "Waiting · next run in 1m", "Haiku 4.5 · ctx 42%"]);
   assert.deepEqual(read(residentCard(resident({ runId: "r2", name: "Gardener", loopState: "paused" }), 60, 0, "detail")), ["‖ Gardener", "Paused"]);
+});
+
+test("A long history line keeps its check totals by shortening the workflow name", () => {
+  const line = spansText(historyLine({ slug: "a-very-long-workflow-name-indeed", version: 1, outcome: "replaced", round: 15, checks: [{ name: "a", state: "passed" }, { name: "b", state: "failed" }] }, 62));
+  assert.ok(line.length <= 62, line);
+  assert.ok(line.endsWith("round 15 · checks 1 passed, 1 failed"), line);
+  assert.ok(line.startsWith("Replaced a-"), line);
+});
+
+test("Before the first submission the whole repair allowance is left", async () => {
+  const { workflowRoundFigures } = await import("../src/shared/workflow.ts");
+  assert.deepEqual(workflowRoundFigures({ round: 0, maxRepairRounds: 15 }, false), { used: 0, allowed: 15, left: 15, spent: false, actionable: false });
+  assert.equal(workflowRoundFigures({ round: 1, maxRepairRounds: 15 }, false).left, 15);
+  assert.equal(workflowRoundFigures({ round: 15, maxRepairRounds: 15 }, false).left, 1);
+});
+
+test("In a narrow pane the history line says its check totals more briefly before it drops any", () => {
+  const history = { slug: "no-mistakes-review", version: 1, outcome: "replaced" as const, round: 15, checks: [{ name: "a", state: "passed" as const }, { name: "b", state: "failed" as const }] };
+  const narrow = spansText(historyLine(history, 44));
+  assert.ok(narrow.length <= 44 && narrow.includes("✓1 ╳1") && narrow.includes("round 15"), narrow);
+  // Wording that fits is kept.
+  assert.ok(spansText(historyLine(history, 80)).endsWith("round 15 · checks 1 passed, 1 failed"));
+});
+
+test("a stall shows the daemon's cause and the time since its verdict clock, independent of task age", () => {
+  const attention = { need: "stall" as const, cause: "waiting for a push", since: 60_000, stopKey: "stall-key" };
+  const row = item({ taskId: "stall", state: "blocked", changedAt: 21 * 60_000, run: run({ attention }) });
+  assert.ok(read(needsYouCard(row, 60, 23 * 60_000, true)).includes("waiting for a push for 22m"));
+});
+
+test("CodeRabbit change requests are named apart from command failures in compact Inbox cards", () => {
+  const checks = [
+    { name: "lint", state: "failed" },
+    { name: "coderabbit", state: "failed", changesRequested: true },
+  ] as const;
+  const card = sessionCard(item({ taskId: "changes", run: run({ checks: [...checks] }) }), 80);
+  assert.deepEqual(read(card).slice(-2), ["╳ lint", "CodeRabbit · Changes requested"]);
+  assert.match(spansText(historyLine({ slug: "review", version: 1, outcome: "replaced", round: 1, checks: [...checks] }, 100)),
+    /1 failed, changes requested \(1\)$/);
+});
+
+test("a 44-column Inbox card preserves CodeRabbit changes requested alongside a PR and failed lint", () => {
+  const card = sessionCard(item({
+    taskId: "narrow-review",
+    pr: { number: 123, url: "https://example.invalid/123", checks: "failing" },
+    run: run({ checks: [
+      { name: "lint", state: "failed" },
+      { name: "coderabbit", state: "failed", changesRequested: true },
+    ] }),
+  }), 44);
+  assert.ok(read(card).includes("CodeRabbit · Changes requested"));
+  assert.ok(read(card).includes("#123 · checks failing · ╳ lint"));
+  for (const line of read(card)) assert.ok(line.length <= cardColumns(44));
+});
+
+test("compact Inbox cards name a CodeRabbit execution error and show its one-line cause", () => {
+  const cause = "CodeRabbit reported a rate limit.";
+  const row = item({
+    taskId: "review-error",
+    state: "blocked",
+    pr: { number: 123, url: "https://example.invalid/123", checks: "failing" },
+    run: run({
+      checks: [
+        { name: "lint", state: "failed" },
+        { name: "arbitrary-check", state: "failed", codeRabbitError: { cause } },
+      ],
+      attention: { need: "hard", cause, since: 0, stopKey: "rate-limit" },
+    }),
+  });
+  const card = read(sessionCard(row, 44));
+  assert.ok(card.includes("#123 · checks failing · ╳ lint"));
+  assert.deepEqual(card.slice(-2), ["Command failed to run · CodeRabbit", cause]);
+  assert.ok(card.every((line) => line.length <= cardColumns(44)));
+  assert.deepEqual(read(needsYouCard(row, 44, 0)).slice(1, 3), ["Command failed to run · CodeRabbit", cause]);
+});
+
+test("compact Inbox cards attribute each CodeRabbit outcome and cause to its own node", () => {
+  const first = { name: "cr1", state: "failed" as const, codeRabbitError: { cause: "CodeRabbit reported a rate limit." } };
+  const second = { name: "cr2", state: "failed" as const, codeRabbitError: { cause: "CodeRabbit could not start." } };
+  const mixed = { name: "cr1", state: "failed" as const, changesRequested: true as const };
+  const rows = [
+    { checks: [first, second], expected: [
+      "CodeRabbit (cr1) · Command failed to run", first.codeRabbitError.cause,
+      "CodeRabbit (cr2) · Command failed to run", second.codeRabbitError.cause,
+    ] },
+    { checks: [mixed, second], expected: [
+      "CodeRabbit (cr1) · Changes requested",
+      "CodeRabbit (cr2) · Command failed to run", second.codeRabbitError.cause,
+    ] },
+  ];
+  for (const { checks, expected } of rows) {
+    const row = item({ taskId: "two-checks", state: "blocked", run: run({
+      checks, attention: { need: "hard", cause: second.codeRabbitError.cause, since: 0, stopKey: "code-rabbit-stop" },
+    }) });
+    const session = read(sessionCard(row, 44));
+    assert.deepEqual(session.slice(-expected.length), expected);
+    assert.deepEqual(read(needsYouCard(row, 44, 0)).slice(1, 1 + expected.length), expected);
+    assert.deepEqual(read(sessionCard(row, 40)).slice(-3), ["CodeRabbit (cr2)", "Command failed to run", second.codeRabbitError.cause]);
+  }
 });

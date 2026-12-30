@@ -44,6 +44,11 @@
   --achievement-ink: #7a5a00;
   --purple: #7c4dd6;
   --delegated: #b8317f;
+  --remote: #0b7480;
+  --cost-coding: #257de0;
+  --cost-reviews: #f47230;
+  --cost-foreman: #00b894;
+  --cost-planning: #f2a600;
   --syntax-type: #b4532a;
   --pr-open: #1a7f37;
 
@@ -56,6 +61,27 @@
   --resident-blue: #0a5fc4;
   --resident-orange: #b04a00;
   --resident-teal: #0b7a68;
+
+  /* Work stream identity palette: deepened to clear 3:1 contrast on light surfaces. */
+  --ws-swatch-check: #ffffff;
+  --ws-color-coral: #cc4a20;
+  --ws-color-crimson: #bd1125;
+  --ws-color-amber: #ad6400;
+  --ws-color-gold: #857000;
+  --ws-color-bronze: #663912;
+  --ws-color-sand: #806f54;
+  --ws-color-lime: #5c7400;
+  --ws-color-emerald: #128036;
+  --ws-color-mint: #00826c;
+  --ws-color-sage: #52694d;
+  --ws-color-cyan: #00758c;
+  --ws-color-sky: #0972cc;
+  --ws-color-cobalt: #123c99;
+  --ws-color-indigo: #5544d6;
+  --ws-color-orchid: #9924b3;
+  --ws-color-rose: #c92059;
+  --ws-color-mauve: #8f4a6b;
+  --ws-color-slate: #47586b;
 
   --radius: 10px;
   --shadow: 0 1px 2px rgba(15, 23, 42, 0.08), 0 8px 24px rgba(15, 23, 42, 0.1);
@@ -109,4 +135,7 @@
   --canvas-minimap-mask: rgba(225, 230, 237, 0.6);
   --canvas-minimap-node: #5b6676;
   --canvas-minimap-fail: #cf222e;
+  /* Controls sit as white fields with a hairline lift on the grey canvas. */
+  --control-surface: #ffffff;
+  --control-lift: 0 1px 2px rgb(15 23 42 / 0.05);
 }

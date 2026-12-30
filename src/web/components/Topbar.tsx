@@ -1,10 +1,28 @@
+import { FOCUSED_INBOX_FLAG_ID } from "@shared/feature-flag-registry.ts";
 import { VoiceIndicator } from "./VoiceIndicators.tsx";
 import type { Ref, RefObject } from "react";
+import {
+  Clock,
+  Compass,
+  History,
+  LayoutGrid,
+  Library,
+  MessageSquare,
+  Play,
+  Plus,
+  Search,
+  Settings,
+  Sparkles,
+  X,
+  type LucideIcon,
+} from "lucide-react";
+import { useFeatureFlag } from "../useFeatureFlag.ts";
+import { Icon } from "./Icon.tsx";
 
 import { FleetPauseControl } from "./FleetPauseControl.tsx";
 import type { AwayConfig } from "@shared/protocol.ts";
 import type { AwayBufferSummary } from "@shared/away-buffer.ts";
-import type { FleetCost, KeepAwakeStatus } from "@shared/types.ts";
+import type { FleetCost, KeepAwakeStatus, Session } from "@shared/types.ts";
 import type { AlertSettings } from "../lib/alertSettings.ts";
 import { formatChord, useKeybindingHints, useKeybindings } from "../lib/keybindings.ts";
 import type { Tone } from "../lib/format.ts";
@@ -71,6 +89,8 @@ export interface TopbarProps {
    * section lists them. Optional so a caller without the feature draws no segment.
    */
   toRead?: number;
+  /** Content-free Reply delivery failures waiting in the inbox under Focused Inbox. */
+  replyFailures?: number;
   onOpenInbox: () => void;
   /**
    * The attention inbox cannot be shown yet: the dashboard's read of the operator's dismissals
@@ -79,7 +99,7 @@ export interface TopbarProps {
    */
   inboxUnavailable?: boolean;
   /**
-   * The `inbox-title-bar` preview's Inbox mark. Present only while the flag is on: the mark is
+   * The `inbox-title-bar` flag's Inbox mark. Present only while the flag is on: the mark is
    * then the bar's last control, and the pulse drops its `to answer`, `snoozed`, `to read` and
    * `inbox unavailable` segments, whose figures and held state the mark carries. Absent, the bar
    * is exactly what it was.
@@ -88,6 +108,8 @@ export interface TopbarProps {
     figures: InboxMarkFigures;
     /** The dismissals cannot be read, so the inbox is held: the ring draws a dashed track. */
     held: boolean;
+    /** Undismissed Reply delivery failure notices under Focused Inbox. */
+    replyFailures?: number;
   };
   /**
    * The `need you` segment's tooltip under the preview, which says what it counts and why a
@@ -100,7 +122,7 @@ export interface TopbarProps {
    */
   didNotStart?: number;
   onShowDidNotStart?: () => void;
-  /** The `inbox-launch-failures` preview: the figure opens the inbox on the newest failure. */
+  /** The `inbox-launch-failures` flag: the figure opens the inbox on the newest failure. */
   didNotStartOpensInbox?: boolean;
   /**
    * Running tasks with no agent session attached - nothing will finish them, so they wait on
@@ -110,8 +132,10 @@ export interface TopbarProps {
   onOpenLostTasks?: () => void;
   fleetActionError?: string | null;
   fleetCost: FleetCost | null;
+  selectedUsage?: Pick<Session, "agent" | "cost"> | null;
   costView: "usd" | "plan";
   onOpenCostSettings: () => void;
+  onOpenCostDashboard?: () => void;
   scheduleAttentionCount: number;
   onOpenMissions: () => void;
   foreman: ForemanState;
@@ -143,6 +167,16 @@ export interface TopbarProps {
   buffered: AwayBufferSummary | null;
 }
 
+/** One Lucide icon per page segment, keyed exhaustively on PageSegmentId (src/shared/ stays icon-free). */
+export const PAGE_SEGMENT_ICONS: Record<PageSegmentId, LucideIcon> = {
+  fleet: LayoutGrid,
+  library: Library,
+  runs: Play,
+  scouts: Compass,
+  // Fork (session history).
+  history: History,
+};
+
 /** The dock as the Display preview draws it: the real button, with nothing live behind it. */
 const PREVIEW_RESIDENTS_DOCK: Omit<ResidentsDockProps, "compact"> = {
   runs: [],
@@ -171,7 +205,7 @@ export function Topbar(props: TopbarProps): React.JSX.Element {
           the same meaning from every page. `aria-current` rather than `aria-pressed`:
           these are navigation, and only one of them is where you are. */}
       <nav className="page-seg" aria-label="Pages">
-        {PAGE_SEGMENTS.map(({ id, action, label, glyph, hint }) => {
+        {PAGE_SEGMENTS.map(({ id, action, label, hint }) => {
           const current = page === id;
           const chord = formatChord(bindings[action]);
           return (
@@ -184,7 +218,7 @@ export function Topbar(props: TopbarProps): React.JSX.Element {
                 {...(current ? { "aria-current": "page" as const } : {})}
                 onClick={() => props.onNavigatePage(id)}
               >
-                <span aria-hidden>{glyph}</span>
+                <Icon icon={PAGE_SEGMENT_ICONS[id]} size="sm" />
                 <span className="tb-label">{label}</span>
                 <Keycap action={action} />
               </button>
@@ -193,13 +227,13 @@ export function Topbar(props: TopbarProps): React.JSX.Element {
         })}
       </nav>
       {/* A <label>, not a <div>: at narrow widths the input collapses to zero and the
-          box is just its ⌕, so the click that opens it lands on the glyph rather than
-          on the field. An implicit label makes that click focus the input, which is
+          box is just its search icon, so the click that opens it lands on the glyph rather
+          than on the field. An implicit label makes that click focus the input, which is
           what makes the collapse a control instead of a dead icon. */}
       {isTopbarItemShown(layout, "search") && (
         <label className="filter-box">
-          <span className="filter-icon" aria-hidden>
-            ⌕
+          <span className="filter-icon" aria-hidden="true">
+            <Icon icon={Search} size="sm" />
           </span>
           <input
             ref={filterRef}
@@ -229,7 +263,7 @@ export function Topbar(props: TopbarProps): React.JSX.Element {
                   filterRef?.current?.focus();
                 }}
               >
-                ✕
+                <Icon icon={X} size="xs" />
               </button>
             </Tooltip>
           )}
@@ -245,6 +279,7 @@ export function Topbar(props: TopbarProps): React.JSX.Element {
         inbox={props.inboxMark ? 0 : props.inbox}
         snoozed={props.inboxMark ? 0 : props.snoozed ?? 0}
         toRead={props.inboxMark ? 0 : props.toRead ?? 0}
+        replyFailures={props.inboxMark ? 0 : props.replyFailures ?? 0}
         inboxUnavailable={props.inboxMark ? false : props.inboxUnavailable ?? false}
         {...(props.needYouTip !== undefined ? { needYouTip: props.needYouTip } : {})}
         onOpenInbox={props.onOpenInbox}
@@ -266,8 +301,10 @@ export function Topbar(props: TopbarProps): React.JSX.Element {
       {isTopbarItemShown(layout, "cost") && (
         <SpendChip
           fleet={props.fleetCost}
+          selectedUsage={props.selectedUsage}
           view={props.costView}
           onOpenCostSettings={props.onOpenCostSettings}
+          onOpenCostDashboard={props.onOpenCostDashboard}
         />
       )}
       {/* Twelve peers at one weight is what made this bar unreadable, so the
@@ -294,7 +331,8 @@ export function Topbar(props: TopbarProps): React.JSX.Element {
                   : "Recurring missions"
               }
             >
-              <span aria-hidden>◷</span> <span className="tb-label">Missions</span>
+              <Icon icon={Clock} size="sm" />
+              <span className="tb-label">Missions</span>
               {props.scheduleAttentionCount > 0 && (
                 <span className="ghost-badge">{props.scheduleAttentionCount}</span>
               )}
@@ -325,7 +363,7 @@ export function Topbar(props: TopbarProps): React.JSX.Element {
                   one word and read as a rendering fault. Any other chord takes the
                   same slot, which is the one place on this button an operator is
                   already looking. */}
-              {keybindingHints ? <Keycap action="dispatch" /> : <span aria-hidden>＋</span>}
+              {keybindingHints ? <Keycap action="dispatch" /> : <Icon icon={Plus} size="sm" />}
               Dispatch
             </button>
           </Tooltip>
@@ -342,7 +380,7 @@ export function Topbar(props: TopbarProps): React.JSX.Element {
                 onClick={props.onOpenFeedback}
                 aria-label="Report product feedback"
               >
-                <span aria-hidden>☺</span>
+                <Icon icon={MessageSquare} size="md" />
               </button>
             </Tooltip>
           )}
@@ -356,7 +394,7 @@ export function Topbar(props: TopbarProps): React.JSX.Element {
                 aria-label="Achievements"
                 {...(page === "achievements" ? { "aria-current": "page" as const } : {})}
               >
-                <span aria-hidden>✦</span>
+                <Icon icon={Sparkles} size="md" />
               </button>
             </Tooltip>
           )}
@@ -387,7 +425,7 @@ export function Topbar(props: TopbarProps): React.JSX.Element {
                     : "Settings"
               }
             >
-              <span aria-hidden>⚙</span>
+              <Icon icon={Settings} size="md" />
               {/* The gear inherits the worst rail dot, so a subsystem needing attention
                   is visible without opening Settings. Purely visual - the phrase above
                   carries it to assistive tech. */}
@@ -409,6 +447,7 @@ export function Topbar(props: TopbarProps): React.JSX.Element {
           <InboxMark
             figures={props.inboxMark.figures}
             held={props.inboxMark.held}
+            replyFailures={props.inboxMark.replyFailures ?? 0}
             chord={formatChord(bindings.inbox)}
             onOpen={props.onOpenInbox}
           />
@@ -494,6 +533,7 @@ function FleetPulse({
   inbox,
   snoozed,
   toRead,
+  replyFailures,
   inboxUnavailable,
   needYouTip,
   onOpenInbox,
@@ -530,6 +570,8 @@ function FleetPulse({
   snoozed: number;
   /** See `TopbarProps.toRead`. */
   toRead: number;
+  /** See `TopbarProps.replyFailures`. */
+  replyFailures: number;
   /** See `TopbarProps.inboxUnavailable`. */
   inboxUnavailable: boolean;
   /** See `TopbarProps.needYouTip`. */
@@ -548,6 +590,7 @@ function FleetPulse({
   lostTasks: number;
   onOpenLostTasks: () => void;
 }): React.JSX.Element {
+  const focusedInbox = useFeatureFlag(FOCUSED_INBOX_FLAG_ID);
   return (
     <div className={`pulse${connected ? "" : " is-down"}`}>
       {/* The connection segment, now the Keep Awake control. It keeps the leading
@@ -567,7 +610,8 @@ function FleetPulse({
           n={attention}
           label="need you"
           tone="attention"
-          tip={needYouTip ?? `${attention} session${attention === 1 ? " is" : "s are"} waiting on you`}
+          onClick={onOpenInbox}
+          tip={needYouTip ?? `${attention} session${attention === 1 ? " is" : "s are"} waiting on you. Open the inbox`}
         />
       )}
       {working > 0 && (
@@ -610,7 +654,18 @@ function FleetPulse({
           label="to read"
           tone="neutral"
           onClick={onOpenInbox}
-          tip={`${toRead} agent report${toRead === 1 ? "" : "s"} waiting to be read. Open the inbox`}
+          tip={focusedInbox
+            ? `${toRead} item${toRead === 1 ? "" : "s"} waiting to be read. Open the inbox`
+            : `${toRead} agent report${toRead === 1 ? "" : "s"} waiting to be read. Open the inbox`}
+        />
+      )}
+      {replyFailures > 0 && (
+        <PulseStat
+          n={replyFailures}
+          label={replyFailures === 1 ? "reply failed" : "replies failed"}
+          tone="failed"
+          onClick={onOpenInbox}
+          tip={`${replyFailures} reply delivery failure${replyFailures === 1 ? "" : "s"}. Open the inbox to review or dismiss`}
         />
       )}
       {didNotStart > 0 && (

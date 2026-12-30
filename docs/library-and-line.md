@@ -18,7 +18,7 @@ repository granted the Workflows cell in Trust, is what runs it.
 The **Author what runs** guided tour is the fastest way through everything below. It walks
 fifteen stops - the shelves, then Personas, Actions, Commands, and the built-in No-Mistakes
 Review workflow that composes all three - on shipped built-ins, and writes nothing. Start it
-from the Settings rail's **Help & tours** footer or the ⌘K palette; see
+from Settings or the ⌘K palette; see
 [guided tours](ui.md#guided-tours).
 
 Switching primary pages changes only the dashboard body. The fleet header, live SSE
@@ -263,6 +263,46 @@ as every unknown hash always has.
 An editor with unsaved changes still holds a navigation away from it and asks first, whichever
 home you are leaving for.
 
+### Warnings and Repair resumption in the workflow builder
+
+These two additions to the workflow builder are a preview. They appear only while the
+`workflow-mcp-authoring` flag is on in Settings > Advanced. With the flag off, the builder looks
+as it always has.
+
+**Warnings.** The validation rails list three warnings after any errors. A warning blocks
+nothing: a draft with warnings and no errors still reads **Ready to publish.** and can be
+published.
+
+- A Check whose command slot has no default command and no repository override. At run time that
+  check would be skipped, so the warning shows it before the workflow runs.
+- A Check that names a slot this build hides, such as Local Inspector while its flag is off.
+- A Persona or Session Action that the current published version froze and that has changed
+  since. Republishing would pick up the change.
+
+In Graph view the heading reads **Validation · N errors · M warnings**, and each warning entry
+is labelled **Warning**. Pipeline view lists each warning, prefixed **Warning:**, after the
+errors. The `workflow_library` MCP tool's `validate` and `get_workflow` return the same warnings;
+see [workflow authoring through MCP](workflows.md#workflow-authoring-through-mcp).
+
+**Repair resumption.** Workflow settings show the draft's repair resumption policy read-only:
+**Resumes automatically** or **Waits for a manual resubmit**. The builder has no control for it.
+Sessions and the API can change it.
+
+### Version attribution
+
+While the `workflow-mcp-authoring` flag is on, each row of a workflow's **Published versions**
+list, and the version's detail below it, says who published it:
+
+- **Published from the Library** for a version published with the builder's **Publish**;
+- **Requested by <session name> · approved by you** for a version a session asked for with
+  `request_publish` and you approved on its Inbox card. The name is the session's when it asked,
+  and stays after the session ends.
+
+A version published before attribution was recorded shows neither. Attribution is history kept
+beside the version, not part of what it froze: a settings backup carries it, and an export taken
+before it existed still restores. See
+[approval cards](workflows.md#approval-cards).
+
 ### Getting back out of an authoring surface
 
 Every authoring rail begins with a **← Library** row, above its own heading, so the way back is
@@ -452,8 +492,9 @@ The page has three parts.
 
 - A **KPI row**: how many shipped in the range and how that compares with the range before it
   (with a twelve-week trend line), how many of them merged and at what rate, the same
-  fleet-wide per-pull-request cost figure the [spend chip](sessions.md#cost-telemetry) carries, and how
-  many repositories the range touched.
+  fleet-wide per-pull-request cost figure the [Spend popover](sessions.md#cost-telemetry) carries, and how
+  many repositories the range touched. The cost figure names its own days, today or the last 7, and
+  does not follow the range.
 - A **repository rail**: one row per repository with its count and a merged / open / gone mix
   bar. The rail doubles as the filter - press a repository to narrow the feed to it, press it
   again to come back. The KPI row deliberately does *not* narrow with it, because the context
@@ -498,5 +539,7 @@ editor as the machine-wide default or for an individual repository under reposit
 Either a root `.coderabbit.yaml` or `.coderabbit.config.ts` enables it, unless the YAML
 turns it off with `reviews.auto_review.enabled: false`. The editor previews the committed-review
 command. Enabled unavailability blocks, and exhausted allowance warns and skips. The initial
-allowance is ten executions shared across nodes per workflow run. See
+allowance is ten executions shared across nodes per workflow run. A review that finishes but could
+not verify some findings passes with a warning unless a verified finding is at or above the
+threshold. See
 [local CodeRabbit Command](workflows.md#local-coderabbit-command) for scope and retained findings.

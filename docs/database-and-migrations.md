@@ -17,6 +17,83 @@ The practical implication is that a schema change is not just a new-table change
 also open safely against an operator's existing database. Keep the migration beside the
 schema and create dependent indexes only after the columns exist.
 
+Schema 164 indexes workflow image paths, retained command keys, rejected Persona
+operations, pull request actions and open runs per binding. An index on run ID and event
+time lets the daemon recheck recent activity before cancelling a blocked run.
+Delivery state, attempt state and workload indexes support retention page checks.
+The JSON indexes guard malformed historical rows.
+Shipping checks at most 128 active bindings per page, yielding between pages. A
+partial index lets it skip archived bindings. Each pass stops at the last binding
+row ID present at its start. The read-only worker validates cold gates in batches
+shared by overlapping polls. The daemon accepts a result only while its original
+cache reservation still exists. A live pass skips gates pinned to other PRs and
+checks observations for the remaining owners. Before releasing the veto it verifies
+that the writer's change count and the registry's observation revision still match.
+The registry tracks changes to PR URLs, PR states, exit status and poll results,
+including the first negative poll. Comparing revisions avoids a second walk of
+all observed sessions. An unrelated change can also force a retry.
+After three retries or a failed gate read, Shipping defers the merge to a later sweep.
+
+The writer's SQLite TEMP table holds a run ID, pending request ID, PR key, entry
+time and wait reason. Large owner sets can spill to disk without forcing another
+validation of the fingerprints.
+Connection-local triggers invalidate the entry on status, phase or gate edits, run
+replacement and deletion. A rollback restores the previous decision. Local Inspector
+checks keep up to 16 output digests and their pass or no-pass decisions. The latest
+attempt and submission are always read again.
+
+Dashboard and MCP run pages, evidence audit aggregates and retention candidate discovery
+use a [workflow reader](../src/server/workflows/read-worker.ts). Indexed status checks can
+skip an empty sweep. Even one potentially eligible run sends discovery to the worker.
+It opens a read-only SQLite connection and takes one WAL snapshot per request. A failed
+query closes its snapshot and rejects only that request. Retention
+returns candidate IDs and cursor positions. Only stale blocked candidates need a live
+Shipping check. The daemon checks one binding immediately before cancellation and yields
+after at most four candidates. The cursor advances past protected runs too.
+
+Before each legacy deletion page the worker uses the completion-time and ID index
+to check for enough newer eligible runs. A binding reset can move a candidate into
+the protected set without changing its timestamp. The daemon compares its connection's
+SQLite change counter across the worker read. It defers the run if three consecutive
+reads overlap writes. A failed count defers that run, continues to later
+candidates, and preserves notifications for earlier commits. The first unfinished deletion page records `retention_delete_keep`
+in the same transaction. A non-null value distinguishes a partial deletion from
+intact history. Partial runs do not count toward the legacy floor. A later sweep
+can finish an interrupted deletion at the same or a lower floor. An increased
+floor requires enough newer intact runs. The age cutoff and reader checks still apply.
+
+The daemon commits at most four submission packets per transaction. It validates
+historical images and text artifacts in pages of 64 per ledger and submission,
+then prunes their bodies in pages of the same size. Current intake limits still
+apply to new captures. Fully pruned manifests can exceed those counts. If the
+manifest would exceed the snapshot byte limit, the ledger keeps the metadata and
+the snapshot keeps the complete counts and byte totals. After interruption the
+daemon reuses the stored summary and prunes any remaining bodies.
+Other ledgers, including attempts, events and delivery turns, drain in batches of at most
+512 rows per table. Retention validates each packet before cancelling its queued
+readers or releasing its snapshot claim. A malformed later page leaves that claim
+active and the snapshot available. A failed compaction prevents history deletion.
+Before deleting a page the daemon checks each submission for unreleased snapshot
+claims and queued, running, retrying or waiting attempts, even without a workload.
+Archiving cancels waiting session actions. An older terminal run may still have
+one recorded as waiting. Its action snapshot distinguishes it from a waiting
+repository reader, and the observer cannot resume it.
+The submission ID is the claim primary key, so a transaction can release at most
+four claims. A partial index locates live delivery turns.
+Compaction revisits receipts for previously pruned payloads after interruption.
+The next ledger read deletes discarded receipts and schedules any remaining pages.
+Deletion drains turns before removing their parent to bound cascading deletes.
+The daemon yields outside the transaction, then checks policy and eligibility before
+continuing. Compaction rebuilds totals from each packet's pruning summary on restart.
+Deletion starts at the oldest remaining submission and removes the run last. Releasing
+a reservation reclaims its staging row in the same transaction if no reference remains.
+
+Command cleanup streams directory entries, checks each key by
+index and yields after at most 64 entries. A failed directory read or temporary
+file removal logs the error code without the storage path. The next sweep
+retries the leftover entries. The retained image reference
+check and rename into trash stay together on the daemon so captures cannot race the move.
+
 `workflow_decision_recording_order` (schema 104) gives human input answers and direct run
 decisions a shared sequence within their recording transactions. Each sequence entry is
 removed with its source row. See
@@ -37,6 +114,27 @@ operator applied to a run in progress, numbered within the run. The run reads it
 instead of `workflow_runs.intent_json`, which stays write-once. Only a row's `criteria_json` is
 written later, once, by the first round that compacts it. Rows go with their run. See
 [a run adopts an approved intent](workflows.md#a-run-adopts-an-approved-intent).
+
+`workflow_publish_handoffs` (schema 176) records the outcome of
+[Cancel and open PR](workflows.md#workflow-attention-preview) in the same transaction that
+archives the binding. Existing databases start with an empty table. The request ID identifies
+retries, and the session ID and conversation key keep a pending packet with its original owner.
+
+`sdk_sessions.remote_control_wanted`, `remote_control_bridge_id`, `remote_control_url` and
+`remote_control_changed_at` (schema 172) record [Remote Control](sessions.md#remote-control) on an
+Agent SDK session: whether the operator turned it on (`0` by default), the remote session a
+relaunch reattaches, the operator's private link, and when it last changed. They are written only
+after the driver answered, and an off clears the remote session and the link. A close the driver
+did not confirm as the session ended clears the link and the want but keeps the remote session id.
+A fresh database declares them in its `CREATE TABLE`; an older one gains them with `addColumn` and
+no backfill, so it opens with every row off.
+
+`reviews.via` (schema 177) records how an answer reached Mission Control when it did not come
+from the dashboard: JSON naming the Remote Control turn that answered it (session, command id,
+the phone prompt and, once the turn's transcript row is read, the device). The daemon writes it in
+the same transaction as the resolution and fills in the device later. It is nullable with no
+backfill, so every older answer reads as answered from the dashboard. See
+[the phone inbox](sessions.md#working-through-the-inbox-from-the-phone).
 
 `reviews.workflow_decision_verified` (schema 107) records whether the desktop verified
 the operator's answer. The daemon writes it with the review resolution. Existing answers
@@ -62,7 +160,7 @@ and no row holds a claim variable's value or a claim step's output. A pool's med
 computed from these rows on read. Rows have no foreign key, so a destroyed slot's rows stay
 until retention ages them out: each maintenance pass drops rows
 older than 90 days, then anything beyond 2,000 rows per pool, oldest first. Retention is the table's
-only delete. The table arrived with a fork schema entry, now part of fork version 28: the migration is
+only delete. The table arrived with a fork schema entry, now part of fork version 196: the migration is
 `CREATE ... IF NOT EXISTS` and is not gated by the number, so an upstream 11 can renumber it, as
 #618 did for the fork's 7 to 9.
 
@@ -71,7 +169,7 @@ store holds, written only by `HistoryStore` from the daemon's reconciler (see
 [Session History](history.md)). Rows are derived from transcripts, but unlike the archive index the
 table is not disposable: when Claude Code's retention deletes a transcript, its row is marked
 `transcript_state = 'gone'` and kept, and is then the only record of the session. Rows are never
-deleted. The table arrived with a fork schema entry, now part of fork version 28, created in `migrate()` with
+deleted. The table arrived with a fork schema entry, now part of fork version 196, created in `migrate()` with
 `CREATE ... IF NOT EXISTS` and not gated by the number, so an upstream 12 can renumber it.
 
 `history_search_segments` is the text History's search scans, keyed by agent, session id and
@@ -79,7 +177,7 @@ ordinal and written only by `HistoryStore` beside the session's row: ordinal 0 h
 fields, cwd, repository and branch, later ordinals the user prompts in overlapping chunks. It
 stores only a JavaScript-folded copy and is matched as a literal substring, following
 `archive_search_segments`; FTS5 is deliberately not used. It arrived with a fork schema
-entry, now part of fork version 28, created in `migrate()`. A database that already holds `history_sessions` rows when
+entry, now part of fork version 196, created in `migrate()`. A database that already holds `history_sessions` rows when
 the table is first created has their fingerprints cleared in the same step, so the reconciler
 re-reads each present transcript from the top and indexes its prompts; a row whose transcript is
 already gone gets its fields segment from the row itself. User prompts are therefore copied into
@@ -97,7 +195,7 @@ set when an `ended` launch kept its slot leased because the slot was not clean. 
 added with `addColumn`, so a database already stamped 14 gains it on its next open. A partial unique index over `(agent, source_session_id)`
 where the state is `pending` or `expired` allows one open launch per session, which is what makes
 the row's insert a Resume's claim. Rows are never deleted. It arrived with a fork schema entry,
-now part of fork version 28, created in `migrate()` and not gated by the number.
+now part of fork version 196, created in `migrate()` and not gated by the number.
 
 `reports` (schema 46) holds every [agent report](sessions.md#agent-reports), one row per posted
 report, never deleted. It is created in `migrate()`, so an older database gains an empty table on
@@ -171,7 +269,51 @@ Backup status appears on the Backups tab of **Settings > Storage**: the interval
 and size limits, the copies that are always kept, Back up now, the last success and last failure of
 each kind, and the kept copies with their total size. The Overview tab's Problems list names a failing
 capture until a capture of either kind succeeds, and a workflow check's worktree return refused for over
-an hour (see [task worktree retention](worktrees-and-checks.md#task-worktree-retention)). See [Storage](storage.md).
+an hour (see [task worktree retention](worktrees-and-checks.md#task-worktree-retention)). A space
+failure includes recovery guidance.
+Both tabs warn when more than two intervals have elapsed since the last scheduled success
+or the start of scheduling. A manual success leaves that
+warning in place. See [Storage](storage.md#backups).
+
+Failed scheduled backups also raise a `database-backup:scheduled`
+[system alert](attention-and-alerts.md#system-alerts-preview) in the Attention Inbox automatically
+(persisted even while the `system-notifications` preview is off, surfaced when it is on), with a
+stable failure fingerprint so repeating failures collapse in place, **Acknowledge** / **Remind me
+later**, **Retry**, **Open backup settings**, **Fix with agent**, and automatic resolution as soon
+as a scheduled or manual backup succeeds.
+
+### The backup an update takes
+
+A build cannot be rolled back once it has migrated the database, because the previous build refuses
+the newer schema. So the backup, the step that depends on free disk space, runs before the update
+commits:
+
+1. **Before the app quits**, the updater asks the downloaded build whether its backup would fit
+   (`dist/server/prepare-database.mjs --check`, read-only). A shortage stops the update with the
+   space needed and available, and the current version keeps running.
+2. **After the app and its daemon exit, before the installed app is replaced**, the update helper
+   runs the same program with `--prepare`. It holds the state lock, takes the pre-migration backup
+   with the usual redaction and validation, and does not migrate. Any failure restores the previous
+   version, which finds its database untouched. There is no time limit: the helper waits for the
+   process to exit, so a slow backup of a large database is never taken for a failure.
+3. **After the commit**, the new daemon migrates. It reuses the backup named in
+   `database-prepared.json` only while the database file is exactly the one that was copied. After
+   any later write it takes its own backup first.
+
+The backup needs twice the database's size plus a margin: 10% of that size or 64 MiB, whichever is
+larger. An update driven by a build from before this
+order does not run step 2. For that one update, the new build makes the check itself before it
+confirms readiness, and a shortage makes the old helper roll back.
+
+If a daemon still cannot back up or open its database, it writes the reason to
+`database-startup-failure.json` in the state home and removes it once the database opens. The app's
+startup screen shows that reason in place of "Getting your workspace ready". The daemon is retried,
+so the app continues on its own once there is room. Both `prepare-database.mjs --prepare` and a
+failed pre-migration backup in `openDb()` also record a best-effort `database-backup:pre-migration`
+entry in `$MISSION_HOME/diagnostics/boot-notifications.json` (`--check` remains strictly read-only
+and writes nothing). When a rolled-back or subsequent daemon starts, `ingestBootHandoff()` raises
+that alert in the Attention Inbox automatically, and a later startup that completes the migration
+auto-clears it.
 
 ## Recovering the product database
 
@@ -193,7 +335,8 @@ to quit. It does not inspect or infer a launchd configuration.
 
 Recovery waits for the daemon to close SQLite and release the kernel-held state lock, then holds
 that same lock while it snapshots and replaces the database. This is the only supported offline
-exception to the daemon-only writer boundary. A bounded operation lock serializes complete
+exception to the daemon-only writer boundary. (The update's backup step above holds the same lock
+but writes no database content.) A bounded operation lock serializes complete
 recovery invocations through relaunch health, while a separate kernel-held ledger lock serializes
 every ledger mutation, including health and retention bookkeeping after the daemon lock is
 released for the relaunched app. A bounded ledger under
@@ -410,7 +553,7 @@ query records. Historical graph JSON is preserved byte for byte. Missing access 
 `none` when read. A daemon encountering a newer schema stops before applying schema changes.
 
 For a writer-disabled deployment or rollback, use a build that understands schema 62 and
-disable the Persona repository access preview. Existing runs and their repository citations
+switch off the Persona repository access flag (on by default). Existing runs and their repository citations
 remain readable. A pre-migration backup predates later operator changes. Restoring it is
 disaster recovery. Downgrading a live database to a build that cannot read its citations is
 unsupported.
@@ -504,3 +647,136 @@ adds `return_state`, `return_hold`, `returned_at` and `released_path` to
 has not been returned. Only a checkout row that also records an end request
 (`end_requested_at`) is a pending return obligation; a legacy row without one is never selected
 for return. [Worktrees and checks](worktrees-and-checks.md) describes the return itself.
+
+### Work streams
+
+Schema version 181 adds the `work_streams` table (`id`, `name`, `name_key`, `color`, `status`,
+`first_task_at`, `created_at`, `archived_at`, `updated_at`) with unique case-insensitive
+`name_key` across both `open` and `archived` statuses and stable indexes for open (`id ASC`)
+and archived (`archived_at DESC, id DESC`) pagination. It also adds nullable
+`tasks.work_stream_id` (followed by `idx_tasks_work_stream_status` on `(work_stream_id, status)`)
+and nullable `ensemble_runs.work_stream_id` launch context with no backfill, so existing tasks
+belong to the Default stream (`NULL`). Unlike `work_unit_id`, `work_stream_id` is mutable and
+stamps `first_task_at` once when a task joins a named stream.
+
+Schema version 191 widens the `work_streams.color` `CHECK` constraint from the original six
+`REPO_PALETTE` colors to the 18-color `WORK_STREAM_COLORS` palette by rebuilding the table in
+place inside the migration transaction, preserving all existing work streams and their stored
+colors.
+
+### Scoped workflow stage exceptions
+
+Schema version 183 adds `workflow_stage_exceptions` for run-scoped exception receipts and
+nullable `workflow_node_attempts.failure_kind` for classified execution errors. Earlier
+attempts keep a null classification and existing disabled-member records remain readable.
+
+### Spend context
+
+Schema version 186 records what each charge was for. It adds nullable `usage_ledger.effort` and
+`usage_ledger.effort_source`, nullable `usage_sources.effort` (the effort a rollout reader last
+saw, so a resumed read keeps it), and the `spend_context` table. Existing rows keep empty effort
+columns, which means the level was not recorded. When one charge bills several models, only the
+model that was asked for carries the effort, because nothing reports a level for a helper model.
+
+`spend_context` holds one row per automation run, keyed by `(role, run_id)`, the same pair as the
+run's `usage_ledger.note_key` and `window_end_ns`. `link` is `exact` when the caller stated the
+purpose and `matched` when it was worked out from workflow history. The first row written for a
+run wins, so a retried report changes nothing. `workflow_name` and `judge_name` are display names
+saved with the row, because workflow history is deleted sooner. A matched row takes the
+workflow's name as it was when matched. The row is written in the same transaction as the ledger
+rows and pruned with the last of them. `call_id` names the workflow call that made the charge,
+which is how a verdict reaches its row; the partial index `idx_spend_context_call` serves that
+lookup.
+
+Each workflow retention sweep starts with `matchPastJudgeSpend`, before it deletes any history, so a
+restart matches past runs while the history that names them still exists. The sweep runs once
+sessions have been found after a start, then hourly. Matching works through older
+`workflow:persona` runs in batches of 100. Each batch commits its rows together with the
+`spend.pastJudgeCursor` entry in `app_config`, so a restart continues where the last batch ended.
+
+### Workflow review ownership
+
+Schema version 187 records the task and work unit that own a workflow binding. For an open
+run moved by an older daemon, the migration checks the original conversation before assigning
+ownership. Ambiguous matches stay unassigned. Past events keep their unknown owners.
+Separate attachment and review rounds let a changed checkout invalidate earlier evidence
+without resetting the judge repair limit. See [session loss and review ownership](workflow-system.md#session-loss-and-review-ownership).
+
+### Cost summaries
+
+Schema version 188 adds small tables that hold cost by day, task and pull request. The raw ledger
+keeps 180 days, and these keep everything. They are created empty and filled after startup, so an
+upgrade does not wait for them. The [cost dashboard](sessions.md#cost-dashboard-preview) reads them.
+
+| Table | Holds |
+| --- | --- |
+| `cost_daily` | One row per day, source, owner and description, with cost, runs, tokens and verdict counts. Cost is in whole billionths of a dollar |
+| `cost_dims` | Each distinct description once: part, provider, model, effort, workflow, judge, round and how the charge was linked |
+| `cost_tasks`, `cost_links`, `cost_prs`, `cost_names` | Copies of tasks, their conversations and pull requests, and display names. Deleting the original keeps the copy |
+| `cost_pr_files` | What each settled pull request changed, file by file |
+| `cost_allocations` | Each pull request's share of a task's or plan's cost. One task's shares add up to 1, or there are none |
+| `spend_shares` | For Inspector and Foreman runs from before `spend_context`, the pull requests or conversations each is split across |
+| `cost_dirty`, `cost_state` | What is waiting to be recalculated, and how far that has got |
+
+**Who pays.** A `cost_daily` row with a `pr_key` belongs to that pull request. Any other row is
+split by its task's `cost_allocations`, and is unassigned when there are none. Read it either way,
+never both. A conversation given a second task pays for each from the time it was given, even within
+one day. If it then returns to the first task, the later work is still charged to the second, because
+a link keeps its original time.
+
+**Keeping current.** Triggers in `src/server/cost-summary/schema.ts` add what changed to
+`cost_dirty`. They also set the new `usage_ledger.cost_day`, the local day of the charge, so no
+ledger writer has to. Within about two seconds the refresher replaces each marked day from its raw
+rows, in transactions of about 5 ms. Repeats, late charges and repricing need no special case. Each
+commit adds one to `cost_state.generation`, which tells a reader that its cached answer is old.
+
+**Past charges.** The refresher reads charges written before the upgrade in batches. It sets their
+day, and fills in the session's last known effort with `effort_source` set to `estimated`. It then
+writes `spend_shares`. Cursors commit with each batch, so a restart continues. On one real ledger of
+272,000 rows this took 7 seconds.
+
+**Pruning.** The hourly prune goes through `pruneSummarizedUsage`. It finishes waiting work, seals
+the days before the cutoff in `cost_state.sealed_before`, and only then deletes their raw rows. A
+sealed day is never recalculated. If anything is still waiting, nothing is deleted and the next
+sweep tries again. A charge that first arrives, or is corrected, after its day is sealed is not in the
+summary, and its raw row goes in the next prune. That takes a report more than 180 days late.
+
+**Exported telemetry.** `cost_prs.exported_at` is set once a pull request's cost has been sent, or
+when it settled before collection was on and never will be. It stays empty while collection is off.
+
+**Pull request sizes.** The GitHub Inspector's loop ends each sweep by asking GitHub what up to 20
+merged or closed pull requests changed. This runs even when the Inspector is off. A size GitHub has not
+given stays `NULL`, which means unknown and not small.
+
+**Speed.** `node --import tsx scripts/bench-cost-summaries.mjs` measures reads over three years of
+synthetic data, the refresher and the cost of the triggers. It fails when a budget is missed.
+
+**Reading.** `src/server/cost-summary/query.ts` answers every question about cost, and
+`src/shared/cost-query.ts` holds what can be asked and what comes back. SQL finds the rows and
+JavaScript groups them, so any one or two dimensions work the same way and no request text ever
+reaches SQL. The daemon asks through `CostReader`, which runs the reads in one worker thread on a
+read-only connection with a 64 MB cache. The worker also keeps the last
+days it read, which makes the next question about a long period about three times faster, and closes
+after 30 idle seconds. Answers and kept days are both dropped when `cost_state.generation` changes.
+
+### System notifications
+
+Schema version 193 adds `system_notifications` and its status index (`idx_system_notifications_status`)
+to persist daemon-level system alerts across restarts. Rows are uniquely keyed by `(source, dedupe_key)`
+with deterministic primary key `${source}:${dedupe_key}` and status in `('open', 'acknowledged', 'resolved')`.
+Repeating failures collapse in place by incrementing `occurrence_count` and updating `last_seen_at`;
+acknowledging stores `acknowledged_fingerprint` so identical repeats stay quiet while a changed
+fingerprint increments `occurrence_revision` and reopens the alert. Resolved rows remain for 30 days
+(pruned at startup by `SystemNotificationService.pruneOldResolved`) and a subsequent raise starts a
+fresh incident with `occurrence_count = 1`.
+
+`context_json` holds bounded structured metadata (at most 8,192 UTF-8 bytes) so server-side
+`buildFixBrief` and `retry` handlers keep full context across restarts. `remediation_task_id` links
+an active repo-less troubleshooting chat (`tasks.workspace_kind = 'remediation-workspace'`).
+
+Failures that happen before `openDb()` and `SystemNotificationService` initialize can be recorded via
+the pre-DB early-boot handoff (`src/server/system-notifications/boot-handoff.ts`): either the bounded
+in-memory queue (`queueBootSystemNotification`, max 32 entries) or the atomic JSON file at
+`$MISSION_HOME/diagnostics/boot-notifications.json` (`recordBootSystemNotificationFile`). After the
+daemon wins its port and starts the service, `ingestBootHandoff()` drains both paths through `raise()`,
+removes the consumed handoff file atomically, and skips malformed entries without interrupting startup.

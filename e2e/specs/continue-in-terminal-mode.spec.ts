@@ -2,8 +2,10 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { Page } from "@playwright/test";
 
+import { waitForDashboardReady } from "../fixtures/dashboard-ready.ts";
 import { expect, test } from "../fixtures/test.ts";
 import { artifactsDir } from "../fixtures/artifacts.ts";
+import { displayItemsShowing } from "../fixtures/display-items.ts";
 import type { DaemonHandle } from "../fixtures/daemon.ts";
 import { recordsIn } from "../fixtures/records.ts";
 import { launchedCommand } from "../fixtures/isolated-launch.ts";
@@ -45,6 +47,7 @@ async function shoot(page: Page, name: string): Promise<void> {
 }
 
 async function dispatch(page: Page, daemon: DaemonHandle, agent: "claude" | "codex"): Promise<void> {
+  await waitForDashboardReady(page);
   await page.getByRole("button", { name: "Dispatch" }).click();
 
   const dialog = page.getByRole("dialog", { name: "Dispatch an agent" });
@@ -119,6 +122,15 @@ for (const { agent, chip, launcher, resumeWord, carried } of CASES) {
     dashboard,
     daemon,
   }) => {
+    // Opt into the conversation header mode chip so this spec can verify the carried mode label.
+    const uiRes = await fetch(`${daemon.baseURL}/api/ui/config`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ hiddenDisplayItems: displayItemsShowing("detailMode") }),
+    });
+    expect(uiRes.ok, `PUT /api/ui/config answered ${uiRes.status}`).toBe(true);
+    await dashboard.reload();
+
     await dispatch(dashboard, daemon, agent);
 
     await dashboard.getByRole("navigation", { name: "Sessions" }).locator("button.rail-row").first().click();

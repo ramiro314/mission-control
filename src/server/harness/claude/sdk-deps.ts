@@ -1,3 +1,4 @@
+import { processLifetime } from "../../platform/process-lifetime.ts";
 import type { NamedAgentEnvironment } from "../../executables/named-variable.ts";
 import type { spawn } from "node:child_process";
 import { spawnSdkChild } from "../../sdk/spawn-child.ts";
@@ -173,11 +174,15 @@ export async function startClaudeQuery(
   let recoveryProcessId: number | null = null;
   let exitCause: () => Promise<SdkExitCause | null> = () => Promise.resolve(null);
   const children: { child: ReturnType<typeof spawn>; closed: Promise<void> }[] = [];
-  if ("canUseTool" in params.options) {
+  const privateTurn = "persistSession" in params.options && params.options.persistSession === false;
+  if ("canUseTool" in params.options || privateTurn) {
     const label = "sessionLabel" in params ? params.sessionLabel : "session";
+    // Only an interactive session's CLI runs in a session scope; a private one-shot turn
+    // installs this hook for its process-tree kill and stays unscoped.
+    const launchScope = "canUseTool" in params.options ? scope : null;
     // The hook below must return its child synchronously, so the probe that decides what
     // `wrap` may use is awaited here, before the vendor can call it.
-    if (scope) await scope.ready();
+    if (launchScope) await launchScope.ready();
     // The vendor query deliberately exposes no PID. Its supported local-spawn seam
     // lets the owning driver supply exact lifetime evidence without guessing by cwd
     // or replacing the SDK's stdin, abort, or process-cleanup protocol. The session scope
@@ -186,15 +191,24 @@ export async function startClaudeQuery(
     const script = params.options.pathToClaudeCodeExecutable;
     options.spawnClaudeCodeProcess = ({ command: executable, args, cwd, env, signal }) => {
       const launch = sdkSpawnCommand({ command: executable, args, env }, scripted && { script, runtime: scripted });
-      const wrapped = scope
-        ? scope.wrap(launch.command, launch.args, launch.env, label)
+      const wrapped = launchScope
+        ? launchScope.wrap(launch.command, launch.args, launch.env, label)
         : { bin: launch.command, args: launch.args, unit: null };
-      const child = spawnSdkChild(wrapped.bin, wrapped.args, { cwd, env: launch.env, signal, windowsHide: true }, "childOwner" in params ? params.childOwner : undefined);
+      const child = spawnSdkChild(wrapped.bin, wrapped.args, privateTurn
+        ? { ...processLifetime.treeRootOptions, cwd, env: launch.env, windowsHide: true }
+        : { cwd, env: launch.env, signal, windowsHide: true }, "childOwner" in params ? params.childOwner : undefined);
+      if (privateTurn) {
+        const owner = params.options.abortController!.signal;
+        const stop = () => processLifetime.killTree(child);
+        owner.addEventListener("abort", stop, { once: true });
+        child.once("exit", () => owner.removeEventListener("abort", stop));
+        if (owner.aborted) stop();
+      }
       recoveryProcessId = child.pid ?? null;
       children.push({ child, closed: new Promise<void>(resolve => child.once("close", () => resolve())) });
       // Whatever the reason the CLI exited, its scope's verdict is read, so an OOM stop is
       // logged and a failed scope is reset, and the driver can say why the session ended.
-      if (scope) exitCause = watchScopeExit(child, scope, wrapped.unit, label);
+      if (launchScope) exitCause = watchScopeExit(child, launchScope, wrapped.unit, label);
       child.stderr.setEncoding("utf8");
       child.stderr.on("data", (data: string) => {
         options.stderr?.(data);
@@ -204,6 +218,7 @@ export async function startClaudeQuery(
     };
   }
   const allChildrenClosed = () => Promise.all(children.map(({ closed }) => closed)).then(() => {});
+  params.assertCanStart?.();
   try {
     const started = query({
       prompt: params.prompt as VendorParams["prompt"],

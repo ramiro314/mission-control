@@ -11,9 +11,13 @@ import { rmSync } from "node:fs";
 
 const home = tempDir("mission-discovery-admission-");
 process.env.HARNESS_HOME = home;
-after(() => rmSync(home, { recursive: true, force: true }));
+after(() => {
+  closeDb();
+  rmSync(home, { recursive: true, force: true });
+});
 
 const {
+  closeDb,
   clearTaskSessionClosure,
   openDb,
   openTaskSessionClosure,
@@ -26,8 +30,7 @@ const {
 const { Registry } = await import("../src/server/registry.ts");
 const { pollOnce } = await import("../src/server/discovery/poller.ts");
 const { discover } = await import("../src/server/discovery/correlate.ts");
-const { disposableStateRoots } = await import("../src/server/terminal/launch-process.ts");
-const DISPOSABLE_STATE_ROOT = disposableStateRoots()[0]!;
+const { disposableStateRoot } = await import("../src/server/terminal/launch-process.ts");
 const { getTerminalsConfig, setTerminalsConfig } = await import("../src/server/terminals-config.ts");
 const { TerminalsConfigPatchSchema } = await import("../src/shared/protocol.ts");
 const { APP_CONFIG_ENTRIES } = await import("../src/shared/app-config-entries.ts");
@@ -55,7 +58,7 @@ function sessionProcs(n: number, opts: { wrapper?: boolean; agent?: AgentType } 
     startRaw: "",
     startMs: 1000,
     command: opts.wrapper
-      ? `/bin/sh ${DISPOSABLE_STATE_ROOT}/session-x${n}/launch-and-cleanup.sh`
+      ? `/bin/sh ${disposableStateRoot()}/session-x${n}/launch-and-cleanup.sh`
       : "-zsh",
     agent: null,
     agentNative: false,
@@ -146,7 +149,7 @@ function machine(present: number[] = EVERY) {
     annotatePanes: async (sessions: DiscoveredSession[]) => {
       for (const s of sessions) annotated.panes.add(s.syntheticId);
     },
-    markers: () => ({ disposableRoots: [DISPOSABLE_STATE_ROOT], resumeGuard: null, resumeLeaseRoot: null }),
+    markers: () => ({ disposableRoot: disposableStateRoot(), resumeGuard: null, resumeLeaseRoot: null }),
     // What the real `gitInfo` returns for these made-up paths, so only the recording differs.
     gitInfo: (cwd) => {
       annotated.git.push(cwd);

@@ -4,13 +4,13 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { SkillsPanel } from "../src/web/components/SkillsPanel.tsx";
 import { FeatureFlagsContext } from "../src/web/useFeatureFlag.ts";
-import { GEMINI_INTEGRATION_FLAG_ID } from "../src/shared/feature-flag-registry.ts";
+import { GEMINI_INTEGRATION_FLAG_ID, PULL_REQUEST_WRITING_FLAG_ID } from "../src/shared/feature-flag-registry.ts";
 import { FEATURE_FLAGS_DEFAULTS } from "../src/shared/feature-flags.ts";
 import type { SkillsState } from "../src/web/useSkills.ts";
 import type { SkillRow, SkillsView } from "../src/shared/types.ts";
 import { AGENT_IDENTITY, agentList } from "../src/shared/agent.ts";
 import { AGENT_TYPES } from "../src/shared/types.ts";
-import { capabilitiesFor, skillsAgents } from "../src/shared/harness-capabilities.ts";
+import { capabilitiesFor, skillsAgents, visibleAgentTypes } from "../src/shared/harness-capabilities.ts";
 
 /**
  * Who the panel is entitled to name, read off the `skills` capability - the same source
@@ -22,9 +22,10 @@ import { capabilitiesFor, skillsAgents } from "../src/shared/harness-capabilitie
  * not a restatement of the render.
  */
 const SKILLED = AGENT_TYPES.filter((a) => capabilitiesFor(a).skills);
-const UNSKILLED = AGENT_TYPES.filter((a) => !capabilitiesFor(a).skills);
+const UNSKILLED = visibleAgentTypes(true).filter((a) => !capabilitiesFor(a).skills);
 /** Who a change has to be TYPED at - a strict subset of SKILLED. See `skillsAgents`. */
 const RELOADED = skillsAgents();
+const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 // The skills panel, rendered. Static markup rather than a driven browser: this
 // dashboard's pages don't take script injection from the automation extension, and
@@ -52,16 +53,17 @@ function mkView(over: Partial<SkillsView> = {}): SkillsView {
   return { alwaysDraftPr: false, commitPlanHtml: false, planStorage: "repository" as const, grillFirstKinds: [], enabled: true, globalInstall: false, delivery: null, skills: [mkRow()], pending: 0, problems: [], ...over };
 }
 
-function render(over: Partial<SkillsState> = {}, geminiEnabled = false): string {
+function render(over: Partial<SkillsState> = {}, geminiEnabled = false, writingEnabled = false): string {
   const state: SkillsState = {
     view: mkView(),
     update: async () => {},
     error: null,
     ...over,
   };
-  const flags = geminiEnabled
-    ? { ...FEATURE_FLAGS_DEFAULTS, overrides: { [GEMINI_INTEGRATION_FLAG_ID]: true } }
-    : FEATURE_FLAGS_DEFAULTS;
+  const flags = { ...FEATURE_FLAGS_DEFAULTS, overrides: {
+    [GEMINI_INTEGRATION_FLAG_ID]: geminiEnabled,
+    [PULL_REQUEST_WRITING_FLAG_ID]: writingEnabled,
+  } };
   return renderToStaticMarkup(
     createElement(FeatureFlagsContext.Provider, { value: flags }, createElement(SkillsPanel, { state })),
   );
@@ -95,7 +97,7 @@ test("a row names who a skill LEAVES OUT, and says nothing when nobody is left o
   const htmlOff = render();
   assert.doesNotMatch(htmlOff, /skill-badge-agent/, "no caveat when preview-gated harnesses are hidden");
   assert.doesNotMatch(htmlOff, / only</, "and no 'X only' claim that is not true");
-  assert.doesNotMatch(htmlOff, /Gemini CLI/, "Gemini is hidden while gemini-integration is off");
+  assert.doesNotMatch(htmlOff, /Gemini/, "Gemini is hidden while gemini-integration is off");
 
   const htmlOn = render({}, true);
   for (const a of UNSKILLED) {
@@ -110,7 +112,7 @@ test("the panel says the change is global before you click anything", () => {
   // reconciler writes into two.
   for (const a of SKILLED) {
     assert.match(html, new RegExp(`~/${capabilitiesFor(a).skills!.homeDir.join("/")}`));
-    assert.match(html, new RegExp(AGENT_IDENTITY[a].label));
+    assert.match(html, new RegExp(escapeRegExp(AGENT_IDENTITY[a].label)));
   }
   assert.match(html, /every<\/strong>/);
 });
@@ -121,9 +123,12 @@ test("the panel distinguishes launch-scoped pi reloads from watched skills", () 
   assert.match(html, /Dispatched, identity-bound Pi sessions also reload at idle/);
   assert.match(html, /operator-started Pi sessions load changes on their next launch or restart/);
   assert.match(html, /Changes are picked up automatically by Codex/);
-  // With the preview on, Gemini CLI joins the identity-bound reloads and its directory is named.
+  // With the preview on, Gemini's directory is named. agy acp takes no reload command, so it is
+  // not among the idle reloads: its sessions load a change when they next launch or resume.
   const on = render({}, true);
-  assert.match(on, /Dispatched, identity-bound Pi or Gemini CLI sessions also reload at idle/);
+  assert.match(on, /Dispatched, identity-bound Pi sessions also reload at idle/);
+  assert.match(on, /Gemini \(Antigravity\) sessions load changes when they next launch or resume/);
+  assert.doesNotMatch(on, /picked up automatically by[^.]*Gemini/);
   assert.match(on, /~\/\.gemini\/skills/);
   assert.doesNotMatch(html, /~\/\.gemini\/skills/, "the preview harness's directory is not named while its flag is off");
 });
@@ -185,4 +190,11 @@ test("the panel renders before the first poll lands", () => {
   const html = render({ view: null });
   assert.match(html, /Skills/);
   assert.doesNotMatch(html, /pick this up/);
+});
+
+test("the opt-in writing editor sits beside the Pull Request settings outside the master switch", () => {
+  const state = { view: mkView({ enabled: false, skills: [mkRow({ id: "pull-request", name: "pull-request" })] }) };
+  assert.doesNotMatch(render(state), /data-anchor="skills\/pull-request-writing"/);
+  assert.match(render(state, false, true),
+    /data-anchor="skills\/pull-request" disabled[\s\S]*<\/fieldset><div[^>]+data-anchor="skills\/always-draft-pr"[\s\S]*<details[^>]+data-anchor="skills\/pull-request-writing"/);
 });

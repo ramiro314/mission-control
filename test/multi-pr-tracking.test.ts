@@ -27,6 +27,7 @@ process.env.HARNESS_HOME = home;
 const { Registry, SDK_SESSION_ID_PREFIX } = await import("../src/server/registry.ts");
 const { pollAndReconcilePrs } = await import("../src/server/pr.ts");
 const {
+  closeDb,
   getInspectorPr,
   loadInspectorInspection: getInspectorInspection,
   openDb,
@@ -43,7 +44,10 @@ const { inspectorSummaryOf } = await import("../src/shared/inspector.ts");
 const { adoptPr } = await import("../src/server/inspector/worker.ts");
 const { currentMergeability } = await import("../src/shared/pr-mergeable.ts");
 
-after(() => rmSync(home, { recursive: true, force: true }));
+after(() => {
+  closeDb();
+  rmSync(home, { recursive: true, force: true });
+});
 
 const PR_A = "https://github.com/example/repo/pull/10";
 const PR_B = "https://github.com/example/other/pull/20";
@@ -278,6 +282,23 @@ test("a native attached checkout is polled on the branch the agent later created
     null,
     "observing the later branch must not rewrite the acquisition record",
   );
+});
+
+test("an attached checkout is polled on the branch it is on, not the one it was provisioned on", () => {
+  const f = fixture("renamed-live-branch");
+  const checkout = join(home, "renamed-secondary");
+  execFileSync("git", ["init", "-q", "-b", "feat/renamed", checkout]);
+  const task = f.registry.getTask(f.taskId)!;
+  const branchOf = () => f.registry.extraRepoPrPollTargets().find((item) => item.taskId === f.taskId)?.branch;
+  f.registry.upsertTask({
+    ...task,
+    extraRepos: [entry({ worktreePath: checkout, branch: "harness/rename-abc123", provider: "mission", worktreeLeaseId: "lease-renamed" })],
+  });
+  assert.equal(branchOf(), "feat/renamed");
+
+  execFileSync("git", ["-C", checkout, "-c", "user.name=F", "-c", "user.email=f@example.com", "commit", "-q", "--allow-empty", "-m", "x"]);
+  execFileSync("git", ["-C", checkout, "checkout", "-q", "--detach"]);
+  assert.equal(branchOf(), "harness/rename-abc123", "a rebase detaches the checkout and leaves the recorded branch to ask about");
 });
 
 test("a single-repo session contributes no attached-repo targets at all", () => {

@@ -43,6 +43,13 @@ with `/usr/bin` first cannot shadow managed toolchains. Children inherit the sam
 including hooks whose `#!/usr/bin/env ruby` shebang must find the managed Ruby. Explicit
 operator search directories still take priority.
 
+<a id="github-cli-resolution"></a>
+
+For GitHub CLI, Mission Control checks the login shell's PATH before the default search
+order so a discovered shim cannot shadow the CLI selected by the shell. `MISSION_GH_BIN`
+and `MISSION_EXECUTABLE_PATHS` still take priority. Setup and screenshot reporting use
+the same selection.
+
 Step 7 is a demotion, not an extra search path. A package manager puts the project's own
 `node_modules/.bin` at the front of the PATH it gives a lifecycle script, so a daemon started
 with `make start` or `npm run dev` inherits that checkout's bundled agent CLI ahead of the one
@@ -87,18 +94,95 @@ still passes the separate MCP bundle `initialize` and `tools/list` verification.
 
 ### Factory Droid SDK probe
 
-From a source checkout with dependencies installed, export `FACTORY_API_KEY` in the
-current shell and run `node --import tsx scripts/probe-factory-sdk.ts`. Install the
-Droid CLI separately. Pass its absolute path as the script's first argument to
-select a specific binary. The probe uses the CLI's streaming JSON-RPC transport,
-which Factory also uses in its Node SDK. [Droid Exec protocol](https://docs.factory.com/droid-exec/overview#interactive-stream-jsonrpc-mode)
+From a source checkout with dependencies installed, export a disposable
+`FACTORY_API_KEY` in a dedicated shell and run `node --import tsx scripts/probe-factory-sdk.ts`.
+Install Droid separately. Pass its absolute path as the first argument to select
+an exact binary. The probe uses the CLI's streaming JSON-RPC transport, not an
+installed Factory Node SDK. [Droid Exec protocol](https://docs.factory.com/droid-exec/overview#interactive-stream-jsonrpc-mode)
 
-The probe asks Droid for its model catalog, then opens, closes and resumes a
-session in an empty scratch directory. It sends no model prompts and removes
-the scratch directory and its private Droid home when it finishes. It reports the
+The probe asks Droid for its model catalog, then opens, closes and resumes the same
+native ID with autonomy off in an empty scratch directory. It sends no model
+prompts and removes the scratch directory and private Droid home. It reports the
 catalog count and the session round trip. A credentialed model turn provides a
 separate check of account access. The probe is a development entry point for
 [Factory dispatch support](https://github.com/teamupstart/mission-control/issues/1945).
+
+#### Dispatch release gate
+
+The [Factory release gate](https://github.com/teamupstart/mission-control/issues/2393)
+is not yet met. No real CLI and protocol combination is certified for Dispatch.
+The client sends protocol `1.406.0` and the required legacy API version `1.0.0`.
+
+| Runtime and peer | Evidence | Not established |
+| --- | --- | --- |
+| Offline CLI fixture, standalone Node on Linux | Catalog, assigned cwd, same native ID, autonomy off, turns and interrupt. Resume bounds the history read; an oversized UTF-8 frame retires the connection. A timed-out approval cannot be answered or replayed. Shutdown stops the owned process group. | Vendor behavior or security isolation. |
+| Droid `1.35.0`, Linux x64, peer protocol `1.473.0` | A disposable invalid sentinel produced `-32001` for catalog and initialization over client protocol `1.406.0`. The binary hash was unchanged for the probe; no turn was sent. | Authenticated catalog, settings, resume, interrupt, update behavior during an owned turn, or child credential isolation. |
+| Droid `1.36.0`, Linux x64, peer protocol `1.475.0` | The real CLI ran a synthetic loopback model turn over client protocol `1.406.0`. Shell, home and plugin hooks, and home stdio MCP reached the sentinel even with folder trust required. | Factory authentication, signed macOS behavior, or the update guard during an owned authenticated turn. |
+| Packaged macOS Electron | `node scripts/smoke-factory-sdk.mjs "/path/to/Agent Mission Control.app"` exercises the shipped bundle with a fake Droid. | No packaged macOS app or real CLI was exercised on the Linux test host. |
+
+Droid starts with the [vendor auto-update guard](https://docs.factory.com/droid-cli/cli-reference)
+and folder trust required. Those are not security boundaries. A private `HOME` plus an
+allowlisted environment does not stop Droid or code running under the same account
+from reading the key. A successful response likewise does not prove project configuration
+was ignored. Before registration, verify a disposable credential with a real binary on
+both hosts: inspect argv, logs, settings exports, transcripts/events, and run separate
+sentinel checks for shell tools, hooks/plugins, and MCP children in both a private home and
+a fixture checkout with inherited project configuration. Record only presence booleans and
+version/results, never raw responses or key values. Verify a live opt-in turn, interrupt,
+same-ID resume, and cleanup including descendants. The process group does not contain
+children that create a new session. Until these checks pass and the credential boundary is
+enforceable, keep Dispatch unavailable. Setup reports presence, not authenticated readiness.
+
+**Offline exposure reproduction (Linux only).** With Python 3.10+, bubblewrap,
+Git, and a trusted local Droid binary, run:
+
+```sh
+python3 scripts/repro-factory-credential-exposure.py /absolute/path/to/droid
+```
+
+The script creates a new network and PID namespace per trial, with temporary
+filesystem state, no host HOME or daemon state, and a fake model on private loopback.
+It generates its own invalid marker. Do not supply a key. It sends one synthetic
+turn at autonomy off and approves only the fixed fixture command. It does not run
+Mission Control or contact Factory. Output contains the binary SHA-256, versions,
+and sanitized receipt outcomes, not CLI output, protocol bodies, or credentials.
+Before shutting down Droid, the probe waits within the trial deadline for a
+connecting MCP server to settle unless Droid explicitly reports a policy block.
+If startup remains pending, the probe still prints the receipts it observed but
+exits without an isolation result. An unlisted MCP server or a missing hook or
+plugin receipt is inconclusive (`null`), not a verified block. Success means the
+positive controls reproduced exposure, not that isolation passed. Run the
+receipt-contract tests without Droid or bubblewrap with
+`python3 test/factory-credential-receipts.test.py`.
+
+- **Private home and folder trust required:** the approved shell, user hook,
+  plugin hook, and user stdio MCP child inherited the marker and could read the
+  same-owner `0600` key fixture. MCP also received the marker through explicitly
+  configured environment expansion. The untrusted checkout's hook and MCP
+  did not produce receipts.
+- **Project positive control:** omitting folder trust only in the disposable
+  fixture made that checkout's hook and MCP execute and reach the sentinel.
+  This tests the probes, not what happens in an operator-trusted checkout.
+- **System-managed extension deny:** the documented deny-all
+  [managed settings](https://docs.factory.com/enterprise/hierarchical-settings-and-org-control)
+  for hooks, enabled plugins, and MCP were installed in the fixture. The user MCP
+  server was reported policy-blocked. No hook, plugin, or project MCP receipt was
+  observed, but the probe cannot verify a policy block for those surfaces. The
+  approved shell still inherited and read the marker. Extension policy alone
+  is not a credential boundary.
+
+Factory's [per-command sandbox](https://docs.factory.com/autonomy-and-safety/sandbox)
+needs a host that can establish the vendor's OS sandbox inside the test boundary.
+A tool that did not run is not a successful isolation test. The next experiment
+needs active probes on a disposable macOS host with Seatbelt and packaged Electron,
+and a Linux host that can run the vendor sandbox with outbound traffic restricted
+to the loopback fixture. Require an active shell with no access to the credential
+via environment, file, or owner process, and verify that inherited configuration
+cannot start an extension outside the boundary. If the vendor sandbox cannot
+separate the credential holder from those surfaces, ask Factory for a supported
+credential handoff to an auth-only process and a way to verify effective policy
+before project code loads. Independently verify the authenticated matrix and
+update guard with an operator-provisioned disposable account on those hosts.
 
 The server-side Factory session client keeps one verified Droid process open for
 a bounded caller. The client can stream text from serial turns. A turn settles
@@ -107,6 +191,101 @@ message ID. The client retires the connection if the child exits. If the caller
 aborts or completion times out, the client retires the connection and starts
 shutting down Droid immediately, even while the caller's callback is still running.
 
+Callers of `withFactorySession` can pass an exact `model` catalog ID, a
+`reasoningEffort`, or both. The client checks Droid's account catalog for
+enabled models and supported effort levels, then verifies the session settings
+before the caller can send a turn. Custom IDs are eligible when Droid lists
+them as enabled. With only an effort, the client checks it against the model
+Droid selects. On resume, explicit settings must match the saved session.
+Omit both options to use Droid's default or saved settings without a catalog
+lookup. [Droid stream JSON-RPC reference](https://docs.factory.com/droid-exec/stream-jsonrpc-reference)
+
+The [managed SDK driver](../src/server/factory-droid/sdk.ts) uses that same client.
+Dispatch checks the [preview and private key](feature-flags.md#factory-droid-readiness-preview)
+before acquiring a worktree. The driver checks again at startup and confirms any
+pinned model and effort with Droid before sending turn one. An interrupted session
+resumes the native conversation without sending a recovery prompt.
+
+The driver can compact an idle owned session in place with native `droid.compact_session`
+on the same transport, so no second writer exists. It reads `droid.get_context_stats`
+before and after and reports success only when both are exact, the window is unchanged and
+used context fell. It never infers context from `removedCount`. A changed native ID, an
+estimated or malformed reply, a timeout, or a disconnect closes the session, gives no
+receipt, and leaves the native ID resumable. A running turn, a pending approval or
+question, or another compaction refuses it before anything is sent. The Mission display
+transcript is not rewritten. Only the supervisor's existing compaction hook reaches this;
+resident loops stay refused at launch and no UI control is offered. Verified offline
+against a fake Droid only, not a real authenticated Droid (#2393).
+
+Each native conversation keeps its private home and display transcript under
+`factory-droid-<native UUID>` in the daemon state directory. Fresh startup failure
+removes the just-created home after the child drains. A failed resume leaves the
+original home untouched. Normal stop, daemon restart, worktree release and Registry
+eviction all retain it. The supported Document task does not automatically publish
+an Archives entry; capturing checkout files does not own the separate Droid home.
+Do not remove that directory while its conversation is needed. Resume requires the
+same home, the original checkout and autonomy off.
+Interrupt stops the active turn without closing the session. A lost connection
+ends the driver without reporting a completed turn.
+
+#### Scoped Mission tools
+
+A launch and every resume register Mission Control's existing MCP server with Droid through
+`mcpServers` on `droid.initialize_session` and `droid.load_session`. Nothing is written to the
+user's Droid configuration. The registration is bound to that Mission session (the same
+credential that the session and work episode own) and carries only the calls in
+`scopedMissionMcp` (`report_status`, `report_blocker`, `clear_blocker`) in
+`MISSION_MCP_ALLOWED_CALLS`. Factory declares no `missionTools` vocabulary, so Chat, Plan, Scout,
+Bugfix, Pipelines, Ensembles, Residents and Foreman stay unavailable. Document stays the only
+dispatchable kind, and no tool is pre-approved: each call reaches the operator-only Attention
+inbox as an MCP permission for that exact server and tool, and anything else is denied.
+
+Before the driver can send a turn it checks the built bundle with the existing handshake. It then
+polls `droid.list_mcp_servers` and `droid.list_mcp_tools` until the `mission-control` server is
+connected from the runtime source and lists exactly the approved tools, all enabled. A failed,
+disabled, shadowed, stale (extra tools), missing, or slow server stops the launch or resume with
+a fixed message and no turn. Child environment overlay blanks `FACTORY_API_KEY`, and the driver
+refuses a registration that contains the key. An agent can still read the same-owner key file
+(see the credential gate above), so this is not isolation and Dispatch stays gated on #2393.
+Factory's tool names and server source for a connected passed server are taken from the
+documentation and verified only against the offline fake.
+
+#### Live conversation and tool evidence
+
+After Droid acknowledges a prompt, the conversation can show partial assistant prose
+and observed tool activity while the turn is still running. Reopening the conversation
+reads the current snapshot, not a replay of the deltas. Droid's final assistant message
+replaces the corresponding streamed blocks. The daemon appends one display record for
+the assistant side of each turn, also retaining accepted partial evidence on interrupt,
+connection loss or orderly daemon shutdown. A hard daemon kill can lose the in-memory
+snapshot. Resume does not import native history or replace old text-only records.
+
+The driver matches notifications to the bound session and its one active send, then
+matches progress and results to a tool invocation in that turn. Current JSON-RPC tool
+notifications do not carry a turn ID. The driver ignores mismatched IDs when supplied
+and keeps a bounded set of recent tool IDs to reject replays. Approval remains in
+Attention; neither approval, output chunks nor turn completion proves a tool succeeded.
+The conversation and Activity rail show a confirmed tool result or failure only with
+matching native terminal evidence, including numeric Execute exit status when reported.
+An unresolved invocation stays **Result unconfirmed** when the turn ends.
+
+The display record omits tool arguments, raw output, private messages and model-only
+content. Assistant prose is capped and screened for recognizable credential material;
+live text holds the last unfinished word to avoid emitting a partial credential. This is
+a display safeguard, not credential isolation or protection from arbitrary sensitive prose.
+[Live-output coverage](https://github.com/teamupstart/mission-control/issues/2395) uses
+fake Droid over the documented JSON-RPC transport and the real browser stream. It does
+not verify a credentialed CLI or change the Dispatch release gate.
+
+The driver forwards blocking AskUser questions and supported tool approvals to
+the attention inbox. Only an operator can answer the current request. Execute,
+Create and Edit requests must describe every action in full and offer both
+one-time approval and denial. The driver declines unsupported actions, relayed
+requests and nonblocking questionnaires. It never selects a persistent approval.
+Interrupting cancels pending requests. A completed turn, timeout or disconnect
+retires any outstanding answers. Probes and other noninteractive callers still
+reject permission requests automatically.
+
 ### Terminal registry
 
 Terminal mechanics are similarly collected in the [terminal registry](../src/server/terminal/registry.ts).
@@ -114,9 +293,11 @@ Multiplexer and emulator adapters can compose for one visible session. The bindi
 chooses the innermost pane for writing and capture, while focus walks outward to the
 application that can show it to the operator.
 
-The multiplexer registry contains tmux, Herdr, and cmux in that order. The order preserves an
-inner tmux pane as the most specific identity, then prefers a persistent Herdr workspace over the
-outer self-hosting cmux surface when more than one backend can describe a process.
+The multiplexer registry contains tmux, Herdr, Herdr Desktop, and cmux in that order. The order
+preserves an inner tmux pane as the most specific identity, then prefers a persistent Herdr
+workspace over the outer self-hosting cmux surface when more than one backend can describe a
+process. Herdr Desktop is opt-in: Automatic never picks it, so installing it does not move a
+dispatch. See [Herdr Desktop](#herdr-desktop).
 
 cmux needs two things from the machine beyond its CLI, both checked and repairable in
 **Settings > Setup**: its app has to be running and listening on its control socket. Choose
@@ -199,9 +380,13 @@ verify the complete Mission tool vocabulary because there is no persisted launch
 Unmanaged discovered conversations keep native resume semantics without becoming task owners.
 
 One disposable home follows preparation through either terminal backend. Its lease lives
-outside the credential home, beneath the temporary `mission-control-resumes` namespace
-partitioned by canonical daemon state identity. No task, Workflow or SQLite ownership lives
-there. Preparation writes a versioned lease before provisioning secrets. The packaged guard
+outside the credential home, under `<state>/runtime/resumes` (alongside `<state>/runtime/agent-state`
+for ordinary launch homes and `<state>/runtime/agent-capabilities` for session and checkout
+credentials), keeping live session files outside OS temporary directories so macOS `dirhelper`
+never deletes them after three days. Pre-upgrade wrappers and leases under the legacy temporary
+roots remain recognized across upgrades, and missing `loopback-token` or session capability files
+for live sessions are restored automatically without restarting the session. No task, Workflow or
+SQLite ownership lives there. Preparation writes a versioned lease before provisioning secrets. The packaged guard
 must win an immutable claim/revoke decision before reading its launch config or spawning.
 The initial lease record is staged outside the published journal and renamed into place
 before any credentials are created. An interrupted staging write cannot block unrelated resumes.
@@ -253,7 +438,7 @@ multiplexers in registry order when any are available, otherwise use installed t
 registry order. The detailed chooser groups those two axes, explains what each launch creates,
 and leaves unavailable integrations visible with the reason they cannot be selected.
 
-An explicit tmux, Herdr, cmux, WezTerm, Ghostty, or iTerm2 choice is exact. The next dispatch for
+An explicit tmux, Herdr, Herdr Desktop, cmux, WezTerm, Ghostty, or iTerm2 choice is exact. The next dispatch for
 that harness uses only the selected backend and reports a launch error if it is no longer
 available rather than silently opening somewhere else. The setting is read at dispatch time, so
 a change reaches the next launch without a daemon restart. It is retained while the harness uses
@@ -664,6 +849,86 @@ Neither an unavailable observation nor a refused operation creates an eviction o
 path. Actions continue to own delivery policy; the adapter owns socket addressing.
 
 
+## Herdr Desktop
+
+Herdr Desktop is its own terminal backend (`herdr-app`), separate from the Herdr TUI above, behind
+the opt-in **Herdr Desktop** preview (`herdr-desktop`). While the preview is off it is left out of
+the **Terminal** chooser and Setup entirely. It is supported on macOS only; on other hosts it stays
+visible but disabled with **Herdr Desktop integration is supported on macOS only**. It was built
+against Herdr Desktop 0.1.21 and herdr-core (`hc`) 0.1.23, protocol generation 1. A core that
+refuses generation 1 is reported as needing an update before anything is sent to a terminal.
+
+It is never Automatic's choice. A harness dispatches to Herdr Desktop only when its **Terminal**
+chooser names it, and an explicit choice that is unavailable fails the dispatch rather than
+falling back to another backend.
+
+Herdr Desktop is two programs. herdr-core runs the terminals and keeps them alive when the window
+closes; the window shows them as spaces, tabs, and panes. Mission Control reads and types through
+the core's JSON-RPC socket and drives the window through `herdr-app ls`, `status`, and `do`. It
+finds the socket the way `hc` does: `HC_SOCKET`, then a top-level `socket` in
+`$XDG_CONFIG_HOME/herdr-core/config.toml`, then
+`$XDG_STATE_HOME/herdr-core/<session>/<session>.sock`, where the session is `HC_SESSION` or
+`default`. It never runs `hc connect` or `hc server status`, because both start a stopped core and
+passive discovery must not start one. Run the daemon with the same `HC_SESSION` as the window.
+
+A space is the session, a tab the window, and a core terminal the pane. The pane id is the
+terminal address and its root process id (`t7@4512`). Discovery lists only local live terminals
+labelled with `herdr.space`, which are the ones the window shows. Unlabelled `hc` terminals and
+remote SSH addresses (`machine/t7`) are skipped. The core reports no tty, so discovery joins agents
+to panes by the terminal's root process. A terminal the core reports without a root process is not
+listed, while liveness checks still count live pending terminals in the recorded space directly on
+the core. Names come from the window, or from the core's `where` label while the window is closed.
+
+A fresh core numbers terminals from `t1` again, and after a core restart the window restores each
+terminal with its old address and space label but a new shell. So an address and label are not
+identity. Before every write, screen read, and focus raise, the adapter re-reads the terminal
+and requires it to be live, labelled with the recorded space, and running under the recorded
+root process. Otherwise the action is refused with **no longer the
+pane Mission Control recorded; refresh and try again**, and nothing is written.
+
+A dispatch opens a new space with the worktree as its folder and the agent's argv, which Herdr
+Desktop runs under the login shell. On one core connection, the adapter confirms that the new
+terminal is on the core it reads and in the requested folder, then waits up to 15 seconds for the
+program to take the pane's foreground; a window showing a different core (naming `HC_SESSION`), a
+mismatched folder, or a program that never starts closes the space. When the core cannot say,
+including when it reports no folder for the new terminal, the space is kept and the outcome is
+reported as unknown, because closing a live agent is the worse mistake. With the window closed,
+the dispatch fails with **Herdr Desktop is not open. Open it from Settings > Setup, then try
+again.** The side pane is best effort.
+
+Paste uses `terminal.send`, which pastes (bracketed when the program enabled bracketed paste) and
+then presses Enter. No parameter holds the text unsent, so the paste reports that it submitted, as
+cmux's does. The submit counts as verified only when the core reports that the program went to
+work within a few seconds, which needs a program that reports its status, as Claude Code does.
+Otherwise it stays unverified and pickup waits for the agent's hook. The core has no write that
+types without pressing Enter, so plain text is typed key by key, and only text made of ASCII letters, digits, spaces, tabs, newlines and the punctuation
+`'`, `,`, `-`, `.`, `/`, `;`, `=`, `[`, `]`, `\` and `` ` `` is accepted. Anything else is refused rather than approximated,
+because a shifted symbol's key depends on a keyboard layout the core does not know. Named keys
+map to the core's names (Escape is `esc`, Shift-Tab is `shift+tab`). Capture reads the visible
+screen.
+
+Focus verifies the pane on the core, runs a bare `herdr-app` detached to raise an open window or
+open a closed one, waits up to 10 seconds for `herdr-app ls` to answer and up to 2 seconds for the
+window to place the terminal in its recorded space, re-checks the pane, then calls `pane.focus`. A window that still
+shows another space is refused with an error naming `HC_SESSION`. It needs no terminal app, so its
+Setup row shows **Needs no terminal**. Rename renames the space, and close closes the space and
+every terminal in it. With the window closed, close ends each of the space's terminals on the core
+instead (skipping other machines' terminals), and the window no longer shows the space when it
+opens. Rename still needs the window open.
+
+The Herdr Desktop row in **Settings > Setup** is satisfied only when both `herdr-app` and `hc` are
+found, the core Mission Control addresses answers, and the window is open and draws that core.
+Space ids are random, so a window showing local terminals that the core does not place in the same
+spaces is reported as showing another `HC_SESSION`. A mismatch counts only when a second read of
+both sides repeats it, so a terminal opening or closing between the reads is not mistaken for
+another core. A read that fails is reported, not taken as a match. A window showing no local
+terminal is accepted. A closed window or a stopped core offers **Open Herdr Desktop**, which opens
+the app and reports success only once that core answers, waiting up to 3 seconds for it, and the
+window does not show another core. Mission Control never starts the core itself.
+
+Not covered: other machines Herdr Desktop reaches over SSH, Linux and Windows hosts, `hc`
+terminals the window does not show, and raising the window from another macOS Space.
+
 ## Dispatch-time model catalogs
 
 Every model picker that can affect a dispatch reads one browser catalog. The browser starts with
@@ -729,23 +994,24 @@ wins](dispatch-and-backlog.md#default-model).
 
 ## Session skill delivery
 
-`HARNESS_CAPABILITIES.sessionSkills` says how a harness receives a private per-session skill
-folder behind the `session-scoped-skills` preview flag (see
-[Session-scoped skills](skills-and-settings.md#session-scoped-skills-preview)). It is declared
-only when every runtime the harness has is covered, and launchers read it rather than naming
-an agent.
+`HARNESS_CAPABILITIES.sessionSkills` describes how each harness receives its private skill
+folder on terminal and embedded launches. This delivery is on by default. The global link
+column lists the folders each harness reads when global links are present, including when
+**Also install for sessions Mission Control didn't start** is on.
+The [Session-scoped skills guide](skills-and-settings.md#session-scoped-skills) explains the
+feature flag and the global install switch.
 
 | Harness | Terminal | Agent SDK | Reads global links of | Measured |
 | --- | --- | --- | --- | --- |
-| Claude | `--add-dir <folder>/claude` on launch and resume, plus a one-time folder-trust record for the folder root | `additionalDirectories` on launch, relaunch and restore | Claude (`~/.claude/skills`) | 2.1.341: skills load under their own names; additions and removals are picked up live and by `/reload-skills` |
+| Claude | `--add-dir <folder>/claude` on launch and resume, plus a one-time folder-trust record for the folder root | `additionalDirectories` on launch, relaunch and restore | Claude (`~/.claude/skills`) | 2.1.341: skills load under their own names; additions and removals are picked up live and by `/reload-skills` (terminal sessions receive `/reload-skills`; SDK sessions rely on live folder watching) |
 | Codex | A private `CODEX_HOME` on launch and resume: the bundle's `codex` folder, linking every entry of the operator's Codex home unchanged, with a real `skills` folder of links to the operator's own skills plus the copies | `skills/extraRoots/set` with `<folder>/codex/skills`, after `initialize` and before `thread/start` or `thread/resume` | Codex (`~/.agents/skills`) | 0.172.0 and 0.174.0: both list the skills under their frontmatter names, and Codex's watcher carries toggles, so neither needs a reload command. The extra root reports additions and removals; the private home's `skills` reports additions, while a removal was not reported within four seconds (a re-scan drops it) |
 | Pi | `--skill <folder>/pi` on launch and resume; no trust record | `additionalSkillPaths` on launch, relaunch, clear and restore; read at launch (no reload) | Pi (`~/.pi/agent/skills`), Codex (`~/.agents/skills`) | 0.85.1 terminal: a `--skill` folder's skills are listed as `/skill:<name>` (RPC `get_commands`); SDK 1.8.0: `additionalSkillPaths` is merged on every loader load |
-| Gemini CLI | The launch's private `GEMINI_CLI_HOME`, whose `.gemini/skills` links your own skills and the folder's copies; refreshed on every Skills change, re-read by `/skills reload` | The same home on launch, relaunch and restore; read at launch (ACP has no reload) | Gemini CLI (`~/.gemini/skills`), Codex (`~/.agents/skills`) | 0.72.1: `gemini skills list` under the home lists both your skill and the folder's |
+| Gemini (Antigravity) | None: Gemini has no terminal runtime | A private `--gemini-dir` (`agy-gemini-dir` in the launch's state home) on launch, relaunch and restore: links back to your `~/.gemini`, with a real `skills` folder of links to your own skills and the folder's copies, rebuilt at each launch and restore; read when a session opens (agy acp has no reload command) | Gemini (`~/.gemini/skills`), Codex (`~/.agents/skills`) | agy 1.5.28: `--gemini-dir` moves agy's user skills directory to `<gemini-dir>/skills` (`spike-findings.md`, answer 18); without it agy reads `~/.gemini/skills` (answer 20) |
 
 ## Resident skill isolation
 
-`HARNESS_CAPABILITIES.skillSelection` is distinct from the existing `skills` capability for
-installing and invoking global skills. Its value is `null` for Claude Code and Codex until a
+`HARNESS_CAPABILITIES.skillSelection` handles resident skill selection separately from
+delivery and invocation of the Mission Control catalog. Its value is `null` for Claude Code and Codex until a
 real installation passes exact-set isolation at launch and resume, including native additions,
 edits, deletions and built-in changes. Pi is outside the resident scope and also records `null`.
 
@@ -822,14 +1088,15 @@ policy or establish support for any unverified mechanism.
 
 `HARNESS_CAPABILITIES.mcpSelection` records how a resident run starts exactly its MCP snapshot
 plus Mission Control's own server, at launch and on every resume. Unlike skill selection, each
-harness below passed a real-installation check (`scripts/probe-resident-mcp.ts`, with `--gemini`
-for Gemini CLI), so each carries a value; Pi has no MCP client and records `null`.
+harness below passed a real-installation check (`scripts/probe-resident-mcp.ts` for Claude Code and
+Codex, `scripts/probe-antigravity.ts` for agy), so each carries a value; Pi has no MCP client and
+records `null`.
 
 | Harness | Mechanism | What it does |
 | --- | --- | --- |
 | Claude Code | `strict-mcp-config` | The SDK's `strictMcpConfig`, with Mission's server and the snapshot in `mcpServers`, plus `disableClaudeAiConnectors` in launch-scoped settings. The CLI reads no user, local, project or plugin MCP configuration for the run. A global remote server with no header, query, fragment or key-shaped path segment, on `https` or loopback `http`, is in `mcpServers` as configured (name, `type`, `url`, `headers: {}`), so Claude Code's own transport presents any OAuth login it holds for it; every other usable global server is a scoped-launcher entry. After start, `mcpServerStatus` is checked against the set: every server in it must be configured and connect, and one reported failed, disabled or needing a login refuses the start. So does a set Claude cannot confirm within 60 seconds: a status call that fails or goes unanswered, or a server still starting. The same check runs on the relaunch after an authentication failure. |
 | Codex | `codex-home-overlay` | A per-run `CODEX_HOME` that links every entry of the operator's Codex home except `config.toml`, which it generates on every start: the operator's file with every MCP statement removed byte for byte, `sqlite_home` pointed at the operator's home, and the snapshot under quoted keys. Before `thread/start` or `thread/resume`, `config/read` with layers is checked. |
-| Gemini CLI | `gemini-home-overlay` | A launch-private `GEMINI_CLI_HOME` that links every entry of the operator's `~/.gemini` except `extensions` and `settings.json`, which is a copy without `mcpServers` or `mcp` (and with `model.compressionThreshold`, the native compaction backstop). The snapshot rides ACP `session/new` beside Mission's server: stdio and launcher entries as stdio servers, remote ones under their configured `http` or `sse` transport when `initialize` advertises it. `--allowed-mcp-server-names` names exactly those servers. It matches by name, so before any process starts the workspace's `.gemini/settings.json`, the system settings and the system defaults are read, and one that declares a run name refuses the launch. Every process start, including the new process a compaction or a clear starts, mints its own launcher credentials. Pinned only: `allNativeSources` is `null`. |
+| Gemini (Antigravity) | `agy-gemini-dir` | A launch-private `--gemini-dir` that links every entry of the operator's `~/.gemini`, except that its `config` folder is a real folder leaving out `mcp_config.json`, the file agy loads into every session. The snapshot rides ACP `session/new` beside Mission's server: stdio and launcher entries as stdio servers, remote ones under their configured `http` or `sse` transport when `initialize` advertises it. Every process start, including the new process a compaction or a clear starts, mints its own launcher credentials. Pinned only: `allNativeSources` is `null`. |
 
 A profile on [all native sources](residents.md#all-native-sources) opts out of this table on
 purpose, and only where `mcpSelection.allNativeSources` is set. On Claude Code its mechanism is

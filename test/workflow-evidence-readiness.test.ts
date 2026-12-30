@@ -7,9 +7,12 @@ import { tempDir } from "./temp-root.mjs";
 
 const home = tempDir("mission-workflow-readiness-");
 process.env.MISSION_HOME = home;
-after(() => rmSync(home, { recursive: true, force: true }));
+after(() => {
+  closeDb();
+  rmSync(home, { recursive: true, force: true });
+});
 
-const { openDb } = await import("../src/server/db.ts");
+const { closeDb, openDb } = await import("../src/server/db.ts");
 const {
   SubmitWorkflowEvidenceSchema,
   WorkflowEvidenceCoverageClaimsSchema,
@@ -301,13 +304,6 @@ test("compaction isolates stable intent and assigns stable daemon criterion ids"
       stagedImageGeneration: 1,
     },
     coverage: [focusedClaim],
-    evidenceMetadata: [{
-      clientItemId: command.clientItemId,
-      kind: "artifact" as const,
-      caption: command.caption,
-      repositoryScope: command.repositoryScope,
-      exitCode: 0,
-    }],
   };
   const execute = async (prompt: string) => {
     extractionPrompts.push(prompt);

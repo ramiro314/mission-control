@@ -1,4 +1,4 @@
-import { after, test } from "node:test";
+import { after, test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -22,6 +22,7 @@ import {
   workflowRunIsOpen,
 } from "../src/shared/workflow.ts";
 import { FIXTURE_RUN_INTENT } from "./helpers/workflow-run-intent.ts";
+import { deferred } from "./helpers/deferred.ts";
 import { settleRepositoryArtifacts } from "./helpers/repository-artifacts.ts";
 import { tempDir } from "./temp-root.mjs";
 
@@ -32,6 +33,7 @@ const home = tempDir("mission-workflow-inspector-gate-");
 process.env.MISSION_HOME = home;
 after(async () => {
   await settleRepositoryArtifacts();
+  closeDb();
   rmSync(home, { recursive: true, force: true });
 });
 
@@ -101,6 +103,7 @@ chmodSync(fakeGh, 0o755);
 process.env.MISSION_GH_BIN = fakeGh;
 
 const {
+  closeDb,
   adoptInspectorPr,
   getInspectorPr,
   markWorkEpisodeMerged,
@@ -110,16 +113,19 @@ const {
   recordCodeRabbit,
   claimCodeRabbit,
   openDb,
+  retargetInspectorPrCheckout,
   updateInspectorPr,
   upsertInspectorComment,
 } = await import("../src/server/db.ts");
 const { Registry } = await import("../src/server/registry.ts");
 const { setInspectorConfig } = await import("../src/server/inspector/config.ts");
 const { setWorkflowPolicy } = await import("../src/server/workflows/config.ts");
-const { WorkflowManager } = await import("../src/server/workflows/manager.ts");
+const { WorkflowManager: RuntimeWorkflowManager } = await import("../src/server/workflows/manager.ts");
+const { parsePrUrl } = await import("../src/server/inspector/github.ts");
 const { reobserveInspectorPr } = await import("../src/server/inspector/worker.ts");
 const { renderInspectorFeedback } = await import("../src/server/workflows/feedback.ts");
 const {
+  WORKFLOW_RETENTION_BATCH_SIZE,
   WorkflowStore,
   clearWorkflowTables,
   workflowJson } = await import("../src/server/workflows/store.ts");
@@ -130,6 +136,33 @@ const { localReviewBaseBranch } = await import("../src/shared/workflow.ts");
 
 const db = openDb();
 let serial = 0;
+
+// The gate fixtures use /repo and synthetic heads. Simulate the provider confirming
+// an adopted PR on that head, including after a manager restart. Checkout-backed
+// tests in workflow-pull-request-writing exercise the Git and GitHub read-back.
+class WorkflowManager extends RuntimeWorkflowManager {
+  constructor(...args: ConstructorParameters<typeof RuntimeWorkflowManager>) {
+    super(...args);
+    this.pullRequestWriting.readback = async (_binding, _submission, _scope, url, head) => {
+      const identity = parsePrUrl(url);
+      const pr = identity && getInspectorPr(identity.key);
+      if (!head || !pr || pr.url !== url) return { kind: "unavailable", detail: "Missing fixture publication" };
+      return { kind: "verified", headOid: head, state: "OPEN", observedAt: Date.now() };
+    };
+  }
+}
+
+/** The gate fixture uses symbolic commit names and a synthetic clean checkout. */
+function publicationCheckout(head: string) {
+  const tree = "a".repeat(40);
+  return {
+    resolveCommit: async (_root: string, value: string) => value,
+    resolveCommitTree: async () => tree,
+    readPublishedCheckout: async () => ({
+      treeOid: tree, headOid: head, publicationTreeOid: tree, unpublishedPaths: [],
+    }),
+  };
+}
 
 function context(
   headSha: string,
@@ -205,6 +238,9 @@ interface SeedOptions {
   deliveryMode?: "preview" | "live";
   adopted?: boolean;
   withHint?: boolean;
+  mixedCaseHint?: boolean;
+  hintRepository?: string;
+  hintPrNumber?: number;
   dirty?: boolean;
   evidence?: Partial<WorkflowContextSnapshot["evidence"]>;
   resolveCommitTree?: (root: string, commit: string) => Promise<string>;
@@ -213,6 +249,7 @@ interface SeedOptions {
   skillAvailable?: boolean;
   agent?: AgentType;
   startBeforeGate?: boolean;
+  startManager?: boolean;
   skipGateEntry?: boolean;
   beforeGate?: (registry: InstanceType<typeof Registry>, sessionId: string, now: number) => void;
   resolveCommit?: (root: string, head: string) => Promise<string>;
@@ -312,30 +349,43 @@ async function seed(over: SeedOptions = {}) {
     repoAllowlist: ["/repo"],
   });
   const registry = new Registry();
+  const checkout = over.scopedRepoRoot ?? "/repo";
   registry.applyDiscovery([{
     syntheticId: ids.session,
     agent,
     name: "work",
     nameSource: "process",
-    cwd: "/repo",
+    cwd: checkout,
     gitBranch: "feature",
-    gitRoot: "/repo",
-    repoRoot: "/repo",
+    gitRoot: checkout,
+    repoRoot: checkout,
     pid: 10 + serial,
     tty: `ttys${serial}`,
     terminals: [mkMuxHandle({ paneId: `%${serial}` })],
     startedAt: 1,
   } as DiscoveredSession]);
   if (over.withHint ?? true) {
+    const hintRepository = over.hintRepository ?? (over.mixedCaseHint ? "Owner/Repo" : "owner/repo");
     registry.applyHook({
       agent: "claude",
       event: "PostToolUse",
       sessionId: `agent-${suffix}`,
-      cwd: "/repo",
+      cwd: checkout,
       transcriptPath: null,
       env: { tmuxPane: `%${serial}` },
-      prUrl: url,
+      prUrl: `https://github.com/${hintRepository}/pull/${over.hintPrNumber ?? 100 + serial}`,
       prCreated: true,
+    });
+  } else if (over.deliveryMode === "live") {
+    // Pin the episode that will receive the handoff, even when no PR exists yet.
+    registry.applyHook({
+      agent,
+      event: "Stop",
+      sessionId: ids.session,
+      cwd: checkout,
+      transcriptPath: null,
+      env: { tmuxPane: `%${serial}` },
+      prCreated: false,
     });
   }
   const now = Date.now() - 1_000;
@@ -412,6 +462,13 @@ async function seed(over: SeedOptions = {}) {
       .run("original-session", now - 5_000, key);
   }
   const captured = context(head, over.dirty ?? false, agent);
+  captured.session.cwd = checkout;
+  if (completionPolicy.kind === "inspector" && completionPolicy.missingPrAction !== "wait") {
+    captured.pullRequestScope = {
+      checkout, repoRoot: checkout, repoSlot: "repo-01",
+      episode: registry.workEpisodeForSession(ids.session)?.episodeId ?? ids.session,
+    };
+  }
   Object.assign(captured.evidence, over.evidence);
   store.updateSubmissionCapture(ids.submission, {
     context: workflowJson(captured),
@@ -461,10 +518,12 @@ async function seed(over: SeedOptions = {}) {
       boundaryChanged: async () => false,
       compactContext: async () => context(over.captureHead!()),
     } : {}),
+    readPublishedCheckout: publicationCheckout(head).readPublishedCheckout,
     resolveCommit: over.resolveCommit ?? (async (_root, head) => head),
     ...(over.completedPublication ? { readRepositoryId: async (root: string | null) =>
       root ? `${root}/.git` : null } : {}),
-    resolveCommitTree: over.resolveCommitTree,
+    resolveCommitTree: over.resolveCommitTree ?? (over.withHint === false && over.adopted === false
+      ? publicationCheckout(head).resolveCommitTree : undefined),
     reobservePullRequest: over.reobservePullRequest
       ?? ((prKey) => reobserveInspectorPr(registry, prKey)),
     inject: async (_session, payload) => {
@@ -484,10 +543,11 @@ async function seed(over: SeedOptions = {}) {
   });
   if (over.startBeforeGate) manager.start();
   over.beforeGate?.(registry, ids.session, now);
-  const claimed = !over.skipGateEntry && (manager as unknown as {
-    enterInspectorGate(id: string, at: number): boolean;
-  }).enterInspectorGate(ids.submission, now);
-  if (!over.startBeforeGate) manager.start();
+  const claim = !over.skipGateEntry && (manager as unknown as {
+    enterInspectorGate(id: string, at: number, isCurrent: () => boolean): boolean | Promise<boolean>;
+  }).enterInspectorGate(ids.submission, now, () => true);
+  const claimed = typeof claim === "boolean" ? claim : await claim;
+  if (!over.startBeforeGate && over.startManager !== false) manager.start();
   return { ids, head, key, url, manager, registry, store, claimed, now, injected, snapshotPath };
 }
 
@@ -703,6 +763,96 @@ test("recheck recovers an unpinned gate from the action and still needs a fresh 
   } finally { await seeded.manager.stop(); }
 });
 
+for (const recover of [false, true]) {
+  test(`mixed-case PR hint ${recover ? "recovers a stranded" : "pins a new"} Inspector gate`, async () => {
+    const head = "a".repeat(40);
+    const seeded = await seed({ head, mixedCaseHint: true, skipGateEntry: recover, missingPrAction: "wait",
+      completedPublication: { observedHead: head, observedBranch: "feature" } });
+    const { ids, key, manager, now, registry, store } = seeded;
+    try {
+      const prUrl = registry.getSession(ids.session)?.prUrl;
+      assert.equal(prUrl, seeded.url.replace("/owner/repo/", "/Owner/Repo/"));
+      if (recover) {
+        assert.ok(store.enterInspectorGate({ runId: ids.run, submissionId: ids.submission, headSha: head, now,
+          status: "waiting_for_pr", phase: "inspector_unadopted_pr", state: {
+            prKey: null, prUrl: prUrl!, targetHeadSha: null, failedHeadSha: null, enteredAt: now,
+            lastObservedAt: null, observedHeadSha: null, reviewPosture: null,
+            waitReason: "unadopted_pr", findingFingerprints: [],
+          } }));
+        assert.equal(manager.recheckInspector(ids.run, "recheck-mixed-case-pr").ok, true);
+      }
+      await waitFor(() => store.getRun(ids.run)?.inspectorPrKey === key, "the gate did not pin the existing ledger key");
+      assert.equal(store.getRun(ids.run)?.status, "waiting_for_inspector");
+      assert.equal(gateOf(seeded).lastObservedAt, null);
+      const at = Date.now();
+      updateInspectorPr(key, { headSha: head, observedHeadSha: head, observedAt: at,
+        reviewPosture: "live", round: 1, lastAttemptSha: head,
+        reviewComplete: true, cleanReviewHeadSha: head }, at);
+      signal(seeded, head, at);
+      await waitFor(() => store.getRun(ids.run)?.status === "completed", "the verified head did not complete the gate");
+      assert.equal(store.listDeliveries(ids.run).some(delivery => delivery.kind === "pr_handoff"), false);
+    } finally { await manager.stop(); }
+  });
+}
+
+for (const [reason, hintRepository, hintPrNumber] of [
+  ["a different number", "Owner/Repo", 999],
+  ["the same number in a different repository", "Owner/OtherRepo", undefined],
+  ["the same number and repository name under a different owner", "OtherOwner/Repo", undefined],
+] as const) {
+  test(`a mixed-case PR recheck evaluates and rejects an unrelated Inspector record with ${reason}`, async t => {
+    const head = "a".repeat(40);
+    const seeded = await seed({ head, hintRepository, hintPrNumber, missingPrAction: "wait",
+      completedPublication: { observedHead: head } });
+    const { ids, key, manager, store } = seeded;
+    try {
+      const unrelated = getInspectorPr(key);
+      assert.ok(unrelated);
+      assert.equal(unrelated.observedHeadSha, head, "an unrelated Inspector record exists for the same head");
+      const hintUrl = `https://github.com/${hintRepository}/pull/${hintPrNumber ?? unrelated.number}`;
+      await manager.settleBackgroundWork();
+      const updates = t.mock.method(store, "updateInspectorGate");
+      assert.equal(manager.recheckInspector(ids.run, "recheck-unrelated-pr").ok, true);
+      await manager.settleBackgroundWork();
+      const decision = updates.mock.calls.find(call => call.arguments[0].runId === ids.run);
+      assert.ok(decision?.result, "recheck must evaluate and persist its matching decision before shutdown");
+      assert.equal(decision.result.currentPhase, "inspector_unadopted_pr");
+      assert.equal(store.getRun(ids.run)?.status, "waiting_for_pr");
+      assert.equal(store.getRun(ids.run)?.inspectorPrKey, null);
+      assert.equal(gateOf(seeded).waitReason, "unadopted_pr");
+      assert.equal(gateOf(seeded).prUrl, hintUrl);
+    } finally { await manager.stop(); }
+  });
+}
+
+test("a mixed-case PR hint for a retired pull request enters the closed-PR block", async () => {
+  const head = "a".repeat(40);
+  const seeded = await seed({
+    head, mixedCaseHint: true, missingPrAction: "prepare_pr", deliveryMode: "live",
+    beforeGate(registry, sessionId) {
+      const session = registry.getSession(sessionId)!;
+      const episode = registry.workEpisodeForSession(sessionId)!;
+      const observedAt = Date.now() - 500;
+      registry.reconcilePrs(new Map([[sessionId, {
+        url: session.prUrl!, number: session.prNumber, state: "open", checks: null, branch: session.gitBranch!,
+        agentSessionId: session.agentSessionId, episodeId: episode.episodeId, createdAt: episode.startedAt,
+        mergedAt: null, headSha: head, worktreeHeadSha: head, observedAt,
+      }]]), new Set());
+      assert.equal(registry.prObservationFor(sessionId)?.observedAt, observedAt);
+      const key = parsePrUrl(session.prUrl!)!.key.toLowerCase();
+      updateInspectorPr(key, { state: "closed", observedState: "CLOSED", observedAt: observedAt + 1 }, observedAt + 1);
+    },
+  });
+  const { ids, key, manager, store, url } = seeded;
+  try {
+    await manager.settleBackgroundWork();
+    assert.equal(store.getRun(ids.run)?.currentPhase, "inspector_pr_closed");
+    assert.equal(store.getRun(ids.run)?.inspectorPrKey, key);
+    assert.equal(gateOf(seeded).prUrl, url);
+    assert.equal(store.listDeliveries(ids.run).some(delivery => delivery.kind === "pr_handoff"), false);
+  } finally { await manager.stop(); }
+});
+
 test("a later Inspector observation wakes the missing-PR gate for the completed action", async () => {
   const head = "a".repeat(40);
   const seeded = await seed({ head, withHint: false, missingPrAction: "wait",
@@ -851,7 +1001,7 @@ test("the automatic missing-PR policy sends one shipping handoff after a passed 
     );
     assert.equal(automatic.injected.length, 1);
     assert.match(automatic.injected[0]!, /^\/pull-request\n/);
-    assert.match(automatic.injected[0]!, /commit all reviewed work, push it, and open the pull request/);
+    assert.match(automatic.injected[0]!, /commit all reviewed work, push it, and create or update the pull request/);
   } finally {
     await automatic.manager.stop();
     setWorkflowPolicy({ liveEnabled: false, repoAllowlist: ["/repo"] });
@@ -1028,7 +1178,7 @@ test("an unpinned durable handoff keeps vetoing Shipping across restart", async 
     const staleUrl = `https://github.com/owner/repo/pull/${900 + serial}`;
     adoptInspectorPr(inspectorPr(staleKey, staleUrl, seeded.ids.session, seeded.now - 1));
     assert.equal(
-      seeded.manager.mergeGate(staleKey),
+      await seeded.manager.mergeGate(staleKey),
       "none",
       "an older PR from the same long-lived session was claimed by the new gate",
     );
@@ -1047,14 +1197,14 @@ test("an unpinned durable handoff keeps vetoing Shipping across restart", async 
       null,
       "the test requires the restart window before the gate pins its PR",
     );
-    assert.equal(seeded.manager.mergeGate(seeded.key), "pending");
+    assert.equal(await seeded.manager.mergeGate(seeded.key), "pending");
 
     await seeded.manager.stop();
     const recovered = new WorkflowManager(seeded.registry, seeded.store);
     try {
       // No Inspector event and no Session.prUrl has been restored. The persisted adoption row
       // alone must fail closed until normal Inspector reconciliation pins and evaluates it.
-      assert.equal(recovered.mergeGate(seeded.key), "pending");
+      assert.equal(await recovered.mergeGate(seeded.key), "pending");
     } finally {
       await recovered.stop();
     }
@@ -1089,7 +1239,7 @@ test("durable handoff provenance requires an exact known repository identity", a
         cwd: repoRoot ?? "/repo",
         repoRoot,
       });
-      assert.equal(seeded.manager.mergeGate(seeded.key), "none");
+      assert.equal(await seeded.manager.mergeGate(seeded.key), "none");
 
       seeded.registry.applyHook({
         agent: "claude",
@@ -1162,6 +1312,7 @@ test("restart recovers an automatic PR handoff that was still parked at its gate
   setWorkflowPolicy({ liveEnabled: true, repoAllowlist: ["/repo"] });
   const injected: string[] = [];
   const recovered = new WorkflowManager(parked.registry, parked.store, {
+    ...publicationCheckout(parked.head),
     inject: async (_session, payload) => {
       injected.push(payload);
       return { ok: true, pasted: true, submitVerified: true };
@@ -1203,6 +1354,309 @@ function pollSessionPr(seeded: Awaited<ReturnType<typeof seed>>, state: "open" |
   assert.equal(registry.getSession(ids.session)?.prState, state);
 }
 
+test("repeated unscoped mergeGate hits and misses reuse decoded gates across 128 active owners", async t => {
+  const { freezeWorkflowRunIntent } = await import("../src/server/workflows/intent-fingerprint.ts");
+  const { WorkflowJsonSchema, WorkflowRunIntentSnapshotSchema } = await import("../src/shared/protocol.ts");
+  const seeded = await seed({ enabled: false });
+  await seeded.manager.stop();
+  const { store, registry, ids, key } = seeded;
+  const gate = { ...gateOf(seeded), findingFingerprints: Array.from({ length: 1024 },
+    (_, i) => createHash("sha256").update(String(i)).digest("hex")) };
+  const intent = JSON.stringify(freezeWorkflowRunIntent({
+    ...FIXTURE_RUN_INTENT,
+    decisions: Array.from({ length: 128 }, (_, i) => ({
+      decision: `Review decision ${i}`, rationale: "context ".repeat(90), source: { kind: "review", id: String(i) },
+    })),
+  }));
+  // Shipping pages by rowid. Keep the seeded owner after both sets of peers.
+  const moveMatchLast = db.prepare(`UPDATE workflow_bindings
+    SET rowid = (SELECT max(rowid) + 1 FROM workflow_bindings) WHERE id = ?`);
+  db.prepare("UPDATE workflow_runs SET gate_state_json = ?, intent_json = ? WHERE id = ?")
+    .run(JSON.stringify(gate), intent, ids.run);
+  const binding = db.prepare(`INSERT INTO workflow_bindings
+    (id, workflow_version_id, note_key, session_agent, session_name, trigger_mode, delivery_mode,
+     state, max_repair_rounds, created_at, updated_at)
+    VALUES (?, ?, ?, 'codex', 'Worker', 'manual', 'preview', 'active', 3, 1, 2)`);
+  const run = db.prepare(`INSERT INTO workflow_runs
+    (id, binding_id, workflow_version_id, status, current_phase, gate_state_json, intent_json,
+     max_repair_rounds, trigger_source, trigger_key, started_at, updated_at)
+    VALUES (?, ?, ?, 'blocked', 'round_limit', ?, ?, 3, 'manual', ?, 1, 1)`);
+  for (let i = 1; i < 128; i++) {
+    const id = "poll-" + i;
+    binding.run(id, ids.version, id);
+    run.run(id, id, ids.version, JSON.stringify({ ...gate, prKey: "other/repo#" + i,
+      prUrl: "https://github.com/other/repo/pull/" + i }), intent, id);
+  }
+  moveMatchLast.run(ids.binding);
+  assert.equal(store.getRun("poll-1")?.intent?.decisions.length, 128);
+  const manager = new WorkflowManager(registry, store);
+  t.after(() => manager.stop());
+  const intents = t.mock.method(WorkflowRunIntentSnapshotSchema, "safeParse");
+  const payloads = t.mock.method(WorkflowJsonSchema, "safeParse");
+  const miss = "missing/repo#1";
+  assert.equal(await manager.mergeGate(miss), "none");
+  const cold = payloads.mock.callCount();
+  const start = performance.now();
+  for (let i = 0; i < 5; i++) {
+    assert.equal(await manager.mergeGate(key), "pending");
+    assert.equal(await manager.mergeGate(miss), "none");
+  }
+  const elapsed = performance.now() - start;
+  const warm = payloads.mock.callCount() - cold;
+  t.diagnostic(`128 active owners, ${intent.length} intent chars each, ${JSON.stringify(gate).length} gate chars each. Daemon gate validations: cold ${cold}, 5 hits + 5 misses ${warm}, intent validations ${intents.mock.callCount()}, polling ${elapsed.toFixed(1)} ms`);
+  assert.equal(intents.mock.callCount(), 0);
+  assert.equal(cold, 0);
+  assert.equal(warm, 0);
+
+  // Every owner past the old 1,024-entry limit has a full fingerprint list,
+  // including the matching owner (last in binding order).
+  for (let i = 0; i < 1024; i++) {
+    const id = "tail-" + i;
+    binding.run(id, ids.version, id);
+    run.run(id, id, ids.version, JSON.stringify({ ...gate, prKey: "other/repo#" + (i + 128),
+      prUrl: "https://github.com/other/repo/pull/" + (i + 128) }), null, id);
+  }
+  moveMatchLast.run(ids.binding);
+  // Simulate a daemon restart. No TEMP projections or warm reader survive.
+  const fresh = new DatabaseSync(db.location()!);
+  const freshStore = new WorkflowStore(fresh);
+  const restarted = new WorkflowManager(registry, freshStore);
+  t.after(async () => {
+    await restarted.stop();
+    fresh.close();
+  });
+  fresh.exec("PRAGMA temp.cache_size=4");
+  const reads = t.mock.method(restarted["reader"], "read");
+  const validations = payloads.mock.callCount();
+  const coldStart = performance.now();
+  let last = coldStart;
+  let maxGap = 0;
+  let ticks = 0;
+  const heartbeat = setInterval(() => {
+    const now = performance.now();
+    maxGap = Math.max(maxGap, now - last);
+    last = now;
+    ticks++;
+  }, 5);
+  try {
+    assert.equal(await restarted.mergeGate(miss), "none");
+  } finally {
+    clearInterval(heartbeat);
+  }
+  maxGap = Math.max(maxGap, performance.now() - last);
+  const daemonValidations = payloads.mock.callCount() - validations;
+  t.diagnostic(`1152 active owners with 1024 fingerprints each, first miss on a fresh connection: ${daemonValidations} daemon validations, ${ticks} timer ticks, max gap ${maxGap.toFixed(1)} ms`);
+  assert.equal(daemonValidations, 0);
+  const batches = reads.mock.calls.map(call => call.arguments[0]).filter(request => request.kind === "shipping");
+  assert.equal(batches.reduce((sum, request) => sum + request.batch.length, 0), 1152);
+  assert.ok(batches.every(request => request.batch.length <= 128));
+  assert.ok(ticks > 0);
+  assert.ok(maxGap < 1500);
+  assert.ok(Number(fresh.prepare("PRAGMA temp.page_count").get()!.page_count) > 4);
+  const before = payloads.mock.callCount();
+  last = performance.now();
+  let gap = 0;
+  const timer = setInterval(() => {
+    const now = performance.now();
+    gap = Math.max(gap, now - last);
+    last = now;
+  }, 1);
+  try {
+    for (let i = 0; i < 5; i++) assert.equal(await restarted.mergeGate(miss), "none");
+  } finally { clearInterval(timer); }
+  gap = Math.max(gap, performance.now() - last);
+  const overflow = payloads.mock.callCount() - before;
+  t.diagnostic(`1152 active owners with 1024 fingerprints each, 5 warm misses validated ${overflow} of 5760 gates, max timer gap ${gap.toFixed(1)} ms`);
+  const pages = t.mock.method(freshStore, "shippingOwnerPage");
+  assert.equal(await restarted.mergeGate(key), "pending");
+  const visited = pages.mock.calls.flatMap(call => call.result!.owners);
+  assert.equal(pages.mock.callCount(), 9);
+  assert.equal(visited.length, 1152);
+  assert.equal(visited.at(-1)!.bindingId, ids.binding);
+  pages.mock.restore();
+  assert.equal(payloads.mock.callCount(), before);
+  assert.equal(reads.mock.callCount(), batches.length, "warm misses and hits need no more worker validation");
+  t.diagnostic("1152-owner warm hit reached the last owner on page 9 with no additional worker reads or daemon validations");
+  assert.equal(overflow, 0);
+  assert.ok(gap < 1500, `Shipping delayed timer by ${gap} ms`);
+  const change = fresh.prepare("UPDATE workflow_runs SET gate_state_json = ? WHERE id = ?");
+  fresh.exec("BEGIN");
+  try {
+    change.run(JSON.stringify({ ...gate, prKey: "other/repo#888" }), ids.run);
+    assert.equal([...freshStore.mergeGateOwners(ids.binding)][0]?.gate?.prKey, "other/repo#888");
+  } finally {
+    fresh.exec("ROLLBACK");
+  }
+  assert.equal(await restarted.mergeGate(key), "pending");
+  assert.equal(payloads.mock.callCount(), before + 1);
+  change.run(JSON.stringify({ ...gate, prKey: "other/repo#888" }), ids.run);
+  assert.equal(await restarted.mergeGate(key), "none");
+  change.run(JSON.stringify(gate), ids.run);
+  assert.equal(await restarted.mergeGate(key), "pending");
+});
+
+test("Shipping yields on warm misses with unpinned live observations and rechecks earlier owners", async t => {
+  const seeded = await seed({ enabled: false, adopted: false });
+  await seeded.manager.stop();
+  const { store, registry, ids, key, url } = seeded;
+  const gate = gateOf(seeded);
+  assert.equal(gate.prKey, null);
+  const session = registry.getSession(ids.session)!;
+  const observed = registry["sessions"];
+  const binding = db.prepare(`INSERT INTO workflow_bindings
+    (id, workflow_version_id, note_key, session_id, session_repo_root, session_agent, session_name, trigger_mode,
+      delivery_mode, state, max_repair_rounds, created_at, updated_at)
+    VALUES (?, ?, ?, ?, '/repo', 'codex', 'Worker', 'manual', 'preview', 'active', 3, 1, 1)`);
+  const run = db.prepare(`INSERT INTO workflow_runs
+    (id, binding_id, workflow_version_id, status, current_phase, gate_state_json,
+      max_repair_rounds, trigger_source, trigger_key, started_at, updated_at)
+    VALUES (?, ?, ?, 'blocked', 'round_limit', ?, 3, 'manual', ?, 1, 1)`);
+  for (let i = 1; i < 1152; i++) {
+    const id = "live-" + i;
+    binding.run(id, ids.version, id, id);
+    run.run(id, id, ids.version, JSON.stringify(gate), id);
+    observed.set(id, { ...session, id, prUrl: "https://github.com/other/repo/pull/" + i, prState: "open" });
+  }
+
+  const manager = new WorkflowManager(registry, store);
+  t.after(() => manager.stop());
+  const miss = "missing/repo#1";
+  assert.equal(await manager.mergeGate(miss), "none");
+  assert.equal(await manager.mergeGate(key), "pending");
+  const reads = t.mock.method(manager["reader"], "read");
+  const live = t.mock.method(registry, "prObservationFor");
+  // The final veto check must cost the same for one or thousands of sessions.
+  const revisions = t.mock.getter(registry, "shippingObservationRevision");
+  const lookups = t.mock.method(registry, "getSession");
+  let last = performance.now();
+  let gap = 0;
+  let ticks = 0;
+  const timer = setInterval(() => {
+    const now = performance.now();
+    gap = Math.max(gap, now - last);
+    last = now;
+    ticks++;
+  }, 1);
+  try {
+    assert.equal(await manager.mergeGate(miss), "none");
+  } finally { clearInterval(timer); }
+  gap = Math.max(gap, performance.now() - last);
+  t.diagnostic(`1152 unpinned live owners, warm miss: ${ticks} timer ticks, max gap ${gap.toFixed(1)} ms, ${reads.mock.callCount()} worker reads`);
+  assert.equal(live.mock.callCount(), 1152);
+  assert.equal(lookups.mock.callCount(), 1152);
+  assert.equal(revisions.mock.callCount(), 2);
+  t.diagnostic("Shipping freshness used two revision reads and no second session traversal");
+
+  const beforePoll = registry.shippingObservationRevision;
+  registry["prObservations"].set(ids.session, null);
+  assert.ok(registry.shippingObservationRevision > beforePoll, "first negative poll changes episode fallback");
+  assert.equal(reads.mock.callCount(), 0);
+  assert.ok(ticks > 0);
+  assert.ok(gap < 1500);
+
+  // A previously checked session acquires the target PR during a yield.
+  observed.set(ids.session, { ...session, prUrl: "https://github.com/other/repo/pull/1" });
+  setImmediate(() => observed.set(ids.session, { ...session, prUrl: url, prState: "open" }));
+  assert.equal(await manager.mergeGate(key), "pending");
+  // An adoption recorded after the first page can also establish the veto.
+  observed.set(ids.session, { ...session, prUrl: null, prState: null });
+  assert.equal(await manager.mergeGate(miss), "none");
+  setImmediate(() => adoptInspectorPr(inspectorPr(miss, "https://github.com/missing/repo/pull/1", ids.session, Date.now())));
+  assert.equal(await manager.mergeGate(miss), "pending");
+});
+
+test("Shipping bounds overlapping polls when a gate changes on every worker reply", async t => {
+  const seeded = await seed({ enabled: false });
+  await seeded.manager.stop();
+  const { store, registry, ids, key } = seeded;
+  const gate = gateOf(seeded);
+  const update = db.prepare("UPDATE workflow_runs SET gate_state_json=? WHERE id=?");
+  const manager = new WorkflowManager(registry, store);
+  t.after(() => manager.stop());
+  const reader = manager["reader"];
+  const read = reader.read.bind(reader);
+  let snapshots = 0;
+  const changing = t.mock.method(reader, "read", async (request: Parameters<typeof read>[0]) => {
+    const result = await read(request);
+    if (request.kind === "shipping") {
+      assert.ok(++snapshots <= 3, "poll retried an unstable projection indefinitely");
+      update.run(JSON.stringify({ ...gate, lastObservedAt: seeded.now + snapshots }), ids.run);
+    }
+    return result;
+  });
+  const other = "other/repo#888";
+  assert.deepEqual(await Promise.all([manager.mergeGate(key), manager.mergeGate(other)]), ["pending", "pending"]);
+  assert.equal(snapshots, 3);
+  changing.mock.restore();
+  assert.equal(await manager.mergeGate(other), "none");
+  assert.equal(await manager.mergeGate(key), "pending");
+});
+
+test("Shipping discards a stale cold projection after a same-timestamp gate edit", async t => {
+  const seeded = await seed({ enabled: false });
+  await seeded.manager.stop();
+  const { store, registry, ids, key } = seeded;
+  const gate = gateOf(seeded);
+  const update = db.prepare("UPDATE workflow_runs SET gate_state_json=? WHERE id=?");
+  update.run(JSON.stringify({ ...gate, prKey: "other/repo#888" }), ids.run);
+  const manager = new WorkflowManager(registry, store);
+  t.after(() => manager.stop());
+  const reader = manager["reader"];
+  const read = reader.read.bind(reader);
+  let snapshots = 0;
+  t.mock.method(reader, "read", async (request: Parameters<typeof read>[0]) => {
+    const result = await read(request);
+    if (request.kind === "shipping" && ++snapshots === 1) update.run(JSON.stringify(gate), ids.run);
+    return result;
+  });
+  assert.deepEqual(await Promise.all([manager.mergeGate(key), manager.mergeGate("other/repo#888")]), ["pending", "none"]);
+  assert.equal(snapshots, 2, "overlapping polls share each batch and re-read the edited gate");
+  assert.equal(await manager.mergeGate(key), "pending");
+  assert.equal(snapshots, 2);
+});
+
+test("retention yields between binding checks and advances past a full page of Shipping holds", async t => {
+  const seeded = await seed({ enabled: false });
+  await seeded.manager.stop();
+  const { registry, store, ids, key } = seeded;
+  const gate = gateOf(seeded);
+  assert.equal(gate.prKey, key);
+  const binding = db.prepare(`INSERT INTO workflow_bindings
+    (id, workflow_version_id, note_key, session_agent, session_name, trigger_mode, delivery_mode,
+     state, max_repair_rounds, created_at, updated_at)
+    VALUES (?, ?, ?, 'codex', 'Worker', 'manual', 'preview', 'active', 3, 1, 1)`);
+  const blocked = db.prepare(`INSERT INTO workflow_runs
+    (id, binding_id, workflow_version_id, status, current_phase, gate_state_json,
+     max_repair_rounds, trigger_source, trigger_key, started_at, updated_at)
+    VALUES (?, ?, ?, 'blocked', ?, ?, 3, 'manual', ?, 1, 1)`);
+  for (let i = 0; i <= WORKFLOW_RETENTION_BATCH_SIZE; i++) {
+    const held = i < WORKFLOW_RETENTION_BATCH_SIZE;
+    const id = held ? `held-${i}` : "z-expired";
+    binding.run(id, ids.version, id);
+    blocked.run(id, id, ids.version, held ? "round_limit" : "capture_interrupted",
+      held ? JSON.stringify(gate) : null, id);
+  }
+  const manager = new WorkflowManager(registry, store);
+  t.after(() => manager.stop());
+  const owners = store.mergeGateOwners.bind(store);
+  const checked: Array<string | undefined> = [];
+  let firstTurn = 0;
+  t.mock.method(store, "mergeGateOwners", (id: string) => {
+    if (!checked.length) setImmediate(() => { firstTurn = checked.length; });
+    checked.push(id);
+    return owners(id);
+  });
+  await manager["sweepRunHistory"]();
+  assert.equal(firstTurn, 4);
+  assert.equal(checked.length, WORKFLOW_RETENTION_BATCH_SIZE);
+  assert.ok(checked.every(id => id?.startsWith("held-")));
+  assert.equal(store.getRun("z-expired")?.status, "blocked");
+  await manager["sweepRunHistory"]();
+  assert.equal(checked[WORKFLOW_RETENTION_BATCH_SIZE], "z-expired");
+  assert.equal(store.getRun("z-expired")?.status, "cancelled");
+  assert.equal(store.staleBlockedRuns(Date.now() - 30 * 86_400_000).length, WORKFLOW_RETENTION_BATCH_SIZE);
+});
+
 for (const source of ["pinned gate", "unpinned adoption", "live session URL", "unadopted live session URL"] as const) {
   test(`history retention preserves a blocked run holding an open pull request's Shipping veto via ${source}`, async t => {
     const seeded = await seed({
@@ -1227,18 +1681,19 @@ for (const source of ["pinned gate", "unpinned adoption", "live session URL", "u
       const closed = "owner/repo#100";
       adoptInspectorPr(inspectorPr(closed, "https://github.com/owner/repo/pull/100", ids.session, Date.now() + 1));
       updateInspectorPr(closed, { observedState: "CLOSED" }, Date.now() + 2);
-      assert.equal(seeded.manager.mergeGate(closed), "none");
+      assert.equal(await seeded.manager.mergeGate(closed), "none");
     }
     if (source !== "unpinned adoption") pollSessionPr(seeded, "open");
     const day = 86_400_000;
     t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 31 * day });
     const manager = new WorkflowManager(registry, store);
     try {
-      assert.equal(manager.mergeGate(key), "pending");
+      assert.equal(await manager.mergeGate(key), "pending");
       assert.ok(store.staleBlockedRuns(Date.now() - 30 * day).some(row => row.id === ids.run));
       manager.start();
+      await manager.settleBackgroundWork();
       assert.equal(store.getRun(ids.run)?.status, "blocked");
-      assert.equal(manager.mergeGate(key), "pending");
+      assert.equal(await manager.mergeGate(key), "pending");
       if (source !== "pinned gate") assert.equal(gateOf(seeded).prKey, null);
     } finally { await manager.stop(); }
 
@@ -1249,8 +1704,9 @@ for (const source of ["pinned gate", "unpinned adoption", "live session URL", "u
     const restarted = new WorkflowManager(registry, store);
     try {
       restarted.start();
+      await restarted.settleBackgroundWork();
       assert.equal(store.getRun(ids.run)?.status, "cancelled");
-      assert.equal(restarted.mergeGate(key), "none");
+      assert.equal(await restarted.mergeGate(key), "none");
     } finally { await restarted.stop(); }
   });
 }
@@ -1267,12 +1723,13 @@ test("startup protects an unadopted primary PR from its durable episode until di
   const manager = new WorkflowManager(restarted, store);
   t.after(() => manager.stop());
   assert.equal(restarted.getSession(ids.session), undefined);
-  assert.equal(manager.mergeGate(key), "pending");
+  assert.equal(await manager.mergeGate(key), "pending");
   const session = { ...registry.getSession(ids.session)!, prUrl: null, prState: null };
   t.mock.method(restarted, "getSession", (id: string) => id === ids.session ? session : undefined);
   t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 31 * 86_400_000 });
   restarted.applyDiscovery([]);
   manager.start();
+  await manager.settleBackgroundWork();
   assert.equal(store.getRun(ids.run)?.status, "blocked");
 });
 
@@ -1298,7 +1755,7 @@ test("a delayed poll reconciliation preserves the branch read time across an Ins
   assert.equal(registry.prObservationFor(ids.session)?.observedAt, readAt);
   assert.deepEqual(registry.recordedWorkEpisodeForSession(ids.session)?.prObservation,
     { state: "closed", observedAt: readAt });
-  assert.equal(seeded.manager.mergeGate(key), "pending");
+  assert.equal(await seeded.manager.mergeGate(key), "pending");
 });
 
 test("a rejected primary PR observation preserves the episode hold until a successful negative poll", async t => {
@@ -1314,9 +1771,9 @@ test("a rejected primary PR observation preserves the episode hold until a succe
     createdAt: episode.startedAt, mergedAt: null, headSha: seeded.head, worktreeHeadSha: seeded.head,
   }]]), new Set());
   assert.equal(registry.getSession(ids.session)?.prUrl, null);
-  assert.equal(seeded.manager.mergeGate(key), "pending");
+  assert.equal(await seeded.manager.mergeGate(key), "pending");
   registry.reconcilePrs(new Map(), new Set());
-  assert.equal(seeded.manager.mergeGate(key), "none");
+  assert.equal(await seeded.manager.mergeGate(key), "none");
 });
 
 for (const localState of ["open", "closed"] as const) {
@@ -1339,8 +1796,9 @@ for (const localState of ["open", "closed"] as const) {
     registry.applyDiscovery([]);
     const restarted = new WorkflowManager(registry, store);
     t.after(() => restarted.stop());
-    assert.equal(restarted.mergeGate(key), reopened ? "pending" : "none");
+    assert.equal(await restarted.mergeGate(key), reopened ? "pending" : "none");
     restarted.start();
+    await restarted.settleBackgroundWork();
     assert.equal(store.getRun(ids.run)?.status, reopened ? "blocked" : "cancelled");
   });
 }
@@ -1365,18 +1823,20 @@ test("retention preserves a repository-scoped Shipping veto on its unadopted PR 
   const manager = new WorkflowManager(registry, store);
   try {
     assert.ok(store.staleBlockedRuns(Date.now() - 30 * day).some(row => row.id === ids.run));
-    assert.equal(manager.mergeGate(seeded.key), "none");
-    assert.equal(manager.mergeGate(key), "pending");
+    assert.equal(await manager.mergeGate(seeded.key), "none");
+    assert.equal(await manager.mergeGate(key), "pending");
     manager.start();
+    await manager.settleBackgroundWork();
     assert.equal(store.getRun(ids.run)?.status, "blocked");
-    assert.equal(manager.mergeGate(key), "pending");
+    assert.equal(await manager.mergeGate(key), "pending");
   } finally { await manager.stop(); }
   assert.ok(recordWorkEpisodeRepoPr({ ...observed, prState: "closed" }, Date.now()));
   const restarted = new WorkflowManager(registry, store);
   try {
     restarted.start();
+    await restarted.settleBackgroundWork();
     assert.equal(store.getRun(ids.run)?.status, "cancelled");
-    assert.equal(restarted.mergeGate(key), "none");
+    assert.equal(await restarted.mergeGate(key), "none");
   } finally { await restarted.stop(); }
 });
 
@@ -1468,13 +1928,14 @@ for (const disposition of ["closed", "missing", "open with a persisted merge tim
     t.mock.timers.enable({ apis: ["Date"], now: cutoff });
     const manager = new WorkflowManager(registry, store);
     try {
-      assert.equal(manager.mergeGate(key), "pending");
-      assert.equal(manager.mergeGate(otherKey), "none");
+      assert.equal(await manager.mergeGate(key), "pending");
+      assert.equal(await manager.mergeGate(otherKey), "none");
       manager.start();
+      await manager.settleBackgroundWork();
       assert.equal(store.getRun(ids.run)?.status, "blocked");
       registry.reconcilePrs(new Map(), new Set());
       assert.equal(registry.getSession(ids.session)?.prUrl, null);
-      assert.equal(manager.mergeGate(key), "pending");
+      assert.equal(await manager.mergeGate(key), "pending");
     } finally { await manager.stop(); }
 
     if (disposition === "closed") {
@@ -1491,9 +1952,10 @@ for (const disposition of ["closed", "missing", "open with a persisted merge tim
     }
     const restarted = new WorkflowManager(registry, store);
     try {
-      assert.equal(restarted.mergeGate(key), "none");
-      assert.equal(restarted.mergeGate(otherKey), "none");
+      assert.equal(await restarted.mergeGate(key), "none");
+      assert.equal(await restarted.mergeGate(otherKey), "none");
       restarted.start();
+      await restarted.settleBackgroundWork();
       assert.equal(store.getRun(ids.run)?.status, "cancelled");
       assert.equal(store.getRun(ids.run)?.completedAt, cutoff);
     } finally { await restarted.stop(); }
@@ -1522,18 +1984,20 @@ test("a pinned repository gate holds only its pinned PR when the episode observe
     assert.ok(recordWorkEpisodeRepoPr({
       ...episodePr, prUrl: "https://github.com/owner/pinned-owner/pull/44", prState: "open",
     }, activity + 2));
-    assert.equal(manager.mergeGate(key), "pending");
-    assert.equal(manager.mergeGate(otherKey), "none");
+    assert.equal(await manager.mergeGate(key), "pending");
+    assert.equal(await manager.mergeGate(otherKey), "none");
     manager.start();
+    await manager.settleBackgroundWork();
     assert.equal(store.getRun(ids.run)?.status, "blocked");
   } finally { await manager.stop(); }
 
   updateInspectorPr(key, { state: "closed", observedState: "CLOSED", observedAt: cutoff }, cutoff);
   const restarted = new WorkflowManager(registry, store);
   try {
-    assert.equal(restarted.mergeGate(key), "none");
-    assert.equal(restarted.mergeGate(otherKey), "none");
+    assert.equal(await restarted.mergeGate(key), "none");
+    assert.equal(await restarted.mergeGate(otherKey), "none");
     restarted.start();
+    await restarted.settleBackgroundWork();
     assert.equal(store.getRun(ids.run)?.completedAt, cutoff);
     assert.equal(store.getRun(ids.run)?.status, "cancelled");
   } finally { await restarted.stop(); }
@@ -1551,9 +2015,9 @@ test("a pinned repository gate reconciles episode observations of closure and re
     };
     const at = Date.now();
     assert.ok(recordWorkEpisodeRepoPr({ ...pr, prState: "closed" }, at));
-    assert.equal(manager.mergeGate(key), "none");
+    assert.equal(await manager.mergeGate(key), "none");
     assert.ok(recordWorkEpisodeRepoPr({ ...pr, prState: "open" }, at + 1));
-    assert.equal(manager.mergeGate(key), "pending");
+    assert.equal(await manager.mergeGate(key), "pending");
   } finally { await manager.stop(); }
 });
 
@@ -1615,28 +2079,30 @@ test("a Persona round-limit block before Inspector gives one PR the Shipping hol
   t.mock.timers.enable({ apis: ["Date"], now: cutoff });
   const manager = new WorkflowManager(registry, store);
   try {
-    assert.equal(manager.mergeGate(oldKey), "spent");
+    assert.equal(await manager.mergeGate(oldKey), "spent");
     assert.ok(recordWorkEpisodeRepoPr({ ...current, prState: "open" }, now));
-    assert.equal(manager.mergeGate(currentKey), "spent");
-    assert.equal(manager.mergeGate(oldKey), "none");
+    assert.equal(await manager.mergeGate(currentKey), "spent");
+    assert.equal(await manager.mergeGate(oldKey), "none");
     adoptInspectorPr({
       ...inspectorPr(laterKey, "https://github.com/owner/pre-gate-review/pull/44", ids.session, now + 1),
       repoRoot, cwd: repoRoot,
     });
-    assert.equal(manager.mergeGate(laterKey), "spent");
-    assert.equal(manager.mergeGate(currentKey), "none");
-    assert.equal(manager.mergeGate(oldKey), "none");
+    assert.equal(await manager.mergeGate(laterKey), "spent");
+    assert.equal(await manager.mergeGate(currentKey), "none");
+    assert.equal(await manager.mergeGate(oldKey), "none");
     manager.start();
+    await manager.settleBackgroundWork();
     assert.equal(store.getRun(ids.run)?.status, "blocked");
   } finally { await manager.stop(); }
   assert.ok(recordWorkEpisodeRepoPr({ ...current, prState: "closed" }, cutoff));
   const restarted = new WorkflowManager(registry, store);
   try {
     assert.equal(getInspectorPr(oldKey)?.state, "open");
-    assert.equal(restarted.mergeGate(oldKey), "none");
-    assert.equal(restarted.mergeGate(currentKey), "none");
-    assert.equal(restarted.mergeGate(laterKey), "none");
+    assert.equal(await restarted.mergeGate(oldKey), "none");
+    assert.equal(await restarted.mergeGate(currentKey), "none");
+    assert.equal(await restarted.mergeGate(laterKey), "none");
     restarted.start();
+    await restarted.settleBackgroundWork();
     assert.equal(store.getRun(ids.run)?.status, "cancelled");
     assert.equal(store.getRun(ids.run)?.completedAt, cutoff);
   } finally { await restarted.stop(); }
@@ -1653,14 +2119,14 @@ test("a delayed Inspector event pins the same newest repository adoption selecte
     const older = inspectorPr("owner/delayed-adoption#40", "https://github.com/owner/delayed-adoption/pull/40", ids.session, gate.enteredAt + 1);
     const newer = inspectorPr("owner/delayed-adoption#43", "https://github.com/owner/delayed-adoption/pull/43", ids.session, gate.enteredAt + 2);
     for (const pr of [older, newer]) adoptInspectorPr({ ...pr, repoRoot, cwd: repoRoot });
-    assert.equal(manager.mergeGate(older.key), "none");
-    assert.equal(manager.mergeGate(newer.key), "pending");
+    assert.equal(await manager.mergeGate(older.key), "none");
+    assert.equal(await manager.mergeGate(newer.key), "pending");
     registry.inspectionUpdated(older.key, "older-head", "OPEN", gate.enteredAt + 3);
     await manager.settleBackgroundWork();
     assert.equal(gateOf(seeded).prKey, newer.key);
     assert.equal(gateOf(seeded).observedHeadSha, null);
-    assert.equal(manager.mergeGate(older.key), "none");
-    assert.equal(manager.mergeGate(newer.key), "pending");
+    assert.equal(await manager.mergeGate(older.key), "none");
+    assert.equal(await manager.mergeGate(newer.key), "pending");
   } finally { await manager.stop(); }
 });
 
@@ -1672,7 +2138,7 @@ test("an unpinned repository gate and Shipping reject a pre-entry fallback and a
     const { enteredAt } = gateOf(seeded);
     const oldKey = "owner/unpinned-fallback#40";
     adoptInspectorPr({ ...inspectorPr(oldKey, "https://github.com/owner/unpinned-fallback/pull/40", ids.session, enteredAt - 1), repoRoot });
-    assert.equal(manager.mergeGate(oldKey), "none");
+    assert.equal(await manager.mergeGate(oldKey), "none");
     assert.ok(manager.recheckInspector(ids.run, "older-fallback").ok);
     await manager.settleBackgroundWork();
     assert.equal(gateOf(seeded).waitReason, "missing_pr");
@@ -1683,8 +2149,8 @@ test("an unpinned repository gate and Shipping reject a pre-entry fallback and a
     const merged = "owner/unpinned-fallback#44";
     adoptInspectorPr({ ...inspectorPr(merged, "https://github.com/owner/unpinned-fallback/pull/44", ids.session, enteredAt + 2), repoRoot });
     updateInspectorPr(merged, { mergedAt: enteredAt + 3 }, enteredAt + 3);
-    assert.equal(manager.mergeGate(merged), "none");
-    assert.equal(manager.mergeGate(eligible), "pending");
+    assert.equal(await manager.mergeGate(merged), "none");
+    assert.equal(await manager.mergeGate(eligible), "pending");
     assert.ok(manager.recheckInspector(ids.run, "eligible-fallback").ok);
     await manager.settleBackgroundWork();
     assert.equal(gateOf(seeded).prKey, eligible);
@@ -1721,21 +2187,23 @@ test("an adoption after gate entry cannot hold Shipping or prevent expiry after 
   t.mock.timers.enable({ apis: ["Date"], now: cutoff });
   const manager = new WorkflowManager(registry, store);
   try {
-    assert.equal(manager.mergeGate(currentKey), "pending");
-    assert.equal(manager.mergeGate(oldKey), "none");
-    assert.equal(manager.mergeGate("owner/sibling#12"), "none");
+    assert.equal(await manager.mergeGate(currentKey), "pending");
+    assert.equal(await manager.mergeGate(oldKey), "none");
+    assert.equal(await manager.mergeGate("owner/sibling#12"), "none");
     manager.start();
+    await manager.settleBackgroundWork();
     assert.equal(store.getRun(ids.run)?.status, "blocked");
-    assert.equal(manager.mergeGate(currentKey), "pending");
+    assert.equal(await manager.mergeGate(currentKey), "pending");
   } finally { await manager.stop(); }
 
   assert.ok(recordWorkEpisodeRepoPr({ ...current, prState: "closed" }, cutoff));
   const restarted = new WorkflowManager(registry, store);
   try {
     assert.equal(getInspectorPr(oldKey)?.state, "open");
-    assert.equal(restarted.mergeGate(oldKey), "none");
-    assert.equal(restarted.mergeGate(currentKey), "none");
+    assert.equal(await restarted.mergeGate(oldKey), "none");
+    assert.equal(await restarted.mergeGate(currentKey), "none");
     restarted.start();
+    await restarted.settleBackgroundWork();
     assert.equal(store.getRun(ids.run)?.status, "cancelled");
     assert.equal(store.getRun(ids.run)?.completedAt, cutoff);
     assert.equal(getInspectorPr(oldKey)?.state, "open");
@@ -1752,8 +2220,8 @@ test("an unpinned repository gate holds only the selected adoption when it is ne
       repoRoot, cwd: repoRoot,
     });
     assert.equal(gateOf(seeded).prKey, null);
-    assert.equal(manager.mergeGate(latestKey), "pending");
-    assert.equal(manager.mergeGate(currentKey), "none");
+    assert.equal(await manager.mergeGate(latestKey), "pending");
+    assert.equal(await manager.mergeGate(currentKey), "none");
     assert.ok(manager.recheckInspector(ids.run, "select-later-adoption").ok);
     await manager.settleBackgroundWork();
     assert.equal(gateOf(seeded).prKey, latestKey);
@@ -1813,8 +2281,9 @@ for (const source of ["primary session", "repository episode"] as const) {
       }, now + 100); // A later ledger write does not refresh its PR observation.
       const manager = new WorkflowManager(registry, store);
       try {
-        assert.equal(manager.mergeGate(key), held ? "pending" : "none");
+        assert.equal(await manager.mergeGate(key), held ? "pending" : "none");
         manager.start();
+        await manager.settleBackgroundWork();
         assert.equal(store.getRun(ids.run)?.status, held ? "blocked" : "cancelled");
       } finally { await manager.stop(); }
     });
@@ -1917,6 +2386,7 @@ test("dirty work, head mismatch, pending review, and error/backoff never read as
     () => (error.store.getRun(error.ids.run)?.gateState as { waitReason?: string })?.waitReason === "review_backoff",
     "backed-off failure did not remain waiting",
   );
+  assert.equal(error.store.runSummary(error.ids.run)?.wakeAt, getInspectorPr(error.key)?.nextAttemptAt);
   await error.manager.stop();
 });
 
@@ -2252,7 +2722,7 @@ test("a spent repair budget vetoes under its own reason, survives new heads, and
     "the new head did not open the second repair round",
   );
   assert.equal(
-    seeded.manager.mergeGate(seeded.key),
+    await seeded.manager.mergeGate(seeded.key),
     "pending",
     "a run still inside its budget is not a run that gave up",
   );
@@ -2272,7 +2742,7 @@ test("a spent repair budget vetoes under its own reason, survives new heads, and
 
   // 1. The veto stands, and now it names itself. `pending` here would be the daemon
   //    telling the operator to wait for a review that will never run again.
-  assert.equal(seeded.manager.mergeGate(seeded.key), "spent");
+  assert.equal(await seeded.manager.mergeGate(seeded.key), "spent");
   const acceptedReplay = seeded.manager.recheckInspector(
     seeded.ids.run,
     acceptedRecheckId,
@@ -2309,7 +2779,7 @@ test("a spent repair budget vetoes under its own reason, survives new heads, and
     "raising the binding budget silently rewrote the run's snapshot",
   );
   assert.equal(
-    seeded.manager.mergeGate(seeded.key),
+    await seeded.manager.mergeGate(seeded.key),
     "spent",
     "raising the binding budget appeared to revive a run it cannot reach",
   );
@@ -2319,14 +2789,14 @@ test("a spent repair budget vetoes under its own reason, survives new heads, and
   signal(seeded, `head-${serial}-four`);
   await new Promise((resolve) => setTimeout(resolve, 50));
   assert.equal(seeded.store.getRun(seeded.ids.run)?.currentPhase, "round_limit");
-  assert.equal(seeded.manager.mergeGate(seeded.key), "spent");
+  assert.equal(await seeded.manager.mergeGate(seeded.key), "spent");
 
   // 4. The grant is the way out, and it reaches the number the guards actually read.
   const granted = seeded.manager.grantRepairRounds(seeded.ids.run, { requestId: `grant-${serial}`, rounds: 2 });
   assert.equal(granted.ok, true);
   assert.equal(seeded.store.getRun(seeded.ids.run)?.maxRepairRounds, 3);
   assert.equal(
-    seeded.manager.mergeGate(seeded.key),
+    await seeded.manager.mergeGate(seeded.key),
     "pending",
     "the grant did not lift the permanent veto",
   );
@@ -2420,7 +2890,7 @@ test("a spent repair budget vetoes under its own reason, survives new heads, and
     1,
   );
   assert.equal(
-    seeded.manager.mergeGate(seeded.key),
+    await seeded.manager.mergeGate(seeded.key),
     "none",
     "the completed workflow still held a Shipping veto",
   );
@@ -5882,8 +6352,241 @@ function localTeardown(seeded: Awaited<ReturnType<typeof seed>>) {
   };
 }
 
+async function seedPendingPublication(t: TestContext, over: SeedOptions = {}) {
+  // Leave the action observer stopped. The test owns when the publication receipt arrives.
+  const seeded = await seedLocal({ adopted: false, skipGateEntry: true, startManager: false, ...over });
+  t.after(localTeardown(seeded));
+  const { ids, store, key, url, head, manager, now } = seeded;
+  const binding = store.getBinding(ids.binding)!;
+  const deliveryId = `pr-delivery-${serial}`;
+  const actionState = {
+    wait: "working" as const, deliveryId,
+    anchor: { deliveryId, sessionId: ids.session, noteKey: binding.noteKey, deliveredAt: now, transcriptBytes: null },
+    pickedUpAt: now, settledAt: null, expectation: null, continuationSubmissionId: null, blocked: null,
+  };
+  const attempt = store.insertAttempt({
+    id: `pr-action-${serial}`, submissionId: ids.submission, nodeId: "pull-request",
+    attempt: 1, state: "waiting", persona: null, inputFingerprint: "publication", now,
+    sessionAction: { sourceSessionActionId: "pr", sourceRevision: 1, name: "Pull Request",
+      description: "Publish the reviewed change", promptMarkdown: "Open or update the pull request",
+      requiredSkillId: null, completion: { kind: "pull_request" } },
+    sessionActionState: actionState,
+  });
+  const payload = "Publish the reviewed change";
+  store.prepareDelivery({ id: deliveryId, runId: ids.run, submissionId: ids.submission, kind: "session_action",
+    nodeAttemptId: attempt.id, sessionId: ids.session, noteKey: binding.noteKey, payload,
+    payloadSha256: createHash("sha256").update(payload).digest("hex") }, now);
+  store.setDeliveryState(deliveryId, "delivered", null, now);
+  store.setRunState(ids.run, "waiting_for_action", "session_action", null, now);
+  assert.ok(adoptInspectorPr({
+    ...inspectorPr(key, url, ids.session, now), noteKey: binding.noteKey, observedHeadSha: head, headRefName: "feature",
+  }));
+  updateInspectorPr(key, { observedHeadRepository: "owner/repo" }, now);
+  const expectation = {
+    kind: "pull_request" as const, pullRequestKey: key, pullRequestUrl: url,
+    pullRequestNumber: Number(key.split("#")[1]), repositoryRoot: "/repo", branch: "feature",
+    expectedHeadOid: null, acceptedContentTreeOid: REVIEWED_TREE, observedAt: now,
+  };
+  return {
+    ...seeded, binding, attempt, actionState, expectation,
+    ask: () => manager.inspectorLocalReview(key, { headSha: head, baseRefName: "main" }),
+  };
+}
+
+type PendingPublication = Awaited<ReturnType<typeof seedPendingPublication>>;
+
+function bindPublicationSessionInAnotherSlot({ store, binding, ids, now }: PendingPublication): void {
+  // The delivery's note still has an active binding even if this run's binding changed.
+  store.insertBinding({ ...binding, id: `${binding.id}-sibling`, sessionId: ids.session, repoRoot: "/another-slot", now });
+}
+
+const publicationMismatches: Array<[string, (fixture: PendingPublication) => void]> = [
+  ["the checkout of the adopting session changed", ({ key }) => {
+    db.prepare("UPDATE inspector_prs SET cwd = '/old-checkout' WHERE key = ?").run(key);
+  }],
+  ["the adopted note belongs to another conversation", ({ key, store, attempt, actionState, now }) => {
+    const noteKey = "other-conversation";
+    db.prepare("UPDATE inspector_prs SET note_key = ? WHERE key = ?").run(noteKey, key);
+    store.updateSessionActionState(attempt.id, { ...actionState, anchor: { ...actionState.anchor, noteKey } }, now);
+  }],
+  ["the PR head is on a different branch", ({ key, now }) => {
+    updateInspectorPr(key, { headRefName: "other-branch" }, now);
+  }],
+  ["a later push changed the observed head, even on the same tree", ({ key, now }) => {
+    updateInspectorPr(key, { observedHeadSha: "later-head" }, now);
+  }],
+  ["the PR head belongs to a different repository", ({ key, now }) => {
+    updateInspectorPr(key, { observedHeadRepository: "other/repo" }, now);
+  }],
+  ["the waiting action is not a Pull Request action", ({ attempt }) => {
+    db.prepare("UPDATE workflow_node_attempts SET session_action_snapshot_json = ? WHERE id = ?")
+      .run(JSON.stringify({ ...attempt.sessionAction, completion: { kind: "session_turn" } }), attempt.id);
+  }],
+  ["the action has no delivery anchor", ({ store, attempt, actionState, now }) => {
+    store.updateSessionActionState(attempt.id, { ...actionState, anchor: null }, now);
+  }],
+  ["the action delivery belongs to another conversation", ({ store, attempt, actionState, now }) => {
+    store.updateSessionActionState(attempt.id,
+      { ...actionState, anchor: { ...actionState.anchor, noteKey: "other-conversation" } }, now);
+  }],
+  ["the action already expects another PR", ({ store, attempt, actionState, expectation, now }) => {
+    store.updateSessionActionState(attempt.id, { ...actionState, expectation: {
+      ...expectation, pullRequestKey: "owner/repo#9", pullRequestUrl: "https://github.com/owner/repo/pull/9", pullRequestNumber: 9,
+    } }, now);
+  }],
+  ["the PR was adopted before the action was delivered", ({ key, now }) => {
+    db.prepare("UPDATE inspector_prs SET adopted_at = ? WHERE key = ?").run(now - 1, key);
+  }],
+  ["the run is no longer waiting for the action", ({ store, ids, now }) => {
+    store.setRunState(ids.run, "running", "persona_review", null, now);
+  }],
+  ["the run is bound to a different session", fixture => {
+    bindPublicationSessionInAnotherSlot(fixture);
+    db.prepare("UPDATE workflow_bindings SET session_id = 'other-session' WHERE id = ?").run(fixture.binding.id);
+  }],
+  ["the run's binding is archived", fixture => {
+    bindPublicationSessionInAnotherSlot(fixture);
+    db.prepare("UPDATE workflow_bindings SET state = 'archived' WHERE id = ?").run(fixture.binding.id);
+  }],
+  ["the binding's repository root differs from the adopted root", ({ binding }) => {
+    db.prepare("UPDATE workflow_bindings SET session_repo_root = '/other-repo' WHERE id = ?").run(binding.id);
+  }],
+  ["the binding's scoped checkout differs from the adopted checkout", ({ binding }) => {
+    db.prepare("UPDATE workflow_bindings SET repo_root = '/other-repo', session_cwd = '/other-checkout' WHERE id = ?").run(binding.id);
+  }],
+  ["the workflow's completion policy is not Inspector", ({ ids }) => {
+    db.prepare("UPDATE workflow_versions SET completion_policy_json = ? WHERE id = ?")
+      .run(JSON.stringify({ kind: "none" }), ids.version);
+  }],
+];
+
+for (const [reason, change] of publicationMismatches) {
+  test(`the Inspector does not defer publication when ${reason}`, async t => {
+    const resolveCommitTree = t.mock.fn(async () => REVIEWED_TREE);
+    const fixture = await seedPendingPublication(t, { resolveCommitTree });
+    assert.equal(await fixture.ask(), "publication_pending", "control: the same reviewed publication qualifies before the change");
+    assert.equal(resolveCommitTree.mock.callCount(), 1);
+    change(fixture);
+    assert.equal(await fixture.ask(), null);
+    assert.equal(resolveCommitTree.mock.callCount(), 1, "the mismatched action does not trigger another tree lookup");
+  });
+}
+
+for (const retargeted of [false, true]) {
+  test(`the Inspector defers an attached checkout ${retargeted ? "after" : "before"} adoption is retargeted`, async t => {
+    const { execFileSync } = await import("node:child_process");
+    const checkout = tempDir("mission-inspector-attached-");
+    t.after(() => rmSync(checkout, { recursive: true, force: true }));
+    const git = (...args: string[]) => execFileSync("git", ["-C", checkout, ...args], { stdio: "pipe" });
+    git("init", "--initial-branch=attached");
+    git("remote", "add", "origin", "https://github.com/owner/repo.git");
+    const resolveCommitTree = t.mock.fn(async (root: string) => {
+      assert.equal(root, checkout);
+      return REVIEWED_TREE;
+    });
+    const { ask, key, binding, now } = await seedPendingPublication(t, { resolveCommitTree });
+    db.prepare("UPDATE workflow_bindings SET repo_root = ?, session_repo_root = ?, session_cwd = ? WHERE id = ?")
+      .run(checkout, checkout, checkout, binding.id);
+    updateInspectorPr(key, { headRefName: "attached" }, now);
+    if (retargeted) assert.ok(retargetInspectorPrCheckout(key, checkout, checkout, now));
+
+    assert.equal(await ask(), "publication_pending", "the attached branch has the matching local pass");
+    assert.equal(resolveCommitTree.mock.callCount(), 1);
+    if (!retargeted) {
+      git("remote", "set-url", "origin", "https://github.com/other/repo.git");
+      assert.equal(await ask(), null, "the primary adoption cannot vouch for an unrelated origin");
+      git("remote", "set-url", "origin", "https://github.com/owner/repo.git");
+    }
+    git("symbolic-ref", "HEAD", "refs/heads/other-branch");
+    assert.equal(await ask(), null, "a different branch in the attached checkout cannot defer review");
+    assert.equal(resolveCommitTree.mock.callCount(), 1);
+  });
+}
+
+test("the Inspector does not look for a pending publication with Local review switched off", async t => {
+  const fixture = await seedPendingPublication(t);
+  assert.equal(await fixture.ask(), "publication_pending");
+  const waiting = t.mock.method(fixture.store, "waitingActionAttemptsForSession");
+  setInspectorConfig({ localReview: false });
+  assert.equal(await fixture.ask(), null);
+  assert.equal(waiting.mock.callCount(), 0);
+});
+
+for (const transition of ["records ownership", "becomes blocked"] as const) {
+  test(`the Inspector re-evaluates an action that ${transition} during the tree lookup`, async t => {
+    const treeRequested = deferred();
+    const releaseTree = deferred();
+    const fixture = await seedPendingPublication(t, { resolveCommitTree: async () => {
+      treeRequested.resolve();
+      await releaseTree.promise;
+      return REVIEWED_TREE;
+    } });
+    const { store, key, ids, head, attempt, actionState, expectation, now } = fixture;
+    assert.deepEqual(store.localReviewOwners(key), [], "adoption alone did not establish ownership");
+    const match = fixture.ask();
+    await Promise.race([treeRequested.promise, match.then(() => assert.fail("publication never reached the tree lookup"))]);
+    try {
+      if (transition === "records ownership") {
+        assert.ok(store.updateSessionActionState(attempt.id, { ...actionState, expectation }, now));
+        assert.deepEqual(store.localReviewOwners(key).map(run => run.id), [ids.run]);
+      } else {
+        assert.ok(store.blockSessionActionAttempt({ attemptId: attempt.id, code: "capture_failed",
+          detail: "Publication could not be verified", now }));
+      }
+    } finally {
+      releaseTree.resolve();
+    }
+    if (transition === "records ownership") {
+      assert.partialDeepStrictEqual(await match, { submissionId: ids.submission, headSha: head, treeOid: REVIEWED_TREE });
+    } else {
+      assert.equal(await match, null);
+    }
+  });
+}
+
 function gateOf(seeded: Awaited<ReturnType<typeof seed>>): WorkflowInspectorGateState {
   return seeded.store.getRun(seeded.ids.run)!.gateState as unknown as WorkflowInspectorGateState;
+}
+
+for (const path of ["github", "local"] as const) {
+  test(`legacy Inspector holds ${path} completion when required evidence is blocked during readback`, async t => {
+    const seeded = path === "local" ? await seedLocal() : await seed();
+    const { manager, store, registry, ids, head, key } = seeded;
+    t.after(path === "local" ? localTeardown(seeded) : () => manager.stop());
+    if (path === "github") {
+      updateInspectorPr(key, {
+        headSha: head, cleanReviewHeadSha: head, lastAttemptSha: head,
+        reviewPosture: "live", round: 1, lastReviewedAt: Date.now(),
+      }, Date.now());
+    }
+    const read = manager.pullRequestWriting.readback;
+    let reads = 0;
+    t.mock.method(manager.pullRequestWriting, "readback", async (...args: Parameters<typeof read>) => {
+      const result = await read(...args);
+      if (++reads === 1) {
+        assert.ok(registry.reportBlocker(ids.session, {
+          kind: "dependency", reason: "Required attachment upload failed", waitingOn: "GitHub",
+          resumeWhen: "Rendered proof verified", referenceUrl: null, details: null,
+        }).ok);
+      }
+      return result;
+    });
+    signal(seeded, head);
+    await settleGate(seeded);
+    const cleanEvents = () => store.listEvents(ids.run).filter(event => event.kind === "inspector_gate_clean");
+    assert.ok(registry.getBlocker(ids.session));
+    assert.equal(store.getRun(ids.run)?.status, "waiting_for_inspector");
+    assert.equal(cleanEvents().length, 0);
+    assert.equal(await manager.mergeGate(key), "pending");
+
+    const heldReads = reads;
+    assert.ok(registry.clearBlocker(ids.session, "operator"));
+    await settleGate(seeded);
+    assert.ok(reads > heldReads, "clearing the blocker must trigger a fresh publication read");
+    assert.equal(store.getRun(ids.run)?.status, "completed");
+    assert.equal(cleanEvents().length, 1);
+    assert.equal(store.listSubmissions(ids.run).length, 1);
+  });
 }
 
 test("after snapshot cleanup a head whose tree matches the passed local review completes the gate with no GitHub review", async (t) => {
@@ -5966,6 +6669,61 @@ for (const fallback of ["skipped", "failed", "local-review-off", "no-stage"] as 
 // A version may carry more than one Local Inspector node. The match needs every one of them
 // passed on the same tree and base; one pass among several is not a local review of the head.
 const PASSED_ON_MAIN: LocalInspectorSeed = { status: "passed", publicationTree: REVIEWED_TREE, baseRef: "refs/remotes/origin/main" };
+
+test("merge gates and local review avoid full payload reads and observe changes without a timestamp bump", async t => {
+  const seeded = await seedLocal();
+  t.after(localTeardown(seeded));
+  const { store, manager, ids, key } = seeded;
+  const run = store.getRun(ids.run)!;
+  const version = store.getWorkflowVersionById(run.workflowVersionId)!;
+  const expected = store.localReviewState(run.id, version);
+  assert.equal(expected.kind, "passed");
+  assert.equal(await manager.mergeGate(key), "pending");
+  const fullReads = [
+    t.mock.method(store, "listBindings"), t.mock.method(store, "getWorkflowVersionById"),
+    t.mock.method(store, "activeRunForBinding"), t.mock.method(store, "latestSubmission"),
+    t.mock.method(store, "listAttempts"),
+  ];
+  for (let pass = 0; pass < 3; pass++) {
+    assert.equal(await manager.mergeGate(key), "pending");
+    assert.deepEqual(store.localReviewState(run.id, version), expected);
+  }
+  for (const read of fullReads) assert.equal(read.mock.callCount(), 0);
+  db.prepare("UPDATE workflow_node_attempts SET output_json = '{}' WHERE id = ?").run(expected.match.attemptId);
+  assert.equal(store.localReviewState(run.id, version).kind, "none");
+  const gate = gateOf(seeded);
+  const updateGate = db.prepare("UPDATE workflow_runs SET gate_state_json = ? WHERE id = ?");
+  updateGate.run(JSON.stringify({ ...gate, prKey: "owner/repo#9999" }), run.id);
+  assert.equal(await manager.mergeGate(key), "none");
+  updateGate.run(JSON.stringify(gate), run.id);
+  assert.equal(await manager.mergeGate(key), "pending");
+  db.prepare("UPDATE workflow_bindings SET state = 'archived' WHERE id = ?").run(run.bindingId);
+  assert.equal(await manager.mergeGate(key), "none");
+});
+
+test("local review reuses large and non-passing decisions until the exact output changes", async t => {
+  const { WorkflowCheckOutcomeSchema, WorkflowJsonSchema } = await import("../src/shared/protocol.ts");
+  const seeded = await seedLocal();
+  t.after(localTeardown(seeded));
+  const { store, ids } = seeded;
+  const version = store.getWorkflowVersionById(ids.version)!;
+  const read = () => store.localReviewState(ids.run, version);
+  const expected = read();
+  assert.equal(expected.kind, "passed");
+  const id = expected.match.attemptId;
+  const original = db.prepare("SELECT output_json FROM workflow_node_attempts WHERE id=?").get(id)!;
+  const large = { ...JSON.parse(String(original.output_json)), command: ["x".repeat(70_000)] };
+  const write = db.prepare("UPDATE workflow_node_attempts SET output_json=? WHERE id=?");
+  const payloads = t.mock.method(WorkflowJsonSchema, "safeParse");
+  const outcomes = t.mock.method(WorkflowCheckOutcomeSchema, "safeParse");
+  for (const status of ["passed", "failed", "passed"]) {
+    write.run(JSON.stringify({ ...large, status }), id);
+    for (let i = 0; i < 5; i++) assert.deepEqual(read(), status === "passed" ? expected : { kind: "none" });
+  }
+  t.diagnostic(`Local review: 15 reads across 3 large outputs, JSON validations ${payloads.mock.callCount()}, outcome validations ${outcomes.mock.callCount()}`);
+  assert.equal(outcomes.mock.callCount(), 3);
+  assert.equal(payloads.mock.callCount(), 3);
+});
 
 test("two Local Inspector nodes that both passed the same tree and base complete the gate locally", async (t) => {
   const seeded = await seedLocal({ localInspectors: [PASSED_ON_MAIN, PASSED_ON_MAIN] });
@@ -6479,3 +7237,30 @@ for (const baseRef of ["refs/remotes/origin/HEAD", "main", "refs/tags/v1"]) {
     assert.equal(gateOf(seeded).localReview, undefined);
   });
 }
+
+test("Inspector retry targets one failed head and deadline, preserving the gate and failure count", async t => {
+  const seeded = await seed();
+  const { manager, store, ids, key, head } = seeded;
+  t.after(() => manager.stop());
+  const now = Date.now();
+  const deadline = now + 6 * 60 * 60 * 1000;
+  updateInspectorPr(key, { observedHeadSha: head, observedState: "OPEN", observedAt: now,
+    lastAttemptSha: head, lastError: "provider unavailable", failCount: 10,
+    nextAttemptAt: deadline }, now);
+  signal(seeded, head);
+  await waitFor(() => store.getRun(ids.run)?.currentPhase === "inspector_review_backoff", "expected backoff");
+  assert.ok(manager.recheckInspector(ids.run, "observe").ok);
+  assert.equal(getInspectorPr(key)?.nextAttemptAt, deadline);
+  const retry = { retryHead: head, retryAt: deadline };
+  assert.equal(manager.recheckInspector(ids.run, "old-head", now, { ...retry, retryHead: "old" }).ok, false);
+  assert.equal(manager.recheckInspector(ids.run, "old-deadline", now, { ...retry, retryAt: deadline - 1 }).ok, false);
+  assert.equal(getInspectorPr(key)?.nextAttemptAt, deadline);
+  assert.ok(manager.recheckInspector(ids.run, "retry", now, retry).ok);
+  assert.equal(getInspectorPr(key)?.nextAttemptAt, null);
+  assert.equal(getInspectorPr(key)?.failCount, 10);
+  assert.equal(getInspectorPr(key)?.lastError, "provider unavailable");
+  await waitFor(() => store.getRun(ids.run)?.currentPhase === "inspector_review_error", "retry must still wait for review");
+  updateInspectorPr(key, { nextAttemptAt: deadline + 1 }, now);
+  assert.ok(manager.recheckInspector(ids.run, "retry", now, retry).ok);
+  assert.equal(getInspectorPr(key)?.nextAttemptAt, deadline + 1);
+});

@@ -1,3 +1,4 @@
+import { probeFormSubscription } from "./form-subscription.ts";
 import { HEADLESS_CWD, killLiveClaudeRuns, runClaudePrint } from "../claude-cli.ts";
 import { killLiveClaudeSdkRuns, runClaudeSdkOneShot } from "./claude-sdk.ts";
 import {
@@ -13,7 +14,7 @@ import { SpendReportSchema } from "@shared/protocol.ts";
 import { cumulativeModelUsageDelta, cumulativeModelUsageReset } from "../sdk/cumulative-usage.ts";
 import { claudeEnvelopeModels } from "../harness/claude/envelope.ts";
 import type { ClaudeTransport, LlmRunOptions, LlmRunner } from "@shared/llm.ts";
-import { reviewCorrectionSpendId, type LlmSpendModelUsage, type LlmSpendReport, type LlmSpendRole } from "@shared/llm-spend.ts";
+import { reviewCorrectionSpendId, spendContextOf, type LlmSpendContext, type LlmSpendModelUsage, type LlmSpendReport, type LlmSpendRole } from "@shared/llm-spend.ts";
 import type { ClaudeSdkOneShotDeps } from "../harness/claude/sdk-types.ts";
 
 // Claude's `LlmRunner`: one provider identity with print and SDK wire transports.
@@ -64,6 +65,7 @@ export function claudeSpendReport(
   ts: number,
   turn?: LlmRunOptions["reviewConversation"],
   cliVersion?: string,
+  context?: LlmSpendContext,
 ): LlmSpendReport | null {
   const envelope = typeof reply === "string" ? parseReplyObject(reply) : reply;
   if (!envelope) return null;
@@ -78,6 +80,7 @@ export function claudeSpendReport(
     role, runner: "claude", ts, models,
     runId: resumeId ? reviewCorrectionSpendId(resumeId) : sessionId,
     ...(otelSessionId && { otelSessionId }),
+    ...(context && { context }),
   };
   return spendReportIsRecordable(report) ? report : null;
 }
@@ -121,7 +124,7 @@ function claudeCorrectionModels(
 }
 
 function finishClaudeTurn(opts: LlmRunOptions, envelope: Record<string, unknown> | null, sessionId: unknown, cliVersion?: string): void {
-  const report = opts.role ? claudeSpendReport(envelope, opts.role, opts.model ?? "", Date.now(), opts.reviewConversation, cliVersion) : null;
+  const report = opts.role ? claudeSpendReport(envelope, opts.role, opts.model ?? "", Date.now(), opts.reviewConversation, cliVersion, spendContextOf(opts).context) : null;
   if (report) reportLlmSpend(report);
   const opening = opts.reviewConversation?.capture && report
     ? SpendReportSchema.shape.models.safeParse(report.models).data : undefined;
@@ -155,12 +158,21 @@ export function configureClaudeRunnerTransport(
   };
 }
 
+function reportedFormModel(envelope: Record<string, unknown> | null, requested: string): string {
+  const models = envelope?.modelUsage;
+  const ids = models && typeof models === "object" ? Object.keys(models) : [];
+  return ids.length === 1 && /^[a-zA-Z0-9_.-]{1,128}$/.test(ids[0]!) ? ids[0]! : requested;
+}
+
 export const claudeRunner: LlmRunner = {
   id: "claude",
   label: "Claude Code",
 
   async run(prompt: string, opts: LlmRunOptions = {}): Promise<string> {
     const grant = opts.grant ?? null;
+    if (opts.isolated && (grant || opts.reviewConversation || (opts.images && opts.images.length > 0))) {
+      throw new Error("claude runner refused isolated call with unsupported options");
+    }
     if (grant) {
       const refusal = grantRefusal(claudeRunner.sandbox, grant);
       // Refused BEFORE the spawn, and loudly. A grant this runner would only partly honour
@@ -187,6 +199,7 @@ export const claudeRunner: LlmRunner = {
       timeoutMs: opts.timeoutMs,
       schema: opts.schema ? JSON.stringify(opts.schema) : undefined,
       images: opts.images,
+      ...(opts.isolated ? { isolated: true } : {}),
       ...(grant
         ? { tools: grant.tools.join(","), cwd: grant.cwd, settings: claudeGrantSettings(grant) }
         : {}),
@@ -196,6 +209,33 @@ export const claudeRunner: LlmRunner = {
     finishClaudeTurn(opts, envelope, envelope?.type === "result" ? envelope.session_id : undefined, cliVersion);
     // A resume's stdout also contains init and assistant events. Only its result is a reply.
     return unwrapEnvelope(opts.reviewConversation?.resume ? "" : stdout, envelope);
+  },
+
+  async prepareFormConversation(signal) {
+    const transport = resolveTransport();
+    const account = await probeFormSubscription("claude", signal);
+    if (!account || account === "signed-out") return account;
+    return {
+      credential: account.credential,
+      async run(prompt, { schema, ...options }) {
+        const opts: LlmRunOptions = { ...options, schema, role: "voice:form-fill", thinking: "off" };
+        if (transport === "sdk") {
+          const result = await runClaudeSdkOneShot(prompt, opts, sdkDeps, account);
+          finishClaudeTurn(opts, result.envelope, result.envelope.session_id, result.cliVersion);
+          return { text: result.text, model: reportedFormModel(result.envelope, options.model) };
+        }
+        const result = await runClaudePrint(prompt, { ...options, schema: JSON.stringify(schema), thinking: "off" }, account);
+        const envelope = result.envelope;
+        if (envelope?.type !== "result" || envelope.subtype !== "success" || envelope.is_error === true) {
+          throw new Error("Form subscription returned no successful result");
+        }
+        finishClaudeTurn(opts, envelope, envelope?.session_id, result.cliVersion);
+        return {
+          text: "structured_output" in envelope ? JSON.stringify(envelope.structured_output) : unwrapEnvelope(result.stdout, envelope),
+          model: reportedFormModel(envelope, options.model),
+        };
+      },
+    };
   },
 
   /**
@@ -239,6 +279,10 @@ export const claudeRunner: LlmRunner = {
    * which is where transforms and refinements no JSON Schema can express get applied.
    */
   structuredOutput: { guaranteesInputShape: true },
+
+  // Both `sdk` and `print` enforce zero tools, no connectors/MCP, no hooks, no session
+  // persistence, and content-free failure errors when `opts.isolated === true`.
+  isolatedCallSupported: true,
 
   sandbox: CLAUDE_SANDBOX,
 

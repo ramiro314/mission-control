@@ -1,13 +1,16 @@
+import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildSync } from "esbuild";
 import { WORKFLOW_DECISION_RECORDING_FLAG } from "../../src/shared/feature-flag-registry.ts";
+import { WORKFLOW_DECISION_CHANNEL_UNAVAILABLE } from "../../src/shared/session-control-authorization.ts";
 import { _electron as electron } from "playwright";
 import { test, expect } from "../fixtures/test.ts";
 import { artifactsDir } from "../fixtures/artifacts.ts";
 import { api, dispatch } from "../fixtures/session-control.ts";
 import { withDaemonDb } from "../fixtures/daemon-db.ts";
+import { storedDecisionVerified } from "../fixtures/desktop-decision-bridge.ts";
 
 test("a trusted desktop click records the exact workflow decision once", async ({ daemon }) => {
   test.skip(process.platform !== "darwin", "the sandboxed desktop fixture requires the macOS GUI");
@@ -32,6 +35,9 @@ test("a trusted desktop click records the exact workflow decision once", async (
       const response = await fetch(`${daemon.baseURL}/api/health`).catch(() => null);
       return response?.ok ? (await response.json()).pid : null;
     }).toBe(daemonPid);
+    // A daemon the app started has the private channel, so it says so and the dashboard does not
+    // warn that an answer goes to the session only.
+    expect((await (await fetch(`${daemon.baseURL}/api/health`)).json()).workflowDecisionChannel).toBe(true);
     const session = await dispatch(daemon, "Hand-back verification");
     const reviewer = await api(daemon, "/api/personas", {
       name: "Hand-back reviewer", guidanceMarkdown: "# Review\n\nE2E_FAIL_VERDICT",
@@ -65,13 +71,15 @@ test("a trusted desktop click records the exact workflow decision once", async (
     });
     const entries = async () => (await api(daemon, runPath)).events.filter((event: { kind: string }) =>
       event.kind === "operator_decision_recorded");
+    // On by default: start from an operator's explicit off, then switch it on.
+    await api(daemon, "/api/feature-flags", { kind: "flag", id: WORKFLOW_DECISION_RECORDING_FLAG, enabled: false }, "PUT");
     await page.goto(`${daemon.baseURL}/#/runs/${run.id}`);
     await page.getByRole("tab", { name: /^Intent/ }).click();
     const decisionBox = page.getByRole("textbox", { name: "Decision for this run" });
     await expect(decisionBox).toHaveCount(0);
     const previewOff = await direct({ requestId: crypto.randomUUID(), decision });
     expect(previewOff.status).toBe(403);
-    expect(await previewOff.json()).toMatchObject({ error: "Workflow decision recording preview is off" });
+    expect(await previewOff.json()).toMatchObject({ error: "Workflow decision recording is turned off in Settings > Feature flags" });
     expect(await entries()).toHaveLength(0);
 
     await api(daemon, "/api/feature-flags", { kind: "flag", id: WORKFLOW_DECISION_RECORDING_FLAG, enabled: true }, "PUT");
@@ -124,8 +132,12 @@ test("a trusted desktop click records the exact workflow decision once", async (
     }).toPass({ timeout: 30_000 });
     const answerField = inbox.getByPlaceholder("Your answer…");
     await answerField.fill(response);
+    await expect(inbox.getByText("not recorded as a workflow decision")).toHaveCount(0);
     await answerField.press("Meta+Enter");
     await expect(answerField).toBeHidden();
+    // Accepted by the daemon after the shell confirmed the click, and recorded as a verified decision.
+    expect(await api(daemon, `/api/reviews/${id}`)).toMatchObject({ status: "answered", response });
+    expect(storedDecisionVerified(daemon, id)).toBe(true);
     const answers = await api(daemon, `/api/sessions/${encodeURIComponent(session.id)}/workflow-input-decisions`);
     expect(answers).toEqual(expect.arrayContaining([expect.objectContaining({ reviewId: id, answer: response })]));
 
@@ -140,7 +152,7 @@ test("a trusted desktop click records the exact workflow decision once", async (
     const resolveUrl = `${daemon.baseURL}/api/reviews/${unverifiedId}/resolve`;
     const refuseVerification = () => page.route(resolveUrl, route => route.fulfill({ status: 409, json: {
       code: "workflow_decision_channel_unavailable",
-      error: "This daemon cannot verify a workflow decision. You can still send the answer to the session.",
+      error: WORKFLOW_DECISION_CHANNEL_UNAVAILABLE,
     } }), { times: 1 });
     await refuseVerification();
     await expect(async () => {
@@ -171,11 +183,14 @@ test("a trusted desktop click records the exact workflow decision once", async (
 
     // An external handoff is supplied by a daemon orchestrator. Seed its durable pin on this
     // existing preview so the real Runs page reads the recovery action after Persona feedback.
-    const detail = await api(daemon, runPath);
+    // A real pin is the ensemble's full snapshot commit, and resubmission compares it exactly with
+    // the checkout's full HEAD; the captured evidence keeps `rev-parse --short HEAD`, so seeding
+    // that abbreviation made every resubmit refuse with workflow_artifact_mismatch.
+    const expectedHeadSha = execFileSync("git", ["-C", session.cwd!, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
     withDaemonDb(daemon, db => {
       db.prepare("UPDATE workflow_runs SET trigger_source = 'ensemble', current_phase = 'persona_feedback' WHERE id = ?").run(run.id);
       db.prepare("INSERT INTO workflow_events (run_id, ts, event_kind, payload_json) VALUES (?, ?, 'external_expectation_pinned', ?)")
-        .run(run.id, Date.now(), JSON.stringify({ expectedHeadSha: detail.submissions[0].context.evidence.headSha, requireCleanWorktree: true }));
+        .run(run.id, Date.now(), JSON.stringify({ expectedHeadSha, requireCleanWorktree: true }));
     });
     await page.goto(`${daemon.baseURL}/#/runs/${run.id}`);
     await expect(page.getByRole("button", { name: "Preview fresh evidence" })).toBeVisible();

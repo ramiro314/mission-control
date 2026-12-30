@@ -27,6 +27,9 @@ import {
 import { newWrapupAsk, wrapupAskCopy } from "./queue.ts";
 import { workflowOwnsNextMove, type Stall } from "./stall.ts";
 import type { WorkflowRunRepeatOffender, WorkflowRunSummary } from "./workflow.ts";
+import { liveWorkflowAttention, type WorkflowAttention } from "./workflow-attention.ts";
+import type { WorkflowAlerts } from "./protocol.ts";
+import { systemAlertItemId, type SystemNotification } from "./system-notifications.ts";
 import { blockedPhaseClause } from "./workflow-lifecycle.ts";
 import { ensembleIsTerminal, type EnsembleSummary } from "./ensemble.ts";
 import {
@@ -44,6 +47,7 @@ export type AlertKind =
   | "stuck"
   | "foreman"
   | "workflow"
+  | "workflow-attention"
   /**
    * A workflow member has failed the same work several rounds running.
    *
@@ -66,6 +70,11 @@ export type AlertKind =
   /** A conflicting pull request entered the daemon's blocked set: nothing is handling it. */
   | "pr-conflict"
   /**
+   * Mission Control raised an alert about itself (`system-notifications`), or one it already
+   * raised now reports a different problem. Repeats of the same problem say nothing new.
+   */
+  | "system-alert"
+  /**
    * An achievement unlocked while away. Never raised by `detectAlerts` and never delivered: the
    * daemon folds one per unlock into the open away window, only so the away card's summary
    * counts it. The return digest reads achievements from their own store.
@@ -74,17 +83,19 @@ export type AlertKind =
 export type AlertSeverity = "attention" | "info";
 
 /**
- * Which "What notifies you" switch an alert answers to. Only these four kinds of
+ * Which "What notifies you" switch an alert answers to. Only these kinds of
  * item have a switch; an alert without a class is delivered exactly as `deliverable` decides.
  */
-export type AlertNotifyClass = "blocking-question" | "filed-question" | "report" | "stuck";
+export type AlertNotifyClass = "blocking-question" | "filed-question" | "report" | "stuck" | "system-alert";
 
-/** The four notify switches, as `ui.alerts.notify` stores them. */
+/** The notify switches, as `ui.alerts.notify` stores them. */
 export interface NotifySwitches {
   blockingQuestions: boolean;
   filedQuestions: boolean;
   reports: boolean;
   stuck: boolean;
+  /** Opt in: the one switch that ships off. */
+  systemAlerts: boolean;
 }
 
 const SWITCH_FOR: Record<AlertNotifyClass, keyof NotifySwitches> = {
@@ -92,6 +103,7 @@ const SWITCH_FOR: Record<AlertNotifyClass, keyof NotifySwitches> = {
   "filed-question": "filedQuestions",
   report: "reports",
   stuck: "stuck",
+  "system-alert": "systemAlerts",
 };
 
 export interface Alert {
@@ -104,12 +116,17 @@ export interface Alert {
   body: string;
   sessionId: string | null;
   workflowRunId?: string | null;
+  workflowNeed?: WorkflowAttention["need"];
+  /** The occurrence that owns a live workflow notification. */
+  workflowStopKey?: string;
   /** The ensemble a `kind === "ensemble"` alert points at, for deep-linking its toast. */
   ensembleId?: string | null;
   /** The switch that may silence this alert; absent for every kind that has none. */
   notify?: AlertNotifyClass;
   /** The report a `kind === "report"` alert announces, which its notification opens. */
   reportId?: string;
+  /** The alert a `kind === "system-alert"` alert announces, which its notification opens in the inbox. */
+  systemNotificationId?: string;
   /**
    * The display name a `kind === "report"` alert was raised under, the one the report stored when
    * it was posted. The Away digest names who posted from it.
@@ -136,6 +153,8 @@ export interface AlertScope {
    */
   stalls?: Stall[];
   workflowRuns?: WorkflowRunSummary[];
+  /** Desktop workflow alerts use the current stop. Away keeps its transition history. */
+  liveWorkflowAttention?: boolean;
   /**
    * Workflow members failing consecutive rounds, from the daemon's own derivation.
    *
@@ -175,6 +194,12 @@ export interface AlertScope {
    * posted after the previous scope's `takenAt`, so nothing already waiting is announced.
    */
   reports?: readonly ReportItem[];
+  /**
+   * Mission Control's open system alerts. Absent while `system-notifications` is off, exactly as
+   * for `stalls`: the first scope that has them is the baseline, so turning the flag on announces
+   * nothing that was already open.
+   */
+  systemNotifications?: readonly SystemNotification[];
   /**
    * When this scope was read. A report can be posted and stamped between two scopes - between
    * two of the Away watcher's timed reads, or inside one batch of the dashboard's events when an
@@ -227,6 +252,53 @@ export function deliverable(a: Alert): boolean {
   return a.severity === "attention";
 }
 
+/** Apply only at desktop delivery. Away records every transition regardless of this preference. */
+export function workflowAlertDelivered(alert: Alert, setting: WorkflowAlerts, flagOn: boolean): boolean {
+  if (!flagOn || (alert.kind !== "workflow" && alert.kind !== "workflow-repeat" && alert.kind !== "workflow-attention")) return true;
+  return setting === "all" || (setting === "hard" && alert.workflowNeed !== "stall");
+}
+
+export function workflowAttentionStops(scope: AlertScope): ReadonlyMap<string, {
+  run: WorkflowRunSummary;
+  attention: WorkflowAttention;
+}> {
+  const sessions = new Map(scope.sessions.map(session => [session.id, session]));
+  const stops = new Map<string, { run: WorkflowRunSummary; attention: WorkflowAttention }>();
+  for (const run of scope.workflowRuns ?? []) {
+    const attention = liveWorkflowAttention(run, run.sessionId ? sessions.get(run.sessionId) : undefined);
+    if (attention) stops.set(run.id, { run, attention });
+  }
+  return stops;
+}
+
+const WORKFLOW_STOP_TITLES: Record<WorkflowAttention["need"], string> = {
+  hard: "blocked",
+  owed: "needs your action",
+  failed: "failed",
+  stall: "stalled",
+};
+
+function liveWorkflowAlerts(prev: AlertScope, next: AlertScope): Alert[] {
+  const previous = workflowAttentionStops(prev);
+  const alerts: Alert[] = [];
+  for (const [id, { run, attention }] of workflowAttentionStops(next)) {
+    const before = previous.get(id)?.attention;
+    if (before?.stopKey === attention.stopKey && before.need === attention.need) continue;
+    alerts.push({
+      id: `workflow-attention:${attention.stopKey}`,
+      kind: "workflow-attention",
+      workflowNeed: attention.need,
+      workflowStopKey: attention.stopKey,
+      title: `${run.workflowName} ${WORKFLOW_STOP_TITLES[attention.need]}`,
+      body: attention.cause,
+      sessionId: run.sessionId,
+      workflowRunId: id,
+      severity: "attention",
+    });
+  }
+  return alerts;
+}
+
 /** The complement: what accumulates into the return digest rather than notifying. */
 export function bufferable(a: Alert): boolean {
   return !deliverable(a);
@@ -238,7 +310,8 @@ export function bufferable(a: Alert): boolean {
  *
  * `notify` null makes this exactly `deliverable`. Otherwise an alert carrying a notify class obeys its switch; a report alert is also held while away, where
  * the return digest summarises it instead (the daemon buffers every alert whatever is delivered
- * here). Every alert without a class is delivered exactly as `deliverable` decides, so a stuck
+ * here). A system alert is opt in, so without switches to read it is never delivered; the inbox
+ * and the digest carry it either way. Every alert without a class is delivered exactly as `deliverable` decides, so a stuck
  * session still breaks through Away mode unless its own switch is off. `muted` holds the author
  * keys whose reports are muted (`report_mutes`); a report alert from one of them is never raised.
  */
@@ -248,6 +321,7 @@ export function shouldDeliver(
   away: boolean,
   muted: ReadonlySet<string> = NO_MUTES,
 ): boolean {
+  if (a.notify === "system-alert" && notify === null) return false;
   if (notify === null || !a.notify) return deliverable(a);
   if (!notify[SWITCH_FOR[a.notify]]) return false;
   // A muted author's report raises nothing, from the moment of the mute. Decided at delivery, so
@@ -360,7 +434,29 @@ export function withKnownStalls(prev: AlertScope, next: AlertScope): AlertScope 
 
 /** Stalls keyed for edge-triggering, so a stall that persists doesn't re-alert. */
 function stallKeys(scope: AlertScope): Set<string> {
-  return new Set((scope.stalls ?? []).map((x) => `${x.sessionId}:${x.kind}`));
+  return new Set((scope.stalls ?? []).map(stallKey));
+}
+
+/**
+ * One stall's edge-trigger key. An unstarted workflow is keyed on its binding and intent episode,
+ * the same identity as its alert id, so a new episode on a session that was already stuck is
+ * news, while the same episode growing older, or changing cause, is not: one alert per episode.
+ */
+function stallKey(st: Stall): string {
+  return st.facts?.kind === "workflow-unstarted"
+    ? `${st.sessionId}:${st.kind}:${st.facts.bindingId}:${st.facts.episodeKey}`
+    : `${st.sessionId}:${st.kind}`;
+}
+
+/**
+ * The alert id of one stall. An unstarted workflow's names its intent episode, so the away buffer
+ * folds every sighting of one episode into one entry: one alert per episode, however often the
+ * row clears and returns inside it.
+ */
+function stuckAlertId(st: Stall): string {
+  return st.facts?.kind === "workflow-unstarted"
+    ? `stuck:${st.sessionId}:${st.kind}:${st.facts.bindingId}:${st.facts.episodeKey}`
+    : `stuck:${st.sessionId}:${st.kind}`;
 }
 
 /**
@@ -380,7 +476,7 @@ export function stuckAlert(
 ): Alert {
   const s = sessions.find((x) => x.id === st.sessionId);
   return {
-    id: `stuck:${st.sessionId}:${st.kind}`,
+    id: stuckAlertId(st),
     kind: "stuck",
     ...sessionAlertTitle(s, names, spokenNames, " looks stuck"),
     body: st.reason,
@@ -605,7 +701,12 @@ export function detectAlerts(prev: AlertScope, next: AlertScope, memory?: AlertM
   // legitimately alerts again, because that is new information.
   const before = stallKeys(prev);
   for (const st of next.stalls ?? []) {
-    if (before.has(`${st.sessionId}:${st.kind}`)) continue;
+    if (before.has(stallKey(st))) continue;
+    if (next.liveWorkflowAttention && st.workflowRunId) {
+      const run = next.workflowRuns?.find((candidate) => candidate.id === st.workflowRunId);
+      // Wait for the summary if the stall arrived first. A known legacy run still uses this alert.
+      if (!run || run.attention !== undefined) continue;
+    }
     // A parked stall can reach the browser before the run update that parked it.
     // Its sample time is quietSince + the elapsed time the daemon measured.
     const runs = st.kind === "workflow-parked"
@@ -630,6 +731,26 @@ export function detectAlerts(prev: AlertScope, next: AlertScope, memory?: AlertM
       const before = reportsBefore.get(report.id);
       if (before ? before.announcedAs !== null : !unheldReportIsNews(report, prev)) continue;
       alerts.push(reportAlert(report, next.spokenNames));
+    }
+  }
+
+  // system-alert: an alert opened, or its problem changed (`occurrenceRevision` grew). A repeat of
+  // the same problem only raises its count, so it stays quiet.
+  if (prev.systemNotifications && next.systemNotifications) {
+    const revisions = new Map(prev.systemNotifications.map((n) => [n.id, n.occurrenceRevision]));
+    for (const notification of next.systemNotifications) {
+      const known = revisions.get(notification.id);
+      if (known !== undefined && notification.occurrenceRevision <= known) continue;
+      alerts.push({
+        id: systemAlertItemId(notification.id),
+        kind: "system-alert",
+        title: notification.title,
+        body: goalLine(notification.summary, 240),
+        sessionId: null,
+        systemNotificationId: notification.id,
+        notify: "system-alert",
+        severity: "attention",
+      });
     }
   }
 
@@ -684,9 +805,26 @@ export function detectAlerts(prev: AlertScope, next: AlertScope, memory?: AlertM
     }
   }
 
+  if (next.liveWorkflowAttention) alerts.push(...liveWorkflowAlerts(prev, next));
   const previousRuns = new Map((prev.workflowRuns ?? []).map((run) => [run.id, run]));
   for (const run of next.workflowRuns ?? []) {
+    // An explicit null verdict is authoritative. Only an omitted verdict uses the legacy path.
+    if (next.liveWorkflowAttention && run.attention !== undefined) continue;
     const beforeRun = previousRuns.get(run.id);
+    const attention = run.attention;
+    if (attention && (attention.need === "owed" || attention.need === "stall")
+        && (beforeRun?.attention?.stopKey !== attention.stopKey || beforeRun.attention.need !== attention.need)) {
+      alerts.push({
+        id: `workflow-attention:${attention.stopKey}`,
+        kind: "workflow-attention",
+        workflowNeed: attention.need,
+        title: `${run.workflowName} ${attention.need === "stall" ? "stalled" : "needs your action"}`,
+        body: attention.cause,
+        sessionId: run.sessionId,
+        workflowRunId: run.id,
+        severity: "attention",
+      });
+    }
     const beforeUncertain = beforeRun?.uncertainDeliveryCount ?? 0;
     const uncertain = run.uncertainDeliveryCount ?? 0;
     let transition: {
@@ -719,7 +857,8 @@ export function detectAlerts(prev: AlertScope, next: AlertScope, memory?: AlertM
       };
     } else if (
       (run.status === "blocked" || run.status === "failed")
-      && run.status !== beforeRun?.status
+      && run.infrastructureFailure?.retryAt == null
+      && (run.status !== beforeRun?.status || beforeRun.infrastructureFailure?.retryAt != null)
     ) {
       transition = {
         className: run.status,
@@ -730,7 +869,7 @@ export function detectAlerts(prev: AlertScope, next: AlertScope, memory?: AlertM
         // keeps the same `replaceAll` fallback for a phase no map entry names, so nothing
         // here degrades to `undefined` and this body and the triage column cannot disagree
         // about one field - which they did for as long as the map lived in `src/web/`.
-        body: blockedPhaseClause(run.phase),
+        body: run.infrastructureFailure?.cause ?? blockedPhaseClause(run.phase),
         severity: "attention",
       };
     // NOTE: there is deliberately no arm here for entering `waiting_for_session`.
@@ -751,7 +890,7 @@ export function detectAlerts(prev: AlertScope, next: AlertScope, memory?: AlertM
     // runs that will never resume themselves do not wait for that clock either; they are on
     // the Line strip and in the Review drawer from the instant they park, via
     // `workflowRunWaitsOnOperator`.
-    } else if (run.gate === "waiting_pr" && beforeRun?.gate !== "waiting_pr") {
+    } else if (run.gate === "waiting_pr" && beforeRun?.gate !== "waiting_pr" && attention?.need !== "owed") {
       transition = {
         className: "missing-pr",
         title: `${run.workflowName} needs a pull request`,
@@ -768,6 +907,7 @@ export function detectAlerts(prev: AlertScope, next: AlertScope, memory?: AlertM
     } else if (
       ["capturing", "running", "waiting_for_inspector"].includes(run.status)
       && beforeRun?.status === "blocked"
+      && beforeRun.infrastructureFailure?.retryAt == null
     ) {
       transition = {
         className: "resumed",
@@ -807,7 +947,7 @@ export function detectAlerts(prev: AlertScope, next: AlertScope, memory?: AlertM
   const previousOffenders = new Map(
     (prev.workflowRepeatOffenders ?? []).map((o) => [`${o.runId}:${o.nodeId}`, o]),
   );
-  for (const o of next.workflowRepeatOffenders ?? []) {
+  for (const o of next.liveWorkflowAttention ? [] : next.workflowRepeatOffenders ?? []) {
     const before = previousOffenders.get(`${o.runId}:${o.nodeId}`);
     if (before && before.rounds >= o.rounds) continue;
     alerts.push({

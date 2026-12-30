@@ -1,15 +1,15 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { mkdirSync, rmSync, truncateSync, writeFileSync, writeSync } from "node:fs";
+import { Dir, existsSync, mkdirSync, rmSync, truncateSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { runInNewContext } from "node:vm";
 import { tempDir } from "./temp-root.mjs";
+import { retainedCommandSql } from "../src/server/workflows/lookup-queries.ts";
 
 const home = tempDir("mission-command-artifacts-");
 process.env.MISSION_HOME = home;
 
-const { openDb } = await import("../src/server/db.ts");
+const { closeDb, openDb } = await import("../src/server/db.ts");
 const { Registry } = await import("../src/server/registry.ts");
 const {
   CommandArtifactReadError,
@@ -24,7 +24,10 @@ const db = openDb();
 const bodies = join(home, "command-output-test");
 const service = new WorkflowCommandArtifactService(db, bodies);
 
-after(() => rmSync(home, { recursive: true, force: true }));
+after(() => {
+  closeDb();
+  rmSync(home, { recursive: true, force: true });
+});
 
 function capture(attemptId: string, runId = "run-1") {
   return service.beginCapture({ runId, submissionId: "submission-1", attemptId });
@@ -112,51 +115,51 @@ test("strips an ANSI sequence split across output pages", () => {
   assert.equal(second.nextCursor, null);
 });
 
-test("pages consecutive escape bytes without blocking the reader", () => {
-  // A synchronous reader regression cannot be interrupted by this worker's own timer.
-  if (process.env.MISSION_TEST_ESC_READER_CHILD !== "1") {
-    const childEnv: NodeJS.ProcessEnv = { ...process.env, MISSION_TEST_ESC_READER_CHILD: "1" };
-    // Start an independent test runner; keep the inherited isolation markers and preload.
-    delete childEnv.NODE_TEST_CONTEXT;
-    const child = spawnSync(process.execPath, [
-      "--test", "--test-name-pattern", "pages consecutive escape bytes",
-      "--import", "./test/setup-state.mjs", "--import", "tsx", fileURLToPath(import.meta.url),
-    ], {
-      env: childEnv,
-      encoding: "utf8",
-      timeout: 10_000,
-      killSignal: "SIGKILL",
-    });
-    assert.equal(child.error, undefined, `reader child failed: ${child.error?.message}`);
-    assert.equal(child.status, 0, `${child.stdout}\n${child.stderr}`);
-    assert.match(child.stdout, /consecutive ESC paging assertions completed/);
-    return;
-  }
+// Generous against the reader's own work (milliseconds, even on an oversubscribed host) and short
+// enough that a reader which never returns fails the test instead of hanging the shard.
+const READER_WATCHDOG_MS = 10_000;
 
-  for (const [index, body] of [
-    "A\u001b\u001bBtail",
-    "ABC\u001b\u001b[31mD",
-    "ABC\u001b\u001b\u001bXtail",
-  ].entries()) {
+/**
+ * Runs synchronous reader work under V8's script watchdog. A timer on this thread cannot interrupt
+ * a reader that never returns, but the vm timeout fires from a separate thread and terminates the
+ * script together with every host function it called. Only `work` is timed, never fixture setup.
+ */
+function withinReaderWatchdog<T>(label: string, work: () => T): T {
+  try {
+    return runInNewContext("work()", { work }, { timeout: READER_WATCHDOG_MS }) as T;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ERR_SCRIPT_EXECUTION_TIMEOUT") throw error;
+    throw new Error(`${label}: the reader did not return within ${READER_WATCHDOG_MS} ms`, { cause: error });
+  }
+}
+
+test("pages consecutive escape bytes without blocking the reader", () => {
+  for (const [index, [body, expected]] of ([
+    ["A\u001b\u001bBtail", "ABtail"],
+    ["ABC\u001b\u001b[31mD", "ABCD"],
+    ["ABC\u001b\u001b\u001bXtail", "ABCXtail"],
+  ] as const).entries()) {
     const attemptId = `attempt-consecutive-esc-${index}`;
     const output = capture(attemptId, "run-consecutive-esc");
     output.push("stdout", Buffer.from(body));
     const stdout = output.finalize(true).find((artifact) => artifact.kind === "stdout")!;
-    let cursor: string | null = null;
-    let text = "";
-    let pages = 0;
-    do {
-      const page = service.read({
-        runId: "run-consecutive-esc", attemptId, artifactId: stdout.id, cursor,
-        limit: WORKFLOW_COMMAND_OUTPUT_LIMITS.readBytesMin,
-      });
-      text += page.text;
-      cursor = page.nextCursor;
-      assert.ok(++pages <= body.length, "paging must advance to the retained end");
-    } while (cursor !== null);
-    assert.equal(text, ["ABtail", "ABCD", "ABCXtail"][index]);
+    const text = withinReaderWatchdog(`body ${JSON.stringify(body)}`, () => {
+      let cursor: string | null = null;
+      let paged = "";
+      let pages = 0;
+      do {
+        const page = service.read({
+          runId: "run-consecutive-esc", attemptId, artifactId: stdout.id, cursor,
+          limit: WORKFLOW_COMMAND_OUTPUT_LIMITS.readBytesMin,
+        });
+        paged += page.text;
+        cursor = page.nextCursor;
+        assert.ok(++pages <= body.length, "paging must advance to the retained end");
+      } while (cursor !== null);
+      return paged;
+    });
+    assert.equal(text, expected);
   }
-  console.log("consecutive ESC paging assertions completed");
 });
 
 test("short writes are completed before retained byte counts are published", () => {
@@ -210,10 +213,12 @@ test("the reader rejects a retained body that ends before its recorded byte coun
   );
 });
 
-test("an obstructed output root starts and reports later capture as unavailable", () => {
+test("an obstructed output root starts and reports later capture as unavailable", async t => {
   const outputRoot = join(home, "obstructed-output-root");
   writeFileSync(outputRoot, "not a directory");
+  const scan = t.mock.method(WorkflowCommandArtifactService.prototype, "reconcile");
   const obstructedService = new WorkflowCommandArtifactService(db, outputRoot);
+  await scan.mock.calls[0]!.result;
   const output = obstructedService.beginCapture({
     runId: "run-obstructed-root",
     submissionId: "submission-obstructed-root",
@@ -230,13 +235,23 @@ test("an obstructed output root starts and reports later capture as unavailable"
   );
 });
 
-test("orphan cleanup failure does not prevent startup or later capture", () => {
+test("orphan cleanup logs a path-free removal failure and continues to temporary files and later capture", async t => {
   const outputRoot = join(home, "orphan-cleanup-failure");
   const orphan = join(outputRoot, "retained", "orphan-directory");
   mkdirSync(orphan, { recursive: true });
   writeFileSync(join(orphan, "child"), "cannot be removed as a file");
 
+  const temporary = join(outputRoot, ".tmp", "remove-me");
+  mkdirSync(join(outputRoot, ".tmp"), { recursive: true });
+  writeFileSync(temporary, "temporary");
+  const warn = t.mock.method(console, "warn", () => {});
+  const scan = t.mock.method(WorkflowCommandArtifactService.prototype, "reconcile");
   const recoveredService = new WorkflowCommandArtifactService(db, outputRoot);
+  await scan.mock.calls[0]!.result;
+  assert.equal(existsSync(orphan), true);
+  assert.equal(existsSync(temporary), false);
+  assert.ok(warn.mock.calls.some(call =>
+    /^\[workflow\] event=cleanup_entry_removal_failed error=\w+$/.test(String(call.arguments[0]))));
   const output = recoveredService.beginCapture({
     runId: "run-orphan-cleanup",
     submissionId: "submission-orphan-cleanup",
@@ -301,11 +316,70 @@ test("retention caps bytes without changing observed byte accounting", () => {
   assert.equal(stdout.droppedBytes, 17);
 });
 
-test("periodic reconciliation preserves files owned by an active capture", () => {
+test("command reconciliation yields within 64 indexed file checks and removes only unretained bodies", async t => {
+  const root = join(bodies, "retained");
+  const insert = db.prepare(`INSERT INTO workflow_command_artifacts
+    (id, run_id, submission_id, attempt_id, kind, retained_bytes, observed_bytes,
+     dropped_bytes, sha256, capture_state, availability, storage_key, created_at, finalized_at)
+    VALUES (?, 'batch', 'sub', ?, 'stdout', 1, 1, 0, ?, 'complete', ?, ?, 1, 1)`);
+  const keys = Array.from({ length: 150 }, (_, i) => `batch-${i}.log`);
+  for (const key of [...keys, "pruned.log"]) {
+    insert.run(key, key, "a".repeat(64), key === "pruned.log" ? "pruned" : "retained", key);
+    writeFileSync(join(root, key), "x");
+  }
+  writeFileSync(join(root, "orphan.log"), "x");
+
+  const lookup = db.prepare(retainedCommandSql);
+  const get = lookup.get.bind(lookup);
+  const checked = new Set<string>();
+  let beforeYield = 0;
+  t.mock.method(lookup, "get", (key: string) => {
+    if (!checked.size) setImmediate(() => { beforeYield = checked.size; });
+    checked.add(key);
+    return get(key);
+  });
+  const prepare = db.prepare.bind(db);
+  t.mock.method(db, "prepare", (sql: string) => sql === retainedCommandSql ? lookup : prepare(sql));
+  await service.reconcile();
+  assert.ok(beforeYield > 0 && beforeYield <= 64);
+  for (const key of keys) {
+    assert.ok(checked.has(key));
+    assert.ok(existsSync(join(root, key)));
+  }
+  assert.ok(!existsSync(join(root, "orphan.log")));
+  assert.ok(!existsSync(join(root, "pruned.log")));
+});
+
+test("command cleanup continues to temporary files after a retained directory read fails", async t => {
+  const root = join(home, "failing-read");
+  const retained = join(root, "retained");
+  const temporary = join(root, ".tmp");
+  for (const path of [retained, temporary]) mkdirSync(path, { recursive: true });
+  writeFileSync(join(retained, "first"), "orphan");
+  writeFileSync(join(temporary, "second"), "orphan");
+  const iterate = Dir.prototype[Symbol.asyncIterator];
+  // Node's method mock does not restore this symbol-keyed iterator.
+  t.after(() => { Object.defineProperty(Dir.prototype, Symbol.asyncIterator, { value: iterate }); });
+  Object.defineProperty(Dir.prototype, Symbol.asyncIterator, { value: async function* (this: Dir) {
+    for await (const entry of iterate.call(this)) {
+      yield entry;
+      if (this.path === retained) throw Object.assign(new Error("private path"), { code: "EIO" });
+    }
+  } });
+  const warn = t.mock.method(console, "warn", () => {});
+  // The constructor already starts one scan. Observe its actual promise.
+  const scan = t.mock.method(WorkflowCommandArtifactService.prototype, "reconcile");
+  new WorkflowCommandArtifactService(db, root);
+  await scan.mock.calls[0]!.result;
+  assert.deepEqual(warn.mock.calls.map(call => call.arguments[0]), ["[workflow] event=cleanup_directory_unreadable error=EIO"]);
+  assert.equal(existsSync(join(temporary, "second")), false);
+});
+
+test("periodic reconciliation preserves files owned by an active capture", async () => {
   const output = capture("attempt-active-reconcile", "run-active-reconcile");
   output.push("stdout", Buffer.from("before reconciliation\n"));
 
-  service.reconcile();
+  await service.reconcile();
 
   output.push("stdout", Buffer.from("after reconciliation\n"));
   const stdout = output.finalize(true).find((artifact) => artifact.kind === "stdout")!;
@@ -389,7 +463,7 @@ test("empty, partial, storage-failed and interrupted captures stay distinguishab
     artifact.availability === "unavailable" && artifact.captureState === "partial"), true);
 });
 
-test("reader binds ownership and cursor identity and reports pruning", () => {
+test("reader binds ownership and cursor identity and reports pruning", async () => {
   const output = capture("attempt-owned", "run-owned");
   output.push("stdout", Buffer.from("abcdef"));
   const artifact = output.finalize(true).find((item) => item.kind === "stdout")!;
@@ -413,7 +487,7 @@ test("reader binds ownership and cursor identity and reports pruning", () => {
   db.prepare(
     `UPDATE workflow_command_artifacts SET availability = 'pruned', pruned_at = 2 WHERE id = ?`,
   ).run(artifact.id);
-  service.reconcile();
+  await service.reconcile();
   assert.throws(
     () => service.read({ runId: "run-owned", attemptId: "attempt-owned", artifactId: artifact.id }),
     (error: unknown) => error instanceof CommandArtifactReadError && error.status === 410,

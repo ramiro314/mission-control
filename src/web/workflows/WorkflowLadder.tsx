@@ -1,4 +1,8 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { inspectorRetry } from "@shared/workflow-recovery-moves.ts";
+import { useNow } from "../useNow.ts";
+import { isRecordedCodeRabbitError, queuedCheckFate } from "@shared/workflow-stage-status.ts";
+import { Check, ChevronDown, Circle, CircleDot, Workflow, X } from "lucide-react";
 import type { Session } from "@shared/types.ts";
 import type { WorkflowRunDetail, WorkflowRunSummary } from "@shared/workflow.ts";
 import {
@@ -23,6 +27,7 @@ import {
   workflowRunTone,
 } from "../components/session-bits.tsx";
 import { isDragSelection, isSurfaceClick } from "../lib/pointer.ts";
+import { Icon } from "../components/Icon.tsx";
 import { Tooltip } from "../components/Tooltip.tsx";
 import { Keycap } from "../components/Keycap.tsx";
 import { CarriedProvenance, Rung, type PipelineStatus } from "./pipeline-bits.tsx";
@@ -33,10 +38,12 @@ import {
   carriedStageStatus,
   carriedStatus,
   checkOutcomeOf,
+  checkAttemptStatus,
   checkStatusView,
   deliveryStateView,
   disabledStatusFor,
   endStatus,
+  errorView,
   inheritedAttempts,
   inheritedPasses,
   inspectorGateSentence,
@@ -124,12 +131,12 @@ interface WorkflowLadderProps {
   isPending?: (id: RunActionId) => boolean;
 }
 
-function statusGlyph(status: PipelineStatus): string {
-  if (status.degraded) return "○";
-  if (status.tone === "passed") return "✓";
-  if (status.tone === "failed") return "×";
-  if (status.tone === "running") return "●";
-  return "○";
+function StatusGlyph({ status }: { status: PipelineStatus }): React.JSX.Element {
+  if (status.degraded) return <Icon icon={Circle} size="xs" />;
+  if (status.tone === "passed") return <Icon icon={Check} size="xs" />;
+  if (status.tone === "failed") return <Icon icon={X} size="xs" />;
+  if (status.tone === "running") return <Icon icon={CircleDot} size="xs" />;
+  return <Icon icon={Circle} size="xs" />;
 }
 
 function LadderAction({
@@ -192,6 +199,10 @@ export function WorkflowLadder({
   const submission = selectedSubmission(detail, null);
   const attempts = latestAttemptsFor(detail, submission?.id ?? null);
   const statuses = nodeStatusesForSubmission(detail, submission?.id ?? null);
+  // A queued Command's tooltip says how long it has waited, so the ladder holds one ticking
+  // clock for as long as any member is queued and none otherwise. Without it the number would
+  // stay at whatever the last data update left, through a wait that can last half an hour.
+  const now = useNow(Object.values(statuses).includes("queued"));
   const pipeline = detail.version ? projectStages(detail.version.graph) : null;
 
   if (pipeline === null) {
@@ -255,7 +266,10 @@ export function WorkflowLadder({
       ref={sectionRef}
     >
       <header className="wf-ladder-head">
-        <span className="wf-ladder-name">⌁ {summary.workflowName}</span>
+        <span className="wf-ladder-name">
+          <Icon icon={Workflow} size="sm" />
+          {summary.workflowName}
+        </span>
         <span className="wf-ladder-version">v{summary.workflowVersion}</span>
         <span className={`wf-ladder-runstate workflow-${workflowRunTone(summary)}`}>
           {runStatusLabel(summary.status)}
@@ -310,10 +324,13 @@ export function WorkflowLadder({
               : (member.kind === "session_action"
                 ? null
                 : disabledStatusFor(detail.run.disabledNodeIds, nodeId, attempt))
-                ?? memberPipelineStatus(member.kind, nodeId ? statuses[nodeId] : undefined, {
-                  checkOutcome: outcome?.status ?? null,
-                  actionWait: actionState?.wait ?? null,
-                });
+                ?? (member.kind === "check"
+                  ? checkAttemptStatus(nodeId ? statuses[nodeId] : undefined, outcome, member.slot ?? null,
+                    attempt ? Math.max(0, now - attempt.createdAt) : null,
+                    queuedCheckFate(detail, submission?.id ?? null))
+                  : memberPipelineStatus(member.kind, nodeId ? statuses[nodeId] : undefined, {
+                    actionWait: actionState?.wait ?? null,
+                  }));
             const name = node
               ? nodeLabel(graph, node, personaNames, actionNames)
               : member.kind === "check"
@@ -363,7 +380,10 @@ export function WorkflowLadder({
                     // without running; an action explains what the run is waiting for, or
                     // why it stopped. The ladder is the Board's compact view, so this is
                     // often the only place an operator sees the reason at all.
-                    const checkExplanation = member.status.degraded
+                    const commandError = member.member.kind === "check" && !member.status.degraded
+                      && isRecordedCodeRabbitError(member.attempt)
+                      ? errorView(member.attempt?.error)?.sentence : null;
+                    const checkExplanation = commandError ?? (member.status.degraded
                       && member.outcome
                       ? checkStatusView(member.outcome.status).sentence
                       : member.actionState?.blocked
@@ -371,7 +391,7 @@ export function WorkflowLadder({
                           sessionActionRecheckOffered(detail, member.attempt?.id))
                         : member.actionState?.wait
                           ? actionWaitSentence(member.actionState.wait)
-                          : null;
+                          : null);
                     const meta = member.meta
                       ? [
                           member.verdict
@@ -392,7 +412,7 @@ export function WorkflowLadder({
                       >
                         <span className="wf-ladder-member-row">
                           <span className="wf-ladder-member-mark" aria-hidden>
-                            {statusGlyph(member.status)}
+                            <StatusGlyph status={member.status} />
                           </span>
                           <span className="wf-ladder-member-name">{member.name}</span>
                           {member.status.tooltip ? (
@@ -424,7 +444,9 @@ export function WorkflowLadder({
               {carriedSource && <CarriedProvenance roundLabel={carriedSource.roundLabel} />}
               {objection?.verdict?.verdict === "fail" && (
                 <p className="wf-ladder-why">
-                  <strong>{objection.name}:</strong> {objection.verdict.summary}
+                  <strong>{objection.name}:</strong> {objection.outcome?.changesRequested
+                    ? objection.outcome.review?.diagnostic ?? objection.verdict.summary
+                    : objection.verdict.summary}
                 </p>
               )}
               {repeatOffenders.map((offender) => (
@@ -691,7 +713,9 @@ function WorkflowTileDisclosure({
               aria-expanded={expanded}
               onClick={() => onExpandedChange(!expanded)}
             >
-              <span className="tile-workflow-chevron" aria-hidden>⌄</span>
+              <span className="tile-workflow-chevron" aria-hidden>
+                <Icon icon={ChevronDown} size="xs" />
+              </span>
               <Keycap action="expand" />
               {expanded ? "Collapse workflow" : "Show full workflow"}
             </button>
@@ -1005,7 +1029,7 @@ export function WorkflowLadderPanel({
       onRecheckInspector={() => runPost(
         "recheck-inspector",
         `/api/workflow-runs/${encodeURIComponent(run.id)}/recheck-inspector`,
-        (requestId) => ({ requestId }),
+        (requestId) => ({ requestId, ...inspectorRetry(detail) }),
       )}
       onOpenPr={() => {
         if (prUrl) window.open(prUrl, "_blank", "noopener,noreferrer");

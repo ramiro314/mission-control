@@ -3,6 +3,7 @@ import { prepareSourceUpdate, validateStagedInstall, type StagedInstallDescripto
 import { readReceipt } from "../shared/install-receipt.mjs";
 import { assertSafeAppLaunch } from "../../scripts/mac-app-lifecycle.mjs";
 import { UPDATE_HELPER_FILES } from "../../scripts/update-helper-files.mjs";
+import { runDatabasePreparation } from "../../scripts/migration-runtime.mjs";
 import { prepareInPlaceInstall, prepareMigration, keepSystemInstallation, readMigrationJournal, receiptDigest, type MigrationPlan } from "../../scripts/install-migration.mjs";
 import { PORT } from "../shared/harness-runtime.mjs";
 import { APP_BUNDLE_NAME, LEGACY_APP_BUNDLE_NAME, binaryBundleName } from "../shared/app-naming.mjs";
@@ -26,6 +27,7 @@ import {
 } from "../shared/update.ts";
 // The updater asks the same locator as the daemon before it invokes `gh`, so detection and
 // execution retain one absolute identity even when Electron started with a minimal PATH.
+import { gitHubQuota, classifyGitHubFailure, type GitHubTransient } from "../server/github/quota.ts";
 import { locateExecutable } from "../server/executables/locator.ts";
 import { appSourceCommit, bundleShortVersion } from "./bundle-version.ts";
 import { isCommitSha, sourceCommitProblem } from "../shared/update-source.mjs";
@@ -179,6 +181,8 @@ export interface UpdaterPort {
   helperSource(): string;
   stateDirectory(): string;
   launchPreflight(appPath: string): Promise<void>;
+  /** Why the prepared build could not back up the database here, or null when it could or cannot say. */
+  databaseProblem?(stagedBundle: string): Promise<string | null>;
   handoff(args: HelperHandoff): Promise<void>;
   stage(request: UpdateStageRequest): Promise<BinaryStageOutcome>;
   /** What is at a staged bundle's path now, so a caller can tell it is still the same build. */
@@ -198,6 +202,7 @@ export interface UpdaterPort {
 }
 
 interface CommandResult {
+  transient?: GitHubTransient;
   code: number;
   stdout: string;
   stderr: string;
@@ -303,7 +308,8 @@ export function ghFailure(result: CommandResult): UpdateError {
   // this class is suppressed during background checks precisely because it clears itself. So a
   // 403 has to carry a rate-limit marker of its own to land here; only 429, which GitHub uses
   // for nothing else, is taken on the code.
-  if (/rate limit|HTTP 429|abuse detection|secondary rate/i.test(detail)) {
+  const transient = result.transient ?? classifyGitHubFailure(result);
+  if (transient && transient.kind !== "network") {
     return new UpdateError(
       "GitHub's API rate limit is reached, so updates cannot be checked right now. It resets within the hour and Mission Control will check again on its own.",
       true,
@@ -386,14 +392,15 @@ export async function latestStableRelease(run: GhRunner): Promise<ReleaseInfo | 
 export async function runGh(args: string[]): Promise<CommandResult> {
   const executable = await locateExecutable("gh");
   if (!executable) return { code: 1, stdout: "", stderr: "GitHub CLI was not found.", errorCode: "ENOENT" };
-  return await new Promise((resolve) => {
+  const env = { ...executable.env, GH_HOST: "github.com", GH_PROMPT_DISABLED: "1", GH_DEBUG: "", DEBUG: "" };
+  return gitHubQuota.execute("updater", args, env, argv => new Promise<CommandResult>((resolve) => {
     execFile(
       executable.path,
-      args,
+      argv,
       {
         encoding: "utf8",
         timeout: 30_000,
-        env: {...executable.env, GH_HOST: "github.com", GH_PROMPT_DISABLED: "1", GH_DEBUG: "", DEBUG: ""},
+        env,
         maxBuffer: 2 * 1024 ** 2,
       },
       (error, stdout, stderr) => {
@@ -406,7 +413,7 @@ export async function runGh(args: string[]): Promise<CommandResult> {
         });
       },
     );
-  });
+  }), stderr => ({ code: 1, stdout: "", stderr }));
 }
 
 /** Strip markup and cap release notes before they can cross a UI boundary. */
@@ -1207,6 +1214,10 @@ export class UpdateController {
       } catch (error) {
         throw new UpdateError(error instanceof Error ? error.message : "Could not verify macOS launch state.");
       }
+      // Asked while this version is still running, so a shortage costs nothing. The helper makes
+      // the backup itself before it installs anything, so no answer here is not a refusal.
+      const databaseProblem = await this.port.databaseProblem?.(stagedBundle);
+      if (databaseProblem) throw new UpdateError(`${databaseProblem} Then install the update again. Your current version is still running.`);
       await this.port.handoff({
         descriptor: this.descriptor,
         receipt: this.receipt!,
@@ -1412,6 +1423,12 @@ export function createDefaultUpdaterPort(options: {
     helperSource: () => options.helperSource,
     stateDirectory: () => options.stateDirectory,
     launchPreflight: (bundle) => assertSafeAppLaunch(bundle),
+    databaseProblem: async (bundle) => {
+      const answer = await runDatabasePreparation({ bundle, stateDirectory: options.stateDirectory, mode: "check" });
+      if (answer.result === "refused") return answer.message ?? null;
+      if (answer.result === "unknown") log(`database check before the update gave no answer: ${answer.message}`);
+      return null;
+    },
     handoff: (args) =>
       spawnDetachedUpdateHelper({ ...args, helperSource: options.helperSource, logPath, processNames: options.processNames?.(), userDataDirectory: options.userDataDirectory }),
     stage: async (request) => {

@@ -1,3 +1,4 @@
+import { shareWorkflowUnit } from "./helpers/workflow-ownership.ts";
 import { execFileSync } from "node:child_process";
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
@@ -13,7 +14,7 @@ import { tempDir } from "./temp-root.mjs";
 const home = tempDir("mission-workflow-carry-forward-");
 process.env.MISSION_HOME = join(home, "state");
 
-const { openDb, upgradeDatabaseToCurrentSchema } = await import("../src/server/db.ts");
+const { closeDb, openDb, upgradeDatabaseToCurrentSchema } = await import("../src/server/db.ts");
 const { WorkflowStore, workflowJson } = await import("../src/server/workflows/store.ts");
 const { BUILTIN_WORKFLOWS } = await import("../src/server/workflows/builtin-workflows.ts");
 const {
@@ -33,7 +34,10 @@ const { buildPersonaPrompt } = await import("../src/server/workflows/prompt.ts")
 const { WorkflowContextSnapshotSchema } = await import("../src/shared/protocol.ts");
 
 openDb();
-after(() => rmSync(home, { recursive: true, force: true }));
+after(() => {
+  closeDb();
+  rmSync(home, { recursive: true, force: true });
+});
 
 const PNG = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
@@ -3265,6 +3269,39 @@ for (const operation of ["withdraw", "supersedes"] as const) {
   });
 }
 
+test("a verified reattachment preserves history but cannot inherit images, logs or their coverage", async () => {
+  const checkout = realpathSync(tempDir("mission-fresh-review-"));
+  const { store, noteKey, binding, runId } = fixture(checkout);
+  writeFileSync(join(checkout, "old.png"), PNG);
+  writeFileSync(join(checkout, "old.log"), "passed");
+  store.stageWorkflowEvidence(noteKey, [
+    imageWrite({ id: "previous-screen", clientItemId: "screen", root: checkout, locator: "old.png", caption: "Panel", bytes: PNG }),
+    logWrite({ id: "previous-log", clientItemId: "log", root: checkout, locator: "old.log", caption: "Test", body: "passed" }),
+  ], 2, null, [{
+    id: "previous-claim", clientCriterionId: "panel", criterion: "Panel renders", proofClass: "visual",
+    repositoryScope: "all", sourceRoot: checkout, links: [{ clientItemId: "screen", role: "rendered_output" }],
+  }]);
+  const trigger = { triggerSource: "manual" as const, triggerKey: runId, now: 3 };
+  const { submission } = store.createInitialSubmission({ id: runId, binding, intent: FIXTURE_RUN_INTENT, ...trigger },
+    { id: runId + "-before", ...trigger, context: {}, evidence: {} });
+  await captureSubmissionImages(store, submission.id, 3);
+  await captureSubmissionTextArtifacts(store, submission.id, 3);
+  store.orphanBinding(binding.id, "session_disappeared", 4);
+  const replacement = noteKey + "-replacement";
+  shareWorkflowUnit(store, binding.id, replacement);
+  assert.ok(store.reattachBinding(binding.id, { ...binding, sessionId: replacement, noteKey: replacement }, 5));
+  const fresh = store.createRepairSubmission({ id: runId + "-after", runId, round: 2,
+    triggerSource: "manual", triggerKey: runId + "-after", context: {}, evidence: {}, now: 6 });
+  const restarted = new WorkflowStore();
+  assert.equal(await inheritSubmissionEvidence(restarted, fresh.submission, 7), 0);
+  assert.equal(restarted.inheritSubmissionEvidence({ submissionId: fresh.submission.id, sourceSubmissionId: submission.id,
+    stagingIds: ["previous-screen", "previous-log"], now: 8 }), 0);
+  const counts = (id: string) => [restarted.listSubmissionImages(id).length,
+    restarted.listSubmissionTextArtifacts(id).length, restarted.listSubmissionCoverage(id).length];
+  assert.deepEqual(counts(submission.id), [1, 1, 1]);
+  assert.deepEqual(counts(fresh.submission.id), [0, 0, 0]);
+});
+
 test("retired claim versions stay retired after reattachment to another conversation", async () => {
   const { store, noteKey, binding, runId } = fixture(home);
   const old = { id: `${runId}-old`, clientCriterionId: "claim", criterion: "The result works",
@@ -3275,8 +3312,10 @@ test("retired claim versions stay retired after reattachment to another conversa
     { id: `${runId}-parent`, triggerSource: "manual", triggerKey: runId, context: {}, evidence: {}, now: 3 });
   store.stageWorkflowEvidence(noteKey, [], 4, null, [], ["claim"]);
   const newNote = `${noteKey}-reattached`;
-  store.reattachBinding(binding.id, { noteKey: newNote, sessionId: "reattached-session", sessionAgent: "codex",
-    sessionName: "reattached", sessionCwd: home, sessionRepoRoot: home }, 5);
+  shareWorkflowUnit(store, binding.id, newNote);
+  store.orphanBinding(binding.id, "session_disappeared", 4);
+  assert.ok(store.reattachBinding(binding.id, { noteKey: newNote, sessionId: "reattached-session", sessionAgent: "codex",
+    sessionName: "reattached", sessionCwd: home, sessionRepoRoot: home }, 5));
   store.resetForNoteKey(noteKey);
   const child = store.createRepairSubmission({ id: `${runId}-child`, runId, round: 2,
     triggerSource: "manual", triggerKey: `${runId}-child`, context: {}, evidence: {}, now: 6 });
@@ -3978,6 +4017,69 @@ test("an image_changed capture failure does not sever previous coverage on resub
       evidence: store.submissionFrozenEvidenceIdentities(child.submission.id) });
     assert.equal(readiness.status, "ready");
   } finally { rmSync(checkout, { recursive: true, force: true }); }
+});
+
+for (const total of [393_215, 393_216, 393_217]) {
+  test(`re-staging reserved text at ${total} bytes respects the aggregate limit without advancing generation`, () => {
+    const checkout = realpathSync(tempDir("mission-restage-boundary-"));
+    const { store, noteKey, binding, runId } = fixture(checkout);
+    const log = (name: string, bytes: number) => logWrite({
+      id: `${runId}-${name}`, clientItemId: name, root: checkout, locator: `${name}.log`,
+      caption: name, body: "x".repeat(bytes),
+    });
+    // Reserve one item, then fill the mutable tray independently. Only the
+    // byte-identical re-registration brings the two sets together.
+    const proof = log("reserved", total - 360 * 1024);
+    store.stageWorkflowEvidence(noteKey, [proof], 2, "intent:1:1");
+    const { submission } = store.createInitialSubmission(
+      { id: runId, binding, intent: FIXTURE_RUN_INTENT, triggerSource: "manual", triggerKey: runId, now: 3 },
+      { id: `${runId}-original`, triggerSource: "manual", triggerKey: runId, context: {}, evidence: {}, now: 3 },
+    );
+    const reserved = store.listReservedWorkflowEvidence(submission.id);
+    assert.deepEqual(reserved.map(item => item.id), [proof.id]);
+    const before = store.stageWorkflowEvidence(noteKey,
+      Array.from({ length: 6 }, (_, i) => log(`fresh-${i}`, 60 * 1024)), 4, "intent:1:2");
+    const restage = () => store.stageWorkflowEvidence(noteKey, [proof], 5, "intent:1:2");
+    if (total <= 393_216) {
+      const after = restage();
+      assert.equal(after.generation, before.generation);
+      assert.equal(after.artifacts.reduce((sum, item) => sum + item.bytes, 0), total);
+      assert.equal(after.artifacts.find(item => item.id === proof.id)?.episodeKey, "intent:1:2");
+    } else {
+      const registered = store.listWorkflowEvidence(noteKey, "registered");
+      assert.throws(restage, (error: unknown) =>
+        error instanceof WorkflowImageEvidenceError && error.code === "artifact_aggregate");
+      assert.deepEqual(store.listWorkflowEvidence(noteKey), before);
+      assert.deepEqual(store.listWorkflowEvidence(noteKey, "registered"), registered);
+    }
+    assert.deepEqual(store.listReservedWorkflowEvidence(submission.id), reserved);
+  });
+}
+
+test("text withdrawal preserves retained sibling links and active reservations", () => {
+  const checkout = realpathSync(tempDir("mission-withdraw-text-"));
+  const { store, noteKey, binding, runId } = fixture(checkout);
+  const proof = logWrite({ id: `${runId}-proof`, clientItemId: "proof", root: checkout,
+    locator: "proof.log", caption: "Shared proof", body: "passed" });
+  const shared = { id: `${runId}-claim`, clientCriterionId: "check", criterion: "Checks pass",
+    proofClass: "focused_execution" as const, repositoryScope: "all" as const,
+    sourceRoot: checkout, links: [{ clientItemId: "proof", role: "execution" as const }] };
+  store.stageWorkflowEvidence(noteKey, [proof], 2, null, [shared]);
+  const narrower = { ...shared, repositoryScope: "repo-01" as const, links: [] };
+  assert.throws(() => store.stageWorkflowEvidence(noteKey, [], 3, null, [narrower], [], undefined, ["proof"]),
+    /Update or withdraw claim check/);
+  assert.equal(store.listWorkflowEvidence(noteKey).coverage?.[0]?.repositoryScope, "all");
+  const { submission } = store.createInitialSubmission(
+    { id: runId, binding, intent: FIXTURE_RUN_INTENT, triggerSource: "manual", triggerKey: runId, now: 4 },
+    { id: `${runId}-original`, triggerSource: "manual", triggerKey: runId, context: {}, evidence: {}, now: 4 },
+  );
+  const reserved = store.listReservedWorkflowEvidence(submission.id);
+  assert.equal(reserved.length, 1);
+  assert.equal(store.stageWorkflowEvidence(noteKey, [proof], 5).artifacts.length, 1);
+  const tray = store.stageWorkflowEvidence(noteKey, [], 6, null, [], [], undefined, ["proof"]);
+  assert.deepEqual(tray.artifacts, []);
+  assert.deepEqual(store.listReservedWorkflowEvidence(submission.id), reserved);
+  assert.equal(store.listSubmissionCoverage(submission.id)[0]?.links[0]?.clientItemId, "proof");
 });
 
 test("registered evidence survives reservation once per item and stays conversation-owned", () => {

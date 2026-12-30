@@ -590,16 +590,21 @@ test("the shipped pull-request skill is a real, triggered Mission Control skill"
   assert.equal(skill.enforcement, "triggered");
   assert.match(skill.description, /opening.*pull request/i);
 
-  const text = readFileSync(new URL("../skills/pull-request/SKILL.md", import.meta.url), "utf8");
+  const wrapper = readFileSync(new URL("../skills/pull-request/SKILL.md", import.meta.url), "utf8");
+  assert.match(wrapper, /get_pull_request_writing/);
+  assert.match(wrapper, /\(PUBLICATION\.md\)/);
+  assert.match(wrapper, /\(DEFAULT\.md\)/);
+  const text = readFileSync(new URL("../skills/pull-request/DEFAULT.md", import.meta.url), "utf8");
+  const publication = readFileSync(new URL("../skills/pull-request/PUBLICATION.md", import.meta.url), "utf8");
 
   // The skill opens a pull request only under a grant, and names all four holders, so a task
   // text that merely mentions a PR never reads as permission to open one.
-  assert.match(text, /\n## Precondition: a pull-request grant\n/);
-  assert.match(text, /workflow Pull Request\s+action/);
-  assert.match(text, /"Ask the session to open a PR" handoff/);
-  assert.match(text, /Foreman pull-request instruction/);
-  assert.match(text, /human-typed message in\s+this session that asks for one/);
-  assert.match(text, /mentioning a pull\s+request is not a grant/);
+  assert.match(wrapper, /\n## Precondition: a pull-request grant\n/);
+  assert.match(wrapper, /workflow Pull Request\s+action/);
+  assert.match(wrapper, /"Ask the session to open a PR" handoff/);
+  assert.match(wrapper, /Foreman pull-request instruction/);
+  assert.match(wrapper, /human-typed message in\s+this session that asks for one/);
+  assert.match(wrapper, /mentioning a pull\s+request is not a grant/);
 
   // The description is split by audience, and each section is a literal heading rather than a
   // described convention, so the order is part of the contract: the approver's section first,
@@ -619,27 +624,27 @@ test("the shipped pull-request skill is a real, triggered Mission Control skill"
   // What each side of the split owes a reader. Human prose stays short and scannable. The agent
   // section links existing design sources instead of duplicating them, omits a test inventory,
   // and preserves deliberate failure-mode context.
-  assert.match(text, /screenshots/i);
-  assert.match(text, /durable/i);
-  assert.match(text, /pull request description/i);
-  assert.match(text, /pull request comment/i);
-  assert.match(text, /never committed/i);
-  assert.match(text, /gitignored/i);
-  assert.match(text, /2\.100\.0/);
+  assert.match(publication, /screenshots/i);
+  assert.match(publication, /durable/i);
+  assert.match(publication, /pull request description/i);
+  assert.match(publication, /pull request comment/i);
+  assert.match(publication, /never\s+committed/i);
+  assert.match(publication, /gitignored/i);
+  assert.match(publication, /2\.100\.0/);
   // The pull request is opened through REST, by the exact command Mission Control adopts from.
   // With the base as a placeholder: REST has no default branch, and a literal `main` would open
   // against the wrong base, or fail, in a repository whose default is something else.
-  assert.ok(text.includes(openPullRequestCommand("<base>")), "the skill gives the REST open command");
-  assert.doesNotMatch(text, /-f base=(?!<base>)/);
-  assert.doesNotMatch(text, /gh pr create --/);
+  assert.ok(publication.includes(openPullRequestCommand("<base>")), "the skill gives the REST open command");
+  assert.doesNotMatch(publication, /-f base=(?!'<base>')/);
+  assert.doesNotMatch(publication, /gh pr create --/);
   for (const command of ["gh pr edit", "gh pr comment"]) {
-    assert.match(text, new RegExp(command));
+    assert.match(publication, new RegExp(command));
   }
-  assert.match(text, /--attach/);
-  assert.match(text, /signed-in web interface/i);
-  assert.match(text, /render.*attachments/is);
-  assert.match(text, /secrets.*credentials.*personal data/is);
-  assert.match(text, /cannot be safely redacted.*unavailable/is);
+  assert.match(publication, /--attach/);
+  assert.match(publication, /signed-in GitHub web interface/i);
+  assert.match(publication, /attachment renders/i);
+  assert.match(publication, /secrets.*credentials.*personal data/is);
+  assert.match(publication, /cannot be safely redacted.*unavailable/is);
   assert.match(text, /Concision is a requirement/i);
   assert.match(text, /use bullets wherever possible/i);
   assert.match(text, /Remove filler/i);
@@ -651,12 +656,12 @@ test("the shipped pull-request skill is a real, triggered Mission Control skill"
 
   // Issue-backed work names its issue in the body, where a closing keyword works: PRs that
   // carried only a title `(#N)` merged and left their issues open.
-  assert.match(text, /\n### Closing the issue the work came from\n/);
-  assert.match(text, /`Closes #<n>` when the issue is in the pull request's repository/);
-  assert.match(text, /`Closes <owner>\/<repo>#<n>` when it is in a different one/);
-  assert.match(text, /`Part of #<n>`[\s\S]*only a human can finish[\s\S]*under `### Known gaps`/);
-  assert.match(text, /Nothing when the work does not come from an issue/);
-  assert.match(text, /A `\(#<n>\)` in the title closes nothing/);
+  assert.match(publication, /\n### Closing the issue the work came from\n/);
+  assert.match(publication, /`Closes #<n>` when the issue is in the pull request's repository/);
+  assert.match(publication, /`Closes <owner>\/<repo>#<n>` when it is in a different one/);
+  assert.match(publication, /`Part of #<n>`[\s\S]*only a human can finish[\s\S]*under `### Known gaps`/);
+  assert.match(publication, /Nothing when the work does not come from an issue/);
+  assert.match(publication, /A `\(#<n>\)` in the title closes nothing/);
 });
 
 test("the shipped deflake skill reproduces first, limits timeouts, and proves the fix", () => {

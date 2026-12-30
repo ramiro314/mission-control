@@ -28,7 +28,7 @@ const { RESIDENT_LAUNCH_TASK_CREATE, TaskManager } = await import("./helpers/tas
 const { ResidentManager } = await import("../src/server/residents/manager.ts");
 const { upsertSdkSession } = await import("../src/server/sdk/store.ts");
 const { scrubWriteOnlySecrets } = await import("../src/server/database-backups/service.ts");
-const { ResidentProfileRevisionSchema } = await import("../src/shared/residents.ts");
+const { ResidentProfileRevisionSchema, residentFallbackSettings } = await import("../src/shared/residents.ts");
 const {
   CreateResidentMcpServerSchema,
   credentialFormArgument,
@@ -285,11 +285,11 @@ test("Claude's catalog projects allowlisted metadata only, and marks what reside
   assert.equal(read.servers[5]!.secrets.size, 0, "an unavailable server binds nothing");
 });
 
-test("Gemini's catalog reads user settings with comments, carries plain servers and marks what a pinned copy would change", () => {
+test("Gemini's catalog reads agy's mcp_config.json with comments, carries plain servers and marks what a pinned copy would change", () => {
   const dir = mkdtempSync(join(home, "gemini-"));
-  const path = join(dir, "settings.json");
+  const path = join(dir, "mcp_config.json");
   writeFileSync(path, `{
-    // Gemini CLI allows comments in its settings.
+    // agy reads its MCP config with comments allowed.
     "mcpServers": {
       "mission-control": { "command": "node" },
       "github": { "command": "/usr/local/bin/github-mcp", "args": ["--stdio"], "env": { "GITHUB_TOKEN": "${SECRET}" } },
@@ -302,14 +302,15 @@ test("Gemini's catalog reads user settings with comments, carries plain servers 
       "typed-http": { "url": "https://mcp.example.com/mcp", "type": "http" },
       "dotted.name": { "command": "srv" },
       "a,b": { "command": "srv" },
-      "padded ": { "command": "srv" }
+      "padded ": { "command": "srv" },
+      "served": { "serverUrl": "https://mcp.example.com/agy" }
     }
   }`);
   const read = catalog.readGeminiGlobalMcp(path, 1);
   assert.equal(read.problem, null);
   assert.equal(read.agent, "gemini");
   const names = read.servers.map((server) => server.summary.name);
-  assert.deepEqual(names, ["github", "stream", "events", "filtered", "inherited", "both", "untyped", "typed-http", "dotted.name", "a,b", "padded "], "mission-control is hidden");
+  assert.deepEqual(names, ["github", "stream", "events", "filtered", "inherited", "both", "untyped", "typed-http", "dotted.name", "a,b", "padded ", "served"], "mission-control is hidden");
   const summaries = read.servers.map((server) => server.summary);
   assert.ok(!JSON.stringify(summaries).includes(SECRET), "no value reaches the projection");
   assert.deepEqual(summaries[0], { name: "github", transport: "stdio", commandBasename: "github-mcp", urlOrigin: null, envNames: ["GITHUB_TOKEN"], headerNames: [], enabled: true, unavailable: null });
@@ -326,16 +327,32 @@ test("Gemini's catalog reads user settings with comments, carries plain servers 
   assert.match(summaries[3]!.unavailable!, /excludeTools/);
   assert.match(summaries[4]!.unavailable!, /reads GITHUB_TOKEN from the environment/);
   assert.equal(read.servers[4]!.secrets.size, 0, "an unavailable server binds nothing");
-  assert.match(summaries[5]!.unavailable!, /both url and httpUrl/);
+  assert.match(summaries[5]!.unavailable!, /more than one of url, httpUrl and serverUrl/);
   // A bare url is HTTP with an SSE fallback in Gemini CLI, which one pinned transport cannot keep.
   assert.match(summaries[6]!.unavailable!, /url has no type/);
   assert.equal(read.servers[7]!.transport?.type, "http", "an explicit type pins the transport");
   assert.equal(summaries[8]!.unavailable, null, "a dotted name is a name the allowlist carries");
-  assert.match(summaries[9]!.unavailable!, /comma/);
-  assert.match(summaries[10]!.unavailable!, /whitespace/);
+  // Gemini CLI's comma-separated allowlist flag is gone: agy takes each server by name in
+  // session/new, so a comma or a space in a name is no longer a reason to refuse it.
+  assert.equal(summaries[9]!.unavailable, null);
+  assert.equal(summaries[10]!.unavailable, null);
+  // agy's own spelling of a streamable HTTP server.
+  assert.equal(summaries[11]!.unavailable, null);
+  assert.ok(read.servers[11]!.transport?.type === "http" && read.servers[11]!.transport.url === "https://mcp.example.com/agy");
   assert.deepEqual(catalog.readGeminiGlobalMcp(join(dir, "missing.json"), 1), { agent: "gemini", servers: [], problem: null, readAt: 1 });
-  writeFileSync(path, "{ not json");
-  assert.match(catalog.readGeminiGlobalMcp(path, 1).problem!, /not valid JSON/);
+  // An empty (0-byte), whitespace-only, BOM-only, or comments-only mcp_config.json means no global servers.
+  for (const empty of ["", "  \r\n\t ", "\uFEFF", "// no servers yet\n/* block */\n"]) {
+    writeFileSync(path, empty);
+    assert.deepEqual(catalog.readGeminiGlobalMcp(path, 1), { agent: "gemini", servers: [], problem: null, readAt: 1 }, JSON.stringify(empty));
+  }
+  writeFileSync(path, "\uFEFF{ \"mcpServers\": { \"bom\": { \"command\": \"srv\" } } }");
+  const withBom = catalog.readGeminiGlobalMcp(path, 1);
+  assert.equal(withBom.problem, null);
+  assert.deepEqual(withBom.servers.map((server) => server.summary.name), ["bom"]);
+  for (const invalid of ["{ not json", "/* unclosed", ",", "{"]) {
+    writeFileSync(path, invalid);
+    assert.match(catalog.readGeminiGlobalMcp(path, 1).problem!, /not valid JSON/, JSON.stringify(invalid));
+  }
 });
 
 test("a Claude global value read from the environment the agent inherits is never snapshotted, in any field", async () => {
@@ -1112,6 +1129,66 @@ test("a Gemini profile is refused while gemini-integration is off and saves once
   }
 });
 
+test("a Gemini resident with MCP defaults launches through ResidentManager when ~/.gemini/config/mcp_config.json is empty", async () => {
+  const { applyFeatureFlagIntent } = await import("../src/server/feature-flags/index.ts");
+  const { GEMINI_INTEGRATION_FLAG_ID } = await import("../src/shared/feature-flag-registry.ts");
+  const setFlag = (enabled: boolean) => applyFeatureFlagIntent({ kind: "flag", id: GEMINI_INTEGRATION_FLAG_ID, enabled });
+  const fixtureHome = mkdtempSync(join(home, "gemini-home-"));
+  const configDir = join(fixtureHome, ".gemini", "config");
+  const configPath = join(configDir, "mcp_config.json");
+  mkdirSync(configDir, { recursive: true });
+  writeFileSync(configPath, "");
+
+  const previousHome = process.env.HOME;
+  process.env.HOME = fixtureHome;
+  setFlag(true);
+  try {
+    const { registry, residents } = manager((agent) =>
+      agent === "gemini" ? catalog.readGlobalMcp(agent) : catalog.noGlobalMcp(agent),
+    );
+    const created = residents.createProfile(ResidentProfileRevisionSchema.parse({
+      identity: { name: "Gemini Empty MCP" },
+      persona: { personaId: PERSONA.id },
+      execution: { agent: "gemini" },
+      mcp: { nativeSources: "pinned", inheritDefaults: true, selected: [] },
+      loop: { spendCapUsd: null },
+    }));
+    assert.ok(created.ok, JSON.stringify(created));
+
+    // Empty 0-byte mcp_config.json: launch succeeds and catalog reports no problem.
+    const launched = await residents.launch(created.profile.id, { repoRoot: null, requestId: "gemini-empty-mcp" });
+    if (!("result" in launched) || launched.result.state !== "launched") assert.fail(JSON.stringify(launched));
+    const task = registry.getTask(launched.result.taskId)!;
+    assert.equal(residents.mcpLaunchForTask(task)?.nativeSources, "pinned");
+    assert.deepEqual(residents.mcpLaunchForTask(task)?.names, []);
+    assert.deepEqual(mcpStore.runMcpSnapshot(launched.result.run.id), []);
+
+    const refreshed = await residents.mcpServerCatalog(true);
+    const geminiRow = refreshed.harnesses.find((row) => row.agent === "gemini");
+    assert.equal(geminiRow?.problem, null);
+    assert.deepEqual(geminiRow?.servers, []);
+
+    // Comments-only mcp_config.json also launches cleanly.
+    writeFileSync(configPath, "// no global servers configured\n");
+    const commentsLaunched = await residents.launch(created.profile.id, { repoRoot: null, requestId: "gemini-comments-mcp" });
+    if (!("result" in commentsLaunched) || commentsLaunched.result.state !== "launched") assert.fail(JSON.stringify(commentsLaunched));
+
+    // Malformed mcp_config.json still fails the launch with the file path and reason.
+    writeFileSync(configPath, "{ not json");
+    const failed = await residents.launch(created.profile.id, { repoRoot: null, requestId: "gemini-malformed-mcp" });
+    if (!("result" in failed) || failed.result.state !== "failed") assert.fail(JSON.stringify(failed));
+    assert.equal(
+      failed.result.error,
+      `could not read Gemini (Antigravity)'s global MCP servers: ${configPath} is not valid JSON`,
+    );
+    assert.equal(mcpStore.runMcpSnapshot(failed.result.run.id), null);
+  } finally {
+    setFlag(false);
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+  }
+});
+
 test("a running resident keeps its launch revision's source mode after the profile is edited back to pinned", async () => {
   const { registry, residents } = manager(async (agent) => globalsOf(agent, { github: { command: "gh" } }));
   const created = residents.createProfile(ResidentProfileRevisionSchema.parse({
@@ -1682,4 +1759,180 @@ test("a run launched before the reference was understood stops sending its empty
   assert.deepEqual(redeem("remote"), { Authorization: `Bearer ${SECRET}` }, "the empty header is left out at its next start");
   assert.deepEqual(redeem("kept"), { "X-Work-Unit-Id": "operator-literal" }, "a non-empty stored value is sent as stored");
   assert.deepEqual(mcpStore.runMcpSecretValues(runId, "global", "remote"), before, "the stored copy is not rewritten");
+});
+
+test("automatic moves carry the source servers and secrets both ways, with fresh isolated tickets", async () => {
+  const server = create({
+    name: "linear", harnesses: ["claude", "codex"],
+    transport: { type: "stdio", command: "linear-mcp", args: [], env: [{ name: "TOKEN", secret: true, value: SECRET }] },
+  });
+  const primary = profile({ selected: [{ source: "custom", id: server.id }, { source: "global", agent: "claude", name: "remote" }] });
+  const target = profile({ agent: "codex" });
+  const deps = {
+    globals: async () => globalsOf("claude", {
+      remote: { type: "sse", url: "https://example.org/events", headers: { Authorization: SECRET } },
+      inherited: { command: "old-command" },
+    }),
+    custom: mcpStore.listResidentMcpServers,
+    customSecrets: mcpStore.customSecretValues,
+  };
+  const initial = await launch.resolveMoveMcp(primary, target, deps);
+  assert.ok(initial.ok && initial.servers);
+  const ids = [crypto.randomUUID(), crypto.randomUUID(), crypto.randomUUID()];
+  seedRun(ids[0]!, initial.servers);
+  deps.globals = async () => assert.fail("a move must not re-read either catalog");
+  for (const index of [1, 2]) {
+    const previous = ids[index - 1]!;
+    const id = ids[index]!;
+    const moved = await launch.resolveMoveMcp(primary, index === 1 ? target : primary, deps, previous);
+    assert.ok(moved.ok && moved.servers);
+    seedRun(id, moved.servers);
+    const start = launch.residentMcpLaunchForRun(id)!.forStart();
+    assert.deepEqual(start.map(entry => entry.name).sort(), ["inherited", "linear", "remote"]);
+    assert.ok(!JSON.stringify(start).includes(SECRET));
+    for (const entry of start) {
+      assert.ok(entry.shape === "launcher");
+      const { ticket } = JSON.parse(readFileSync(entry.args.at(-1)!, "utf8"));
+      const request = { ticket, server: entry.name, runId: id };
+      const result = launch.redeemResidentMcpTicket(request);
+      assert.ok(result.ok);
+      assert.equal(launch.redeemResidentMcpTicket(request).ok, false);
+      if (entry.name === "remote") assert.ok(result.definition.transport === "sse" && result.definition.headers.Authorization === SECRET);
+      if (entry.name === "linear") assert.ok(result.definition.transport === "stdio" && result.definition.env.TOKEN === SECRET);
+      if (entry.name === "inherited") assert.ok(result.definition.transport === "stdio" && result.definition.command === "old-command");
+    }
+  }
+});
+
+test("a move refuses native logins, tool filters, missing secrets and unauthorized custom servers", async () => {
+  const deps = { globals: async () => globalsOf("claude", {}), custom: mcpStore.listResidentMcpServers, customSecrets: mcpStore.customSecretValues };
+  const cases: [Resolved, RegExp][] = [
+    [{ ...HTTP_SERVER, source: "global", harnessLogin: true }, /login/],
+    [{ ...GLOBAL_SERVER, options: { codex: { enabledTools: ["read"] } } }, /tool filters/],
+    [{ ...GLOBAL_SERVER, options: {}, secrets: new Map() }, /missing secrets/],
+    [PLAIN_SERVER, /Authorize/],
+  ];
+  for (const [server, reason] of cases) {
+    const id = crypto.randomUUID();
+    seedRun(id, [server]);
+    const result = await launch.resolveMoveMcp(profile(), profile({ agent: "codex" }), deps, id);
+    assert.ok(!result.ok);
+    assert.match(result.error, reason);
+    assert.ok(!result.error.includes(SECRET));
+  }
+});
+
+test("all-native moves carry only the custom snapshot and refuse destination name conflicts or an unreadable catalog", async () => {
+  const custom = create({
+    name: "shared",
+    harnesses: ["claude", "codex"],
+    transport: { type: "stdio", command: "shared-mcp", env: [{ name: "TOKEN", secret: true, value: SECRET }] },
+  });
+  const selected = [{ source: "custom", id: custom.id }, { source: "global", agent: "claude", name: "account-login" }];
+  const primary = profile({ nativeSources: "all", selected });
+  const target = profile({ agent: "codex", nativeSources: "all", selected });
+  const deps = {
+    globals: async () => assert.fail("launch-time fallback must not read the unavailable primary's native catalog"),
+    custom: mcpStore.listResidentMcpServers,
+    customSecrets: mcpStore.customSecretValues,
+  };
+  const initial = await launch.resolveMoveMcp(primary, target, deps);
+  assert.ok(initial.ok && initial.servers);
+  assert.deepEqual(initial.servers.map(server => [server.source, server.name, server.launcher]), [["custom", "shared", true]]);
+  const fallbackId = crypto.randomUUID();
+  seedRun(fallbackId, initial.servers);
+  const launchedDeps = {
+    ...deps,
+    customSecrets: () => assert.fail("a move must use the snapshot's secret"),
+    globals: async (agent: GlobalRead["agent"]) => {
+      assert.equal(agent, "claude");
+      return globalsOf(agent, { "account-login": { type: "http", url: "https://example.org/mcp" } });
+    },
+  };
+  const back = await launch.resolveMoveMcp(primary, primary, launchedDeps, fallbackId);
+  assert.deepEqual(back, initial);
+  const collision = await launch.resolveMoveMcp(primary, primary, {
+    ...launchedDeps, globals: async () => globalsOf("claude", { Shared: { command: "collision" } }),
+  }, fallbackId);
+  assert.ok(!collision.ok);
+  assert.match(collision.error, /same name as Claude Code's global server/);
+  const unreadable = await launch.resolveMoveMcp(primary, primary, {
+    ...launchedDeps,
+    globals: async agent => {
+      assert.equal(agent, "claude");
+      return { ...globalsOf(agent, {}), problem: "configuration is unreadable" };
+    },
+  }, fallbackId);
+  assert.deepEqual(unreadable, {
+    ok: false,
+    error: "Cannot move to Claude Code: could not read Claude Code's global MCP servers: configuration is unreadable",
+  });
+
+  const restricted = { ...primary, mcp: { ...primary.mcp, nativeSources: "pinned" as const } };
+  const widened = await launch.resolveMoveMcp(restricted, target, deps, fallbackId);
+  assert.ok(!widened.ok);
+  assert.match(widened.error, /MCP source mode differs/);
+  const denied = await launch.resolveMoveMcp(primary, target, {
+    ...deps, custom: () => deps.custom().map(server => ({ ...server, harnesses: ["claude"] })),
+  }, fallbackId);
+  assert.ok(!denied.ok);
+  assert.match(denied.error, /Authorize the custom MCP server shared for Codex/);
+
+  const unsafeId = crypto.randomUUID();
+  seedRun(unsafeId, [GLOBAL_SERVER]);
+  const unsafe = await launch.resolveMoveMcp(primary, target, deps, unsafeId);
+  assert.ok(!unsafe.ok);
+  assert.match(unsafe.error, /all-native MCP snapshot contains a global server/);
+  const unsupported = await launch.resolveMoveMcp(primary, { ...target, execution: { ...target.execution, agent: "gemini" } }, deps);
+  assert.ok(!unsupported.ok);
+  assert.match(unsupported.error, /cannot start a resident on all of its native MCP sources/);
+});
+
+test("all-native moves refuse a run with no custom MCP snapshot", async () => {
+  const sourceId = crypto.randomUUID();
+  seedRun(sourceId, []);
+  openDb().prepare("UPDATE resident_runs SET mcp_snapshot_at = NULL WHERE id = ?").run(sourceId);
+  const result = await launch.resolveMoveMcp(
+    profile({ nativeSources: "all" }),
+    profile({ agent: "codex", nativeSources: "all" }),
+    {
+      globals: async () => assert.fail("a native move may not replace a missing snapshot from the catalog"),
+      custom: () => assert.fail("a native move may not resolve new custom definitions"),
+      customSecrets: () => assert.fail("a native move may not bind new credentials"),
+    },
+    sourceId,
+  );
+  assert.deepEqual(result, {
+    ok: false,
+    error: "Cannot move to Codex: missing custom MCP snapshot. Review the connector settings and relaunch the resident.",
+  });
+});
+
+test("a native system primary can move only to an explicitly connector-free fallback", async t => {
+  const base = profile({ nativeSources: "all" });
+  const primary = ResidentProfileRevisionSchema.parse({
+    ...base,
+    identity: { ...base.identity, system: true },
+    execution: { ...base.execution, fallback: { agent: "codex" } },
+  });
+  const target = residentFallbackSettings(primary);
+  assert.equal(target.mcp.nativeSources, "pinned");
+  assert.equal(target.mcp.inheritDefaults, false);
+  const deps = {
+    globals: async () => assert.fail("a connector-free fallback must not read the native catalog"),
+    custom: () => assert.fail("a connector-free fallback must not read custom servers"),
+    customSecrets: () => assert.fail("a connector-free fallback must not read credentials"),
+  };
+  assert.deepEqual(await launch.resolveMoveMcp(primary, target, deps), { ok: true, servers: [], returnServers: [] });
+  for (const mcp of [primary.mcp, { ...target.mcp, inheritDefaults: true }]) {
+    const blocked = await launch.resolveMoveMcp(primary, { ...target, mcp }, deps);
+    assert.ok(!blocked.ok);
+    assert.match(blocked.error, /Mission-only/);
+  }
+  await t.test("one selected custom server blocks a pinned fallback with inheritance off", async () => {
+    const selected = [{ source: "custom" as const, id: "00000000-0000-4000-8000-000000000001" }];
+    const blocked = await launch.resolveMoveMcp(primary, { ...target, mcp: { ...target.mcp, selected } }, deps);
+    assert.ok(!blocked.ok);
+    assert.match(blocked.error, /Mission-only/);
+  });
 });

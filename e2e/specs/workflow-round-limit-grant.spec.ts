@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import type { WorkflowRunDetail } from "../../src/shared/workflow.ts";
+import { recoveryChoicesFor } from "../../src/shared/workflow-recovery-moves.ts";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import type { Locator, Page } from "@playwright/test";
 
@@ -8,7 +9,7 @@ import { expect, test } from "../fixtures/test.ts";
 import { artifactsDir } from "../fixtures/artifacts.ts";
 import type { DaemonHandle } from "../fixtures/daemon.ts";
 import { withDaemonDb } from "../fixtures/daemon-db.ts";
-import { writeGhPullRequests } from "../fixtures/fake-agents.ts";
+import { configureFixtureGitHubOrigin, writeGhPullRequests } from "../fixtures/fake-agents.ts";
 
 const EVIDENCE = artifactsDir("workflow-round-limit-grant");
 
@@ -326,6 +327,87 @@ test("a run out of repair rounds offers the grant, and the grant revives it", as
 });
 
 /**
+ * First answer wins, with the preview enabled and the real session question.
+ *
+ * The session's question is filed on the channel `request_input` uses (`POST /mcp/reviews`, the
+ * recovery marker in its context) and must appear in the attention inbox. A dashboard grant then
+ * moves the run, and the daemon withdraws the question: the inbox no longer lists it.
+ */
+test("a session recovery question appears in the inbox and is withdrawn when the dashboard answers first", async ({
+  dashboard,
+  daemon,
+}) => {
+  const flag = await fetch(daemon.baseURL + "/api/feature-flags", {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ kind: "flag", id: "workflow-session-recovery", enabled: true }),
+  });
+  expect(flag.ok, await flag.clone().text()).toBe(true);
+
+  const runId = await seedRoundLimitedRun(dashboard, daemon);
+  const sessions = await api<Array<{ id: string; cwd?: string; state: string }>>(daemon, "/api/sessions");
+  const cwd = sessions.find((session) => session.state !== "exited")?.cwd ?? daemon.repo;
+
+  const detail = await api<WorkflowRunDetail>(daemon, "/api/workflow-runs/" + runId);
+  const offered = recoveryChoicesFor(detail);
+  expect(offered, "a spent run offers its session a choice").not.toBeNull();
+  const choices = offered!;
+  if (!choices.ask) throw new Error("A grant must offer an actionable question");
+  const label = choices.choices[0]!.label;
+  expect(choices.choices[0]!.mode).toBe("session");
+
+  const filed = await fetch(daemon.baseURL + "/mcp/reviews", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-harness-token": readFileSync(join(daemon.home, "token"), "utf8").trim(),
+    },
+    body: JSON.stringify({
+      env: {},
+      cwd,
+      asyncCapable: true,
+      // `request_input` files a message-mode question only when it is snoozable; a call-mode one
+      // cannot be withdrawn by contract.
+      snoozable: true,
+      kind: "input",
+      title: choices.ask.question,
+      body: choices.ask.context,
+      decisions: [{
+        id: "q",
+        question: choices.ask.question,
+        allowOther: false,
+        options: choices.ask.options.map((option, index) => ({ id: "o" + index, label: option.label })),
+      }],
+    }),
+  });
+  expect(filed.status, await filed.clone().text()).toBe(200);
+
+  await dashboard.goto(daemon.baseURL + "/#/runs/" + runId);
+  const inbox = await openInbox(dashboard);
+  await expect(inbox.getByText(choices.ask.question).first()).toBeVisible({ timeout: 20_000 });
+  await shoot(dashboard, "08-session-recovery-question-in-inbox");
+  await dashboard.keyboard.press("Escape");
+
+  // The dashboard answers first: the same move the session was offered, taken from the run page.
+  const header = dashboard.locator("header.wf-run-head");
+  await header.getByRole("button", { name: label, exact: true }).click();
+  const confirm = dashboard.getByRole("dialog");
+  await expect(confirm).toBeVisible();
+  await confirm.getByRole("button", { name: "Grant the rounds" }).click();
+  await expect(confirm).toBeHidden();
+
+  // The session's question is withdrawn rather than left to answer a stale offer.
+  // It was the only open question, so the `to answer` count leaves the pulse with it, and there
+  // is no inbox to open. If anything else were still pending, the question must be gone from it.
+  const toAnswer = dashboard.locator("button.pulse-seg", { hasText: "to answer" });
+  await expect(async () => {
+    if ((await toAnswer.count()) === 0) return;
+    await toAnswer.click({ timeout: 3000 });
+    await expect(inbox.getByText(choices.ask.question)).toHaveCount(0, { timeout: 3000 });
+  }).toPass({ timeout: 30_000 });
+});
+
+/**
  * Pin an Inspector gate onto a run, standing in for the adoption this fixture cannot do.
  *
  * Reaching a gate for real needs a passing reviewer, an adopted pull request and an
@@ -402,6 +484,10 @@ async function seedCleanSpentInspectorGate(
       }),
       run.workflow_version_id,
     );
+    // Restore the source branch the original review would have captured before publication.
+    db.prepare(`UPDATE workflow_submissions
+      SET context_json = json_set(context_json, '$.session.branch', 'feat/spent-inspector-gate')
+      WHERE run_id = ? AND mode = 'full_workflow'`).run(runId);
     db.prepare(
       `UPDATE workflow_submissions
           SET mode = 'inspector_only', pr_head_sha = ?, status = 'completed',
@@ -435,7 +521,7 @@ async function seedCleanSpentInspectorGate(
       fixture.failedHead,
       JSON.stringify({
         prKey: fixture.prKey,
-        prUrl: `https://github.example/owner/repo/pull/${fixture.prNumber}`,
+        prUrl: `https://github.com/owner/repo/pull/${fixture.prNumber}`,
         targetHeadSha: fixture.failedHead,
         failedHeadSha: fixture.failedHead,
         enteredAt: now - 10_000,
@@ -460,7 +546,7 @@ async function seedCleanSpentInspectorGate(
                ?, 'OPEN', ?, 'feat/spent-inspector-gate', 'Spent Inspector gate', ?, ?)`,
     ).run(
       fixture.prKey,
-      `https://github.example/owner/repo/pull/${fixture.prNumber}`,
+      `https://github.com/owner/repo/pull/${fixture.prNumber}`,
       fixture.prNumber,
       daemon.repo,
       daemon.repo,
@@ -493,6 +579,13 @@ test("a clean current Inspector head is adopted through the audited grant evalua
   test.setTimeout(180_000);
   const runId = await seedRoundLimitedRun(dashboard, daemon);
   const fixture = await seedCleanSpentInspectorGate(daemon, runId);
+  const cwd = withDaemonDb(daemon, db => {
+    const binding = db.prepare(`SELECT b.session_cwd FROM workflow_bindings b
+      JOIN workflow_runs r ON r.binding_id = b.id WHERE r.id = ?`).get(runId) as { session_cwd: string };
+    db.prepare("UPDATE inspector_prs SET cwd = ? WHERE key = ?").run(binding.session_cwd, fixture.prKey);
+    return binding.session_cwd;
+  });
+  configureFixtureGitHubOrigin(daemon.repo, cwd, "owner/repo");
 
   await dashboard.setViewportSize({ width: 1280, height: 1_000 });
   await dashboard.goto(`${daemon.baseURL}/#/runs/${runId}`);
@@ -540,9 +633,9 @@ test("a clean current Inspector head is adopted through the audited grant evalua
   await expect(confirm).toContainText("browser does not pass the gate");
   await expect(confirm).toContainText("immutable Inspector-only submission");
   writeGhPullRequests(daemon.home, [{
-    cwd: daemon.repo, number: fixture.prNumber, url: `https://github.example/owner/repo/pull/${fixture.prNumber}`,
+    cwd, number: fixture.prNumber, url: `https://github.com/owner/repo/pull/${fixture.prNumber}`,
     state: "OPEN", createdAt: new Date().toISOString(), mergedAt: null,
-    headRefName: "feat/spent-inspector-gate", headRefOid: fixture.currentHead,
+    headRepository: "owner/repo", headRefName: "feat/spent-inspector-gate", headRefOid: fixture.currentHead,
   }]);
   const responsePromise = dashboard.waitForResponse((response) =>
     response.request().method() === "POST"
@@ -731,3 +824,14 @@ test("the merge queue tells a spent gate apart from a working one", async ({
   await dashboard.mouse.move(0, 0);
   await shoot(ledger, "03-merge-queue-tells-them-apart");
 });
+
+/** Open the attention inbox from `to answer`, retried as a whole because SSE re-renders the pulse. */
+async function openInbox(page: Page): Promise<Locator> {
+  const inbox = page.getByRole("dialog", { name: "Attention inbox" });
+  const toAnswer = page.locator("button.pulse-seg", { hasText: "to answer" });
+  await expect(async () => {
+    if (!(await inbox.isVisible())) await toAnswer.click({ timeout: 3000 });
+    await expect(inbox).toBeVisible({ timeout: 3000 });
+  }).toPass({ timeout: 45_000 });
+  return inbox;
+}

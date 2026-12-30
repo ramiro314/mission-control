@@ -1,8 +1,10 @@
 import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Locator, Page } from "@playwright/test";
+import { waitForDashboardReady } from "../fixtures/dashboard-ready.ts";
 import { expect, test } from "../fixtures/test.ts";
 import type { DaemonHandle } from "../fixtures/daemon.ts";
+import { setFeatureFlag } from "../fixtures/feature-flags-advanced.ts";
 import { artifactsDir } from "../fixtures/artifacts.ts";
 import { expectContentClearsBorder } from "../fixtures/modal-inset.ts";
 import type { ReportItem } from "../../src/shared/reports.ts";
@@ -26,6 +28,9 @@ import type { Session, Task } from "../../src/shared/types.ts";
  * each toast and keeps it so the test can click it the way a person would.
  */
 
+// Exercise the call signs an operator sees with Voice on.
+test.beforeEach(async ({ daemon }) => { await setFeatureFlag(daemon.baseURL, "voice", true); });
+
 const EVIDENCE = artifactsDir("inbox-notifications-conversation");
 
 async function capture(target: Locator | Page, name: string, page: Page): Promise<void> {
@@ -42,7 +47,7 @@ type ToastWindow = Window & {
   __toasts: Array<{ title: string; body: string; tag: string }>;
   __toastByTag: Record<string, { onclick: (() => void) | null }>;
   __stream: EventSource;
-  __reconnect: () => Promise<void>;
+  __reconnect: (beforeSnapshot?: () => void) => Promise<void>;
 };
 
 /** Record every desktop notification the app raises, and keep each so it can be clicked. */
@@ -71,7 +76,7 @@ async function captureToasts(page: Page): Promise<void> {
         if (String(url) === "/events") w.__stream = this;
       }
     };
-    w.__reconnect = () => new Promise<void>((resolve, reject) => {
+    w.__reconnect = (beforeSnapshot) => new Promise<void>((resolve, reject) => {
       w.__stream.close();
       w.__stream.dispatchEvent(new Event("error"));
       const replacement = new NativeEventSource("/events");
@@ -79,6 +84,7 @@ async function captureToasts(page: Page): Promise<void> {
       replacement.onmessage = (event) => {
         if (JSON.parse(event.data).type !== "snapshot") return;
         w.__stream.dispatchEvent(new Event("open"));
+        beforeSnapshot?.();
         w.__stream.dispatchEvent(new MessageEvent("message", { data: event.data }));
         replacement.close();
         resolve();
@@ -196,6 +202,13 @@ async function postAndStop(daemon: DaemonHandle, session: Session, body: Record<
 async function setup(page: Page, daemon: DaemonHandle, title: string): Promise<Session> {
   await captureToasts(page);
   await api(daemon, "/api/ui/config", { alerts: { notifications: true, sound: false } }, "PUT");
+  const session = await startIdleSession(daemon, title);
+  await page.reload();
+  await expect(page.getByRole("button", { name: "Dispatch", exact: true })).toBeVisible({ timeout: 30_000 });
+  return session;
+}
+
+async function startIdleSession(daemon: DaemonHandle, title: string): Promise<Session> {
   const task = await api<Task>(daemon, "/api/tasks", {
     repoRoot: daemon.repo, title, intent: title.toLowerCase(), kind: "ship", agent: "claude", runtime: "sdk", workflowId: null,
   });
@@ -204,9 +217,17 @@ async function setup(page: Page, daemon: DaemonHandle, title: string): Promise<S
     session = (await api<Session[]>(daemon, "/api/sessions")).find((s) => s.task?.id === task.id)!;
     return session?.agentSessionId ? session.state : null;
   }, { timeout: 60_000 }).toBe("idle");
-  await page.reload();
-  await expect(page.getByRole("button", { name: "Dispatch", exact: true })).toBeVisible({ timeout: 30_000 });
   return session;
+}
+
+/**
+ * The name a notification gives the session. Voice addressing is on by default, so an agent is
+ * named by the call sign its task was given at dispatch, ahead of the task's title.
+ */
+function spokenName(session: Session): string {
+  const callSign = session.task?.callSign;
+  expect(callSign, "the dispatched task was given a call sign").toBeTruthy();
+  return callSign!;
 }
 
 async function flipSwitch(page: Page, name: string, to: boolean): Promise<Locator> {
@@ -226,10 +247,201 @@ const band = (inbox: Locator) => inbox.getByRole("region", { name: "Opened from 
 const reportRows = (inbox: Locator) =>
   inbox.getByRole("listbox", { name: "Inbox items" }).getByRole("group", { name: "Reports", exact: true });
 
+test("permission prompts open and resolve in Inbox even with parked menus off", async ({ dashboard: page, daemon }) => {
+  test.setTimeout(120_000);
+  await setFeatureFlag(daemon.baseURL, "inbox-title-bar", true);
+  const session = await setup(page, daemon, "Check the test suite");
+  await page.goto(`${daemon.baseURL}/#/settings/inbox`);
+  await page.getByRole("checkbox", { name: "Parked on a menu", exact: true }).uncheck();
+  const path = `/api/sessions/${encodeURIComponent(session.id)}`;
+  const inbox = inboxOf(page);
+  const mark = page.getByRole("button", { name: /^Inbox, 1 to answer/ });
+  const tag = `input:${session.id}`;
+  let previousId: string | undefined;
+  for (const [number, label] of [[1, "Yes"], [2, "No"]] as const) {
+    await api(daemon, `${path}/send`, { text: "ask permission to run the suite", submit: true, origin: "human" });
+    await expect.poll(async () => (await toasts(page)).filter(t => t.tag === tag).length).toBe(number);
+    await expect(mark).toBeVisible();
+    if (number === 2) {
+      await mark.click();
+      await expect(inbox.getByRole("button", { name: "2 No" })).toBeVisible();
+      await inbox.getByRole("tab", { name: /^To read/ }).click();
+      await expect(inbox.getByRole("button", { name: "2 No" })).toBeHidden();
+    }
+    await page.evaluate(key => (window as unknown as ToastWindow).__toastByTag[key]?.onclick?.(), tag);
+    await expect(inbox).toBeVisible();
+    await expectContentClearsBorder(inbox);
+    const pane = inbox.getByRole("region", { name: "Selected item" });
+    await expect(inbox.getByRole("group", { name: "Permission requests" }).getByRole("option")).toHaveCount(1);
+    await expect(pane).toContainText("Claude wants to run npm test");
+    await expect(pane.getByRole("button", { name: /^Dismiss/ })).toHaveCount(0);
+    const dialog = (await api<Session[]>(daemon, "/api/sessions")).find(s => s.id === session.id)?.paneDialog;
+    expect(dialog?.requestId).toBeTruthy();
+    expect(dialog?.requestId).not.toBe(previousId);
+    previousId = dialog?.requestId;
+    if (number === 1) await capture(inbox, "permission-in-inbox", page);
+    const answered = page.waitForResponse(response => response.url().endsWith(`${path}/select-option`));
+    await pane.getByRole("button", { name: `${number} ${label}`, exact: true }).click();
+    const response = await answered;
+    expect(response.ok()).toBe(true);
+    expect(response.request().postDataJSON()).toMatchObject({ number, label, requestId: dialog?.requestId });
+    await expect(pane).not.toContainText("Claude wants to run npm test");
+    await expect.poll(() => stateOf(daemon, session.id)).toBe("idle");
+    if (await inbox.isVisible()) await page.keyboard.press("Escape");
+    await expect(inbox).toBeHidden();
+    await expect(page.getByRole("button", { name: /^Inbox, 0 to answer/ })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Inbox categories" })).toBeVisible();
+  }
+});
+
+async function pendingRequestId(daemon: DaemonHandle, session: Session): Promise<string> {
+  const live = (await api<Session[]>(daemon, "/api/sessions")).find(s => s.id === session.id);
+  const id = live?.paneDialog?.requestId;
+  if (!id) throw new Error("Expected a pending SDK permission request");
+  return id;
+}
+
+test("a resolved permission notification cannot open another session's pending approval", async ({ dashboard: page, daemon }) => {
+  test.setTimeout(180_000);
+  await setFeatureFlag(daemon.baseURL, "inbox-title-bar", true);
+  await setFeatureFlag(daemon.baseURL, "focused-inbox", true);
+  const first = await setup(page, daemon, "Check the first suite");
+  const other = await startIdleSession(daemon, "Check the other suite");
+  await page.goto(`${daemon.baseURL}/#/settings/inbox`);
+  const ask = async (session: Session) => {
+    const path = `/api/sessions/${encodeURIComponent(session.id)}`;
+    await api(daemon, `${path}/send`, { text: "ask permission to run the suite", submit: true, origin: "human" });
+    await expect.poll(async () => (await toasts(page)).map(t => t.tag)).toContain(`input:${session.id}`);
+    return pendingRequestId(daemon, session);
+  };
+  const firstId = await ask(first);
+  const otherId = await ask(other);
+  await expect(page.getByRole("button", { name: /^Inbox, 2 to answer/ })).toBeVisible();
+  // A peer answers while this dashboard still lists both approvals.
+  await page.evaluate(() => (window as unknown as ToastWindow).__stream.close());
+  await api(daemon, `/api/sessions/${encodeURIComponent(first.id)}/select-option`, {
+    number: 2, label: "No", requestId: firstId,
+  });
+  await expect.poll(() => stateOf(daemon, first.id)).toBe("idle");
+  // Batch the click and the fresh snapshot. The click finds the first approval,
+  // but by the time the pane opens only the other session's approval remains.
+  await page.evaluate(tag => {
+    const w = window as unknown as ToastWindow;
+    return w.__reconnect(() => w.__toastByTag[tag]?.onclick?.());
+  }, `input:${first.id}`);
+  const inbox = inboxOf(page);
+  await expect(inbox.getByRole("option")).toHaveCount(1);
+  await expect(inbox.getByRole("option")).toHaveAttribute("aria-selected", "false");
+  await expect(inbox.getByText("This request is no longer in the inbox.")).toBeVisible();
+  await expect(inbox.getByRole("button", { name: "1 Yes", exact: true })).toHaveCount(0);
+  await capture(inbox, "expired-permission", page);
+  await inbox.getByRole("option").click();
+  await expect(inbox.getByRole("button", { name: "1 Yes", exact: true })).toBeVisible();
+  // Even a deliberate selection must not leave another session's controls
+  // visible when an expired notification is clicked in the mounted inbox.
+  const clickInput = (id: string) => page.evaluate(tag => {
+    const click = (window as unknown as ToastWindow).__toastByTag[tag]?.onclick;
+    if (!click) throw new Error("Missing retained permission notification");
+    click();
+  }, `input:${id}`);
+  await clickInput(first.id);
+  await expect(inbox.getByText("This request is no longer in the inbox.")).toBeVisible();
+  await expect(inbox.getByRole("option")).toHaveAttribute("aria-selected", "false");
+  await expect(inbox.getByRole("button", { name: "1 Yes", exact: true })).toHaveCount(0);
+  const visitSettings = async () => {
+    await inbox.getByRole("button", { name: "Inbox settings" }).click();
+    await page.getByRole("button", { name: /Return to Inbox/ }).first().click();
+    await expect(inbox).toBeVisible();
+  };
+  await visitSettings();
+  await expect(inbox.getByText("This request is no longer in the inbox.")).toBeVisible();
+  await expect(inbox.getByRole("option")).toHaveAttribute("aria-selected", "false");
+  // A later choice supersedes the expired notification, including after Settings.
+  const answerTab = inbox.getByRole("tab", { name: /^To answer/ });
+  await answerTab.click();
+  await expect(inbox.getByRole("option")).toHaveAttribute("aria-selected", "true");
+  await visitSettings();
+  await expect(answerTab).toHaveAttribute("aria-selected", "true");
+  await expect(inbox.getByRole("option")).toHaveAttribute("aria-selected", "true");
+  await clickInput(other.id);
+  await expect(inbox.getByRole("button", { name: "1 Yes", exact: true })).toBeVisible();
+  // A still-live notification must not replay over a different saved tab either.
+  const readTab = inbox.getByRole("tab", { name: /^To read/ });
+  await readTab.click();
+  await visitSettings();
+  await expect(readTab).toHaveAttribute("aria-selected", "true");
+  await expect(inbox.getByRole("button", { name: "1 Yes", exact: true })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await expect(inbox).toBeHidden();
+  // A click after the dashboard has already caught up must not reopen the inbox.
+  await expect(page.getByRole("button", { name: /^Inbox, 1 to answer/ })).toBeVisible();
+  await clickInput(first.id);
+  await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  await expect(inboxOf(page)).toBeHidden();
+  await expect(page.getByRole("button", { name: "1 Yes", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: "Inbox categories" })).toBeVisible();
+  expect(await pendingRequestId(daemon, other)).toBe(otherId);
+});
+
+test("a queued permission replaces the open prompt before the first response returns", async ({ dashboard: page, daemon }) => {
+  await setFeatureFlag(daemon.baseURL, "inbox-title-bar", true);
+  const session = await setup(page, daemon, "Check tests and lint");
+  const path = `/api/sessions/${encodeURIComponent(session.id)}`;
+  await api(daemon, `${path}/send`, {
+    text: "ask permission for tests and lint together", submit: true, origin: "human",
+  });
+  await page.getByRole("button", { name: /^Inbox, 1 to answer/ }).click();
+  const inbox = inboxOf(page);
+  await expect(inbox).toBeVisible();
+  await expectContentClearsBorder(inbox);
+  const pane = inbox.getByRole("region", { name: "Selected item" });
+  await expect(pane).toContainText("Claude wants to run npm test");
+  await expect(pane.getByRole("button", { name: "2 No", exact: true })).toBeVisible();
+  const firstId = await pendingRequestId(daemon, session);
+  const originalPane = await pane.elementHandle();
+  // Let the daemon advance its real queue over SSE but keep the first button busy.
+  const release = Promise.withResolvers<void>();
+  const url = `${daemon.baseURL}${path}/select-option`;
+  await page.route(url, async route => {
+    const response = await route.fetch();
+    await release.promise;
+    await route.fulfill({ response });
+  }, { times: 1 });
+  const answerFor = (id: string) => page.waitForResponse(r =>
+    r.url() === url && r.request().postDataJSON().requestId === id);
+  const firstResponse = answerFor(firstId);
+  try {
+    await pane.getByRole("button", { name: "1 Yes", exact: true }).click();
+    await expect(pane).toContainText("Claude wants to run npm run lint");
+    expect(await originalPane.evaluate(node => node.isConnected)).toBe(true);
+    await expect(pane).not.toContainText("Claude wants to run npm test");
+    await expect(pane.getByRole("button", { name: "2 No", exact: true })).toHaveCount(0);
+    await expect(pane.getByRole("button", { name: /Yes, and don't ask again/ })).toBeEnabled();
+    const decline = pane.getByRole("button", { name: "3 No", exact: true });
+    await expect(decline).toBeEnabled();
+    const replacementId = await pendingRequestId(daemon, session);
+    expect(replacementId).not.toBe(firstId);
+    await capture(inbox, "replacement-permission", page);
+    const replacement = answerFor(replacementId);
+    await decline.click();
+    const response = await replacement;
+    expect(response.ok()).toBe(true);
+    expect(response.request().postDataJSON()).toMatchObject({ number: 3, label: "No", requestId: replacementId });
+  } finally {
+    release.resolve();
+  }
+  const first = await firstResponse;
+  expect(first.ok()).toBe(true);
+  expect(first.request().postDataJSON()).toMatchObject({ number: 1, label: "Yes", requestId: firstId });
+  await expect.poll(() => stateOf(daemon, session.id)).toBe("idle");
+  await expect(pane.getByRole("button", { name: "3 No", exact: true })).toHaveCount(0);
+});
+
 test("a report toast says who is back or still working, opens its row, and its switch silences only it", async ({ dashboard: page, daemon }) => {
   test.setTimeout(180_000);
-  const name = "Diagnose the flaky build";
-  const session = await setup(page, daemon, name);
+  const title = "Diagnose the flaky build";
+  const session = await setup(page, daemon, title);
+  const name = spokenName(session);
 
   const panel = await flipSwitch(page, "Agent reports notify", true);
   await expect(panel.getByText("What notifies you")).toBeVisible();
@@ -286,8 +498,9 @@ test("a report toast says who is back or still working, opens its row, and its s
 
 test("with reports unlisted the toast still arrives and opens its report on its own; read and replaced reports open too", async ({ dashboard: page, daemon }) => {
   test.setTimeout(180_000);
-  const name = "Audit the dependency tree";
-  const session = await setup(page, daemon, name);
+  const title = "Audit the dependency tree";
+  const session = await setup(page, daemon, title);
+  const name = spokenName(session);
 
   await flipSwitch(page, "Agent reports are listed in the inbox", false);
   await page.keyboard.press("Escape");
@@ -386,8 +599,9 @@ test("with reports unlisted the toast still arrives and opens its report on its 
 
 test("a notification whose report this window no longer holds is fetched, and a failed lookup says so", async ({ dashboard: page, daemon }) => {
   test.setTimeout(150_000);
-  const name = "Profile the slow build";
-  const session = await setup(page, daemon, name);
+  const title = "Profile the slow build";
+  const session = await setup(page, daemon, title);
+  const name = spokenName(session);
   const report = await postAndStop(daemon, session, { title: "Linker is the bottleneck", body: "LTO doubles link time." });
   await expect.poll(() => toastTitles(page)).toContain(`${name}'s back: Linker is the bottleneck`);
 
@@ -424,8 +638,9 @@ test("a notification whose report this window no longer holds is fetched, and a 
 
 test("a report stamped while the page is still loading Away mode waits for it: quiet while away, delivered at the desk", async ({ dashboard: page, daemon }) => {
   test.setTimeout(150_000);
-  const name = "Bisect the regression";
-  const session = await setup(page, daemon, name);
+  const title = "Bisect the regression";
+  const session = await setup(page, daemon, title);
+  const name = spokenName(session);
 
   /** Reload with the Away mode read held back, so the event stream is ready first. */
   async function reloadHoldingAway(): Promise<() => void> {
@@ -476,8 +691,9 @@ test("a report stamped while the page is still loading Away mode waits for it: q
 
 test("at the desk, a report posted while this window was disconnected keeps its own notification on reconnect", async ({ dashboard: page, daemon }) => {
   test.setTimeout(150_000);
-  const name = "Chase the timeout";
-  const session = await setup(page, daemon, name);
+  const title = "Chase the timeout";
+  const session = await setup(page, daemon, title);
+  const name = spokenName(session);
 
   await page.evaluate(() => {
     const w = window as unknown as ToastWindow;
@@ -503,8 +719,9 @@ test("at the desk, a report posted while this window was disconnected keeps its 
 
 test("a report stamped after Away mode ended elsewhere, while this window still reads it as on, notifies once the window learns", async ({ dashboard: page, daemon }) => {
   test.setTimeout(150_000);
-  const name = "Shrink the bundle";
-  const session = await setup(page, daemon, name);
+  const title = "Shrink the bundle";
+  const session = await setup(page, daemon, title);
+  const name = spokenName(session);
   await api(daemon, "/api/away", { away: true }, "PUT");
   await expect(page.getByRole("button", { name: /^Alerts & away mode - away$/ })).toBeVisible({ timeout: 15_000 });
 
@@ -534,8 +751,9 @@ test("a report stamped after Away mode ended elsewhere, while this window still 
 
 test("a report held while away and counted by the digest stays quiet on return, even before the window hears the mark", async ({ dashboard: page, daemon }) => {
   test.setTimeout(150_000);
-  const name = "Tune the slow query";
-  const session = await setup(page, daemon, name);
+  const title = "Tune the slow query";
+  const session = await setup(page, daemon, title);
+  const name = spokenName(session);
   await page.getByRole("button", { name: /^Alerts & away mode/ }).click();
   await page.getByRole("switch", { name: "Away mode" }).click();
   await expect(page.getByRole("switch", { name: "Away mode" })).toHaveAttribute("aria-checked", "true");
@@ -570,8 +788,9 @@ test("a report held while away and counted by the digest stays quiet on return, 
 
 test("a report stamped while away and this window was disconnected stays quiet when it reconnects after the digest", async ({ dashboard: page, daemon }) => {
   test.setTimeout(150_000);
-  const name = "Trace the memory leak";
-  const session = await setup(page, daemon, name);
+  const title = "Trace the memory leak";
+  const session = await setup(page, daemon, title);
+  const name = spokenName(session);
 
   await page.getByRole("button", { name: /^Alerts & away mode/ }).click();
   await page.getByRole("switch", { name: "Away mode" }).click();
@@ -610,8 +829,9 @@ test("a report stamped while away and this window was disconnected stays quiet w
 
 test("while away a report does not interrupt, and the return digest counts the reports waiting as you return", async ({ dashboard: page, daemon }) => {
   test.setTimeout(180_000);
-  const name = "Sweep the flaky tests";
-  const session = await setup(page, daemon, name);
+  const title = "Sweep the flaky tests";
+  const session = await setup(page, daemon, title);
+  const name = spokenName(session);
   const buffered = async () => (await api<{ rollup: string; lines: string[] }>(daemon, "/api/away/buffer"));
 
   await page.getByRole("button", { name: /^Alerts & away mode/ }).click();
@@ -655,6 +875,7 @@ test("while away a report does not interrupt, and the return digest counts the r
   await page.reload();
   await expect(toRead(page).locator(".pulse-n")).toHaveText("1", { timeout: 30_000 });
   for (const on of [true, false]) {
+    await waitForDashboardReady(page);
     await page.getByRole("button", { name: /^Alerts & away mode/ }).click();
     const again = page.getByRole("switch", { name: "Away mode" });
     await again.click();

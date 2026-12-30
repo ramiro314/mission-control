@@ -39,6 +39,7 @@ import { formatChord } from "../src/shared/keyboard-chords.ts";
 import { FEATURE_FLAGS } from "../src/shared/feature-flag-registry.ts";
 import { SETTINGS_CATEGORIES, SETTINGS_GROUPS, settingsCategoryFlag, settingsCategoryInBuild } from "../src/shared/settings-registry.ts";
 import { BUILTIN_RESIDENTS } from "../src/server/residents/builtin-residents.ts";
+import { isClaudeModelFamily } from "../src/shared/model.ts";
 import { residentProfileFlag } from "../src/shared/residents.ts";
 import { missionRouteHash, type MissionRoute } from "../src/web/workflows/useWorkflowRoute.ts";
 
@@ -262,9 +263,9 @@ function byLabel<T>(label: (item: T) => string): (a: T, b: T) => number {
 function renderKeyboard(): string {
   const rows = [...ACTIONS].sort(byLabel((action) => action.label)).map((action) => {
     const key = action.defaultBinding ? `\`${formatChord(action.defaultBinding)}\`` : "unbound";
-    const where = action.group === "global" ? "anywhere" : "with a card selected";
+    const where = action.group === "global" ? "anywhere" : "card";
     const gate = action.featureFlag ? ` Needs the \`${action.featureFlag}\` flag.` : "";
-    return `| ${key} | ${cell(action.label)} | ${where} | ${cell(action.description)}${gate} |`;
+    return `|${key}|${cell(action.label)}|${where}|${cell(action.description)}${gate}|`;
   });
   return [
     "These are the shipped defaults. Anyone can rebind any of them in Settings > Keyboard (`#/settings/keyboard`), so when someone's key does not work, ask whether they rebound it. Keys do nothing while you are typing in a field.",
@@ -276,12 +277,14 @@ function renderKeyboard(): string {
 }
 
 function renderFlags(): string {
-  const rows = [...FEATURE_FLAGS].sort(byLabel((flag) => flag.id)).map((flag) => {
-    const stage = flag.stage === "default-on" ? "on by default" : "optIn" in flag && flag.optIn ? "opt-in preview" : "preview";
-    return `| \`${flag.id}\` | ${cell(flag.label)} | ${stage} | ${cell(flag.description)} |`;
-  });
+  const rows = [...FEATURE_FLAGS]
+    .sort(byLabel((flag) => flag.id))
+    .map((flag) => {
+      const stage = flag.stage === "preview" && "optIn" in flag && flag.optIn ? "opt-in preview" : flag.stage;
+      return `|\`${flag.id}\`|${cell(flag.label)}|${stage}|${cell(flag.description)}|`;
+    });
   return [
-    "Turn any of these on or off in Settings > Feature flags (`#/settings/feature-flags`); a change applies at once in every window. A preview is off until switched on, or until **Enable all** is on. An opt-in preview stays off under Enable all: only its own switch turns it on.",
+    "Set flags in Settings > Feature flags (`#/settings/feature-flags`). Changes apply in all windows immediately. Previews default off. **Enable all** enables previews. Opt-in previews require their own switch.",
     "",
     "| Flag | Label | Stage | What it does |",
     "| --- | --- | --- | --- |",
@@ -328,7 +331,9 @@ function renderResidents(): string {
     const control = settings.authority.controlOtherSessions ? " Can control other sessions once your desktop Launch click grants it." : "";
     const flag = residentProfileFlag(id);
     const gate = flag ? ` Offered only with the \`${flag}\` flag on.` : "";
-    return `- **${settings.identity.name}** (\`${id}\`): ${cell(settings.identity.description)}${call} Runs ${settings.execution.agent} \`${settings.execution.model}\`. ${loop}${control}${gate}`;
+    const model = settings.execution.model;
+    const modelText = isClaudeModelFamily(model) ? `\`${model}\` (latest)` : `\`${model}\``;
+    return `- **${settings.identity.name}** (\`${id}\`): ${cell(settings.identity.description)}${call} Runs ${settings.execution.agent} ${modelText}. ${loop}${control}${gate}`;
   });
   return [
     "Mission Control ships these resident profiles. Launch one from Residents (`#/residents`); edit a copy with **Duplicate to edit**, because built-ins cannot be edited.",
@@ -364,6 +369,7 @@ const SCREENS: Record<MissionRoute["page"], readonly { route: MissionRoute; purp
   ],
   history: [{ route: { page: "history" }, purpose: "History: every agent session this machine holds, including ones Mission Control never launched, to read, search and resume." }],
   "voice-practice": [{ route: { page: "voice-practice" }, purpose: "Voice practice: the hands-on voice tour." }],
+  "work-streams": [{ route: { page: "work-streams" }, purpose: "Manage work streams (`work-streams`)." }],
   // The desktop's floating voice card windows, not a page anyone navigates to.
   "voice-card": [],
 };
@@ -441,6 +447,11 @@ export function readCopilotManifest(root = repoRoot): CopilotManifest {
   return CopilotManifestSchema.parse(JSON.parse(readFileSync(join(root, "copilot", "manifest.json"), "utf8")));
 }
 
+/** Table rows without the spaces that only line up their source. A model reads both the same, and the digest is capped. */
+function unpadTables(text: string): string {
+  return text.replaceAll(/^\|.*\|$/gm, (row) => row.replaceAll(/ *(?<!\\)\| */g, "|"));
+}
+
 /**
  * The digest and the module that carries it. Throws `CopilotKnowledgeError` when a source is
  * missing, a recipe citation does not resolve, a section is over its budget, or the whole is over
@@ -462,7 +473,7 @@ export function renderCopilotKnowledge(options: CopilotKnowledgeOptions = {}): C
       : "registry" in source
         ? renderRegistry(source.registry, root, docs)
         : renderRecipes(root, problems);
-    const text = `## ${section.title}\n\n${body}`;
+    const text = `## ${section.title}\n\n${unpadTables(body)}`;
     const tokens = estimateCopilotTokens(text);
     reports.push({ id: section.id, tokens, budgetTokens: section.budgetTokens });
     if (tokens > section.budgetTokens) {
@@ -484,6 +495,14 @@ export function renderCopilotKnowledge(options: CopilotKnowledgeOptions = {}): C
   return { digest, hash, tokens, sections: reports, warnings, module: renderModule(digest, hash, tokens) };
 }
 
+function templateLiteral(text: string): string {
+  return "`" + text
+    .replaceAll("\\", "\\\\")
+    .replaceAll("`", "\\`")
+    .replaceAll("${", "\\${")
+    .replaceAll("\r", "\\r") + "`";
+}
+
 function renderModule(digest: string, hash: string, tokens: number): string {
   return "// GENERATED FILE - do not edit by hand.\n"
     + "//\n"
@@ -491,7 +510,7 @@ function renderModule(digest: string, hash: string, tokens: number): string {
     + "// and registries it names. Edit those and run `npm run copilot-knowledge`.\n"
     + "\n"
     + `/** Copilot's always-loaded knowledge digest, about ${tokens} estimated tokens. See \`docs/copilot.md\`. */\n`
-    + `export const COPILOT_DIGEST = ${JSON.stringify(digest)};\n`
+    + `export const COPILOT_DIGEST = ${templateLiteral(digest)};\n`
     + "\n"
     + "/** The sha256 of `COPILOT_DIGEST`, hex. A run that pinned another hash is running older knowledge. */\n"
     + `export const COPILOT_DIGEST_HASH = ${JSON.stringify(hash)};\n`;

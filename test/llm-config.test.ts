@@ -1,5 +1,6 @@
 import { test, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
+import { FEATURE_FLAGS_DEFAULTS, resolveFeatureFlag } from "../src/shared/feature-flags.ts";
 import { readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { APP_CONFIG_ENTRIES } from "../src/shared/app-config-entries.ts";
@@ -27,7 +28,7 @@ const home = tempDir("mission-llm-cfg-");
 // Set before importing anything that resolves the state dir.
 process.env.HARNESS_HOME = join(home, "state");
 
-const { openDb, setAppConfig } = await import("../src/server/db.ts");
+const { closeDb, openDb, setAppConfig } = await import("../src/server/db.ts");
 const {
   claudeTransportChoice,
   codexTransportChoice,
@@ -41,6 +42,7 @@ const {
 // one thing that needs every adapter loaded, and the resolvers deliberately do not.
 const { llmStatus } = await import("../src/server/llm/status.ts");
 const { liveLlmJobIds, LLM_JOB_IDS, LLM_JOB_SPECS } = await import("../src/shared/llm-jobs.ts");
+const defaultJobs = liveLlmJobIds(flag => resolveFeatureFlag(flag, FEATURE_FLAGS_DEFAULTS)).sort();
 const {
   CLAUDE_TRANSPORT_ENV_VAR,
   CLAUDE_TRANSPORTS,
@@ -58,7 +60,10 @@ const {
 const { LlmConfigPatchSchema } = await import("../src/shared/protocol.ts");
 const { MODEL_CATALOG } = await import("../src/shared/model.ts");
 
-after(() => rmSync(home, { recursive: true, force: true }));
+after(() => {
+  closeDb();
+  rmSync(home, { recursive: true, force: true });
+});
 
 beforeEach(() => {
   openDb().exec("DELETE FROM app_config");
@@ -220,7 +225,7 @@ test("the PATCH refuses what the config tolerates, so a typo is answerable", () 
 
 test("the status route carries every job, the runner, and the providers this build has", () => {
   const status = llmStatus();
-  assert.deepEqual(Object.keys(status.models).sort(), liveLlmJobIds(() => false).sort());
+  assert.deepEqual(Object.keys(status.models).sort(), defaultJobs);
   assert.deepEqual(
     status.runners.map((r) => r.id),
     [...LLM_RUNNER_IDS],
@@ -252,7 +257,7 @@ test("a job runs on its own provider, and its neighbours do not move", () => {
   }
   // ...and the MODEL re-bases onto that provider, or the job spawns Codex with a Claude id.
   assert.equal(llmJobModel("goal").id, "gpt-6-luna");
-  assert.equal(llmJobModel("task-title").id, "claude-haiku-4-5");
+  assert.equal(llmJobModel("task-title").id, "claude-haiku-5-5");
 });
 
 test("an unset job resolves exactly as it did before any of this existed", () => {
@@ -410,7 +415,7 @@ test("no reachable pair reaches a runner that cannot honour it", () => {
 test("the status route carries each job's provider beside its model, and Foreman's three fields still parse", () => {
   setLlmConfig({ runners: { goal: "codex" } });
   const status = llmStatus();
-  assert.deepEqual(Object.keys(status.jobRunners).sort(), liveLlmJobIds(() => false).sort());
+  assert.deepEqual(Object.keys(status.jobRunners).sort(), defaultJobs);
   assert.equal(status.jobRunners.goal?.id, "codex");
   assert.equal(status.jobRunners["task-title"]?.id, DEFAULT_LLM_RUNNER_ID);
   assert.equal(status.models.goal?.id, "gpt-6-luna", "the per-job model must use the per-job provider");
@@ -458,6 +463,26 @@ test("every headless transport env var is documented where an operator would loo
   }
 });
 
+test("voice-routing accepts operator model overrides and falls back to latest Haiku, Luna, or Hydrogen per provider", () => {
+  assert.deepEqual(llmJobModel("voice-routing", getLlmConfig(), "claude"), {
+    job: "voice-routing", id: "claude-haiku-5-5", source: "default", unsupported: null,
+  });
+  assert.deepEqual(llmJobModel("voice-routing", getLlmConfig(), "codex"), {
+    job: "voice-routing", id: "gpt-6-luna", source: "default", unsupported: null,
+  });
+  assert.deepEqual(llmJobModel("voice-routing", getLlmConfig(), "gemini"), {
+    job: "voice-routing", id: "gemini-4-hydrogen", source: "default", unsupported: null,
+  });
+  setLlmConfig({ models: { "voice-routing": "claude-sonnet-5" } });
+  assert.deepEqual(llmJobModel("voice-routing", getLlmConfig(), "claude"), {
+    job: "voice-routing", id: "claude-sonnet-5", source: "config", unsupported: null,
+  });
+  setLlmConfig({ models: { "voice-routing": "" } });
+  assert.deepEqual(llmJobModel("voice-routing", getLlmConfig(), "claude"), {
+    job: "voice-routing", id: "claude-haiku-5-5", source: "default", unsupported: null,
+  });
+});
+
 /**
  * The values and the default, not just the variable name. A page that names
  * `MISSION_CODEX_TRANSPORT` without saying what may be put in it, or which value holds when
@@ -494,7 +519,7 @@ test("the readme names every transport value and which one ships as the default"
   );
   assert.match(
     readme,
-    /\| Gemini \(preview\) \|[^\n]*\| `headless` \|\s*$/m,
+    /\| Gemini \|[^\n]*\| `headless` \|\s*$/m,
     "README.md must show headless as the shipped Gemini default",
   );
 });

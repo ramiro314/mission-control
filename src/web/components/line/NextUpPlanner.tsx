@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { Check, ChevronDown, X } from "lucide-react";
 import type { Task } from "@shared/types.ts";
 import type { PlannerFact } from "../../lib/backlog-copy.ts";
+import { Icon } from "../Icon.tsx";
 import { PriorityChip } from "../session-bits.tsx";
 import { Tooltip } from "../Tooltip.tsx";
 import { useClockValue } from "../../useNow.ts";
@@ -153,7 +155,7 @@ export function PlannerPopover({
             aria-label="Close the planner"
             onClick={onClose}
           >
-            <span aria-hidden>✕</span>
+            <Icon icon={X} size="sm" />
             <kbd>esc</kbd>
           </button>
         </Tooltip>
@@ -187,8 +189,8 @@ export function PlannerPopover({
         <ul className="bl-planner-why">
           {facts.map((fact) => (
             <li key={fact.text} className={fact.tone === "soft" ? "is-soft" : undefined}>
-              <span className="bl-planner-tick" aria-hidden>
-                {fact.tone === "soft" ? "·" : "✓"}
+              <span className="bl-planner-tick" aria-hidden="true">
+                {fact.tone === "soft" ? "·" : <Icon icon={Check} size="xs" />}
               </span>
               {fact.text}
             </li>
@@ -331,8 +333,8 @@ export function NextUpPlanner({
               are one vocabulary, and the caret is chrome this control added, not a change
               to what the mark SAYS. */}
           <span className="bl-next-word">next up</span>
-          <span className="bl-next-caret" aria-hidden>
-            ▾
+          <span className="bl-next-caret" aria-hidden="true">
+            <Icon icon={ChevronDown} size="xs" />
           </span>
         </button>
       </Tooltip>

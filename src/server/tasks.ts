@@ -1,9 +1,18 @@
+import { ArchiveCaptureStore, retryableCheckoutCapture } from "./archives/capture-store.ts";
+import { cleanupOwned } from "./worktrees/cleanup-receipts.ts";
+import type { CleanupTargetResult, RecoveryIssue } from "@shared/worktree-automatic-cleanup.ts";
+import { cleanupReservedCheckout } from "./worktrees/task-checkout-cleanup.ts";
+import { verifiedMissingCheckout } from "./worktrees/cleanup-cases.ts";
+import { absentSlotIdentity } from "./worktrees/marker.ts";
+import { isTerminalTask } from "@shared/task-status.ts";
+import { liveRun, LiveRunDraining } from "./live-run.ts";
 import { type ManagedEpisode, endManagedEpisode, endManagedEpisodeInTransaction, joinEpisodeLauncher, holdManagedShutdown, cancelAbandonedPreparations, activeManagedEpisodes, managedDeparture, episodeForTask, reconcileManagedReceipt, settleAbandonedManagedReceipt, runtimeDeparted, confirmManagedShutdown, managedEpisode, recordProvisionalCompletion, recordEpisodeDelivery } from "./managed-episodes.ts";
 import { underTestRunner } from "./util/test-runner.ts";
 import { getSdkSession, listSdkSessions, sdkSessionIsLive } from "./sdk/store.ts";
 import { CheckLeaseStore } from "./workflows/check-lease.ts";
+import { checkoutUseBlocker } from "./worktrees/checkout-use.ts";
 import {
-  noteWorktreeUse, onWorktreeUse, reserveWorktreeCleanup, worktreeCleanupReserved, worktreePathsOverlap, worktreeUseReserved,
+  noteWorktreeUse, onWorktreeUse, reserveWorktreeCleanup, worktreeCleanupReserved, worktreeUseReservedIn, worktreeUseTouches,
 } from "./worktrees/use-reservation.ts";
 import { featureEnabled } from "./feature-flags/index.ts";
 import { selectPinChangeDependencies } from "./plans/pin-change.ts";
@@ -24,7 +33,7 @@ import { resolveCommitTree } from "./workflows/commit-id.ts";
 import { WORKFLOW_RUN_TERMINAL_STATUSES } from "@shared/workflow.ts";
 import { activeWorkflowOwnsSession } from "./foreman/review-followup.ts";
 import { WorkflowStore } from "./workflows/store.ts";
-import { questionsAwaitingOperator } from "@shared/async-input.ts";
+import { heldBySnoozedPlan, questionsAwaitingOperator } from "@shared/async-input.ts";
 import type { PauseRelease } from "./pause/release.ts";
 import { newPlanPolicy, taskPlanStorageLocked, planRevisionRecord, readPlanRevision, reserveTaskPlans, PlanStoreError } from "./plans/store.ts";
 import { latestPublicationReceiptForTask, publicationReceipt, validatePlanInputs, validatePlanInputDependencies, taskPlanInputProblem, taskPlanDiscovery } from "./plans/inputs.ts";
@@ -32,9 +41,11 @@ import { localWorkflowProblem, localPlanRecoveryPending } from "./plans/publicat
 import type { ManagedPlanPolicy, TaskPlanInput } from "@shared/managed-plans.ts";
 import { transferForSource, transferForTask, unresolvedSessionTransfers } from "./session-transfers/store.ts";
 import {
-  canRefreshSourceTask, localSourceContent, sameSourceContent, sourceBlockerOf, sourceBlockers, type SourceBlocker, type SourceContent,
+  canRefreshSourceTask, localSourceContent, sameSourceContent, sourceBlockerOf, sourceBlockers,
+  type SourceBlocker, type SourceContent, type SourceKindDefaults,
 } from "@shared/task-source-sync.ts";
 import { saveSourceSync } from "./task-sources/sync-store.ts";
+import { isTaskSourceCloseInFlight } from "./task-sources/delete-close.ts";
 import { blockerDependencies } from "./task-sources/relations.ts";
 import { inTransaction } from "./db.ts";
 import { TaskKillReceipts } from "./task-kill-receipts.ts";
@@ -45,7 +56,7 @@ import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { missionToolsAvailability } from "./mission-tools.ts";
-import { managedEndDisposition } from "@shared/types.ts";
+import { AGENT_TYPES, managedEndDisposition } from "@shared/types.ts";
 import type {
   AgentType,
   AssignRefusalScope,
@@ -94,14 +105,18 @@ import {
 import {
   callSignReservationRefusal,
   heldPracticeCallSign,
-  isReservedCallSign,
   isVoicePracticeTask,
-  reservedCallSignRefusal,
   VOICE_PRACTICE_IDENTITY_REFUSAL,
 } from "@shared/voice-practice.ts";
 import { bulkTaskPatch } from "@shared/task-bulk.ts";
-import { capabilitiesFor, harnessUnavailableWhy, supportsAdvisor, supportsEffort } from "@shared/harness-capabilities.ts";
-import { GEMINI_INTEGRATION_FLAG_ID, OUTCOME_LEDGER_FLAG_ID } from "@shared/feature-flag-registry.ts";
+import { capabilitiesFor, plainInteractiveDispatch, supportsAdvisor, supportsEffort } from "@shared/harness-capabilities.ts";
+import { EDITABLE_INTENT_FLAG_ID, OUTCOME_LEDGER_FLAG_ID, WORK_STREAMS_FLAG_ID } from "@shared/feature-flag-registry.ts";
+import {
+  getWorkStreamRow,
+  movePrunedTaskMembership,
+  validateExplicitWorkStreamSelection,
+} from "./work-streams/store.ts";
+import type { WorkStreamManager } from "./work-streams/manager.ts";
 import { recordCompletionOutcome } from "./outcome-ledger/record.ts";
 import { RETRO_NO_CHANGE_OUTCOME } from "./retro-tool.ts";
 import { canMessage, canRename, innermostPane, paneToken } from "@shared/pane.ts";
@@ -148,6 +163,7 @@ import {
   headBranch,
   headCommit,
   releasedTaskResources,
+  slugify,
   teardownWorktree,
   worktreeSlotPath,
   type TaskDispatchOptions,
@@ -166,9 +182,9 @@ import {
   type RecordedPullRequestLookup,
 } from "./worktrees/orphaned-task-checkout.ts";
 import type { CheckoutPreservation } from "./archives/manager.ts";
-import { exactTaskSlots, killedTaskAttempt, taskOwner, taskOwnerKey } from "./worktrees/owners.ts";
+import { exactTaskSlots, taskOwner, taskOwnerKey } from "./worktrees/owners.ts";
 import { automaticallyRestorableQuarantine, WorktreeManager } from "./worktrees/manager.ts";
-import type { WorktreeSlotRow } from "./worktrees/store.ts";
+import { ENV_COPY_OWNERSHIP_QUARANTINE, type WorktreeSlotRow } from "./worktrees/store.ts";
 import { LegacyTreehouseService } from "./worktrees/legacy-treehouse.ts";
 import {
   branchReleasedByReset,
@@ -190,9 +206,9 @@ import {
   getTask as getDurableTask,
   getTaskSessionClosure,
   getTaskWorktreeRetention,
+  deleteTaskWorktreeRetention,
   taskOwesWorktreeReturn,
   holdTaskWorktreeRetention,
-  deleteTaskWorktreeRetention,
   listOrphanedTaskWorktreeRetentionIds,
   listTaskSessionClosures,
   openDb,
@@ -218,7 +234,7 @@ import {
   type TaskWorkEpisodeBinding,
 } from "./db.ts";
 import { completionPolicyForOccurrence } from "./schedules/store.ts";
-import { taskHasWorktrees, taskMergeQuorum, taskRepoRefs, type QuorumVerdict, type TaskRepoRef } from "@shared/task-repos.ts";
+import { taskHasWorktrees, taskHoldsLaunchResources, taskMergeQuorum, taskRepoRefs, type QuorumVerdict, type TaskRepoRef } from "@shared/task-repos.ts";
 import { appendRank, placeBacklogRank, prependRank } from "./backlog-rank.ts";
 import {
   isRetentionRetryable,
@@ -228,6 +244,7 @@ import {
 } from "./task-resource-generation.ts";
 import { checkoutSetDigest, defaultWorktreeActivityDeps, readFailureClass, taskActivityFingerprint, worktreeActivityFingerprint, type ActivityFingerprint } from "./git/worktree-activity.ts";
 import {
+  ignoredInventoryUnchanged,
   worktreeRegistrationBlocker,
   worktreeReturnBlocker,
   type IgnoredReturnInventory,
@@ -236,22 +253,24 @@ import {
 } from "./git/worktree-return-safety.ts";
 import { storageProblem, type StorageProblemLink } from "@shared/storage-health.ts";
 import type { StorageProblemObservation } from "./storage-health.ts";
-import { collectNativeLocalWork, type NativeReturnRetention, holdsOnlyNativeLeases, ignoredSweepMode, leaseOwnedSlotState, nativeLeaseAutoReturnEnabled } from "./worktrees/native-lease-return.ts";
-import { preserveDisposableIgnored } from "./worktrees/ignored-sweep.ts";
+import { collectNativeLocalWork, type NativeReturnRetention, holdsOnlyNativeLeases, nativeLeaseAutoReturnEnabled } from "./worktrees/native-lease-return.ts";
+import { preserveDisposableIgnored } from "./worktrees/disposable-ignored.ts";
 import { inspectWorktreeOccupancy, pathContains } from "./worktrees/occupancy.ts";
 import { gitInfo } from "./util/git.ts";
+import { isTaskStartingBranch, startTaskBranch, taskShortId } from "./git/task-branch.ts";
 import {
   grillFirstMissionMcpTools,
   kindMissionMcpRequirement,
+  assignmentKindMissionMcpTools,
   missionMcpDescriptor,
   verifyMissionMcpToolsForRunningSession,
 } from "./mission-mcp.ts";
 import { planDispatchBlock, planningSkillsForSession, type PlanningSkillsForSession } from "./plans/skills.ts";
 import { grillAction, grillFirstDispatchBlock, grillFirstForSession } from "./grill-first.ts";
+import { repoSetupDispatchBlock, withRepoSetupTaskLock } from "./repo-setup/guards.ts";
 import { provisionScoutSubmissionCredential } from "./scouts/submission-auth.ts";
 import { discardTerminalReceipt, pruneTerminalReceipts, restoredTerminalInactive } from "./terminal/dispatch-observation.ts";
 import { cleanupAgentSubprocessEnv } from "./agent-subprocess-env.ts";
-import { SUBMIT_SCOUT_ARTIFACTS_TOOL } from "./scouts/submission-tool.ts";
 import { SUBMIT_WORKFLOW_EVIDENCE_TOOL } from "./workflows/evidence-tool.ts";
 import {
   discardScoutPromptBoundary,
@@ -270,10 +289,11 @@ import type { shapeTask } from "./shaping/engine.ts";
 import { appleScriptPasteFits, DRIVER_TURN_ONE, PASTE_TURN_ONE, pasteTravelsAsArgument, platformArgMax } from "./turn-one-budget.ts";
 import { withStandingInstructions } from "./instructions/compose.ts";
 import { TASK_KIND_BEHAVIOR } from "@shared/task.ts";
-import { getSkillsConfig } from "./skills/config.ts";
+import { getSkillsDeliveryConfig } from "./skills/config.ts";
 import { newLaunchFailure, UNKNOWN_TERMINAL_GUIDANCE, type PendingTerminalLaunch, type TaskLaunchFailure } from "@shared/launch-failure.ts";
 import { residentRunForTask } from "./residents/store.ts";
 import { resolveTaskAgent } from "./harnesses.ts";
+import { dispatchHarnessUnavailable } from "./harness/dispatch-availability.ts";
 import { cancelPipelineCommission } from "./pipelines/commissions.ts";
 import { PIPELINE_PROVIDERS } from "./pipelines/providers.ts";
 import { conductorIntegrationEnabled } from "./pipelines/availability.ts";
@@ -394,6 +414,8 @@ export interface CreateTaskInput {
    * the machine default; null explicitly means none.
    */
   workflowId?: string | null;
+  /** Explicit operator work stream membership (`ws_<ULID>`), or `null` for Default. */
+  workStreamId?: string | null;
   /**
    * Grill me first. Omitted follows the kind's default (`SkillsConfig.grillFirstKinds`),
    * resolved once in `prepareCreationPolicy`; ignored for a kind that does not offer it.
@@ -443,7 +465,7 @@ export function resolveGrillFirstPin(
   if (!isGrillFirstTaskKind(kind)) return false;
   if (explicit !== undefined) return explicit;
   if (isGrillFirstTaskKind(previous?.kind)) return previous?.grillFirst ?? false;
-  return getSkillsConfig().grillFirstKinds.includes(kind);
+  return getSkillsDeliveryConfig().grillFirstKinds.includes(kind);
 }
 
 /** Daemon-resolved creation decisions, never accepted from a request body. */
@@ -517,11 +539,13 @@ export type InternalCreateOptions =
       id: string;
       schedule: TaskScheduleProvenance;
       resident?: undefined;
+      remediation?: undefined;
     }
   | {
       id: string;
       schedule?: undefined;
       resident?: undefined;
+      remediation?: undefined;
     }
   | {
       /** The task id the resident run reserved before this task existed. */
@@ -529,6 +553,14 @@ export type InternalCreateOptions =
       schedule?: undefined;
       /** The run that owns this task. Identity only; the run row stays the source of truth. */
       resident: { runId: string; workspaceDir?: string | null };
+      remediation?: undefined;
+    }
+  | {
+      id?: string;
+      schedule?: undefined;
+      resident?: undefined;
+      /** Repo-less workspace directory owned by a system alert remediation chat. */
+      remediation: { workspaceDir: string };
     };
 
 /**
@@ -546,6 +578,26 @@ export type InternalCreateOptions =
 export type TaskWorkUnitSource =
   | { inherit: readonly string[] }
   | { supplied: string };
+
+/**
+ * How a new task gets its work stream membership at creation (`TaskManager.create`).
+ * Every creation path passes a trusted source or leaves it omitted for Default; no raw
+ * column write bypasses this resolver.
+ */
+export type TaskWorkStreamSource =
+  | { explicit: string | null }
+  | { inherit: readonly string[]; fallbackStreamId?: string | null };
+
+/** Explicit work stream assignment refused (flag off, missing, archived, or resident). */
+export class TaskWorkStreamError extends Error {
+  constructor(
+    message: string,
+    readonly status: 400 | 409 = 409,
+  ) {
+    super(message);
+    this.name = "TaskWorkStreamError";
+  }
+}
 
 /** A preallocated id already belongs to a DIFFERENT task. Corruption, never idempotency. */
 export class TaskIdCollisionError extends Error {}
@@ -638,6 +690,12 @@ export const MANUAL_DISPATCH_TASK_CREATE = Symbol("manual-dispatch-task-create")
  * route included - can file one.
  */
 export const RESIDENT_LAUNCH_TASK_CREATE = Symbol("resident-launch-task-create");
+
+/**
+ * Capability held only by `TaskManager.createRemediationChat` (and system alert remediation).
+ * Allows launching an immediate repo-less `chat` task with `workspaceKind: "remediation-workspace"`.
+ */
+export const SYSTEM_REMEDIATION_TASK_CREATE = Symbol("system-remediation-task-create");
 
 export class TaskStatusConflictError extends Error {}
 
@@ -929,12 +987,14 @@ interface CompletionInput {
   /**
    * The session this completion also finishes with, or null when it finishes with nobody.
    *
-   * Present only for a concluded recurring mission run. Threaded through the completion
+   * Used for a concluded recurring mission or a replaced resident. Threaded through the completion
    * rather than recorded by the caller afterwards because the two writes must be ONE: a
    * daemon that died between a durable `done` task and the closure it owes leaves a live
    * agent nothing will ever revisit. See `completeTaskWithSessionClosure`.
    */
   closeSessionId?: string | null;
+  /** Called after the closure commits and before synchronous task listeners can run. */
+  onClosureCommitted?: (sessionId: string) => void;
   /**
    * A stated completion: the operator (or a caller acting for them) concluded this task, so
    * any same-session stacked pull request still open is resolved by that decision rather than
@@ -1046,11 +1106,12 @@ export interface TaskArchiveGate {
    * that already holds them. Absent means no orphan with local-only files can be removed.
    */
   preserveCheckoutFiles?(input: CheckoutPreservation): Promise<{ ok: true } | { ok: false; error: string }>;
+  retryCheckoutCapture?(operationKey: string, taskId: string, path: string): Promise<boolean>;
   /**
    * Run an orphaned checkout's removal while the archive of its local-only files is held
    * present and re-verified, so an archive delete cannot land between the check and the delete.
    */
-  withCheckoutFilesHeld?<T>(input: CheckoutPreservation, removal: () => Promise<T>): Promise<T>;
+  withCheckoutFilesHeld?<T>(input: CheckoutPreservation, removal: (key?: string) => Promise<T>): Promise<T>;
 }
 
 /**
@@ -1072,6 +1133,7 @@ export interface TaskArchiveGate {
  */
 const DISABLED_REFUSAL =
   "task is disabled - Foreman will not schedule it (launch it yourself to override)";
+const RETAINED_LAUNCH_RESOURCES_REFUSAL = "reclaim the retained terminal or worktrees before starting this task";
 
 /**
  * Give a resolved edge the operator's stack/after-merge choice. An absent `mode` means
@@ -1252,8 +1314,12 @@ function closureRefusal(result: ActionResult): string {
 export async function mergedPublicationCoversCheckout(session: Session, url: string, exec = run): Promise<boolean> {
   const parsed = parsePrUrl(url);
   const pr = parsed ? getInspectorPr(parsed.key) : null;
-  if (!session.cwd || !pr?.repoRoot || pr.observedState !== "MERGED" || !pr.observedHeadSha
-    || !pr.headRefName || pr.headRefName !== session.gitBranch) return false;
+  const merged = pr?.observedState === "MERGED" || pr?.mergedAt != null;
+  // A detached checkout, or one still on its task's starting branch, can have published under
+  // another name. The tree is the proof there; a branch the agent chose must also match.
+  const ownBranch = session.gitBranch !== null && !(session.task && isTaskStartingBranch(session.gitBranch, session.task.id));
+  if (!session.cwd || !pr?.repoRoot || !merged || !pr.observedHeadSha
+    || (ownBranch && pr.headRefName !== session.gitBranch)) return false;
   const git = (root: string, args: string[]) => exec("git", ["-C", root, ...args]);
   const [localRepo, adoptedRepo, status, headTree, mergedTree, branch] = await Promise.all([
     git(session.cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"]),
@@ -1265,7 +1331,7 @@ export async function mergedPublicationCoversCheckout(session: Session, url: str
   ]);
   const matches = localRepo.code === 0 && adoptedRepo.code === 0
     && realpathSync(localRepo.stdout.trim()) === realpathSync(adoptedRepo.stdout.trim())
-    && branch.code === 0 && branch.stdout.trim() === pr.headRefName
+    && branch.code === 0 && branch.stdout.trim() === (session.gitBranch ?? "")
     && status.code === 0 && !status.stdout.trim()
     && headTree.code === 0 && headTree.stdout.trim() === mergedTree;
   if (!matches) return false;
@@ -1316,8 +1382,9 @@ export type DispatchOutcome =
    * launches held, or a priority session). A caller that launches on its own waits that out
    * rather than treating it as a failure, and it reads that from here, never by asking the
    * hold again later, when it may already have lifted.
+   * `draining`: the daemon's admission window expired before dispatch.
    */
-  | { ok: false; error: string; task?: Task; launchHeld?: true };
+  | { ok: false; error: string; task?: Task; launchHeld?: true; draining?: true };
 
 export type PipelineRecoveryOutcome =
   | { ok: true; task: Task }
@@ -1368,6 +1435,18 @@ export interface TaskPause extends PauseRelease {
  * remove from the list. The registry is the single store; this class is the
  * policy layer routes call into - the task analog of ReviewManager.
  */
+/**
+ * Automatic worktree cleanup's holding area, as retention's removals use it: a registered
+ * disposable checkout moves with Git, an orphaned one Git no longer knows as a plain folder.
+ */
+export interface CheckoutHolding {
+  enabled: () => boolean;
+  /** `beforeMove` is the caller's last proof, run at the move itself; a reason refuses it. */
+  hold: (path: string, repoRoot: string, beforeMove: () => Promise<string | null>) => Promise<void>;
+  /** `beforeMove` is the remover's own last checks, run at the move itself. */
+  holdFolder: (source: string, originalPath: string, beforeMove?: () => Promise<string | null>) => Promise<void>;
+}
+
 export class TaskManager {
   /** Why automatic launches are held right now, or null; nothing without a `PauseManager`. */
   private launchHold(): string | null {
@@ -1496,8 +1575,13 @@ export class TaskManager {
      * `homeName` means "keep the worktree", the safe direction.
      */
     private supervisor?: SdkSupervisor,
-    /** Coordinates claimed message delivery with every task-assignment reset. */
-    private pendingTurns?: PendingTurnResetBoundary,
+    /**
+     * Coordinates claimed message delivery with every task-assignment reset, and keeps a
+     * timed drain open for an assigned terminal turn until its pickup is observed.
+     */
+    private pendingTurns?: PendingTurnResetBoundary & {
+      retainTerminalSubmission?(sessionId: string, writeBoundaryAt: number): (() => void) | undefined;
+    },
     /**
      * The archive owner, when the daemon built one.
      *
@@ -1641,9 +1725,9 @@ export class TaskManager {
     // Stack readiness follows the same two signals every other "has the prerequisite
     // finished" question here does: a session changing state, and a task (a dependent or its
     // prerequisite) being edited. One coalesced pass per burst.
-    this.subscriptions.push(onWorktreeUse((paths) => {
+    this.subscriptions.push(onWorktreeUse((use) => {
       for (const task of registry.listTasks()) {
-        if (isRetentionRetryable(task) && worktreePathsOverlap(paths, this.cleanupPaths(task))) {
+        if (isRetentionRetryable(task) && worktreeUseTouches(use, this.cleanupPaths(task))) {
           holdTaskWorktreeRetention(task.id, "checkout is in use or reserved for launch", Date.now());
         }
       }
@@ -1712,14 +1796,14 @@ export class TaskManager {
       if (e.type === "session_upsert") {
         this.taskKills.sessionChanged(e.session);
         const sessionPaths = this.sessionCheckoutPaths(e.session);
-        if (e.session.runtime === "sdk") sessionPaths.push(...(getSdkSession(e.session.id)?.extraDirs ?? []));
+        const grants = e.session.runtime === "sdk" ? getSdkSession(e.session.id)?.extraDirs ?? [] : [];
         const episodeTask = taskWorkEpisodeForSession(e.session.id)?.taskId;
         for (const task of registry.listTasks()) {
           if (episodeTask === task.id || this.sessionOwnsTaskResources(e.session, task)) {
             sessionPaths.push(...this.cleanupPaths(task));
           }
         }
-        noteWorktreeUse(sessionPaths);
+        noteWorktreeUse(sessionPaths, grants);
         this.rebindTaskAtCwd(e.session);
         this.bindPipelineTask(e.session);
         this.settleIfEpisodeFinished(e.session);
@@ -1764,8 +1848,13 @@ export class TaskManager {
     // Not final - a replacement PR that later merges still starts the follow-up.
     this.subscriptions.push(registry.onTaskPrClosed((e) => this.lapseShapeTicketsOf(e.taskId)));
     // And the periodic backstop for the tasks that announcement cannot reach: whatever the
-    // by-URL poller recorded this tick. No timer of its own - the poller's tick is it.
-    this.subscriptions.push(registry.onPrMergesRecorded(() => this.reconcileMergedTasks()));
+    // by-URL poller recorded this tick. Also revisit live idle sessions (for example a
+    // rolled-over episode whose historical PR merged after its workflow finished, or a
+    // secondary repo merge). No timer of its own - the poller's tick is it.
+    this.subscriptions.push(registry.onPrMergesRecorded(() => {
+      for (const session of this.registry.sessionList()) this.settleIfEpisodeFinished(session);
+      this.reconcileMergedTasks();
+    }));
     // A same-session stacked pull request merged or closed. Its task's agent may be here and
     // idle with nothing else coming to touch it, so the live settle is asked for that session.
     this.subscriptions.push(registry.onStackedPrsMoved((taskId) => {
@@ -2329,12 +2418,13 @@ export class TaskManager {
       return;
     }
     const episode = this.registry.recordedWorkEpisodeForSession(session.id);
-    const latestRun = this.registry.workflowRunSummaries().filter(run => run.sessionId === session.id)
-      .sort((a, b) => b.updatedAt - a.updatedAt || b.id.localeCompare(a.id))[0];
-    if (!episode || episode.promptedAt === null || !latestRun || activeWorkflowOwnsSession([latestRun])) return;
+    const sessionRuns = this.registry.workflowRunSummaries().filter(run => run.sessionId === session.id)
+      .sort((a, b) => b.updatedAt - a.updatedAt || b.id.localeCompare(a.id));
+    if (!episode || episode.promptedAt === null || !sessionRuns.length || activeWorkflowOwnsSession(sessionRuns)) return;
+    const promptedAt = episode.promptedAt;
     const promptRevision = this.registry.getGoal(session.id)?.promptRevision ?? null;
-    if (!this.closeMergedSessionDeps.workflowDeliveredCurrentPrompt(
-      latestRun.id, session.id, episode.episodeId, episode.promptedAt, promptRevision)) return;
+    if (!sessionRuns.some(run => this.closeMergedSessionDeps.workflowDeliveredCurrentPrompt(
+      run.id, session.id, episode.episodeId, promptedAt, promptRevision))) return;
     const outcome = this.mergeOutcomeFor(task);
     if (!outcome) return;
     const current = () => {
@@ -2616,7 +2706,8 @@ export class TaskManager {
     return departed ? null : reason + detail;
   }
 
-  async completeManagedEpisode(id: string, expected: EndManagedEpisode, cancelWorkflow?: (runId: string, requestId: string) => void):
+  /** `reason` is kept on the task's outcome after the disposition, for an end no person confirmed. */
+  async completeManagedEpisode(id: string, expected: EndManagedEpisode, cancelWorkflow?: (runId: string, requestId: string) => void, reason?: string):
     Promise<{ok: true} | {ok: false; reason: "missing" | "conflict"; error: string}> {
     const episode = managedEpisode(id);
     if (!episode || episode.refusal) return {ok: false, reason: "missing", error: "Unknown managed episode"};
@@ -2630,7 +2721,7 @@ export class TaskManager {
     if ((current && current.managedEpisode?.id !== id) || transferForSource(episode.sessionId))
       return {ok: false, reason: "conflict", error: "The session binding changed or is transferring"};
 
-    const change = endManagedEpisode(episode.id);
+    const change = endManagedEpisode(episode.id, reason);
     if (episode.taskId) this.autoCompleted.delete(episode.taskId);
     if (change) this.registry.publishPersistedTask(change.updated, change.displaced);
     try {
@@ -2860,7 +2951,7 @@ export class TaskManager {
     // requestStop and stopSession join the supervisor's same deduplicated stop promise.
     // A retired card can already be exited or absent while its driver still owes cleanup.
     // Presentation refusal must not prevent stopSession from retrying that live handle.
-    if (session.runtime === "sdk") this.supervisor?.requestStop(session.id);
+    if (session.runtime === "sdk") this.supervisor?.requestStop(session.id, { endRemoteControl: true });
     let timer: ReturnType<typeof setTimeout> | undefined;
     const budget = new Promise<ActionResult>((resolve) => {
       timer = unref(setTimeout(
@@ -3267,6 +3358,60 @@ export class TaskManager {
    * which is the ordering that matters - completion by merge outranks "ended with no
    * outcome recorded", and `agentWentAway` keeps its own `mergedPrFor` check as the belt.
    */
+  /**
+   * Why a running task's agent is NOT provably gone, or null when it is. Read-only.
+   *
+   * Automatic worktree cleanup asks this of a running task whose pool slot no live session
+   * works in. Session removal and the restart reconciliation settle such a task on their own;
+   * this is for one neither reached. Every positive owner those paths respect is respected here:
+   * a tracked or launching session, a live runtime, a transfer, a provider-owned completion,
+   * hibernation, and a completion or recovery already in flight.
+   */
+  departedSessionBlocker(taskId: string): string | null {
+    const task = this.registry.getTask(taskId);
+    if (!task || task.status !== "running") return "the task is not running";
+    if (!this.registry.sessionsObserved()) return "session discovery has not completed";
+    if (providerOwnsTaskCompletion(task.kind)) return "a provider owns this task's completion";
+    if (task.hibernation) return "the task is hibernated";
+    if (this.completing.has(task.id) || this.pipelineRecoveries.has(task.id)) return "the task is already settling";
+    if (transferForTask(task.id)) return "a session transfer still owns the task";
+    // `agentWentAway` declines while a local plan's validation owns completion, so settling it
+    // would report a settle that never happened. Checked here, before anything is called.
+    if (localPlanRecoveryPending(this.registry, task)) return "a local plan's validation still owns the task's completion";
+    // Departure is proved, never assumed: an answer that is missing or unknown blocks. The
+    // proof names the agent (the task's recorded session), has the supervisor answer that the
+    // task's embedded agent is not live (a definite false: null means it cannot tell), finds the
+    // session in no tracked session, runtime or launch, and finds no embedded session for the
+    // task live or able to resume. A terminal agent has no such answer; its departure is proved
+    // by session removal, which settles the task itself.
+    if (!this.supervisor) return "the embedded session supervisor is unavailable, so the agent's departure cannot be proved";
+    const liveness = this.supervisor.taskLiveness(task.id);
+    if (liveness === true) return "the task's agent is still live";
+    if (liveness !== false) return "the supervisor cannot tell whether the task's agent is live, so its departure is not proved";
+    if (!task.sessionId) return "the task records no session, so its agent's departure cannot be proved";
+    if (this.registry.getSession(task.sessionId)) return "the task's session is still tracked";
+    if (this.supervisor.handleFor(task.sessionId)) return "the task's session runtime is still present";
+    if (this.registry.managedPipelineLaunch(task.sessionId)?.taskId === task.id) return "the task's session is still launching";
+    const embedded = [getSdkSession(task.sessionId), ...listSdkSessions().filter((row) => row.taskId === task.id)];
+    if (embedded.some((row) => row && (row.status === null || row.status === "hibernated" || sdkSessionIsLive(row)))) {
+      return "an embedded session of the task may still resume";
+    }
+    return null;
+  }
+
+  /**
+   * Settle a running task whose agent is provably gone, through the same `agentWentAway` that
+   * session removal and restart reconciliation use: merged work reads `done`, anything else
+   * `failed`, and the checkouts are kept for task worktree retention, whose proofs then decide
+   * whether its pool slots go back. Returns the blocker instead when the departure is not proved.
+   */
+  settleDepartedTask(taskId: string): string | null {
+    const blocker = this.departedSessionBlocker(taskId);
+    if (blocker) return blocker;
+    this.agentWentAway(this.registry.getTask(taskId)!);
+    return null;
+  }
+
   private reconcileTasksBoundTo(sessionId: string): void {
     for (const t of this.registry.listTasks()) {
       if (t.sessionId === sessionId) this.agentWentAway(t);
@@ -4051,6 +4196,12 @@ export class TaskManager {
     );
   }
 
+  private workStreams: WorkStreamManager | null = null;
+  /** Attach the daemon's WorkStreamManager for explicit validation and pruned-task moves. */
+  setWorkStreams(manager: WorkStreamManager | null): void {
+    this.workStreams = manager;
+  }
+
   /**
    * Create a task, and - when the operator left the title blank - name it with a model
    * before anything downstream reads that name.
@@ -4070,6 +4221,63 @@ export class TaskManager {
    * `creationPolicy` carries the pair already resolved for route preflight; other creators
    * resolve it here once, after any durable producer recovery.
    */
+  /**
+   * Narrow creation entry for automated producers (Recurring Missions and Task Sources)
+   * that supply only task input, optional internal occurrence metadata, and optional work
+   * stream targeting without positional dispatch/policy parameters.
+   */
+  createAutomatedTask(
+    input: CreateTaskInput,
+    options?: {
+      internal?: InternalCreateOptions;
+      workStream?: TaskWorkStreamSource;
+    },
+  ): Task {
+    return this.create(
+      input,
+      options?.internal,
+      undefined,
+      undefined,
+      undefined,
+      false,
+      options?.workStream,
+    );
+  }
+
+  /**
+   * Create and immediately launch a repo-less troubleshooting chat for a system alert.
+   * Uses the operator's default chat harness (falling back to the first enabled harness if
+   * unavailable) and leaves model, effort, and workflowId unset/null so Dispatcher resolves
+   * operator defaults at launch time.
+   */
+  createRemediationChat(input: {
+    title: string;
+    intent: string;
+    workspaceDir: string;
+  }): Task {
+    const preferred = resolveTaskAgent("chat");
+    const agent =
+      dispatchHarnessUnavailable(preferred, false) === null
+        ? preferred
+        : (AGENT_TYPES.find((candidate) => dispatchHarnessUnavailable(candidate, false) === null) ?? preferred);
+    return this.create(
+      {
+        repoRoot: input.workspaceDir,
+        title: input.title,
+        intent: input.intent,
+        kind: "chat",
+        agent,
+        backlog: false,
+        workflowId: null,
+      },
+      { remediation: { workspaceDir: input.workspaceDir } },
+      SYSTEM_REMEDIATION_TASK_CREATE,
+      undefined,
+      undefined,
+      true,
+    );
+  }
+
   create(
     input: CreateTaskInput,
     internal?: InternalCreateOptions,
@@ -4077,6 +4285,7 @@ export class TaskManager {
     creationPolicy?: TaskCreationPolicy,
     workUnit?: TaskWorkUnitSource,
     operatorRequest = false,
+    workStream?: TaskWorkStreamSource,
   ): Task {
     const creator = taskKindCreator(input.kind);
     const refusal = taskKindBacklogRefusal(input.kind);
@@ -4092,6 +4301,13 @@ export class TaskManager {
       }
     } else if (internal?.resident) {
       throw new TaskKindBacklogError(`a ${input.kind} task cannot be reserved by a resident run`);
+    } else if (internal?.remediation) {
+      if (manualDispatch !== SYSTEM_REMEDIATION_TASK_CREATE || input.kind !== "chat") {
+        throw new TaskKindBacklogError("remediation workspaces are only allowed for system alert chats");
+      }
+      if (input.repoRoot !== internal.remediation.workspaceDir || input.extraRepoRoots?.length) {
+        throw new TaskKindBacklogError("a remediation workspace cannot attach repositories");
+      }
     } else if (
       creator === "dispatch" &&
       manualDispatch !== MANUAL_DISPATCH_TASK_CREATE &&
@@ -4104,7 +4320,7 @@ export class TaskManager {
     if (
       !this.isScheduledBacklogCreate(input, internal) &&
       !taskKindAllowsBacklog(input.kind) &&
-      (input.backlog || (internal !== undefined && !internal.resident) ||
+      (input.backlog || (internal !== undefined && !internal.resident && !internal.remediation) ||
         input.source !== undefined || (input.dependencies?.length ?? 0) > 0)
     ) {
       throw new TaskKindBacklogError(refusal);
@@ -4160,7 +4376,7 @@ export class TaskManager {
       // member Task inputs its attempt reserved. A match closes the crash window without
       // re-emitting, re-titling or re-dispatching. Anything else means the id belongs to a
       // different Task, so fail closed rather than adopt and rewrite a stranger's work.
-      const existing = getDurableTask(id);
+      const existing = internal.id ? getDurableTask(id) : undefined;
       if (existing) {
         if (internal.resident) {
           // The resident producer's identity check: the reserved id must still hold a resident
@@ -4181,6 +4397,20 @@ export class TaskManager {
           ) {
             throw new TaskIdCollisionError(
               `task ${id} already exists and is not resident run ${internal.resident.runId}'s task`,
+            );
+          }
+          return existing;
+        }
+        if (internal.remediation) {
+          if (
+            existing.kind !== "chat" ||
+            existing.workspaceKind !== "remediation-workspace" ||
+            existing.repoRoot !== input.repoRoot ||
+            existing.intent !== input.intent ||
+            existing.title !== explicitTitle
+          ) {
+            throw new TaskIdCollisionError(
+              `task ${id} already exists and is not a matching remediation task`,
             );
           }
           return existing;
@@ -4220,9 +4450,8 @@ export class TaskManager {
       // each call site: first persist a named ordinary backlog Task. The scheduler stops
       // there; the ensemble engine separately dispatches through TaskManager only after the
       // complete wave exists. A blank title would also put model titling on a recovery path.
-      // A resident is the one durable producer that launches at once: its run row, written
-      // first, is what recovery reads, so there is no backlog stop to recover from.
-      if (!input.backlog && !internal.resident) {
+      // Residents and remediation chats launch immediately rather than stopping in backlog.
+      if (!input.backlog && !internal.resident && !internal.remediation) {
         throw new Error(`internally created task ${id} must be backlog`);
       }
       if (!explicitTitle) throw new Error(`internally created task ${id} must carry a title`);
@@ -4230,11 +4459,15 @@ export class TaskManager {
     // Checked after durable reserved-id replay so crash-recovery retries of an already-saved
     // task still return that row when the preview flag is off, while fresh creation refuses
     // before writing anything to SQLite.
-    const unavailableHarness = harnessUnavailableWhy(agent, featureEnabled(GEMINI_INTEGRATION_FLAG_ID));
+    const { planPolicy, workflowId, grillFirst } = creationPolicy ?? this.prepareCreationPolicy(input);
+    const unavailableHarness = dispatchHarnessUnavailable(agent, operatorRequest && !internal && plainInteractiveDispatch({
+      kind: input.kind, repoRoot: input.repoRoot, extraCount: input.extraRepoRoots?.length ?? 0,
+      requiresLaunchOptions: Boolean(input.backlog || input.dependencies?.length || input.planInputs?.length ||
+        input.personaId || workflowId || grillFirst || featureEnabled(EDITABLE_INTENT_FLAG_ID)),
+    }));
     if (unavailableHarness) {
       throw new TaskHarnessUnavailableError(unavailableHarness);
     }
-    const { planPolicy, workflowId, grillFirst } = creationPolicy ?? this.prepareCreationPolicy(input);
     const planInputs = input.planInputs ?? [];
     validatePlanInputs(planInputs, [input.repoRoot, ...(input.extraRepoRoots ?? [])]);
     for (const edge of input.dependencies ?? []) {
@@ -4251,6 +4484,7 @@ export class TaskManager {
     validatePlanInputDependencies({ planInputs, dependencies });
     const mustBacklog = dependencies.some((dependency) => dependency.satisfiedAt === null);
     const backlogged = Boolean(input.backlog) || mustBacklog;
+    if (!backlogged && !liveRun.allowsStart()) throw new LiveRunDraining();
     // The ONE edit that makes "work that files itself arrives at the bottom" true for every
     // automatic filer at once - a task source sweep, a recurring mission, a retro follow-up,
     // an ensemble member, an MCP `create_task`. They all come through here with
@@ -4262,12 +4496,15 @@ export class TaskManager {
     // would put a number in the column that means nothing. `reschedule` is what gives one
     // to a task that arrives in the backlog later.
     const backlogRank = backlogged ? this.allocateBacklogRank("bottom") : null;
-    // Last, after every refusal above: inheriting can give an older parent its id, and a
-    // creation that is then refused should not have written to another task.
+    // Last, after every refusal above: resolve/validate stream membership BEFORE assigning an
+    // inherited work unit, since `creationWorkUnitId` can write `work_unit_id` onto an older
+    // parent task and a refused creation must not mutate another task.
+    const workStreamId = this.creationWorkStreamId(input.kind, workStream, input.workStreamId);
     const workUnitId = taskKindHasWorkUnit(input.kind) ? this.creationWorkUnitId(workUnit) : null;
     const task: Task = {
       id,
       workUnitId,
+      workStreamId,
       title: explicitTitle || deriveTitle(input.intent),
       intent: input.intent,
       kind: input.kind,
@@ -4307,7 +4544,11 @@ export class TaskManager {
       pipelineRun: null,
       repoRoot: input.repoRoot,
       baseBranch: input.baseBranch ?? null,
-      workspaceKind: internal?.resident?.workspaceDir ? "resident-workspace" : null,
+      workspaceKind: internal?.resident?.workspaceDir
+        ? "resident-workspace"
+        : internal?.remediation?.workspaceDir
+          ? "remediation-workspace"
+          : null,
       worktreePath: null,
       branch: null,
       provider: null,
@@ -4382,6 +4623,67 @@ export class TaskManager {
   }
 
   /**
+   * The single work stream resolver for task creation (`Section 4`, Phase 1 Step 4).
+   * - Residents always belong to Default (`null`).
+   * - Explicit selection validates that the preview flag is on and the target stream is open.
+   * - Automatic inheritance suppresses stream assignment while the preview flag is off; while
+   *   on, it reads durable parent rows at write time and allows archived streams (reopened in
+   *   the same SQLite transaction on write).
+   */
+  private creationWorkStreamId(
+    kind: TaskKind,
+    source: TaskWorkStreamSource | undefined,
+    explicitFromInput: string | null | undefined,
+  ): string | null {
+    const explicit =
+      explicitFromInput !== undefined
+        ? explicitFromInput
+        : source && "explicit" in source
+          ? source.explicit
+          : undefined;
+    if (taskKindCreator(kind) === "resident-launch") {
+      if (explicit !== undefined && explicit !== null) {
+        throw new TaskWorkStreamError("Resident tasks stay in Default and cannot join a work stream.", 400);
+      }
+      return null;
+    }
+    if (explicit !== undefined) {
+      const checked = this.validateExplicitWorkStream(explicit);
+      if (!checked.ok) {
+        throw new TaskWorkStreamError(checked.error, checked.status);
+      }
+      return checked.workStreamId;
+    }
+    if (source && "inherit" in source) {
+      if (!featureEnabled(WORK_STREAMS_FLAG_ID)) return null;
+      this.workStreams?.ensureReady();
+      for (const taskId of source.inherit) {
+        const parent = getDurableTask(taskId) ?? this.registry.getTask(taskId);
+        if (!parent || taskKindCreator(parent.kind) === "resident-launch") continue;
+        if (parent.workStreamId && getWorkStreamRow(parent.workStreamId)) {
+          return parent.workStreamId;
+        }
+        return null;
+      }
+      if (source.fallbackStreamId && getWorkStreamRow(source.fallbackStreamId)) {
+        return source.fallbackStreamId;
+      }
+    }
+    return null;
+  }
+
+  private validateExplicitWorkStream(
+    workStreamId: string | null,
+  ): { ok: true; workStreamId: string | null } | { ok: false; status: 400 | 409; error: string } {
+    const validated = validateExplicitWorkStreamSelection(workStreamId, {
+      ensureReady: () => this.workStreams?.ensureReady(),
+    });
+    return validated.ok
+      ? { ok: true, workStreamId: validated.workStreamId }
+      : { ok: false, status: validated.status, error: validated.error };
+  }
+
+  /**
    * `task` with the work unit id it has once this returns. A task that predates the column, and
    * whose kind has a work unit, is given one here and the row is saved before this returns, so
    * whatever reads the task next - a launch, an assign, a child inheriting from it - sees it.
@@ -4438,6 +4740,8 @@ export class TaskManager {
       { id: reserved.retroTaskId },
       undefined,
       undefined,
+      { inherit: [input.sourceTask.id] },
+      false,
       { inherit: [input.sourceTask.id] },
     );
     // A completed source may remain clickable after the bounded board projection evicted this
@@ -4622,7 +4926,7 @@ export class TaskManager {
     if (!backlog && this.registry.getTask(id)?.status === "dispatching") {
       void this.dispatcher.dispatch(id, operatorRequest ? { operatorRequest } : undefined);
     }
-    const title = await summariseTaskTitle(intent);
+    const title = await summariseTaskTitle(intent, id);
     // Re-read rather than closing over the created task: the operator can cancel or remove a
     // task while the model is thinking, and both of those are decisions this must not undo.
     const cur = this.registry.getTask(id);
@@ -4697,9 +5001,17 @@ export class TaskManager {
    */
   async dispatch(id: string, options: DispatchOptions = {}): Promise<DispatchOutcome> {
     await this.titling.get(id);
+    if (!liveRun.allowsStart()) return { ok: false, error: new LiveRunDraining().message, draining: true };
     // Read only AFTER the wait - the task may have been cancelled or removed during it.
     const found = this.registry.getTask(id);
     if (!found) return { ok: false, error: "no such task" };
+    if (capabilitiesFor(found.agent).interactiveDispatchOnly) {
+      const refused = dispatchHarnessUnavailable(found.agent, options.operatorRequest === true && plainInteractiveDispatch({
+        kind: found.kind, repoRoot: found.repoRoot, extraCount: found.extraRepos.length,
+        requiresLaunchOptions: Boolean(found.scheduleId || found.personaId || found.workflowId || found.advisorModel || options.missionMcp || options.defaultModel),
+      }));
+      if (refused) return { ok: false, error: refused, task: found };
+    }
     if (worktreeCleanupReserved(this.cleanupPaths(found))) {
       return { ok: false, error: "automatic cleanup currently owns a task checkout", task: found };
     }
@@ -4725,6 +5037,14 @@ export class TaskManager {
       return { ok: false, error: RESIDENT_TASK_REFUSAL, task: t };
     }
     if (t.status === "backlog" || (t.status === "failed" && !t.worktreePath)) {
+      if (taskHoldsLaunchResources(t)) return { ok: false, error: RETAINED_LAUNCH_RESOURCES_REFUSAL, task: t };
+      if (t.sourceClose || isTaskSourceCloseInFlight(id)) {
+        return {
+          ok: false,
+          error: "task has an unfinished upstream source close - finish or dismiss recovery before dispatching",
+          task: t,
+        };
+      }
       // The operator's launch hold (Pause all, or a priority session), by the same inversion
       // and with its own claim: only a launch that claims `overridePauseHold` gets through it.
       // Asked after the kind and Disabled refusals, which outrank it, and before dependencies.
@@ -4778,6 +5098,13 @@ export class TaskManager {
           const current = this.registry.getTask(id);
           if (!current || current.status !== t.status || this.dependencyBlockers(current).length > 0) {
             return { ok: false, error: "task changed while it was being dispatched", task: current ?? t };
+          }
+          if (current.sourceClose || isTaskSourceCloseInFlight(id)) {
+            return {
+              ok: false,
+              error: "task has an unfinished upstream source close - finish or dismiss recovery before dispatching",
+              task: current,
+            };
           }
           // The plan was made on the task as it stood before GitHub answered. An edit meanwhile
           // can remove or replace the stacked dependency - or stamp one - and still leave the
@@ -4840,6 +5167,7 @@ export class TaskManager {
       // The launch hold asked again, in front of the launch: stacked readiness above can wait
       // on GitHub, and Pause all or a priority session may have begun meanwhile. The same claim
       // and the same refusal as the first check.
+      if (!liveRun.allowsStart()) return { ok: false, error: new LiveRunDraining().message, task: this.registry.getTask(id) ?? t, draining: true };
       const heldNow = options.overridePauseHold === true ? null : this.launchHold();
       if (heldNow) return { ok: false, error: heldNow, task: this.registry.getTask(id) ?? t, launchHeld: true };
       void this.dispatcher.dispatch(id, launch);
@@ -4874,7 +5202,9 @@ export class TaskManager {
     // that is not redundancy: this is the answer the operator's click and the autopilot's
     // pass both read, and that one is the backstop for every door that does not come
     // through here. Null for every other kind, so nothing else changes.
-    return planDispatchBlock(t) ?? grillFirstDispatchBlock(t);
+    // An agent setup task's skill gate asks the same question at the same door: a setup skill
+    // turned off since filing, or a harness its invocation no longer matches, leaves it here.
+    return planDispatchBlock(t) ?? grillFirstDispatchBlock(t) ?? repoSetupDispatchBlock(t);
   }
 
   /** Re-run readiness for the same reserved provider attempt without minting a retry. */
@@ -4931,6 +5261,7 @@ export class TaskManager {
     if (task.sessionId || task.status !== "running") {
       return { ok: false, error: "Pipeline task is not waiting for its initial host", task };
     }
+    if (!liveRun.allowsStart()) return { ok: false, error: new LiveRunDraining().message, task, draining: true };
     void this.dispatcher.dispatch(id);
     return { ok: true, task };
   }
@@ -4944,6 +5275,8 @@ export class TaskManager {
 
   /** Reserve and launch the one Mission Control-owned successor to a retryable failure. */
   async retryPipelineAttempt(id: string, input: PipelineRetry): Promise<PipelineRecoveryOutcome> {
+    if (!liveRun.allowsStart()) return { ok: false, code: "task_conflict", error: new LiveRunDraining().message };
+    using _operation = liveRun.track();
     const task = this.registry.getTask(id);
     if (!task) return { ok: false, code: "task_conflict", error: "no such task" };
     if (!conductorIntegrationEnabled()) {
@@ -4965,6 +5298,9 @@ export class TaskManager {
       return { ok: false, code: "unsupported_provider", error: "the provider has no Engineer lifecycle", task };
     }
     const capability = await lifecycle.capability();
+    const drainRefusal = (): string | null => liveRun.allowsStart() ? null : new LiveRunDraining().message;
+    const afterCapability = drainRefusal();
+    if (afterCapability) return { ok: false, code: "task_conflict", error: afterCapability, task };
     if (!authorized()) {
       return pipelineRecoveryConsentFailure(task);
     }
@@ -4984,6 +5320,7 @@ export class TaskManager {
       lifecycle,
       capabilities: capability.value,
       authorized,
+      beforeReserve: drainRefusal,
     });
     if (!prepared.ok) return { ...prepared, task };
     const recoveryAttempt = prepared.commission.recovery?.attempt;
@@ -5027,6 +5364,7 @@ export class TaskManager {
         });
         if (completed) this.registry.upsertPipelineCommission(completed);
       } else {
+        liveRun.assertCanStart();
         const replacing = updatePipelineCommissionRecovery({
           commissionId: prepared.commission.id,
           attempt: recoveryAttempt,
@@ -5035,6 +5373,7 @@ export class TaskManager {
         });
         if (replacing) this.registry.upsertPipelineCommission(replacing);
         try {
+          liveRun.assertCanStart();
           if (task.sessionId) {
             const replaced = await this.stopPipelineEngineerHost(id, task.sessionId);
             const current = this.registry.getTask(id);
@@ -5052,6 +5391,7 @@ export class TaskManager {
           if (!authorized()) {
             return pipelineRecoveryConsentFailure(this.registry.getTask(id) ?? task);
           }
+          liveRun.assertCanStart();
           if (task.homeName) {
             const stopped = await killHome(
               task.homeName,
@@ -5096,8 +5436,10 @@ export class TaskManager {
               task: launchTask ?? task,
             };
           }
+          liveRun.assertCanStart();
           await this.dispatcher.dispatch(id);
         } catch (error) {
+          if (error instanceof LiveRunDraining) throw error;
           const message = error instanceof Error ? error.message : String(error);
           persistHostFailure(message);
           return { ok: false, code: "host_launch_failure", error: message, task: this.registry.getTask(id) ?? task };
@@ -5115,6 +5457,9 @@ export class TaskManager {
       }
       const outcome = pipelineRecoveryOutcomeFor(latest.recovery);
       return outcome.ok ? { ok: true, task: current } : { ...outcome, task: current };
+    } catch (error) {
+      if (!(error instanceof LiveRunDraining)) throw error;
+      return { ok: false, code: "task_conflict", error: error.message, task: this.registry.getTask(id) ?? task };
     } finally {
       this.pipelineRecoveries.delete(recoveryKey);
     }
@@ -5307,6 +5652,34 @@ export class TaskManager {
     patch: UpdateTask,
     options: { backlogOnly?: boolean; commitIf?: (current: Task) => boolean } = {},
   ): Promise<Ok & { task?: Task; before?: Task }> {
+    // Support durable annotation-only work stream move on a pruned terminal task without
+    // resurrecting resources or re-admitting the pruned task into Registry.tasks.
+    if (
+      !options.backlogOnly &&
+      !this.registry.getTask(id) &&
+      !patch.previewOnly &&
+      isAnnotationOnlyUpdate(patch) &&
+      Object.keys(patch).length === 1 &&
+      "workStreamId" in patch
+    ) {
+      const durable = getDurableTask(id);
+      if (!durable) return { ok: false, error: "no such task" };
+      if (options.commitIf && !options.commitIf(durable)) {
+        return { ok: false, error: COMMIT_PRECONDITION_FAILED };
+      }
+      const targetStreamId = patch.workStreamId ?? null;
+      const moved = this.workStreams
+        ? this.workStreams.movePrunedTask(id, targetStreamId)
+        : movePrunedTaskMembership({
+            taskId: id,
+            targetWorkStreamId: targetStreamId,
+            refreshSession: (sessionId, movedTaskId, streamId) => {
+              this.registry.refreshSessionWorkStream(sessionId, movedTaskId, streamId);
+            },
+          });
+      if (!moved.ok) return moved;
+      return { ok: true, task: getDurableTask(id) ?? { ...durable, workStreamId: targetStreamId, updatedAt: Date.now() } };
+    }
     // Preparation can await tool availability or the plan-storage lock after reading its base
     // row, and writing the prepared row would undo anything written meanwhile, a dispatch
     // included. A dashboard edit prepares once more from the newer row, which re-runs every
@@ -5322,6 +5695,10 @@ export class TaskManager {
       if (current === prepared.base) {
         // Checked in the same synchronous step as the write, so nothing can land in between.
         if (options.commitIf && !options.commitIf(current)) return { ok: false, error: COMMIT_PRECONDITION_FAILED };
+        if (!patch.previewOnly && "workStreamId" in patch && patch.workStreamId !== undefined) {
+          const checked = this.validateExplicitWorkStream(patch.workStreamId);
+          if (!checked.ok) return { ok: false, error: checked.error };
+        }
         if (!patch.previewOnly) this.registry.upsertTask(prepared.task);
         return { ok: true, task: prepared.task, ...(patch.previewOnly ? { before: prepared.base } : {}) };
       }
@@ -5379,6 +5756,9 @@ export class TaskManager {
     await this.titling.get(id);
     const t = this.registry.getTask(id);
     if (!t) return { ok: false, error: "no such task" };
+    if (patch.agent !== undefined && patch.agent !== t.agent && capabilitiesFor(patch.agent).interactiveDispatchOnly) {
+      return { ok: false, error: dispatchHarnessUnavailable(patch.agent, false)! };
+    }
     // A voice practice agent is one because of its labels, title and intent: its launch reads
     // them to run the scripted player instead of `claude` (`voice-practice/launch.ts`), and its
     // cleanup reads them to find it. Voice practice owns these tasks, so no edit may change that.
@@ -5457,19 +5837,28 @@ export class TaskManager {
     if (patch.callSign && !taskKindTakesCallSign(patch.kind ?? t.kind)) {
       return { ok: false, error: RESIDENT_CALL_SIGN_REFUSAL };
     }
+    if ("workStreamId" in patch) {
+      if (taskKindCreator(patch.kind ?? t.kind) === "resident-launch") {
+        return { ok: false, error: "Resident tasks stay in Default and cannot be moved." };
+      }
+      const checked = this.validateExplicitWorkStream(patch.workStreamId ?? null);
+      if (!checked.ok) return { ok: false, error: checked.error };
+    }
     const intent = patch.intent?.trim() ?? t.intent;
     const title = patch.title?.trim();
     // No edit makes a task a practice agent: the identity is the practice start's to write
     // (`createVoicePracticeAgent`), and a practice agent itself is refused any edit above.
     // Judged on the values the row will store, as `create` judges them, so padding cannot hide it.
     const storedTitle = title === undefined ? t.title : title || deriveTitle(intent);
-    if (isVoicePracticeTask({ labels: patch.labels ?? t.labels, title: storedTitle, intent })) {
+    const identity = { labels: patch.labels ?? t.labels, title: storedTitle, intent };
+    if (isVoicePracticeTask(identity)) {
       return { ok: false, error: VOICE_PRACTICE_IDENTITY_REFUSAL };
     }
-    // So giving any task a practice call sign is refused; a task that already held one from before
+    // Giving a task a reserved call sign is refused; a task that already held one from before
     // the names were kept may still be saved with it, so an unrelated edit never forces a rename.
-    if (patch.callSign && normalizeSpokenName(patch.callSign) !== normalizeSpokenName(t.callSign ?? "") && isReservedCallSign(patch.callSign)) {
-      return { ok: false, error: reservedCallSignRefusal(patch.callSign) };
+    if (patch.callSign && normalizeSpokenName(patch.callSign) !== normalizeSpokenName(t.callSign ?? "")) {
+      const refusal = callSignReservationRefusal(identity, patch.callSign);
+      if (refusal) return { ok: false, error: refusal };
     }
     const agent = patch.agent ?? t.agent;
     const agentChanged = agent !== t.agent;
@@ -5501,10 +5890,13 @@ export class TaskManager {
         : this.personaProblem(kind, personaId);
       if (problem) return { ok: false, error: problem };
     }
-    // The repo set is replaced wholesale when named, and left alone otherwise. Safe to
-    // rebuild the entries from roots because the status guard above has already refused
-    // any patch that is not annotation on a task that left the backlog - so nothing here
-    // has a provisioned worktree to lose.
+    // A drained backlog task can still own checkouts. Both the repository roots and their
+    // order address the retained worktrees, so only a reclaimed task can replace them.
+    const changesRepositories = patch.extraRepoRoots !== undefined
+      || (patch.repoRoot !== undefined && patch.repoRoot !== t.repoRoot);
+    if (changesRepositories && taskHoldsLaunchResources(t)) {
+      return { ok: false, error: "reclaim the retained terminal or worktrees before editing the task's repositories" };
+    }
     const extraRepos =
       patch.extraRepoRoots === undefined
         ? t.extraRepos
@@ -5687,6 +6079,7 @@ export class TaskManager {
       // Like model and effort, this is provisioning intent: it can change while shelved
       // and is frozen once the session that will carry the binding has launched.
       workflowId,
+      ...(patch.workStreamId === undefined ? {} : { workStreamId: patch.workStreamId }),
       updatedAt: Date.now(),
     };
     // When the saved prompt's text changed, and only then: the editable intent's carry-over
@@ -5782,6 +6175,10 @@ export class TaskManager {
         };
       }
     }
+    if ("workStreamId" in input.set && input.set.workStreamId !== undefined) {
+      const checked = this.validateExplicitWorkStream(input.set.workStreamId);
+      if (!checked.ok) return { ok: false, error: checked.error };
+    }
     const tasks = prepared.map(({ task }) => task);
     this.registry.upsertTasks(tasks);
     return { ok: true, tasks };
@@ -5807,6 +6204,14 @@ export class TaskManager {
         return {
           ok: false,
           error: `"${t.title}" is ${t.status}, not in the backlog`,
+          removed: [],
+          failed: [],
+        };
+      }
+      if (isTaskSourceCloseInFlight(id)) {
+        return {
+          ok: false,
+          error: `"${t.title}" has an upstream source close in progress - wait for it to finish`,
           removed: [],
           failed: [],
         };
@@ -5845,7 +6250,7 @@ export class TaskManager {
     source: TaskSourceRef,
     expected: SourceContent,
     content: SourceContent,
-    persist: () => void,
+    persist: (kindDefaults: SourceKindDefaults | undefined) => void,
     stillCurrent: () => boolean,
     relates = false,
     /**
@@ -5854,21 +6259,59 @@ export class TaskManager {
      * leaves the stored parent as it is.
      */
     parent?: TaskSourceRef | null,
-  ): Promise<Ok & { refused?: boolean; cycle?: boolean }> {
+    /** A different kind requires the source defaults that describe its current provenance. */
+    kindDefaults?: SourceKindDefaults,
+  ): Promise<Ok & { refused?: boolean; cycle?: boolean; kindRefusal?: boolean }> {
     await this.titling.get(id);
     const task = this.registry.getTask(id);
     if (!task || !canRefreshSourceTask(task) || this.assigningTasks.has(id)
       || taskWorkEpisodeForTask(id) || historicalTaskWorkEpisodeBindingsForTask(id).length > 0) {
       return { ok: false, error: "the task has started, is being assigned, or is no longer in the backlog" };
     }
-    const local = localSourceContent(task, relates ? { sourceId: source.sourceId, tasks: this.sourceRelationTasks(task) } : null);
-    if (task.source?.sourceId !== source.sourceId || task.source.externalId !== source.externalId
+    const readLocal = () => localSourceContent(task,
+      relates ? { sourceId: source.sourceId, tasks: this.sourceRelationTasks(task) } : null,
+      expected.kind !== undefined);
+    const local = readLocal();
+    if (!sameSourceRef(task.source, source)
       || !sameSourceContent(local, expected) || !stillCurrent()) {
       return { ok: false, error: "the task or source changed; sweep again before applying this update" };
     }
     const sourceParent = parent === undefined ? task.sourceParent : parent;
     const changed = !sameSourceContent(local, content)
       || !sameSourceRef(sourceParent, task.sourceParent);
+    const { blockedBy: _blockedBy, kind, ...fields } = content;
+    let kindEdit = task;
+    if (kind !== undefined && kind !== task.kind) {
+      if (!kindDefaults) {
+        return { ok: false, kindRefusal: true, error: "the source did not supply kind provenance" };
+      }
+      const inheritsAgent = kindDefaults.agent === task.agent
+        && task.model === null && task.effort === null && task.advisorModel === null;
+      const inheritsWorkflow = kindDefaults.workflowId === task.workflowId;
+      const agent = inheritsAgent ? resolveTaskAgent(kind) : task.agent;
+      let workflowId = task.workflowId;
+      if (inheritsWorkflow) {
+        try {
+          workflowId = this.prepareCreationPolicy({ kind }).workflowId;
+        } catch (error) {
+          if (error instanceof PlanStoreError) return { ok: false, kindRefusal: true, error: error.message };
+          throw error;
+        }
+      }
+      const prepared = await this.prepareUpdate(id, { kind, agent, workflowId });
+      if (this.registry.getTask(id) !== task || this.assigningTasks.has(id)
+        || taskWorkEpisodeForTask(id) || historicalTaskWorkEpisodeBindingsForTask(id).length > 0
+        || !sameSourceContent(readLocal(), expected) || !stillCurrent()) {
+        return { ok: false, error: "the task or source changed; sweep again before applying this update" };
+      }
+      if (!prepared.ok) return { ...prepared, kindRefusal: true };
+      kindEdit = prepared.task;
+      kindDefaults = {
+        fallback: kindDefaults.fallback,
+        ...(inheritsAgent && { agent }),
+        ...(inheritsWorkflow && { workflowId }),
+      };
+    }
     let dependencies = task.dependencies;
     if (relates && content.blockedBy && !sameSourceContent({ ...local, blockedBy: content.blockedBy }, local)) {
       try {
@@ -5881,10 +6324,9 @@ export class TaskManager {
         throw error;
       }
     }
-    const { blockedBy: _blockedBy, ...fields } = content;
-    const next: Task = { ...task, ...fields, dependencies, sourceParent, updatedAt: Date.now() };
+    const next: Task = { ...kindEdit, ...fields, dependencies, sourceParent, updatedAt: Date.now() };
     const displaced = inTransaction(() => {
-      persist();
+      persist(kindDefaults);
       return changed ? dbUpsertTask(next) : [];
     });
     if (changed) this.registry.publishPersistedTask(next, displaced);
@@ -6051,6 +6493,8 @@ export class TaskManager {
    * window they hold open is where this method's ordering rules can be broken.
    */
   async assign(id: string, sessionId: string, opts: AssignOptions = {}): Promise<AssignOutcome> {
+    using _operation = liveRun.track();
+    if (!liveRun.allowsStart()) return { ok: false, error: new LiveRunDraining().message, scope: "task" };
     const found = this.registry.getTask(id);
     if (!found) return { ok: false, error: "no such task", scope: "task" };
     // First, as in `dispatch`: an older row gets its work unit before this assign reads it.
@@ -6058,6 +6502,7 @@ export class TaskManager {
     if (t.status !== "backlog") {
       return { ok: false, error: `task is ${t.status}, not in the backlog`, scope: "task" };
     }
+    if (taskHoldsLaunchResources(t)) return { ok: false, error: RETAINED_LAUNCH_RESOURCES_REFUSAL, scope: "task" };
     if (!taskKindAllowsBacklog(t.kind)) {
       return { ok: false, error: taskKindBacklogRefusal(t.kind), scope: "task" };
     }
@@ -6097,6 +6542,13 @@ export class TaskManager {
     // on one path only is the drift this whole feature is built to avoid.
     if (refusedAsDisabled(t, opts.overrideDisabled)) {
       return { ok: false, error: DISABLED_REFUSAL, scope: "task" };
+    }
+    if (t.sourceClose || isTaskSourceCloseInFlight(id)) {
+      return {
+        ok: false,
+        error: "task has an unfinished upstream source close - finish or dismiss recovery before assigning",
+        scope: "task",
+      };
     }
     const held = opts.overridePauseHold === true ? null : this.launchHold();
     if (held) return { ok: false, error: held, scope: "task" };
@@ -6225,8 +6677,13 @@ export class TaskManager {
     // offer it as a target; refuse it here too, so the API can't route around a rule
     // the operator can see being applied on screen.
     // A message-mode question counts too: its agent is waiting on the answer
-    // just as surely, and reassigning underneath it would lose the work it reconciles.
-    if (questionsAwaitingOperator(s) > 0) {
+    // just as surely, and reassigning underneath it would lose the work it reconciles. So does a
+    // plan form the operator snoozed: not amber, but its agent is stopped on an unapproved plan.
+    if (
+      questionsAwaitingOperator(s) > 0
+      || heldBySnoozedPlan(s)
+      || this.registry.pendingReviews(s.id).some((r) => this.registry.reviewStillApplies(r))
+    ) {
       return {
         ok: false,
         error: "that agent has a review waiting on you - clear it first",
@@ -6277,11 +6734,23 @@ export class TaskManager {
     // with the checkout intact rather than after it was reset.
     const workflowEvidence = this.workflowEvidenceEnabledForTask(t);
     const grillsFirst = taskGrillsFirst(t);
-    const requiresSubmissionTool = t.kind === "scout" || workflowEvidence || !!t.planInputs?.length || grillsFirst;
-    const mcpDescriptor = requiresSubmissionTool
+    const kindTools = assignmentKindMissionMcpTools(t.kind);
+    const requiresSubmissionTool = kindTools.length > 0 || workflowEvidence || !!t.planInputs?.length || grillsFirst;
+    const usesInstalledExtension = capabilitiesFor(s.agent).missionTools?.mechanism === "installed-extension";
+    if (requiresSubmissionTool && usesInstalledExtension) {
+      const tools = await (this.startupDeps.missionTools ?? missionToolsAvailability)(s.agent);
+      if (!tools.available) {
+        return {
+          ok: false,
+          error: tools.reason ?? "Required Mission Control tools are unavailable.",
+          scope: "task",
+        };
+      }
+    }
+    const mcpDescriptor = requiresSubmissionTool && !usesInstalledExtension
       ? await (opts.missionMcpDescriptor ?? missionMcpDescriptor)(s.cwd ?? undefined)
       : null;
-    if (requiresSubmissionTool && !mcpDescriptor) {
+    if (requiresSubmissionTool && !usesInstalledExtension && !mcpDescriptor) {
       return {
         ok: false,
         error: t.kind === "scout"
@@ -6291,6 +6760,10 @@ export class TaskManager {
           : grillsFirst && !workflowEvidence
             ? "this task starts with Grill me first, but Mission Control's MCP server is not built on this "
               + "machine, so the agent could not ask its questions"
+          : kindTools.length > 0
+            ? `this is a bugfix task${workflowEvidence ? " with a workflow that accepts evidence" : ""}, `
+              + "and Mission Control's MCP server is not built on this machine, so the agent could not "
+              + `${workflowEvidence ? "ask the operator which fix path to take or register workflow evidence" : "ask the operator which fix path to take"}`
           : "this workflow accepts image evidence, but Mission Control's MCP server is not built on this machine",
         scope: "task",
       };
@@ -6307,7 +6780,7 @@ export class TaskManager {
     // MCP server is a child it spawned at launch, so the file on disk only speaks for it while
     // the two are the same build - see `verifyMissionMcpToolsForRunningSession`. Interrogating
     // the current file after a rebuild would report on a process this agent is not using.
-    if (requiresSubmissionTool) {
+    if (requiresSubmissionTool && !usesInstalledExtension) {
       // Handed the descriptor resolved just above rather than a second resolution of it, so
       // this reports on the very bundle the check above admitted - and asked about EVERY tool
       // this assignment needs rather than one of them. The two requirements are independent:
@@ -6321,7 +6794,7 @@ export class TaskManager {
           opts.verifyMissionMcpToolsForRunningSession ?? verifyMissionMcpToolsForRunningSession
         )(
           [
-            ...(t.kind === "scout" ? [SUBMIT_SCOUT_ARTIFACTS_TOOL] : []),
+            ...kindTools,
             ...(t.planInputs?.length ? ["read_plan" as const] : []),
             ...(workflowEvidence ? [SUBMIT_WORKFLOW_EVIDENCE_TOOL] : []),
             ...grillFirstMissionMcpTools(t),
@@ -6335,15 +6808,19 @@ export class TaskManager {
       if (!published.ok) {
         return {
           ok: false,
-          // Names what this assignment needed, so a scout that also carries a workflow does
-          // not report only half of why it was refused.
+          // Names what this assignment needed, so a scout or bugfix task that also carries a workflow
+          // does not report only half of why it was refused.
           error: t.kind === "scout"
             ? `this is a scout${workflowEvidence ? " with a workflow that accepts evidence" : ""}, `
               + `and ${published.reason}, so the agent could not hand over what the task needs to finish`
             : grillsFirst && !workflowEvidence
               ? `this task starts with Grill me first, and ${published.reason}`
+            : kindTools.length > 0
+              ? `this is a bugfix task${workflowEvidence ? " with a workflow that accepts evidence" : ""}, `
+                + `and ${published.reason}, so the agent could not `
+                + `${workflowEvidence ? "ask the operator which fix path to take or register workflow evidence" : "ask the operator which fix path to take"}`
               : `this workflow accepts image evidence, and ${published.reason}`,
-          scope: "task",
+          scope: published.cause === "stale-session" ? "session" : "task",
         };
       }
     }
@@ -6441,7 +6918,9 @@ export class TaskManager {
       !fresh ||
       !fresh.instrumented ||
       fresh.state !== "idle" ||
-      questionsAwaitingOperator(fresh) > 0
+      questionsAwaitingOperator(fresh) > 0 ||
+      heldBySnoozedPlan(fresh) ||
+      this.registry.pendingReviews(fresh.id).some((r) => this.registry.reviewStillApplies(r))
     ) {
       return { ok: false, error: "that agent stopped being idle - try again", scope: "session" };
     }
@@ -6459,7 +6938,25 @@ export class TaskManager {
         scope: "session",
       };
     }
+    const taskBeforeReset = this.registry.getTask(t.id);
+    if (!taskBeforeReset || taskBeforeReset.status !== "backlog") {
+      return {
+        ok: false,
+        error: taskBeforeReset ? `task is ${taskBeforeReset.status}, not in the backlog` : "no such task",
+        scope: "task",
+      };
+    }
+    if (taskBeforeReset.sourceClose || isTaskSourceCloseInFlight(t.id)) {
+      return {
+        ok: false,
+        error: "task has an unfinished upstream source close - finish or dismiss recovery before assigning",
+        scope: "task",
+      };
+    }
 
+    // Admit the reset separately from the task's prompt. Once the reset starts, finish
+    // retiring the old conversation's work even if the deadline later refuses the prompt.
+    if (!liveRun.allowsStart()) return { ok: false, error: new LiveRunDraining().message, scope: "task" };
     const done = await reset(s);
     if (!done.ok) {
       return { ok: false, error: `could not reset that agent's checkout - ${done.error}`, scope: "session" };
@@ -6502,6 +6999,13 @@ export class TaskManager {
         scope: "task",
       };
     }
+    if (ready.sourceClose || isTaskSourceCloseInFlight(t.id)) {
+      return {
+        ok: false,
+        error: "task has an unfinished upstream source close - finish or dismiss recovery before assigning",
+        scope: "task",
+      };
+    }
     const blockers = this.dependencyBlockers(ready);
     if (blockers.length > 0) {
       return {
@@ -6510,6 +7014,11 @@ export class TaskManager {
         scope: "task",
       };
     }
+
+    // The reset put this checkout on the latest default branch, detached. Give the task its own
+    // branch there, as a dispatched one gets. A checkout the reset left on its default branch is
+    // somebody's main checkout, and stays on it.
+    if (done.detached && done.root) await startTaskBranch(done.root, slugify(ready.title), taskShortId(ready.id));
 
     // Type the prompt BEFORE claiming the task: if the pane refuses (it is locked, or
     // the agent died between the drop and here) the task must stay in the backlog,
@@ -6642,7 +7151,7 @@ export class TaskManager {
           : shaping.section && paneToken(receiving) !== shapedPane ? "moved to another pane"
           : receiving.state !== "idle" ? `became ${receiving.state.replace("_", " ")}`
           : leftIdle ? "took a turn"
-          : receiving.pendingReviews > 0 ? "got a review waiting on you"
+          : receiving.pendingReviews > 0 || this.registry.pendingReviews(receiving.id).some((r) => this.registry.reviewStillApplies(r)) ? "got a review waiting on you"
           : null;
         return changed && `that agent ${changed} while the task's context was being shaped, so it was not typed - hand it over again`;
       };
@@ -6687,6 +7196,9 @@ export class TaskManager {
       // callback runs inside it, so neither is bound to resolve `{ ok: false }` rather than
       // reject; the dispatcher's seam guards the same risk the same way.
       let r: InjectResult;
+      // A terminal turn stays owned by the timed drain from the pane write until the
+      // agent's pickup is observed, as `/send` and `/inject` retain theirs.
+      let releaseSubmission: (() => void) | undefined;
       try {
         // Delivered the contract that defers a shape task's tickets to its merge: stamp it, as
         // the dispatch seam does.
@@ -6695,12 +7207,29 @@ export class TaskManager {
           this.registry.getSession(s.id) ?? s,
           withTaskContext(unshapedTurn, shaping.section),
           undefined,
-          () => taskPlanInputProblem(ready) ?? this.registry.promptResourceBlockerForSession(s.id) ?? sessionChanged(),
+          (phase) => {
+            // Once pasted, complete that admitted write even if the live deadline has passed.
+            // Refusing Enter on expiry would leave the prompt liable to be pasted twice.
+            if (phase !== "submit" && !liveRun.allowsStart()) return new LiveRunDraining().message;
+            const liveTask = this.registry.getTask(t.id);
+            if (!liveTask || liveTask.status !== "backlog" || liveTask.sourceClose || isTaskSourceCloseInFlight(t.id)) {
+              return "task is no longer eligible for assignment";
+            }
+            return taskPlanInputProblem(ready) ?? this.registry.promptResourceBlockerForSession(s.id) ?? sessionChanged();
+          },
+          (phase) => {
+            liveRun.assertCanStart();
+            if (phase === "write") releaseSubmission = this.pendingTurns?.retainTerminalSubmission?.(s.id, Date.now());
+          },
         );
       } catch (err) {
+        // The write callback may already have run. A transport exception cannot prove
+        // that nothing reached the pane. Release only on a known non-paste or submit refusal.
         discardScoutPromptBoundary(boundary);
+        if (err instanceof LiveRunDraining) return { ok: false, error: err.message, scope: "session" };
         throw err;
       }
+      if (r.pasted === false || r.submitRefused) releaseSubmission?.();
       // The boundary is discarded on anything short of a VERIFIED submit, which is a wider
       // refusal than the task's own. `injectPrompt` returns `{ ok: true, submitVerified: false }`
       // on two reachable paths - a harness that renders no pending-paste placeholder, and a run
@@ -6715,8 +7244,8 @@ export class TaskManager {
       // wrong the other way is an archive anchored into a conversation that never started.
       if (!r.ok || !r.submitVerified) discardScoutPromptBoundary(boundary);
       if (!r.ok) {
-        // Nothing was typed, and the task stays droppable. A boundary left behind would claim
-        // an episode saw a task that is still sitting in the backlog.
+        // A drain refusal occurs before paste. Other guards can still refuse submission.
+        // Discard the boundary in both cases because the pane did not confirm the turn.
         return { ok: false, error: r.error ?? "could not type into the agent's pane", scope: "session" };
       }
 
@@ -6844,10 +7373,16 @@ export class TaskManager {
 
   /** Stop only an agent this task launched, leaving assigned operator sessions alone. */
   private async quiesceLaunchedAgentBeforeCapture(t: Task): Promise<void> {
-    const session = t.sessionId ? this.registry.getSession(t.sessionId) : undefined;
+    // A provisional SDK launch can show an operator question before its task binds.
+    const provisional = liveRun.deadline !== null && t.status === "dispatching" &&
+      !t.sessionId && !providerOwnsTaskCompletion(t.kind);
+    const pendingId = provisional ? this.supervisor?.liveSessionForTask(t.id) : null;
+    const id = t.sessionId ?? (pendingId && this.registry.sdkLaunchTaskId(pendingId) === t.id ? pendingId : null);
+    const session = id ? this.registry.getSession(id) : undefined;
     if ((!taskHasRepository(t) || taskHasWorktrees(t) || providerOwnsTaskCompletion(t.kind)) && session?.runtime === "sdk") {
       if (!this.supervisor) throw new Error("this build has no session supervisor");
-      if (this.supervisor.handleFor(session.id)) await this.supervisor.stop(session.id);
+      // Cancel, reschedule, reclaim and remove end the task's session, and with it Remote Control (D17).
+      if (this.supervisor.handleFor(session.id)) await this.supervisor.stop(session.id, { endRemoteControl: true });
     }
     if (!t.homeName) return;
     if (session) {
@@ -6911,8 +7446,16 @@ export class TaskManager {
    * the human stops the agent themselves if they want it stopped.
    */
   async cancel(id: string): Promise<Ok> {
-    const t = this.registry.getTask(id);
+    // The Registry bounds its finished-task history. A record can still be cancelled
+    // after it ages out, through the same reservation and archive checks as live tasks.
+    const t = this.registry.getTask(id) ?? getDurableTask(id);
     if (!t) return { ok: false, error: "no such task" };
+    if (t.status === "done") {
+      return { ok: false, error: "task is done and cannot be cancelled" };
+    }
+    if (isTaskSourceCloseInFlight(id)) {
+      return { ok: false, error: "a source close for this task is currently in progress - wait for it to finish" };
+    }
     const engineerReservation = t.kind === "pipeline"
       ? this.registry.requestPipelineEngineerReservationCancellation(id)
       : null;
@@ -6921,17 +7464,19 @@ export class TaskManager {
         id,
         { ok: false, error: "this task's resources are being cleaned up - try again in a moment" },
         () => this.cancelReserved(id, t),
+        t,
       );
     } finally {
       // A dispatch waiting on a dependency claim would otherwise wait the claim out, up to its
       // whole timeout, before it noticed this cancel. Stopped only once the task IS cancelled:
       // the stopped claim hands its slot over at once, and the dispatch must then find the
       // task settled and tear the tree down, never launch into it.
-      if (this.registry.getTask(id)?.status === "cancelled") this.worktrees.stopTaskClaims(id);
+      const cancelled = (this.registry.getTask(id) ?? getDurableTask(id))?.status === "cancelled";
+      if (cancelled) this.worktrees.stopTaskClaims(id);
       if (engineerReservation) {
         this.registry.finishPipelineEngineerReservationCancellation(
           id,
-          this.registry.getTask(id)?.status === "cancelled",
+          cancelled,
         );
       }
     }
@@ -6939,6 +7484,13 @@ export class TaskManager {
 
   /** `cancel`'s body, once the cleanup reservation is held. */
   private async cancelReserved(id: string, t: Task): Promise<Ok> {
+    const latest = this.registry.getTask(id) ?? getDurableTask(id) ?? t;
+    if (latest.status === "done") {
+      return { ok: false, error: "task is done and cannot be cancelled" };
+    }
+    if (isTaskSourceCloseInFlight(id)) {
+      return { ok: false, error: "a source close for this task is currently in progress - wait for it to finish" };
+    }
     const cancellationWarnings: string[] = [];
     const commission = this.registry.pipelineCommissionForTask(id);
     // Once Engineer handed off a specification, cancelling the Task applies to the later
@@ -6969,7 +7521,7 @@ export class TaskManager {
             error: "the provider Engineer run reservation did not produce a cancellable run",
           };
         }
-        return await this.cancelReserved(id, this.registry.getTask(id) ?? t);
+        return await this.cancelReserved(id, this.registry.getTask(id) ?? getDurableTask(id) ?? t);
       }
       if (active?.engineerRunId && !["cancelled", "failed", "settled"].includes(active.state)) {
         const lifecycle = PIPELINE_PROVIDERS[authoringCommission.provider].engineerLifecycle;
@@ -7019,7 +7571,7 @@ export class TaskManager {
       // a still-running task would otherwise be rebound to the new episode while cancellation
       // already owns its resources. A teardown failure keeps those resources on this cancelled
       // row and remains retryable through Cancel.
-      const current = this.registry.getTask(id) ?? t;
+      const current = this.registry.getTask(id) ?? getDurableTask(id) ?? t;
       const now = Date.now();
       this.registry.upsertTask({
         ...current,
@@ -7046,7 +7598,7 @@ export class TaskManager {
     const archived = await this.settleArchivesBeforeTeardown(id);
     this.autoCompleted.delete(id);
     if (!archived.ok) {
-      const current = this.registry.getTask(id) ?? t;
+      const current = this.registry.getTask(id) ?? getDurableTask(id) ?? t;
       const now = Date.now();
       this.registry.upsertTask({
         ...current,
@@ -7071,7 +7623,7 @@ export class TaskManager {
       // Re-read before tearing down so we don't miss resources a concurrent dispatch
       // created during the stop/capture awaits. teardownWorktree also closes the terminal
       // home if it survived the direct stop above.
-      const teardownTarget = this.registry.getTask(id) ?? t;
+      const teardownTarget = this.registry.getTask(id) ?? getDurableTask(id) ?? t;
       await this.teardownWorktree(teardownTarget);
     } catch (error) {
       teardownError = error instanceof Error ? error.message : String(error);
@@ -7080,7 +7632,7 @@ export class TaskManager {
 
     // Merge onto the LATEST snapshot, not a stale one, so we don't resurrect fields
     // the dispatcher patched during the awaits.
-    const cur = this.registry.getTask(id) ?? t;
+    const cur = this.registry.getTask(id) ?? getDurableTask(id) ?? t;
     const now = Date.now();
     this.registry.upsertTask({
       ...cur,
@@ -7103,6 +7655,39 @@ export class TaskManager {
     return cancellationWarnings.length === 0
       ? { ok: true }
       : { ok: false, error: `task cancelled, but ${cancellationWarnings.join("; ")}` };
+  }
+
+  /** A resident without worktrees still owes a durable stop of this exact SDK session. */
+  completeReplacedResident(
+    id: string, outcome: string, sessionId: string,
+    joinCompletion?: CompletionInput["joinCompletion"],
+    onClosureCommitted?: CompletionInput["onClosureCommitted"],
+  ): Promise<Task | null> {
+    const task = this.registry.getTask(id);
+    if (task?.kind !== "resident" || task.sessionId !== sessionId || task.status !== "running") return Promise.resolve(null);
+    return this.runCompletion(id, {
+      outcome, closeSessionId: sessionId, joinCompletion, onClosureCommitted,
+      satisfyDependents: false, requireStopped: false, confirmIncompleteScout: false, inferredFrom: null,
+    });
+  }
+
+  /**
+   * Complete a system resident's task and close its SDK session (and managed episode, if any).
+   * A system resident has no worktrees and never surfaces in Session history for manual
+   * completion, so ending its run must close its session and end its managed episode in the
+   * same transaction instead of leaving an orphan session or a Recoverable history card.
+   */
+  completeSystemResident(id: string, outcome: string): Promise<Task | null> {
+    const task = this.registry.getTask(id);
+    if (!task || task.kind !== "resident" || !task.systemResident) return Promise.resolve(null);
+    return this.runCompletion(id, {
+      outcome,
+      closeSessionId: task.sessionId,
+      satisfyDependents: false,
+      requireStopped: false,
+      confirmIncompleteScout: false,
+      inferredFrom: null,
+    });
   }
 
   /**
@@ -7291,8 +7876,16 @@ export class TaskManager {
     if (this.reschedulingTasks.has(id)) {
       throw new TaskStatusConflictError("task is being rescheduled");
     }
+    if (isTaskSourceCloseInFlight(id)) {
+      throw new TaskStatusConflictError("a source close for this task is currently in progress - wait for it to finish");
+    }
     const t = this.registry.getTask(id);
     if (!t) return;
+    if (t.sourceClose) {
+      throw new TaskStatusConflictError(
+        "task has an unfinished upstream source close - finish or dismiss recovery before completing",
+      );
+    }
     if (t.kind === "pipeline" && t.pipelineCommissionId) {
       const commission = this.registry.pipelineCommission(t.pipelineCommissionId);
       const linkedKey = t.pipelineRun ? pipelineRunKeyOf(t.pipelineRun) : null;
@@ -7363,7 +7956,6 @@ export class TaskManager {
         requestedAt: now,
         deadlineAt: now + MISSION_SESSION_CLOSURE_DEADLINE_MS,
       } : null, join?.persist);
-      this.registry.publishPersistedTask(updated, displaced);
       // Armed HERE, beside the write, and that placement is the invariant: a closure row is
       // never committed without something scheduled to settle it.
       //
@@ -7377,6 +7969,8 @@ export class TaskManager {
       // The ordinary path pays one extra pass, which costs a stop attempt against a session
       // that is usually already exiting and refused by the guard at the top of the settle.
       this.scheduleMissionSessionClosureSweep(0);
+      if (closeSessionId) input.onClosureCommitted?.(closeSessionId);
+      this.registry.publishPersistedTask(updated, displaced);
     } else if (episode || join) {
       const displaced = inTransaction(() => {
         if (episode) {
@@ -7388,8 +7982,11 @@ export class TaskManager {
         if (episode && input.closeSessionId === episode.sessionId) endManagedEpisodeInTransaction(episode.id);
         return displaced;
       });
+      if (episode && input.closeSessionId === episode.sessionId) {
+        this.scheduleMissionSessionClosureSweep(0);
+        input.onClosureCommitted?.(episode.sessionId);
+      }
       this.registry.publishPersistedTask(updated, displaced);
-      if (episode && input.closeSessionId === episode.sessionId) this.scheduleMissionSessionClosureSweep(0);
     } else {
       this.registry.upsertTask(updated);
     }
@@ -7937,6 +8534,12 @@ export class TaskManager {
    * whose resources are still tracked must not become a backlog row on top of them.
    */
   async requeue(id: string): Promise<Ok> {
+    // An agent setup task is requeued under its repository's setup lock, so a requeue lands
+    // before or after a Start's or a launch's decision, never between its check and its filing.
+    return withRepoSetupTaskLock(id, () => this.requeueUnlocked(id));
+  }
+
+  private async requeueUnlocked(id: string): Promise<Ok> {
     const t = this.registry.getTask(id);
     if (!t) return { ok: false, error: "no such task" };
     const refusal = taskRequeueRefusal(t);
@@ -7961,9 +8564,9 @@ export class TaskManager {
     id: string,
     conflict: T,
     fn: () => Promise<T>,
+    task = this.registry.getTask(id),
   ): Promise<T> {
     if (this.cleanupReservations.has(id) || transferForTask(id)) return conflict;
-    const task = this.registry.getTask(id);
     if (task) {
       const episode = episodeForTask(task);
       if ((episode && episode.state !== "ended") || managedCheckoutHeld(task)) return conflict;
@@ -7976,9 +8579,24 @@ export class TaskManager {
     }
   }
 
+  /**
+   * Automatic worktree cleanup's holding area, for retention's removal of a disposable Git
+   * checkout. Set once by the daemon; absent, retention removes checkouts as it always has.
+   */
+  private checkoutHolding: CheckoutHolding | null = null;
+
+  useCheckoutHolding(holding: CheckoutHolding): void {
+    this.checkoutHolding = holding;
+  }
+
   /** Is some destructive path already holding this task? Read by the non-destructive guards. */
   taskCleanupIsReserved(id: string): boolean {
     return this.cleanupReservations.has(id);
+  }
+
+  /** Is an assignment currently holding this task? Read by interactive source-close admission. */
+  taskIsBeingAssigned(id: string): boolean {
+    return this.assigningTasks.has(id);
   }
 
   private cleanupPaths(task: Task): string[] {
@@ -8007,13 +8625,13 @@ export class TaskManager {
 
   /**
    * A quarantined slot whose task was deleted has no archive left to capture and no task that
-   * will ever settle, so under Lease-owned slot state it is rebuilt like any lease-free slot.
+   * will ever settle, so it is rebuilt like any lease-free slot.
    * The rebuild's own checks still refuse while a process occupies it or a row references it.
    */
   private async rebuildDeletedTaskSlot(slot: WorktreeSlotRow, taskId: string): Promise<void> {
     await this.withCleanupReservation(taskId, undefined, async () => {
       using reservation = reserveWorktreeCleanup([slot.path]);
-      if (!reservation || getDurableTask(taskId)) return;
+      if (!reservation || cleanupOwned([slot.path]) || getDurableTask(taskId)) return;
       const result = await this.worktrees.rebuildSlot(
         slot.id,
         `a task slot quarantine, after its task was deleted: ${slot.quarantineReason ?? "no reason was recorded"}`,
@@ -8029,16 +8647,15 @@ export class TaskManager {
   /**
    * Scan slot history too: a released task can already have left the board.
    *
-   * Under Lease-owned slot state this is how a task's quarantined slot is rebuilt, whatever
+   * This is how a task's quarantined slot is rebuilt, whatever
    * ended the task: its completion archive is captured first, and a slot whose archive cannot
    * be captured is held, with `held_reason` saying why, and tried again on the next pass. That
-   * is the pool's only hold, and a held slot uses none of the pool's capacity.
+   * protects the task's unsaved work. Held slots use none of the pool's capacity.
    */
   async destroyTerminalQuarantines(): Promise<void> {
     if (worktreeCleanupReportOnly()) return;
-    const leaseOwned = leaseOwnedSlotState();
     for (const slot of this.worktrees.store.slots()) {
-      if (slot.state !== "quarantined") continue;
+      if (slot.state !== "quarantined" || slot.quarantineCategory === ENV_COPY_OWNERSHIP_QUARANTINE) continue;
       // Fork (slot resilience): a quarantine maintenance can restore by itself is left for it, so
       // this cleanup never deletes local work and a warm install the next pass would bring back.
       if (automaticallyRestorableQuarantine(slot)) continue;
@@ -8050,18 +8667,17 @@ export class TaskManager {
       if (kind !== "task" || !leaseId || !key || !owner || key !== taskOwnerKey(owner.taskId, owner.position)) continue;
       const original = getDurableTask(owner.taskId);
       if (!original) {
-        if (leaseOwned) await this.rebuildDeletedTaskSlot(slot, owner.taskId);
+        await this.rebuildDeletedTaskSlot(slot, owner.taskId);
         continue;
       }
       const settled = (task: Task) => (task.status === "done" && task.completedAt !== null) ||
-        ((task.status === "failed" || task.status === "cancelled") && task.sessionId === null &&
-          (leaseOwned || this.worktrees.store.slot(slot.id)?.killedTaskAttempt ===
-          killedTaskAttempt(task.id, task.dispatchedAt, leaseId)));
-      if (!settled(original)) continue;
+        ((task.status === "failed" || task.status === "cancelled") && task.sessionId === null);
+      if (!settled(original) || new ArchiveCaptureStore().heldForTask(original.id)) continue;
       const generation = taskResourceGeneration(original);
       const current = () => {
         const task = getDurableTask(owner.taskId);
-        if (worktreeCleanupReportOnly() || !task || !settled(task) || taskOwesWorktreeReturn(task) ||
+        if (worktreeCleanupReportOnly() || !task || !settled(task) || cleanupOwned([slot.path, ...this.cleanupPaths(task)]) ||
+            taskOwesWorktreeReturn(task) ||
             task.status !== original.status || task.completedAt !== original.completedAt ||
             taskResourceGeneration(task) !== generation) return false;
         const db = openDb();
@@ -8081,7 +8697,7 @@ export class TaskManager {
         if (!reservation || !current() || await this.backgroundWorktreeOccupancyBlocker(original, slot.path)) return;
         const archived = await this.settleArchivesBeforeTeardown(owner.taskId);
         if (!archived.ok) {
-          if (leaseOwned) this.worktrees.store.markArchiveHeld(slot.id, slot.version, archived.error ?? "the task's archive could not be captured");
+          this.worktrees.store.markArchiveHeld(slot.id, slot.version, archived.error ?? "the task's archive could not be captured");
           return;
         }
         if (slot.heldReason !== null) this.worktrees.store.clearArchiveHeld(slot.id);
@@ -8116,12 +8732,155 @@ export class TaskManager {
               const result = applyTaskSettlementInTransaction(db, { settled, expectedStatus: original.status,
                 expectedGeneration: generation, now, fingerprintProjection: projection });
               if (!result.applied) throw new Error("terminal task changed before prune intent");
-              return () => this.registry.publishPersistedTask(settled, result.displaced);
+              return () => this.registry.publishPersistedTask(result.task ?? settled, result.displaced);
             },
           },
         });
       });
     }
+  }
+
+  /** The Inbox names one completed checkout. Do not shut down a session, reclaim
+   * an attached repository or drop a branch to satisfy that selection. */
+  async cleanupTaskCheckout(issue: RecoveryIssue, target: CleanupTargetResult, action: "save" | "delete",
+    reviewed: () => boolean): Promise<CleanupTargetResult> {
+    const task = issue.ownership.kind === "task" && getDurableTask(issue.ownership.taskId);
+    const blocked = { ...target, outcome: "blocked", reason: "occupied" } as const;
+    const archives = this.archives;
+    if (!task || !archives || task.status !== "done" || task.sessionId || task.extraRepos.length ||
+        task.worktreePath !== issue.path || task.repoRoot !== issue.repoRoot || task.provider !== issue.recovery.checkout?.provider ||
+        (task.terminalResourceId && !task.homeName) || (task.provider === "git" &&
+          canonicalWorktreePath(worktreeSlotPath(task.id, 0)) !== issue.path)) return { ...blocked, reason: "changed" };
+    const generation = taskResourceGeneration(task);
+    const path = issue.path;
+    const captures = new ArchiveCaptureStore();
+    const retries = new Set(captures.forTask(task.id).filter(job => retryableCheckoutCapture(job, task.id, path))
+      .map(job => job.operationKey));
+    const pending = () => captures.forTask(task.id).some(job =>
+      job.status !== "published" && job.status !== "deleted" &&
+      !(retries.has(job.operationKey) && retryableCheckoutCapture(job, task.id, path)));
+    const current = () => {
+      const owner = getDurableTask(task.id);
+      if (!owner || owner.status !== "done" || owner.completedAt !== task.completedAt ||
+          taskResourceGeneration(owner) !== generation || transferForTask(task.id) || taskOwesWorktreeReturn(owner) ||
+          pending() || !reviewed() || this.backgroundWorktreeUseBlocker(owner, [path])) return false;
+      const ledger = getTaskWorktreeRetention(task.id);
+      if (ledger && (ledger.generation !== generation || ledger.claimToken || ledger.cleanupState === "claimed")) return false;
+      const episode = taskWorkEpisodeForTask(task.id);
+      return !openDb().prepare(`SELECT 1 FROM workflow_runs r JOIN workflow_bindings b ON b.id = r.binding_id
+          WHERE (b.session_id = ? OR b.session_cwd = ? OR b.note_key = ?)
+            AND r.status NOT IN (${WORKFLOW_RUN_TERMINAL_STATUSES.map(() => "?").join(", ")}) LIMIT 1`)
+        .get(episode?.sessionId ?? null, path, episode?.agentSessionId ?? null, ...WORKFLOW_RUN_TERMINAL_STATUSES);
+    };
+    return this.withCleanupReservation<CleanupTargetResult>(task.id, blocked, async () => {
+      using reservation = reserveWorktreeCleanup([path]);
+      if (pending()) return { ...blocked, reason: "archive" };
+      const occupied = () => this.backgroundWorktreeOccupancyBlocker(task, path);
+      if (!reservation || !current() || await occupied()) return blocked;
+      // Retry under both reservations. No outstanding job may pass the handoff below.
+      for (const key of retries) {
+        if (!current()) return { ...blocked, reason: "changed" };
+        if (!await archives.retryCheckoutCapture?.(key, task.id, path)) return { ...blocked, reason: "captureFailed" };
+      }
+      retries.clear();
+      if (pending()) return { ...blocked, reason: "archive" };
+      if (!(await this.settleArchivesBeforeTeardown(task.id)).ok) return { ...blocked, reason: "archive" };
+      if (!current()) return { ...blocked, reason: "changed" };
+      return await cleanupReservedCheckout({
+        task, issue, target, action, manager: this.worktrees, archives, occupied,
+        handoff: {
+          current,
+          releaseInTransaction: db => {
+            const owner = getDurableTask(task.id)!;
+            const now = Date.now();
+            const settled = { ...owner, ...releasedTaskResources(owner, [path]), updatedAt: now };
+            const result = applyTaskSettlementInTransaction(db, { settled, expectedStatus: "done", expectedGeneration: generation, now });
+            if (!result.applied) throw new Error("Task changed before checkout release");
+            if (!owner.homeName && !owner.terminalResourceId) deleteTaskWorktreeRetention(task.id);
+            return () => this.registry.publishPersistedTask(result.task ?? settled, result.displaced);
+          },
+        },
+      });
+    }, task);
+  }
+
+  async withArchiveRecovery(taskId: string, path: string, publish: () => Promise<boolean>) {
+    const task = getDurableTask(taskId);
+    return this.withCleanupReservation(taskId, false, async () => {
+      using reservation = reserveWorktreeCleanup([path]);
+      if (!reservation || transferForTask(taskId) || (task && (!isTerminalTask(task.status) || task.sessionId ||
+          this.backgroundWorktreeUseBlocker(task, [path])))) return false;
+      return await publish();
+    }, task ?? undefined);
+  }
+
+  async repairMissingSlot(slot: WorktreeSlotRow, repository: string, repositoryIdentity: string,
+    commit: boolean, reviewed: () => boolean): Promise<boolean> {
+    const key = slot.activeOwnerKey;
+    const leaseId = slot.activeLeaseId;
+    const owner = key && taskOwner(key);
+    if (!owner || !key || !leaseId) return false;
+    const original = getDurableTask(owner.taskId);
+    const pool = this.worktrees.store.poolForSlot(slot.id);
+    const marker = pool && absentSlotIdentity(pool.poolPath, pool.id, slot.path);
+    if (!original || !marker || !isTerminalTask(original.status) || original.sessionId ||
+        (original.terminalResourceId && !original.homeName)) return false;
+    const generation = taskResourceGeneration(original);
+    const current = () => {
+      const task = getDurableTask(owner.taskId);
+      if (!task || task.status !== original.status || taskResourceGeneration(task) !== generation ||
+          taskOwesWorktreeReturn(task) || transferForTask(task.id) || !reviewed()) return false;
+      const db = openDb();
+      const [match] = exactTaskSlots(db, task, slot.id);
+      if (!match || match.leaseId !== leaseId || match.position !== owner.position || match.path !== slot.path) return false;
+      const ledger = getTaskWorktreeRetention(task.id);
+      if (ledger && (ledger.generation !== generation || ledger.claimToken || ledger.cleanupState === "claimed")) return false;
+      if (db.prepare("SELECT 1 FROM workflow_check_leases WHERE lease_id=? AND cleanup_state IN ('held','returning')").get(leaseId)) return false;
+      const episode = taskWorkEpisodeForTask(task.id);
+      if (db.prepare(`SELECT 1 FROM workflow_runs r JOIN workflow_bindings b ON b.id = r.binding_id
+          WHERE (b.session_id = ? OR b.session_cwd = ? OR b.note_key = ?)
+            AND r.status NOT IN (${WORKFLOW_RUN_TERMINAL_STATUSES.map(() => "?").join(", ")}) LIMIT 1`)
+        .get(episode?.sessionId ?? null, slot.path, episode?.agentSessionId ?? null, ...WORKFLOW_RUN_TERMINAL_STATUSES)) return false;
+      return !this.backgroundWorktreeUseBlocker(task, [slot.path]);
+    };
+    return this.withCleanupReservation(original.id, false, async () => {
+      using reservation = reserveWorktreeCleanup([slot.path]);
+      if (!reservation || !current()) return false;
+      return await this.worktrees.repairAbsentTaskSlot({
+        slotId: slot.id, path: slot.path, expectedVersion: slot.version, leaseId, ownerKey: key,
+        repository, marker, commit,
+        verifyMissing: async () => {
+          if (original.homeName && await homeAlive(original.homeName, configuredTerminalDeps, original.homeBackend ?? null,
+              original.terminalResourceId) !== false && !await this.terminalHomeProvedAbsent(original)) return false;
+          // A registration can appear while terminal verification is in flight.
+          return verifiedMissingCheckout(slot.path, repository, repositoryIdentity);
+        },
+        handoff: {
+          current,
+          releaseInTransaction: db => {
+            const task = getDurableTask(original.id)!;
+            const now = Date.now();
+            new ArchiveCaptureStore(db).holdRepairedSource(task.id, slot.path);
+            const cleared = releasedTaskResources(task, [slot.path]);
+            const settled = { ...task, ...(owner.position === 0 ? cleared : {}),
+              extraRepos: task.extraRepos.map((entry, index) =>
+                index + 1 === owner.position ? cleared.extraRepos[index]! : entry), updatedAt: now };
+            const result = applyTaskSettlementInTransaction(db, { settled, expectedStatus: original.status,
+              expectedGeneration: generation, now });
+            if (!result.applied || taskRepoRefs(getDurableTask(task.id)!).some(ref =>
+              ref.worktreeLeaseId === leaseId || ref.worktreePath === slot.path)) throw new Error("Lease settlement failed");
+            if (!taskHoldsCleanupResources(settled)) deleteTaskWorktreeRetention(task.id);
+            return () => this.registry.publishPersistedTask(result.task ?? settled, result.displaced);
+          },
+        },
+      });
+    }, original);
+  }
+
+  /** Terminal owners can leave the registry while retention still tracks their checkouts. */
+  cleanupTaskInUse(id: string): boolean {
+    const task = this.registry.getTask(id) ?? this.getDurable(id);
+    return !task || !!this.backgroundWorktreeUseBlocker(task);
   }
 
   /** Account for all tracked users and durable reservations before observing a departure. */
@@ -8135,33 +8894,38 @@ export class TaskManager {
     if (getTaskSessionClosure(task.id)) return "task session closure is still pending";
     if (task.sessionId && this.supervisor?.handleFor(task.sessionId)) return "task session runtime is still present";
     if (task.hibernation || this.completing.has(task.id) || this.pipelineRecoveries.has(task.id) ||
-        worktreeUseReserved(paths)) return "checkout is reserved for another operation";
+        worktreeUseReservedIn(paths)) return "checkout is reserved for another operation";
+    return this.checkoutPathUseBlocker(paths, task);
+  }
+
+  leftoverUseBlocker(path: string): string | null {
+    if (!this.registry.sessionsObserved()) return "session discovery has not completed";
+    return this.checkoutPathUseBlocker([canonicalWorktreePath(path)]);
+  }
+
+  private checkoutPathUseBlocker(paths: string[], task?: Task): string | null {
     const { sessions, hiddenCwds } = this.registry.worktreeSessionInventory();
-    const episode = taskWorkEpisodeForTask(task.id);
-    if (sessions.some((session) => this.sessionOwnsTaskResources(session, task) ||
-        episode?.sessionId === session.id || worktreePathsOverlap(paths, this.sessionCheckoutPaths(session))) ||
-        worktreePathsOverlap(paths, [...hiddenCwds].map(canonicalWorktreePath))) {
-      return "a tracked session still uses a checkout";
-    }
-    if (this.registry.listTasks().some((other) =>
-        other.id !== task.id && worktreePathsOverlap(paths, this.taskReservedPaths(other)))) {
-      return "another task owns or reserves a checkout";
-    }
-    if (listSdkSessions().some((row) =>
-        (row.status === null || row.status === "hibernated" || sdkSessionIsLive(row) ||
-          this.supervisor?.handleFor(row.id) || sessions.some((session) => session.id === row.id)) &&
-        (row.taskId === task.id || row.extraDirs === null ||
-          worktreePathsOverlap(paths, [row.cwd, ...(row.extraDirs ?? [])].map(canonicalWorktreePath))))) {
-      return "an embedded session still holds a checkout or may resume there";
-    }
-    if (unresolvedSessionTransfers().some((transfer) => transfer.taskId === task.id ||
-        worktreePathsOverlap(paths, [canonicalWorktreePath(transfer.facts.cwd)]))) {
-      return "a session transfer still reserves a checkout";
-    }
-    if (worktreePathsOverlap(paths, new CheckLeaseStore().livePaths().map(canonicalWorktreePath))) {
-      return "a workflow check still leases a checkout";
-    }
-    return null;
+    return checkoutUseBlocker({
+      taskId: task?.id ?? "",
+      paths,
+      sessions: sessions.map((session) => ({
+        id: session.id, ownsTask: !!task && this.sessionOwnsTaskResources(session, task), paths: this.sessionCheckoutPaths(session),
+      })),
+      episodeSessionId: task ? taskWorkEpisodeForTask(task.id)?.sessionId ?? null : null,
+      hiddenCwds: [...hiddenCwds].map(canonicalWorktreePath),
+      otherTasks: this.registry.listTasks().filter((other) => other.id !== task?.id).map((other) => this.taskReservedPaths(other)),
+      sdkSessions: listSdkSessions().filter((row) =>
+        row.status === null || row.status === "hibernated" || sdkSessionIsLive(row) ||
+        this.supervisor?.handleFor(row.id) || sessions.some((session) => session.id === row.id))
+        .map((row) => ({
+          taskId: row.taskId, cwd: canonicalWorktreePath(row.cwd),
+          extraDirs: row.extraDirs === null ? null : (row.extraDirs ?? []).map(canonicalWorktreePath),
+        })),
+      transfers: unresolvedSessionTransfers().map((transfer) => ({
+        taskId: transfer.taskId, cwd: canonicalWorktreePath(transfer.facts.cwd),
+      })),
+      checkLeasePaths: new CheckLeaseStore().livePaths().map(canonicalWorktreePath),
+    });
   }
 
   async backgroundWorktreeOccupancyBlocker(task: Task, path?: string): Promise<string | null> {
@@ -8362,7 +9126,9 @@ export class TaskManager {
               throw new Error("local-only files in the orphaned checkout need the archive library");
             }
             return this.archives.withCheckoutFilesHeld(this.checkoutPreservation(task, ref, proof), finish);
-          });
+          },
+          // An orphan Git no longer knows is held as a plain folder, under the slot it came from.
+          this.checkoutHolding?.enabled() ? (aside, beforeMove) => this.checkoutHolding!.holdFolder(aside, slot, beforeMove) : undefined);
   }
 
   async backgroundWorktreeSafety(
@@ -8436,6 +9202,21 @@ export class TaskManager {
    * in them, and every one is clean and published under the ordinary return rules. Anything
    * else is a reason, and the window applies as it always did. Read-only.
    */
+  /**
+   * Why a finished task's pool slots may not go back at their deadline, or null. Used while
+   * automatic worktree cleanup is on: every native slot must pass the same proof as an early
+   * return, clean and published against a refreshed origin, so local work or a local-only
+   * commit holds the slot and is reported instead of being archived and reset.
+   */
+  async backgroundPoolSlotWindowBlocker(task: Task): Promise<string | null> {
+    for (const ref of taskRepoRefs(task)) {
+      if (ref.provider !== "mission" || !ref.worktreePath) continue;
+      const blocked = await this.backgroundWorktreeSafety(task, ref.worktreePath, true);
+      if (blocked) return blocked;
+    }
+    return null;
+  }
+
   async backgroundNativeEarlyReturnBlocker(task: Task): Promise<string | null> {
     if (!nativeLeaseAutoReturnEnabled()) return "automatic pool slot return is off";
     if (!holdsOnlyNativeLeases(task)) return "the task holds a checkout that is not a native pool lease";
@@ -8634,7 +9415,7 @@ export class TaskManager {
           blocked = await this.backgroundWorktreeOccupancyBlocker(before) ?? checkOwner();
           if (blocked) return { kind: "validation-unknown", detail: blocked };
           for (const path of paths) {
-            const captureIgnored = !request.early && ignoredSweepMode() === "enforce"
+            const captureIgnored = !request.early && !worktreeCleanupReportOnly()
               ? (inventory: IgnoredReturnInventory) => {
                 if (inventory.roots.length) ignoredByPath.set(path, inventory);
                 return null;
@@ -8687,7 +9468,15 @@ export class TaskManager {
 
         // The aggregate probe covers the whole task before any provider runs. Per-checkout
         // probes let the provider recheck activity even after a sibling has already returned.
-        const guardReturn = async (path: string, expected?: IgnoredReturnInventory, target?: string): Promise<string | null> => {
+        // `deleted` names ignored entries this cleanup has already deleted. Everything else must match
+        // the inventory. Every check below still runs for each deletion; `deleted` only spares the
+        // remote another fetch. `target` is the fork's reset target, passed by the teardown.
+        const guardReturn = async (
+          path: string,
+          expected?: IgnoredReturnInventory,
+          deleted?: ReadonlySet<string>,
+          target?: string,
+        ): Promise<string | null> => {
           // Fork (slot resilience, decided in the 2026-12-02 sync): a pool slot this return lets
           // every ignored file through (`nativeReturnOptions`) is still held when its reset to the
           // fetched target would overwrite an ignored file the fork's reset rule counts as work.
@@ -8700,11 +9489,9 @@ export class TaskManager {
           }
           const refusal = checkOwner();
           if (refusal) return (blocked = refusal);
-          const captureIgnored = expected && ignoredSweepMode() === "enforce" ? (inventory: IgnoredReturnInventory) =>
-            inventory.fileListDigest === expected.fileListDigest && inventory.roots.length === expected.roots.length &&
-              inventory.roots.every((entry, i) => entry === expected.roots[i])
-              ? null : "checkout ignored work changed during cleanup" : undefined;
-          const safety = await this.backgroundWorktreeSafety(current, path, true, { final: true, preservedLocalWork: backstop, captureIgnored });
+          const captureIgnored = expected && !worktreeCleanupReportOnly() ? (inventory: IgnoredReturnInventory) =>
+            ignoredInventoryUnchanged(expected, inventory, deleted) ? null : "checkout ignored work changed during cleanup" : undefined;
+          const safety = await this.backgroundWorktreeSafety(current, path, !deleted?.size, { final: true, preservedLocalWork: backstop, captureIgnored });
           if (safety) return (blocked = safety);
           const occupied = await this.backgroundWorktreeOccupancyBlocker(current, path);
           if (occupied) return (blocked = occupied);
@@ -8728,14 +9515,20 @@ export class TaskManager {
           if (finalBlocker) blocked = finalBlocker;
           return finalBlocker;
         };
-        const ignoredSweep: TeardownExtensions["ignoredSweep"] = (path) => {
+        const beforeLeaseCleanup = async (path: string): Promise<string | null> => {
+          const refusal = checkOwner() ?? await this.backgroundWorktreeOccupancyBlocker(current, path) ?? checkOwner();
+          if (refusal) blocked = refusal;
+          return refusal;
+        };
+        const disposableIgnored: TeardownExtensions["disposableIgnored"] = (path) => {
           const inventory = ignoredByPath.get(path);
           if (!inventory) return undefined;
           return {
             guard: () => guardReturn(path, inventory),
             preserve: async () => {
               const refusal = await preserveDisposableIgnored(path, inventory.roots, () => checkOwner() ??
-                (ignoredSweepMode() === "enforce" ? null : "ignored file sweep is off"));
+                (worktreeCleanupReportOnly() ? "worktree cleanup is report-only" : null),
+              { recheck: (deleted) => guardReturn(path, inventory, deleted) });
               if (refusal) {
                 blocked = refusal;
                 throw new Error(refusal);
@@ -8753,9 +9546,14 @@ export class TaskManager {
           // that to let an operator's dispatch acquire ahead of maintenance, which is the
           // ordering that keeps a large stale fleet from standing in front of live work.
           const teardown = this.startupDeps.teardown ?? this.teardownWorktree;
-          await this.holdingArchives(heldArchives, () => teardown(current, this.legacyWorktrees, "background", this.worktrees, request.claimIsCurrent ? (path, target) => guardReturn(path, undefined, target) : undefined,
+          await this.holdingArchives(heldArchives, () => teardown(current, this.legacyWorktrees, "background", this.worktrees, request.claimIsCurrent ? (path, target) => guardReturn(path, undefined, undefined, target) : undefined,
             request.claimIsCurrent
-              ? { ...this.retentionTeardownExtensions(current, (path) => checkoutActivity?.get(path), (reason) => { blocked ??= reason; }), retainedUnder, ignoredSweep }
+              ? {
+                ...this.retentionTeardownExtensions(current, (path) => checkoutActivity?.get(path), (reason) => { blocked ??= reason; }),
+                retainedUnder, disposableIgnored, beforeLeaseCleanup,
+                // Read per attempt, so turning the preview off returns retention to plain removal.
+                ...(this.checkoutHolding?.enabled() ? { holdCheckout: this.checkoutHolding.hold } : {}),
+              }
               : {}), (reason) => { blocked ??= reason; });
         } catch (error) {
           const partial = getDurableTask(taskId);
@@ -8896,7 +9694,9 @@ export class TaskManager {
    * aborts an active task.
    */
   async reclaim(id: string, beforeReturn?: Parameters<typeof teardownWorktree>[4]): Promise<Ok> {
-    const t = this.registry.getTask(id);
+    // The Registry bounds its finished-task history. A retention-blocked terminal task
+    // that aged out of the in-memory list can still be reclaimed through SQLite.
+    const t = this.registry.getTask(id) ?? getDurableTask(id);
     if (!t) return { ok: false, error: "no such task" };
     // Reserved for the same reason the automatic path is, and against the same set of
     // callers - including that automatic path. Two teardowns of one tree is a double
@@ -8906,6 +9706,7 @@ export class TaskManager {
       id,
       { ok: false, error: "this task's resources are already being cleaned up" },
       () => this.reclaimReserved(id, t, beforeReturn),
+      t,
     );
   }
 
@@ -8926,13 +9727,13 @@ export class TaskManager {
     if (!archived.ok) return archived;
     this.autoCompleted.delete(id);
     try {
-      const current = this.registry.getTask(id) ?? t;
+      const current = this.registry.getTask(id) ?? getDurableTask(id) ?? t;
       await this.teardownWorktree(current, undefined, "foreground", undefined, beforeReturn);
     } catch (error) {
       // A partial reclaim still releases what came back. The refusal stands - the operator
       // is told the reclaim failed, and the trees still standing keep their record so a
       // retry can reach them - but a tree already back in its pool stops being pinned.
-      const partial = this.registry.getTask(id) ?? t;
+      const partial = this.registry.getTask(id) ?? getDurableTask(id) ?? t;
       this.registry.upsertTask({
         ...partial,
         ...releasedTaskResources(partial, reclaimedFrom(error)),
@@ -8944,7 +9745,7 @@ export class TaskManager {
         ...(error instanceof WorktreeTeardownError ? { reclaimed: error.reclaimed } : {}),
       };
     }
-    const cur = this.registry.getTask(id) ?? t;
+    const cur = this.registry.getTask(id) ?? getDurableTask(id) ?? t;
     this.registry.upsertTask({
       ...cur,
       ...releasedTaskResources(cur, null),
@@ -8957,18 +9758,34 @@ export class TaskManager {
     return { ok: true };
   }
 
-  async remove(id: string): Promise<Ok> {
-    const t = this.registry.getTask(id);
+  async remove(
+    id: string,
+    opts?: { allowInFlightSourceClose?: boolean; beforeCommit?: () => void },
+  ): Promise<Ok> {
+    if (!opts?.allowInFlightSourceClose && isTaskSourceCloseInFlight(id)) {
+      return { ok: false, error: "a source close for this task is currently in progress - wait for it to finish" };
+    }
+    // The Registry bounds its finished-task history. A record can still be deleted
+    // after it ages out, through the same reservation and archive checks as live tasks.
+    const t = this.registry.getTask(id) ?? getDurableTask(id);
     if (!t) return { ok: false, error: "no such task" };
     return this.withCleanupReservation<Ok>(
       id,
       { ok: false, error: "this task's resources are being cleaned up - try again in a moment" },
-      () => this.removeReserved(id, t),
+      () => this.removeReserved(id, t, opts),
+      t,
     );
   }
 
   /** `remove`'s body, once the cleanup reservation is held. */
-  private async removeReserved(id: string, t: Task): Promise<Ok> {
+  private async removeReserved(
+    id: string,
+    t: Task,
+    opts?: { allowInFlightSourceClose?: boolean; beforeCommit?: () => void },
+  ): Promise<Ok> {
+    if (!opts?.allowInFlightSourceClose && isTaskSourceCloseInFlight(id)) {
+      return { ok: false, error: "a source close for this task is currently in progress - wait for it to finish" };
+    }
     if (isActiveTask(t.status)) {
       return { ok: false, error: "cancel the task before removing it" };
     }
@@ -9008,7 +9825,19 @@ export class TaskManager {
         };
       }
     }
-    this.registry.removeTask(id);
+    // Re-check after all async teardown awaits so a source close that entered inFlight
+    // cannot race with the final row deletion commit.
+    if (!opts?.allowInFlightSourceClose && isTaskSourceCloseInFlight(id)) {
+      return { ok: false, error: "a source close for this task is currently in progress - wait for it to finish" };
+    }
+    try {
+      this.registry.removeTask(id, opts?.beforeCommit ? { beforeCommit: opts.beforeCommit } : undefined);
+    } catch (error) {
+      return {
+        ok: false,
+        error: `could not delete the task: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
     return { ok: true };
   }
 
@@ -9386,7 +10215,7 @@ export class TaskManager {
       // A refusal means the task moved under this job between the re-read above and the
       // transaction. Nothing was written at all - not half a task update, not a stranded
       // ledger row - and the next pass or the next event reconciles whatever it became.
-      if (result.committed) this.registry.publishPersistedTask(settled, result.displaced);
+      if (result.committed) this.registry.publishPersistedTask(result.task ?? settled, result.displaced);
       return result.committed;
     }
 

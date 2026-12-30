@@ -3,6 +3,7 @@ import { mkdirSync } from "node:fs";
 import type { Locator, Page } from "@playwright/test";
 
 import { expect, test } from "../fixtures/test.ts";
+import { pinSidebarTourLinks } from "../fixtures/tours.ts";
 import { artifactsDir } from "../fixtures/artifacts.ts";
 import type { WorkflowRunSummary } from "../../src/shared/workflow.ts";
 import type { DaemonHandle } from "../fixtures/daemon.ts";
@@ -115,6 +116,8 @@ const hash = (page: Page): Promise<string> => page.evaluate(() => location.hash)
 
 async function startFromSettings(page: Page, daemon: DaemonHandle, category = "display"): Promise<void> {
   await page.emulateMedia({ reducedMotion: "reduce" });
+  // From the sidebar's Help & tours links, so Guided tours in Setup (on by default) is switched off.
+  await pinSidebarTourLinks(daemon);
   await page.goto(`${daemon.baseURL}/#/settings/${category}`);
   await page.getByRole("button", { name: "Start Author what runs tour" }).click();
 }

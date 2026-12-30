@@ -100,6 +100,10 @@ test("a window nobody has touched projects nothing rather than an infinite runwa
   assert.equal(projectRunway(win(0, 4 * HOUR), FIVE_HOUR_MS, NOW), null);
 });
 
+test("a partially used quota window without a reset time has no runway projection", () => {
+  assert.equal(projectRunway({ usedPercentage: 35, resetsAt: null }, FIVE_HOUR_MS, NOW), null);
+});
+
 test("an already-exhausted window reads as spent, not as a fresh projection", () => {
   const r = projectRunway(win(100, 1 * HOUR), FIVE_HOUR_MS, NOW);
   assert.deepEqual(r, { ms: 0, clears: false });
@@ -466,6 +470,25 @@ test("cost per PR divides today's estimate by today's proven PRs, and says by ho
   assert.ok(html.includes("· 6 today"));
 });
 
+test("with the cost dashboard on, the popover shows its 7-day figure and never today's", () => {
+  const html = render(fleet({ perMergedPr: { usd: 7, merged: 3, unpriced: 0 } }));
+  assert.match(html, /Per merged PR, 7 days<\/span><span[^>]*>≈\$7\.00<small>· 3 merged</);
+  assert.ok(!html.includes("Per shipped PR"));
+  assert.match(render(fleet({ perMergedPr: { usd: 7, merged: 3, unpriced: 2 } })), /≈\$7\.00\+/, "a missing price is marked as on the dashboard");
+  // Today's average is known in each of these, and is not a stand-in.
+  for (const perMergedPr of [null, { usd: null, merged: 0, unpriced: 0 }, { usd: null, merged: 2, unpriced: 4 }, { usd: 0, merged: 2, unpriced: 0 }]) {
+    assert.doesNotMatch(render(fleet({ perMergedPr })), /Per merged PR|Per shipped PR/, JSON.stringify(perMergedPr));
+  }
+});
+
+test("the 7-day figure can be read on a morning that has spent nothing yet", () => {
+  const quiet = { estimatedCostToday: 0, estimatedBurnPerHour: 0, tokensToday: 0, prsToday: 0 };
+  assert.equal(fleetCostHasContent(fleet({ ...quiet, perMergedPr: null })), false);
+  const known = fleet({ ...quiet, perMergedPr: { usd: 7, merged: 3, unpriced: 0 } });
+  assert.equal(fleetCostHasContent(known), true);
+  assert.match(render(known), /Per merged PR, 7 days/);
+});
+
 test("a runway meter states the consumption AND the projection, not one of the two", () => {
   // The strip had room for one and pushed the other into a tooltip. "74% used" and "about
   // 41 minutes left" are the same sentence, and a reader given only the first plans around
@@ -516,4 +539,38 @@ test("the runway bar's gradient is scaled to the track, not to the fill", () => 
   assert.ok(render(f).includes("--pct:74"));
   const zero = fleet({ rateLimits: { fiveHour: win(0, 2 * HOUR), sevenDay: null, updatedAt: NOW } });
   assert.ok(render(zero).includes("--pct:1"));
+});
+
+test("the daemon's background jobs read as one entry, placed by their combined cost", () => {
+  const html = render(fleet({
+    automation: {
+      estimatedCostToday: 3.3,
+      tokensToday: 4_000,
+      roles: [
+        { role: "inspector:review", costUsd: 2, tokens: 1_000, runs: 1 },
+        { role: "job:workflow-context", costUsd: 0.7, tokens: 1_000, runs: 2 },
+        { role: "foreman:review", costUsd: 0.3, tokens: 1_000, runs: 1 },
+        { role: "job:goal", costUsd: 0.3, tokens: 1_000, runs: 3 },
+      ],
+    },
+  }));
+  assert.ok(html.includes("GitHub Inspector review $2.00 · Background calls $1.00 · Foreman review $0.30"));
+  assert.ok(html.includes("Background calls: $1.00 · 2k tok · 5 runs"));
+  assert.ok(!html.includes("Session goals"), "the jobs are not listed one by one");
+  assert.ok(!html.includes("job:"), "and no raw role key reaches the popover");
+});
+
+test("one unpriced background job leaves the whole entry unpriced", () => {
+  const html = render(fleet({
+    automation: {
+      estimatedCostToday: null,
+      tokensToday: 2_000,
+      roles: [
+        { role: "job:goal", costUsd: 0.4, tokens: 1_000, runs: 1 },
+        { role: "job:task-title", costUsd: null, tokens: 1_000, runs: 1 },
+      ],
+    },
+  }));
+  assert.ok(html.includes("Background calls unpriced"));
+  assert.ok(!html.includes("$0.40"), "the priced part is not presented as the total");
 });

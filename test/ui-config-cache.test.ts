@@ -54,10 +54,10 @@ test("nothing stored anywhere reads as the shipped defaults", () => {
   // Board. Retiring Cards moved this to Console by accident; see `UI_CONFIG_DEFAULTS`.
   assert.equal(config.layout, "board");
   assert.equal(config.conversationView, "terminal");
-  // Condensed, which is deliberately NOT the no-op default - see `UI_CONFIG_DEFAULTS`.
-  // Pinned here because this one line decides the Line's band height for every profile
-  // that has never touched the control.
+  // The Line ships Disabled, with condensed as the default density if re-enabled.
   assert.equal(config.lineDensity, "condensed");
+  assert.equal(config.lineHidden, true);
+  assert.equal(config.lineHiddenDefaultApplied, true);
   // Today's look: a skin is opt-in.
   assert.equal(config.skin, "default");
   // A task's kind is marked on both surfaces out of the box, in the styles the operator
@@ -72,13 +72,13 @@ test("nothing stored anywhere reads as the shipped defaults", () => {
   assert.deepEqual(config.alerts, {
     notifications: false,
     sound: true,
-    notify: { blockingQuestions: true, filedQuestions: true, reports: true, stuck: true },
+    notify: { blockingQuestions: true, filedQuestions: true, reports: true, stuck: true, systemAlerts: false },
     reportsInInbox: true,
   });
   // Every Inbox category on, and the Reports seed not yet taken.
   assert.deepEqual(config.inbox.categories, {
     sessionControl: true, parkedMenus: true, ensembleGates: true, pipelines: true,
-    stuck: true, waitingOnYou: true, replies: true, reports: true,
+    stuck: true, waitingOnYou: true, worktreeCleanup: true, systemAlerts: true, replies: true, reports: true, workflowRuns: true,
   });
   assert.equal(config.inboxCategoriesSeeded, false);
   assert.equal(config.keybindingHints, true);
@@ -89,22 +89,37 @@ test("nothing stored anywhere reads as the shipped defaults", () => {
   // The drawer, floating: residents leave the fleet for an install that never chose.
   assert.equal(config.residentPlacement, "drawer");
   assert.equal(config.residentDrawerPinned, false);
-  // The rail every earlier build drew: open.
+  // The rail every earlier build drew: open, at the layout's default width.
   assert.equal(config.sessionRailFolded, false);
+  assert.equal(config.sessionRailWidth, null);
+  // The Scouts reader every earlier build drew: header shown, prompt at its own cap.
+  assert.equal(config.scoutHeaderCollapsed, false);
+  assert.equal(config.scoutPromptHeight, null);
   assert.equal(config.blockedPlacement, "needs-you");
   assert.equal(config.blockedFrameCollapsed, false);
-  // NOT empty. `worktree` is the one registry item no card drew before, so it ships hidden
-  // and an upgrade moves nothing on screen; `workflowDetails` is the one that ships hidden
-  // having previously been unconditional. The two working marks ship on. See
-  // `UI_CONFIG_DEFAULTS` for the whole reasoning.
-  assert.deepEqual(config.hiddenDisplayItems, ["worktree", "workflowDetails"]);
+  // NOT empty. `worktree` is a card item no card drew before; `workflowDetails` and
+  // `detailMode` previously showed unconditionally; and `mode` previously defaulted on
+  // behind its card toggle. All four now ship hidden on fresh profiles, with one-time
+  // `DISPLAY_ITEM_SEEDS` migrations hiding `workflowDetails`, `mode`, and `detailMode` on
+  // upgraded profiles too. The two working marks ship on. See `UI_CONFIG_DEFAULTS` for the
+  // whole reasoning.
+  assert.deepEqual(config.hiddenDisplayItems, ["worktree", "workflowDetails", "mode", "detailMode"]);
   // The shipped topbar: every item drawn, every control expanded.
   assert.deepEqual(config.hiddenTopbarItems, []);
   assert.deepEqual(config.compactTopbarItems, []);
-  // Voice's half: the floating pill, and the status line as the one indicator.
-  assert.deepEqual(config.voice, { confirmation: "pill", indicators: ["status-line"] });
+  // Voice's half: the corner toast, and the status line and edge light as the default indicators.
+  assert.deepEqual(config.voice, { confirmation: "toast", indicators: ["status-line", "edge"] });
   // The Copilot console: closed, at half height, docked at the bottom, 380px when docked left.
   assert.deepEqual(config.copilot, { dock: "bottom", size: "half", open: false, leftWidth: 380, heightPercent: null });
+});
+
+test("the sign-in reminders read as none from a cache without them, and only finite times survive", () => {
+  store.set("mission-control.ui", JSON.stringify({}));
+  assert.deepEqual(readCache().shapingSignInReminders, {});
+  store.set("mission-control.ui", JSON.stringify({ shapingSignInReminders: { a: 5, b: "soon", c: -1, d: null } }));
+  assert.deepEqual(readCache().shapingSignInReminders, { a: 5 });
+  store.set("mission-control.ui", JSON.stringify({ shapingSignInReminders: ["x"] }));
+  assert.deepEqual(readCache().shapingSignInReminders, {});
 });
 
 test("a written cache round-trips", () => {
@@ -118,8 +133,9 @@ test("a written cache round-trips", () => {
     blockedFrameCollapsed: true,
     conversationView: "chat",
     lineDensity: "expanded",
-    // Off its default, so it cannot round-trip by falling back.
-    lineHidden: true,
+    // Off its default (Disabled), so it cannot round-trip by falling back.
+    lineHidden: false,
+    lineHiddenDefaultApplied: true,
     idleBandHidden: true,
     // Not Default, so it cannot round-trip by falling back to the default.
     skin: "daylight",
@@ -137,26 +153,33 @@ test("a written cache round-trips", () => {
     alerts: {
       notifications: true,
       sound: false,
-      notify: { blockingQuestions: false, filedQuestions: false, reports: false, stuck: false },
+      notify: { blockingQuestions: false, filedQuestions: false, reports: false, stuck: false, systemAlerts: true },
       reportsInInbox: false,
     },
-    // Two categories off, so only a copied record round-trips them.
+    // Two categories off, writtenDetail off its default, and automaticSummaries off its default.
     inbox: {
       categories: {
         sessionControl: true, parkedMenus: true, ensembleGates: true, pipelines: false,
-        stuck: true, waitingOnYou: true, replies: true, reports: false,
+        stuck: true, waitingOnYou: true, worktreeCleanup: true, systemAlerts: true, replies: true, reports: false, workflowRuns: true,
       },
+      workflowRuns: { stallMinutes: 42, alerts: "hard" },
+      writtenDetail: "detailed",
+      automaticSummaries: false,
     },
     // Seeded, off its default, so only a copied field round-trips it.
     inboxCategoriesSeeded: true,
+    workflowStallDefaultApplied: true,
     richText: false,
     keybindingHints: false,
     guidedDispatch: false,
     guidedTour: false,
     showToursOnStartup: false,
+    operatorName: "Zoë",
+    namePromptSeen: false,
     // Empty, off the all-seen default, so only a copied field round-trips it.
     announcedTours: [],
     trustStaged: ["/work/staged"],
+    shapingSignInReminders: { ["a".repeat(32)]: 1_800_000_000_000 },
     hiddenDisplayItems: ["cost"],
     // Head-seeded, which is what any record this build writes looks like. That is what makes
     // the list below round-trip VERBATIM rather than gaining the ships-hidden ids: a cache
@@ -175,6 +198,11 @@ test("a written cache round-trips", () => {
     collapsedBoardColumns: ["backlog", "attention"],
     // Folded, the non-default, so only a copied field round-trips it.
     sessionRailFolded: true,
+    // Custom dragged width, off its null default.
+    sessionRailWidth: 420,
+    // Both off their defaults, so only copied fields round-trip them.
+    scoutHeaderCollapsed: true,
+    scoutPromptHeight: 320,
     // Non-empty, both: the shipped bar hides and minimizes nothing.
     hiddenTopbarItems: ["cost", "feedback"],
     compactTopbarItems: ["fleet", "foreman"],
@@ -198,7 +226,8 @@ test("a written cache round-trips", () => {
   assert.equal(config.blockedFrameCollapsed, true);
   assert.equal(config.conversationView, "chat");
   assert.equal(config.lineDensity, "expanded");
-  assert.equal(config.lineHidden, true);
+  assert.equal(config.lineHidden, false);
+  assert.equal(config.lineHiddenDefaultApplied, true);
   assert.equal(config.idleBandHidden, true);
   assert.equal(config.skin, "daylight");
   assert.equal(config.taskKindHeader, "off");
@@ -210,26 +239,35 @@ test("a written cache round-trips", () => {
   assert.deepEqual(config.alerts, {
     notifications: true,
     sound: false,
-    notify: { blockingQuestions: false, filedQuestions: false, reports: false, stuck: false },
+    notify: { blockingQuestions: false, filedQuestions: false, reports: false, stuck: false, systemAlerts: true },
     reportsInInbox: false,
   });
   assert.equal(config.inbox.categories.pipelines, false);
   assert.equal(config.inbox.categories.reports, false);
   assert.equal(config.inbox.categories.stuck, true);
+  assert.equal(config.inbox.writtenDetail, "detailed");
+  assert.equal(config.inbox.workflowRuns.stallMinutes, 42);
+  assert.equal(config.inbox.workflowRuns.alerts, "hard");
   assert.equal(config.inboxCategoriesSeeded, true);
   assert.equal(config.richText, false);
   assert.equal(config.keybindingHints, false);
   assert.equal(config.guidedDispatch, false);
   assert.equal(config.guidedTour, false);
   assert.equal(config.showToursOnStartup, false);
+  assert.equal(config.operatorName, "Zoë");
+  assert.equal(config.namePromptSeen, false);
   assert.deepEqual(config.announcedTours, []);
   assert.deepEqual(config.trustStaged, ["/work/staged"]);
+  assert.deepEqual(config.shapingSignInReminders, { ["a".repeat(32)]: 1_800_000_000_000 });
   assert.deepEqual(config.hiddenDisplayItems, ["cost"]);
   assert.equal(config.groupBoardByRepo, false);
   assert.equal(config.boardSidebarAllSessions, true);
   assert.equal(config.conversationRailCollapsed, true);
   assert.deepEqual(config.collapsedBoardColumns, ["backlog", "attention"]);
   assert.equal(config.sessionRailFolded, true);
+  assert.equal(config.sessionRailWidth, 420);
+  assert.equal(config.scoutHeaderCollapsed, true);
+  assert.equal(config.scoutPromptHeight, 320);
   assert.deepEqual(config.voice, { confirmation: "toast", indicators: ["topbar", "edge"] });
   assert.deepEqual(config.hiddenTopbarItems, ["cost", "feedback"]);
   assert.deepEqual(config.compactTopbarItems, ["fleet", "foreman"]);
@@ -312,20 +350,77 @@ test("a density this build does not ship reads as the shipped one", () => {
   }
 });
 
-test("a cached Disabled Line survives a cold paint, and only a real true switches it off", () => {
-  // Dropping it here would draw the strip on the first frame and remove it the moment the
-  // daemon answered, stepping the whole fleet up by a band on every load.
-  store.set("mission-control.ui", JSON.stringify({ lineHidden: true, lineDensity: "expanded" }));
+test("the Line ships Disabled in a cold cache, migrates pre-upgrade caches once, and preserves re-enabling", () => {
+  // Empty cache reads as the shipped default: Disabled.
+  store.clear();
+  assert.equal(readCache().lineHidden, true);
+  assert.equal(readCache().lineHiddenDefaultApplied, true);
+
+  // Pre-upgrade cache (no marker) with the Line enabled is migrated to Disabled for first paint,
+  // while keeping its stored lineDensity.
+  store.set("mission-control.ui", JSON.stringify({ lineHidden: false, lineDensity: "expanded" }));
+  const migrated = readCache();
+  assert.equal(migrated.lineHidden, true);
+  assert.equal(migrated.lineDensity, "expanded", "switching off keeps the density to return to");
+  assert.equal(migrated.lineHiddenDefaultApplied, true);
+
+  // Post-upgrade cache (marker present) with the Line re-enabled survives a cold paint.
+  store.set("mission-control.ui", JSON.stringify({
+    lineHidden: false,
+    lineDensity: "expanded",
+    lineHiddenDefaultApplied: true,
+  }));
+  assert.equal(readCache().lineHidden, false);
+  assert.equal(readCache().lineDensity, "expanded");
+
+  // Post-upgrade cache with Disabled keeps the density to return to.
+  store.set("mission-control.ui", JSON.stringify({
+    lineHidden: true,
+    lineDensity: "expanded",
+    lineHiddenDefaultApplied: true,
+  }));
   assert.equal(readCache().lineHidden, true);
   assert.equal(readCache().lineDensity, "expanded", "switching off keeps the density to return to");
+
   // A cache from the build that stored Disabled as a density still reads as switched off.
   store.set("mission-control.ui", JSON.stringify({ lineDensity: "hidden" }));
   assert.equal(readCache().lineHidden, true);
   assert.equal(readCache().lineDensity, "condensed");
-  store.set("mission-control.ui", JSON.stringify({ lineHidden: "yes" }));
-  assert.equal(readCache().lineHidden, false);
+
+  // Malformed values fall back to the shipped default (Disabled).
+  store.set("mission-control.ui", JSON.stringify({ lineHidden: "yes", lineHiddenDefaultApplied: true }));
+  assert.equal(readCache().lineHidden, true);
+});
+
+test("the workflow stall threshold ships at 30 in a cold cache, migrates saved 15 once, and preserves other values and explicit 15", () => {
   store.clear();
-  assert.equal(readCache().lineHidden, false);
+  assert.equal(readCache().inbox.workflowRuns.stallMinutes, 30);
+  assert.equal(readCache().workflowStallDefaultApplied, true);
+
+  // Pre-upgrade cache with saved 15 migrates to 30 once while keeping sibling fields.
+  store.set("mission-control.ui", JSON.stringify({
+    inbox: { workflowRuns: { stallMinutes: 15, alerts: "hard" } },
+  }));
+  const migrated = readCache();
+  assert.equal(migrated.inbox.workflowRuns.stallMinutes, 30);
+  assert.equal(migrated.inbox.workflowRuns.alerts, "hard");
+  assert.equal(migrated.workflowStallDefaultApplied, true);
+
+  // Pre-upgrade cache with another chosen value keeps it.
+  store.set("mission-control.ui", JSON.stringify({
+    inbox: { workflowRuns: { stallMinutes: 22, alerts: "all" } },
+  }));
+  const kept = readCache();
+  assert.equal(kept.inbox.workflowRuns.stallMinutes, 22);
+  assert.equal(kept.inbox.workflowRuns.alerts, "all");
+  assert.equal(kept.workflowStallDefaultApplied, true);
+
+  // Post-upgrade cache with explicit 15 survives cold paint.
+  store.set("mission-control.ui", JSON.stringify({
+    inbox: { workflowRuns: { stallMinutes: 15, alerts: "off" } },
+    workflowStallDefaultApplied: true,
+  }));
+  assert.equal(readCache().inbox.workflowRuns.stallMinutes, 15);
 });
 
 test("a skin this build does not ship reads as Default, and a cached one paints first", () => {
@@ -465,7 +560,7 @@ test("an upgraded cache that stored its own list is given the ships-hidden ids o
   const upgraded = readCache();
   assert.deepEqual(
     upgraded.hiddenDisplayItems,
-    ["cost", "workflowDetails"],
+    ["cost", "workflowDetails", "mode", "detailMode"],
     "an operator who had ever hidden another item would have got a ships-off item switched ON",
   );
   // Their own choice is preserved rather than replaced by the default list.
@@ -492,8 +587,24 @@ test("a cache the previous build seeded has the working marks switched back on, 
     hiddenDisplayItemsSeed: 2,
   }));
   const upgraded = readCache();
-  assert.deepEqual(upgraded.hiddenDisplayItems, ["cost", "workflowDetails"]);
+  assert.deepEqual(upgraded.hiddenDisplayItems, ["cost", "workflowDetails", "mode", "detailMode"]);
   assert.equal(upgraded.hiddenDisplayItemsSeed, DISPLAY_ITEM_SEEDS.length);
+});
+
+test("a seed-3 cache hides both mode indicators on first paint, and re-enabling sticks", () => {
+  store.set("mission-control.ui", JSON.stringify({
+    hiddenDisplayItems: ["worktree", "workflowDetails"],
+    hiddenDisplayItemsSeed: 3,
+  }));
+  const upgraded = readCache();
+  assert.deepEqual(upgraded.hiddenDisplayItems, ["worktree", "workflowDetails", "mode", "detailMode"]);
+  assert.equal(upgraded.hiddenDisplayItemsSeed, DISPLAY_ITEM_SEEDS.length);
+
+  store.set("mission-control.ui", JSON.stringify({
+    hiddenDisplayItems: ["worktree", "workflowDetails"],
+    hiddenDisplayItemsSeed: DISPLAY_ITEM_SEEDS.length,
+  }));
+  assert.deepEqual(readCache().hiddenDisplayItems, ["worktree", "workflowDetails"]);
 });
 
 test("switching a ships-hidden item on survives the next cold paint", () => {
@@ -513,7 +624,7 @@ test("switching a ships-hidden item on survives the next cold paint", () => {
 
 test("a cached ui.voice this build cannot read falls back alone, keeping every other cached preference", () => {
   const unreadable = [
-    // A newer build's longer list: over the 32-entry bound.
+    // A newer build's longer list: over the VOICE_INDICATORS_MAX bound.
     { confirmation: "toast", indicators: Array.from({ length: 40 }, (_, i) => `indicator-${i}`) },
     // An id that is not a string, and one over 64 characters.
     { confirmation: "toast", indicators: ["status-line", 7] },
@@ -522,12 +633,12 @@ test("a cached ui.voice this build cannot read falls back alone, keeping every o
   for (const voice of unreadable) {
     store.set("mission-control.ui", JSON.stringify({ layout: "console", richText: false, keybindings: { select: "shift+Tab" }, voice }));
     const config = readCache();
-    assert.deepEqual(config.voice, { confirmation: "pill", indicators: ["status-line"] }, "only the voice field falls back");
+    assert.deepEqual(config.voice, { confirmation: "toast", indicators: ["status-line", "edge"] }, "only the voice field falls back");
     assert.equal(config.layout, "console", "the rest of the cache is kept");
     assert.equal(config.richText, false);
     assert.deepEqual(config.keybindings, { select: "shift+Tab" });
   }
-  // A readable value is kept, and an unknown placement alone reads as the pill.
+  // A readable value is kept, and an unknown placement alone reads as the default toast.
   store.set("mission-control.ui", JSON.stringify({ voice: { confirmation: "banner", indicators: ["edge"] } }));
-  assert.deepEqual(readCache().voice, { confirmation: "pill", indicators: ["edge"] });
+  assert.deepEqual(readCache().voice, { confirmation: "toast", indicators: ["edge"] });
 });

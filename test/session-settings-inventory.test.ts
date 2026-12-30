@@ -47,6 +47,7 @@ test("the final inventory assigns each searchable Settings control, including ge
 const neverWrite = (): never => assert.fail("inventory reads must never mutate owners");
 
 const nonPreferenceControls = {
+  "setup-tours": "Browse and start tours in the dashboard.",
   "voice-roster": "Derived from resident and session call signs.",
   "native-worktree-pools": "Pool status and individual lease operations.",
   // Fork (unowned worktree trees): kill and discard actions, with no preference behind them.
@@ -59,6 +60,7 @@ const nonPreferenceControls = {
   "foreman-intent-changes": "Intent change history; Revert goes through the session's intent edit route.",
   "workflow-test-evidence": "Derived proof status.",
   "workflow-health": "Derived delivery and retention health.",
+  "task-shaping-verify": "Derived shaping status; its Sign in, Run all and Open act through their own owners.",
   "conductor-overview": "Commissioning, inventory and runs.",
   "conductor-detection": "Detection and installation status.",
 } as const;
@@ -77,7 +79,7 @@ const dispositions = {
   away: { away: "Live presence", awaySince: "Derived timestamp" },
   inspector: { localReview: "Operator preference in Inspector settings while the preview is enabled" },
   skills: { defaultSkillEnabled: "Inherited catalog seed", generation: "Derived watermark", generationAt: "Derived timestamp" },
-  ui: { announcedTours: "Onboarding state", guidedTour: "Onboarding state", hiddenDisplayItemsSeed: "Migration marker", inboxCategoriesSeeded: "Migration marker", trustStaged: "Operator staging" },
+  ui: { namePromptSeen: "Onboarding state", whatsNewSeen: "Onboarding state", announcedTours: "Onboarding state", guidedTour: "Onboarding state", hiddenDisplayItemsSeed: "Migration marker", inboxCategoriesSeeded: "Migration marker", lineHiddenDefaultApplied: "Migration marker", workflowStallDefaultApplied: "Migration marker", trustStaged: "Operator staging", shapingSignInReminders: "Banner reminder timestamps" },
   residents: { skillSources: "Controls instructions loaded by future residents", mcpServers: "Controls executable programs and environment" },
 } as const;
 
@@ -94,7 +96,7 @@ test("the live owner catalog and explicit dispositions cover every indexed contr
     ...baseSessionSettings,
     ...typedSettings({
       harnesses: neverWrite, foreman: neverWrite, inspector: neverWrite, llm: neverWrite, shipping: neverWrite,
-      skills: neverWrite, cost: neverWrite, worktrees: neverWrite, storageLimits: neverWrite, backups: neverWrite,
+      skills: neverWrite, cost: neverWrite, costDashboard: neverWrite, worktrees: neverWrite, storageLimits: neverWrite, backups: neverWrite,
       workflows: neverWrite,
     })(),
     ...specializedSettings({ away: neverWrite, repoIndex: neverWrite }),
@@ -124,8 +126,8 @@ test("the live owner catalog and explicit dispositions cover every indexed contr
         : catalog.some(setting => setting.key === key || setting.key.startsWith(`${key}.`))), `Missing coverage for ${key}`);
     }
   }
+  assert.equal(catalog.find(setting => setting.key === "ui.operatorName")?.access, "protected");
   assert.equal(catalog.find(setting => setting.key === "worktrees.preservePaths")?.access, "protected");
-  assert.equal(catalog.find(setting => setting.key === "featureFlags.pooled-ignored-sweep")?.access, "protected");
   const editableLeaves = [
     ...Object.keys(SHAPING_CONFIG_DEFAULTS.limits).map(id => `shaping.limits.${id}`),
     ...Object.keys(VOICE_CONFIG_DEFAULTS.cancelWindow).map(id => `voice.cancelWindow.${id}`),
@@ -161,6 +163,7 @@ test("the live owner catalog and explicit dispositions cover every indexed contr
     const expected = [
       ...permitted(source),
       ...permitted(source.defaults, "defaults.").map(leaf => `defaults.${leaf}`),
+      ...(Object.hasOwn(source.defaults, "workStreamId") ? [] : ["defaults.workStreamId"]),
       ...permitted(source.config as object, "config.").map(leaf => `config.${leaf}`),
     ];
     assert.deepEqual(catalog.filter(item => item.access === "read-write" && item.key.startsWith(root))
@@ -171,6 +174,7 @@ test("the live owner catalog and explicit dispositions cover every indexed contr
     ["foreman.autoApproveAccess", "protected"], ["harnesses.autoModeOnDispatch", "protected"],
     ["sessionSettings.access", "protected"], ["updates.alpha", "protected"], ["reports.muted", "protected"],
     ["featureFlags.local-inspector-opt-in", "protected"],
+    ["featureFlags.local-inspector-recovery", "protected"],
     ["telemetry.user", "protected"], ["telemetry.product", "protected"], ["telemetry.identity", "protected"],
   ]) {
     assert.equal(catalog.find(setting => setting.key === key)?.access, access, key);

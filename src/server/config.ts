@@ -18,7 +18,8 @@ export { HOST, PORT, envVar };
  */
 export const STATE_DIR = stateDir();
 // The db filename stays "harness.db" so an upgraded install keeps its tasks/reviews.
-export const DB_PATH = join(STATE_DIR, "harness.db");
+export const databasePath = (state: string) => join(state, "harness.db");
+export const DB_PATH = databasePath(STATE_DIR);
 export const TOKEN_PATH = tokenPath();
 /** Isolated worktrees the daemon creates for dispatched tasks (git-worktree fallback). */
 export const WORKTREES_DIR = join(STATE_DIR, "worktrees");
@@ -34,6 +35,10 @@ export const SETTINGS_BACKUPS_DIR = join(STATE_DIR, "backups", "settings");
 export const DATABASE_BACKUPS_DIR = join(STATE_DIR, "backups", "database");
 /** Event-loop stall reports from the watchdog (`loop-watchdog.ts`), pruned to a small budget. */
 export const LOOP_STALL_REPORTS_DIR = join(STATE_DIR, "diagnostics", "loop-stalls");
+/** Pre-DB early-boot system notification handoff file, consumed once the service starts. */
+export const BOOT_NOTIFICATIONS_PATH = join(STATE_DIR, "diagnostics", "boot-notifications.json");
+/** Repo-less troubleshooting workspaces for system alert remediation chats. */
+export const REMEDIATION_WORKSPACES_DIR = join(STATE_DIR, "remediation");
 
 /**
  * The portable archive library: `archives/<producer-id>/<archive-id>/` bundles.
@@ -260,15 +265,6 @@ export function voicePracticeAgentPath(): string {
  */
 export function codexHookPath(): string {
   return envVar("CODEX_HOOK") ?? fileURLToPath(new URL("../../dist/satellites/codex-hook.mjs", import.meta.url));
-}
-
-/**
- * The bundled Gemini hook bridge (`dist/satellites/gemini-hook.mjs`) - the command a
- * dispatched Gemini session's launch-scoped `GEMINI_CLI_SYSTEM_DEFAULTS_PATH` invokes.
- * Resolved here beside `codexHookPath()` so `import.meta.url` matches the collapsed daemon bundle.
- */
-export function geminiHookPath(): string {
-  return envVar("GEMINI_HOOK") ?? fileURLToPath(new URL("../../dist/satellites/gemini-hook.mjs", import.meta.url));
 }
 
 export { resumeGuardPath } from "./resume-guard-path.ts";

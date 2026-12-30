@@ -3,6 +3,8 @@ import { observeUsageRecorded } from "./telemetry/index.ts";
 import { LLM_RUNNERS } from "./llm/index.ts";
 import { spendReportIsRecordable } from "./llm/spend.ts";
 import { isLlmRunnerId } from "@shared/llm.ts";
+import { billedEffort } from "@shared/model.ts";
+import { usageJudge } from "@shared/usage-judge.ts";
 import type { AutomationUsageRow } from "./db.ts";
 import type { LlmSpendReport } from "@shared/llm-spend.ts";
 
@@ -57,7 +59,7 @@ export function recordSpendReport(report: LlmSpendReport): SpendRecordOutcome {
   }
   const runner = LLM_RUNNERS[report.runner];
   const models: AutomationUsageRow[] = report.models.map((m) => {
-    const price = runner.price(m);
+    const price = m.quotaOnly ? null : runner.price(m);
     return {
       modelId: m.modelId,
       input: m.input,
@@ -77,6 +79,7 @@ export function recordSpendReport(report: LlmSpendReport): SpendRecordOutcome {
     otelSessionId: report.otelSessionId,
     ts: report.ts,
     models,
+    context: report.context,
   });
   // The automation half of canonical usage, kept SEPARATE from authoring rather than folded
   // into one total. These runs have no card and no session; mixing them into a per-session
@@ -97,6 +100,10 @@ export function recordSpendReport(report: LlmSpendReport): SpendRecordOutcome {
       cacheRead: m.cacheRead,
       cacheWrite: m.cacheWrite,
       costUsd: m.costUsd,
+      judge: usageJudge(report.role, report.context?.judgeKey),
+      effort: billedEffort(m.modelId, {
+        effort: report.context?.effort, model: report.context?.effortModel, alone: models.length === 1,
+      }),
       agent: report.runner,
       occurredAt: report.ts,
     });

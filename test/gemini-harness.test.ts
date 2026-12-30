@@ -1,933 +1,460 @@
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import {
-  appendFileSync,
-  chmodSync,
-  copyFileSync,
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-} from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { tempDir } from "./temp-root.mjs";
-import {
-  GEMINI_HOOK_EVENTS,
-  geminiHooks,
-} from "../src/server/harness/gemini/hooks.ts";
-import {
-  buildGeminiHooksConfig,
-  prepareGeminiLaunch,
-} from "../src/server/harness/gemini/launch.ts";
 import { geminiDetect } from "../src/server/harness/gemini/detect.ts";
-import { discoverGeminiModels } from "../src/server/harness/gemini/model-catalog.ts";
+import { AGY_SHIPPED_MODELS, discoverAgyModels, parseAgyModels } from "../src/server/harness/gemini/model-catalog.ts";
 import {
-  computeGeminiSessionActivity,
-  geminiPassiveRead,
-  geminiProjectHash,
+  agyContextWindowSize,
+  agyPassiveRead,
+  agyTranscriptPath,
+  agyUserText,
   geminiTranscript,
-  parseGeminiMessages,
+  locateAgyTranscript,
+  parseAgyMessages,
 } from "../src/server/harness/gemini/transcript.ts";
-import { resolveOwnedRuntime } from "../src/shared/owned-runtime.mjs";
-import {
-  HARNESSES,
-  geminiResumeModeArgs,
-} from "../src/server/harness/index.ts";
+import { agySiblingTranscript } from "../src/server/harness/gemini/meta.ts";
+import { HARNESSES } from "../src/server/harness/index.ts";
+import { launchTextFingerprint, launchEchoFingerprint, launchPresentationFor } from "../src/server/launch-presentation.ts";
+import { observedActivity } from "../src/web/lib/conversation-activity.ts";
+import { projectLaunchPresentation } from "../src/web/lib/launch-presentation.ts";
 import {
   capabilitiesFor,
   harnessUnavailableWhy,
+  normalizeHarnessModelSelection,
   pickableAgentTypes,
   portableEffortLevels,
+  resolveSessionRuntime,
   visibleAgentTypes,
 } from "../src/shared/harness-capabilities.ts";
+import { AGENT_IDENTITY } from "../src/shared/agent.ts";
 import { GEMINI_INTEGRATION_FLAG_ID } from "../src/shared/feature-flag-registry.ts";
-import { MODEL_CATALOG } from "../src/shared/model.ts";
-import { estimateGeminiApiUsage } from "../src/server/harness/gemini/pricing.ts";
+import { STANDING_INSTRUCTIONS_MECHANISMS } from "../src/shared/standing-instructions.ts";
+import { EXECUTABLE_IDS } from "../src/shared/executables.ts";
+
+// The Gemini harness on Google's Antigravity CLI (`agy acp`): its transcript reader over agy's
+// untruncated `transcript_full.jsonl` (spike answer 16), the passive poller, detection, the
+// `agy models` catalog and the capability entry. Fixture files only: the host's `~/.gemini` is never read.
 
 const root = tempDir("mission-gemini-harness-");
-const fixturesDir = fileURLToPath(new URL("./fixtures/gemini", import.meta.url));
-const hookBridgeSource = fileURLToPath(new URL("../hooks/gemini-hook.mjs", import.meta.url));
+after(() => rmSync(root, { recursive: true, force: true }));
 
-after(() => {
-  rmSync(root, { recursive: true, force: true });
+const AT = (second: number) => new Date(Date.UTC(2026, 11, 10, 9, 0, second)).toISOString();
+
+/** agy's transcript lines, in the shapes 1.5.28 writes. */
+function step(index: number, type: string, fields: Record<string, unknown> = {}): string {
+  return JSON.stringify({ step_index: index, source: type === "USER_INPUT" ? "USER" : "MODEL", type, status: "DONE", created_at: AT(index), ...fields });
+}
+
+const TRANSCRIPT = [
+  step(0, "USER_INPUT", { content: "<USER_REQUEST>\nFix health.ts\n</USER_REQUEST>\n<ADDITIONAL_METADATA>local time</ADDITIONAL_METADATA>" }),
+  step(1, "PLANNER_RESPONSE", {
+    model: "gemini-4-neon-high", input_tokens: 2000, cache_read_tokens: 8000, output_tokens: 40,
+    tool_calls: [{ name: "view_file", args: { AbsolutePath: "/repo/health.ts" } }],
+  }),
+  step(2, "GENERIC", { content: "file contents" }),
+  step(3, "PLANNER_RESPONSE", { model: "gemini-4-neon-high", input_tokens: 2100, cache_read_tokens: 9000, output_tokens: 60, content: "Fixed the health check." }),
+  step(4, "USER_INPUT", { content: "<USER_REQUEST>\nNow add a test\n</USER_REQUEST>" }),
+  step(5, "PLANNER_RESPONSE", { model: "gemini-4-neon-high", status: "CANCELED", content: "Writing" }),
+  JSON.stringify({ kind: "something agy adds later" }),
+].join("\n") + "\n";
+
+function transcriptFile(name: string, contents = TRANSCRIPT, fileName = "transcript_full.jsonl"): string {
+  const dir = join(root, name);
+  mkdirSync(dir, { recursive: true });
+  const path = join(dir, fileName);
+  writeFileSync(path, contents);
+  return path;
+}
+
+test("one locator: the conversation id names agy's full transcript file, upgrades stored compact paths, and waits for it to exist", () => {
+  const geminiDir = join(root, "locate", ".gemini");
+  const path = agyTranscriptPath("conv-1", geminiDir);
+  assert.equal(path, join(geminiDir, "antigravity-cli", "brain", "conv-1", ".system_generated", "logs", "transcript_full.jsonl"));
+  assert.equal(locateAgyTranscript({ agentSessionId: "conv-1", transcriptPath: null }, geminiDir), null, "a new conversation has none yet");
+  // Compact `transcript.jsonl` written alone (e.g. during agy's brief flush window before
+  // `transcript_full.jsonl`) must not pin lookup by conversation id onto the truncated file.
+  const compact = join(path, "..", "transcript.jsonl");
+  mkdirSync(join(path, ".."), { recursive: true });
+  writeFileSync(compact, "");
+  assert.equal(locateAgyTranscript({ agentSessionId: "conv-1", transcriptPath: null }, geminiDir), null);
+  writeFileSync(path, "");
+  assert.equal(locateAgyTranscript({ agentSessionId: "conv-1", transcriptPath: null }, geminiDir), path);
+  // A stored compact path upgrades to its untruncated sibling whenever that sibling exists.
+  assert.equal(locateAgyTranscript({ agentSessionId: "conv-1", transcriptPath: compact }, geminiDir), path);
+  // A stored path with no full sibling still wins; an id that could climb out of the store is refused.
+  const stored = transcriptFile("stored", TRANSCRIPT, "transcript.jsonl");
+  assert.equal(locateAgyTranscript({ agentSessionId: "conv-1", transcriptPath: stored }, geminiDir), stored);
+  assert.equal(locateAgyTranscript({ agentSessionId: "../conv-1", transcriptPath: null }, geminiDir), null);
+  assert.equal(geminiTranscript.retain, null);
 });
 
-test("Gemini transcript locates by project hash, .project_root slug, and conversation id", () => {
-  const prevGeminiHome = process.env.GEMINI_CLI_HOME;
-  const fakeHome = join(root, "locate-home");
-  const cwdHash = join(root, "repo-hash");
-  const cwdSlug = join(root, "repo-slug");
-  mkdirSync(cwdHash, { recursive: true });
-  mkdirSync(cwdSlug, { recursive: true });
-  process.env.GEMINI_CLI_HOME = fakeHome;
-  try {
-    // 1. SHA-256 project hash directory
-    const hashChats = join(fakeHome, ".gemini", "tmp", geminiProjectHash(cwdHash), "chats");
-    mkdirSync(hashChats, { recursive: true });
-    const hashFile = join(hashChats, "session-2026-12-07T01-00-gem001.jsonl");
-    copyFileSync(join(fixturesDir, "session-transcript.jsonl"), hashFile);
+test("the operator's words are read out of agy's USER_REQUEST wrapper, even when the prompt mentions the closing tag", () => {
+  assert.equal(agyUserText("<USER_REQUEST>\nHello\n</USER_REQUEST>\n<META>x</META>"), "Hello");
+  assert.equal(
+    agyUserText("<USER_REQUEST>\nExplain <USER_REQUEST> and </USER_REQUEST> tags\n</USER_REQUEST>\n<ADDITIONAL_METADATA>x</ADDITIONAL_METADATA>"),
+    "Explain <USER_REQUEST> and </USER_REQUEST> tags",
+  );
+  assert.equal(agyUserText("plain"), "plain");
+});
 
-    const locatedByHash = geminiTranscript.locate({
-      id: "sess-hash",
-      agent: "gemini",
-      cwd: cwdHash,
-      agentSessionId: "gem-sess-1001",
-      transcriptPath: null,
-      startedAt: 0,
-    });
-    assert.equal(locatedByHash, hashFile);
+test("messages: prompts, replies, decoded tool calls and an interrupt; tool results and unknown lines are skipped", () => {
+  const messages = parseAgyMessages(TRANSCRIPT.trim().split("\n").map((line) => JSON.parse(line)));
+  assert.deepEqual(messages.map((m) => [m.id, m.role, m.text]), [
+    ["step-0", "user", "Fix health.ts"],
+    ["step-1", "assistant", ""],
+    ["step-3", "assistant", "Fixed the health check."],
+    ["step-4", "user", "Now add a test"],
+    ["step-5", "assistant", "Writing"],
+    ["interrupt:step-5", "user", "[Request interrupted by user]"],
+  ]);
+  assert.deepEqual(messages[1]!.tools, [{ name: "view_file", input: JSON.stringify({ AbsolutePath: "/repo/health.ts" }) }]);
+  assert.equal(messages[0]!.ts, Date.parse(AT(0)));
+});
 
-    // 2. `.project_root` slug directory
-    const slugDir = join(fakeHome, ".gemini", "tmp", "my-slug-project");
-    const slugChats = join(slugDir, "chats");
-    mkdirSync(slugChats, { recursive: true });
-    writeFileSync(join(slugDir, ".project_root"), `${cwdSlug}\n`);
-    const slugFile = join(slugChats, "session-2026-12-07T02-00-legacy.json");
-    copyFileSync(join(fixturesDir, "session-transcript-legacy.json"), slugFile);
-
-    const locatedBySlug = geminiTranscript.locate({
-      id: "sess-slug",
-      agent: "gemini",
-      cwd: cwdSlug,
-      agentSessionId: "gem-legacy-2002",
-      transcriptPath: null,
-      startedAt: 0,
-    });
-    assert.equal(locatedBySlug, slugFile);
-
-    // 3. Direct lookup by conversation id (scans tmp/*/chats)
-    assert.equal(
-      geminiTranscript.locateByConversation?.({
-        id: "sess-conv-1",
-        agent: "gemini",
-        cwd: cwdHash,
-        agentSessionId: "gem-sess-1001",
-        transcriptPath: null,
-        startedAt: 0,
-      }),
-      hashFile,
-    );
-    assert.equal(
-      geminiTranscript.locateByConversation?.({
-        id: "sess-conv-2",
-        agent: "gemini",
-        cwd: cwdSlug,
-        agentSessionId: "gem-legacy-2002",
-        transcriptPath: null,
-        startedAt: 0,
-      }),
-      slugFile,
-    );
-    assert.equal(
-      geminiTranscript.locateByConversation?.({
-        id: "sess-conv-3",
-        agent: "gemini",
-        cwd: cwdHash,
-        agentSessionId: "nonexistent-id",
-        transcriptPath: null,
-        startedAt: 0,
-      }),
-      null,
-    );
-
-    // 4. Explicit transcriptPath takes precedence when present
-    assert.equal(
-      geminiTranscript.locate({
-        id: "sess-explicit",
-        agent: "gemini",
-        cwd: "/does/not/exist",
-        agentSessionId: null,
-        transcriptPath: hashFile,
-        startedAt: 0,
-      }),
-      hashFile,
-    );
-
-    // 5. Concurrent sessions in the same cwd with no agentSessionId never cross-bind or cache
-    const concurrentA = geminiTranscript.locate({
-      id: "sess-concurrent-a",
-      agent: "gemini",
-      cwd: cwdHash,
-      agentSessionId: null,
-      transcriptPath: null,
-      startedAt: Date.now(),
-    });
-    const concurrentB = geminiTranscript.locate({
-      id: "sess-concurrent-b",
-      agent: "gemini",
-      cwd: cwdHash,
-      agentSessionId: null,
-      transcriptPath: null,
-      startedAt: Date.now(),
-    });
-    assert.equal(concurrentA, null, "must not guess a transcript from cwd and recency alone");
-    assert.equal(concurrentB, null, "second concurrent session must not cross-bind either");
-
-    // Once a native session id arrives, the session binds cleanly to its own file.
-    const secondFile = join(hashChats, "session-2026-12-07T03-00-gem002.jsonl");
-    writeFileSync(
-      secondFile,
-      JSON.stringify({ kind: "session_metadata", sessionId: "gem-sess-2002" }) + "\n",
-      "utf8",
-    );
-    assert.equal(
-      geminiTranscript.locate({
-        id: "sess-concurrent-a",
-        agent: "gemini",
-        cwd: cwdHash,
-        agentSessionId: "gem-sess-1001",
-        transcriptPath: null,
-        startedAt: Date.now(),
-      }),
-      hashFile,
-    );
-    assert.equal(
-      geminiTranscript.locate({
-        id: "sess-concurrent-b",
-        agent: "gemini",
-        cwd: cwdHash,
-        agentSessionId: "gem-sess-2002",
-        transcriptPath: null,
-        startedAt: Date.now(),
-      }),
-      secondFile,
-    );
-
-    // 6. Cache retention prunes unreferenced keys without throwing
-    geminiTranscript.retain?.(new Set(["sess-hash"]));
-  } finally {
-    if (prevGeminiHome === undefined) delete process.env.GEMINI_CLI_HOME;
-    else process.env.GEMINI_CLI_HOME = prevGeminiHome;
+test("the activity rail lists every agy tool call from both compact and full transcripts, preserving native string args", () => {
+  // The recorded 1.5.28 transcript samples: `transcript` (compact, JSON-encoded args) and
+  // `transcript-full` (full, native JSON args). Both must produce identical activity rows.
+  const probe = readFileSync(join(import.meta.dirname, "fixtures/antigravity/acp/probe-1.5.28.jsonl"), "utf8")
+    .split("\n").filter((line) => line.trim()).map((line) => JSON.parse(line) as { step: string; frame: { sample?: unknown[] } });
+  for (const stepName of ["transcript", "transcript-full"]) {
+    const sample = probe.find((record) => record.step === stepName)!.frame.sample!;
+    const rows = observedActivity(parseAgyMessages(sample));
+    assert.deepEqual(rows.map((row) => [row.key, row.name, row.detail]), [
+      // The sample's paths are redacted to `<probe-root>/...`, which is not absolute, so the chip
+      // keeps the whole path; an absolute path chips its file name (below).
+      ["step-5:0", "write_file", "<probe-root>/work/reject.txt"],
+      ["step-8:0", "write_file", "<probe-root>/work/allow.txt"],
+      ["step-12:0", "run_command", "rm"],
+    ], stepName);
+    assert.equal(rows[2]!.title, "rm allow.txt", stepName);
+    assert.equal(rows[0]!.ts, Date.parse("2026-12-10T15:20:54Z"), stepName);
   }
+  // A file view chips its file name.
+  const view = observedActivity(parseAgyMessages(TRANSCRIPT.trim().split("\n").map((line) => JSON.parse(line))));
+  assert.deepEqual(view.map((row) => [row.name, row.detail]), [["view_file", "health.ts"]]);
+  // Native string args that happen to contain valid JSON (like a JSON file body) stay strings.
+  const nativeJsonFile = parseAgyMessages([JSON.parse(step(1, "PLANNER_RESPONSE", {
+    model: "gemini-4-neon-high",
+    tool_calls: [{ name: "write_file", args: { Path: "/repo/data.json", Content: "{\"ok\":true}" } }],
+  }))]);
+  assert.deepEqual(nativeJsonFile[0]!.tools, [
+    { name: "write_file", input: JSON.stringify({ Path: "/repo/data.json", Content: "{\"ok\":true}" }) },
+  ]);
 });
 
-test("Gemini JSONL transcript reads messages, tool calls, paging windows, appended turns, and passive 1M context", () => {
-  const file = join(root, "paging-session.jsonl");
-  copyFileSync(join(fixturesDir, "session-transcript.jsonl"), file);
+test("tool-call args decode by shape: native strings that look like JSON stay as written, compact JSON-encoded values decode", () => {
+  // transcript_full.jsonl stores native values. A map whose strings merely look like JSON keeps
+  // them as strings: "true" is not true, and "123" is not 123.
+  const lookalikes = step(1, "PLANNER_RESPONSE", {
+    model: "gemini-4-neon-high",
+    tool_calls: [
+      { name: "run_command", args: { CommandLine: "true" } },
+      { name: "grep_search", args: { Query: "123" } },
+    ],
+  });
+  const full = geminiTranscript.messages!.initial(transcriptFile("native-lookalike-args", `${lookalikes}\n`));
+  assert.deepEqual(full.messages[0]!.tools, [
+    { name: "run_command", input: JSON.stringify({ CommandLine: "true" }) },
+    { name: "grep_search", input: JSON.stringify({ Query: "123" }) },
+  ]);
+  // Compact transcript.jsonl JSON-encodes every value, so a string argument is quoted and the
+  // others keep their types once decoded.
+  const encoded = step(1, "PLANNER_RESPONSE", {
+    model: "gemini-4-neon-high",
+    tool_calls: [{ name: "run_command", args: {
+      CommandLine: JSON.stringify("true"),
+      Background: JSON.stringify(true),
+      WaitSeconds: JSON.stringify(5),
+    } }],
+  });
+  const compact = geminiTranscript.messages!.initial(transcriptFile("compact-encoded-args", `${encoded}\n`, "transcript.jsonl"));
+  assert.deepEqual(compact.messages[0]!.tools, [
+    { name: "run_command", input: JSON.stringify({ CommandLine: "true", Background: true, WaitSeconds: 5 }) },
+  ]);
+});
 
+test("the full and compact transcript names are paired by one helper", () => {
+  const logs = join(root, "siblings", "logs");
+  assert.equal(agySiblingTranscript(join(logs, "transcript.jsonl"), "full"), join(logs, "transcript_full.jsonl"));
+  assert.equal(agySiblingTranscript(join(logs, "transcript_full.jsonl"), "compact"), join(logs, "transcript.jsonl"));
+  // A path that is already the wanted kind, or any other name, has no sibling to name.
+  assert.equal(agySiblingTranscript(join(logs, "transcript_full.jsonl"), "full"), null);
+  assert.equal(agySiblingTranscript(join(logs, "transcript.jsonl"), "compact"), null);
+  assert.equal(agySiblingTranscript(join(logs, "other.jsonl"), "full"), null);
+});
+
+test("an agy MCP call renders under its server and tool for both compact and full arg shapes", () => {
+  for (const args of [
+    {
+      ServerName: JSON.stringify("mission-control"),
+      ToolName: JSON.stringify("request_input"),
+      Arguments: JSON.stringify({ question: "Which schema?" }),
+    },
+    {
+      ServerName: "mission-control",
+      ToolName: "request_input",
+      Arguments: { question: "Which schema?" },
+    },
+  ]) {
+    const messages = parseAgyMessages([JSON.parse(step(1, "PLANNER_RESPONSE", {
+      model: "gemini-4-neon-high",
+      tool_calls: [{ name: "call_mcp_tool", args }],
+    }))]);
+    assert.deepEqual(messages[0]!.tools, [{ name: "mcp__mission-control__request_input", input: JSON.stringify({ question: "Which schema?" }) }]);
+    assert.deepEqual(observedActivity(messages).map((row) => row.name), ["mission-control:request_input"]);
+  }
+  // Without a server and tool name it stays agy's own call, never a guessed name.
+  const bare = parseAgyMessages([JSON.parse(step(2, "PLANNER_RESPONSE", { tool_calls: [{ name: "call_mcp_tool", args: {} }] }))]);
+  assert.deepEqual(bare[0]!.tools, [{ name: "call_mcp_tool" }]);
+});
+
+test("long composed launch prompts read untruncated from transcript_full.jsonl and project to the operator request", () => {
+  const geminiDir = join(root, "long-launch", ".gemini");
+  const human = "Investigate and repair truncated Gemini task context";
+  const injected = [
+    human,
+    "## Mission Control execution authorization\n" + "Act directly. ".repeat(160).trim(),
+    "## Ship task completion handoff\n" + "Implement and verify. ".repeat(160).trim(),
+    "## Workflow evidence readiness\n" + "Register proof. ".repeat(120).trim(),
+  ].join("\n\n");
+  assert.ok(Buffer.byteLength(injected, "utf8") > 6000, "fixture exceeds agy's ~4 KiB compact truncation limit");
+
+  const fullPath = agyTranscriptPath("conv-long", geminiDir);
+  const compactPath = join(fullPath, "..", "transcript.jsonl");
+  mkdirSync(join(fullPath, ".."), { recursive: true });
+  const truncatedContent = `<USER_REQUEST>\n${injected.slice(0, 2000)}\n<truncated 2345 bytes>\n${injected.slice(-2000)}\n</USER_REQUEST>`;
+  writeFileSync(compactPath, step(0, "USER_INPUT", { content: truncatedContent, truncated_fields: ["content"] }) + "\n");
+  writeFileSync(fullPath, step(0, "USER_INPUT", { content: `<USER_REQUEST>\n${injected}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>now</ADDITIONAL_METADATA>` }) + "\n");
+
+  const located = locateAgyTranscript({ agentSessionId: "conv-long", transcriptPath: compactPath }, geminiDir);
+  assert.equal(located, fullPath, "stored compact path upgrades to untruncated transcript_full.jsonl");
+  const initial = geminiTranscript.messages!.initial(located!);
+  assert.equal(initial.messages.length, 1);
+  assert.equal(initial.messages[0]!.text, injected);
+  assert.ok(!initial.messages[0]!.text.includes("<truncated "));
+
+  const marker = {
+    noteKey: "conv-long",
+    fingerprint: launchTextFingerprint(injected),
+    echoFingerprint: launchEchoFingerprint(injected),
+    displayText: human,
+    messageId: null,
+    createdAt: 100,
+    updatedAt: 100,
+  };
+  // Confirm the truncated compact transcript fails fingerprint matching (the original bug).
+  const compactInitial = geminiTranscript.messages!.initial(compactPath);
+  assert.equal(launchPresentationFor(compactInitial.messages[0]!, marker), null);
+  // While the full transcript matches cleanly and projects to only the operator's request.
+  const presentation = launchPresentationFor(initial.messages[0]!, marker);
+  assert.deepEqual(presentation, { kind: "launch", displayText: human });
+  const visible = projectLaunchPresentation([{ ...initial.messages[0]!, presentation: presentation! }]);
+  assert.deepEqual(visible.map((m) => m.text), [human]);
+});
+
+test("passive read falls back to sibling transcript.jsonl when a large GENERIC line fills transcript_full.jsonl's tail", () => {
+  const dir = join(root, "passive-fallback");
+  mkdirSync(dir, { recursive: true });
+  const fullPath = join(dir, "transcript_full.jsonl");
+  const compactPath = join(dir, "transcript.jsonl");
+  const planner = step(1, "PLANNER_RESPONSE", {
+    model: "gemini-4-neon-high", input_tokens: 3000, cache_read_tokens: 12000, output_tokens: 50,
+    tool_calls: [{ name: "read_file", args: { Path: "/repo/big.log" } }],
+  });
+  const hugeGeneric = step(2, "GENERIC", { content: "x".repeat(300 * 1024) });
+  const compactGeneric = step(2, "GENERIC", { content: "x".repeat(2000) + "\n<truncated 303200 bytes>\n" + "x".repeat(2000), truncated_fields: ["content"] });
+  writeFileSync(fullPath, `${planner}\n${hugeGeneric}\n`);
+  writeFileSync(compactPath, `${planner}\n${compactGeneric}\n`);
+
+  const read = agyPassiveRead(fullPath);
+  assert.equal(read.meta?.modelId, "gemini-4-neon");
+  assert.equal(read.meta?.contextTokens, 15000);
+  assert.equal(read.activity?.state, "working");
+});
+
+test("the transcript reader pages forward and back across a line boundary, and reads appended turns", () => {
+  const path = transcriptFile("paging");
   const reader = geminiTranscript.messages!;
-  const initial = reader.initial(file);
+  const initial = reader.initial(path);
   assert.equal(initial.atStart, true);
-  assert.equal(initial.messages.length, 5, "fixture carries 2 user + 3 gemini turns");
-  assert.equal(initial.messages[0]?.role, "user");
-  assert.match(initial.messages[0]?.text ?? "", /health\.ts/i);
+  assert.deepEqual(initial.messages.map((m) => m.id), ["step-0", "step-1", "step-3", "step-4", "step-5", "interrupt:step-5"]);
 
-  const withTool = initial.messages.find((m) => m.tools.length > 0);
-  assert.ok(withTool, "tool call message parsed");
-  assert.equal(withTool.tools[0]?.name, "read_file");
+  const split = Buffer.byteLength(TRANSCRIPT.slice(0, TRANSCRIPT.indexOf('{"step_index":4')), "utf8");
+  const before = reader.before(path, split, 10);
+  assert.equal(before.atStart, true);
+  assert.deepEqual(before.messages.map((m) => m.id), ["step-0", "step-1", "step-3"]);
+  const after = reader.after(path, split, 10);
+  assert.equal(after.atEnd, true);
+  assert.deepEqual(after.messages.map((m) => m.id), ["step-4", "step-5", "interrupt:step-5"]);
 
-  const smallWindow = reader.window(file, 1, 1);
-  assert.equal(smallWindow.messages.length, 5, "small file fits in head+tail byte budget");
-  assert.deepEqual(
-    initial.messages.map((m) => m.id),
-    ["u-1", "g-1", "g-2", "u-2", "g-3"],
-  );
-
-  // Split at an exact mid-file line boundary (just before `u-2`) and assert non-overlapping
-  // forward/backward pages and exact cursor boundaries.
-  const rawContent = readFileSync(file, "utf8");
-  const splitByte = Buffer.byteLength(rawContent.slice(0, rawContent.indexOf('{"type":"user","id":"u-2"')), "utf8");
-  const beforeMid = reader.before(file, splitByte, 10);
-  assert.equal(beforeMid.start, 0);
-  assert.equal(beforeMid.end, splitByte);
-  assert.equal(beforeMid.atStart, true);
-  assert.deepEqual(beforeMid.messages.map((m) => m.id), ["u-1", "g-1", "g-2"]);
-
-  const afterMid = reader.after(file, splitByte, 10);
-  assert.equal(afterMid.start, splitByte);
-  assert.equal(afterMid.end, reader.size(file));
-  assert.equal(afterMid.atEnd, true);
-  assert.deepEqual(afterMid.messages.map((m) => m.id), ["u-2", "g-3"]);
-
-  // Multi-page >512KB JSONL transcript exercises true multi-page cursor progression in both directions.
-  const largeFile = join(root, "large-paging-session.jsonl");
-  const pad = "x".repeat(40_000);
-  const largeLines: string[] = [
-    JSON.stringify({ kind: "session_metadata", sessionId: "gem-large-page" }),
-  ];
-  const expectedIds: string[] = [];
-  for (let i = 0; i < 18; i += 1) {
-    const id = `large-${i}`;
-    expectedIds.push(id);
-    largeLines.push(
-      JSON.stringify({
-        type: i % 2 === 0 ? "user" : "gemini",
-        id,
-        timestamp: new Date(Date.UTC(2026, 11, 7, 3, 0, i)).toISOString(),
-        content: `turn-${i}:${pad}`,
-      }),
-    );
-  }
-  writeFileSync(largeFile, largeLines.join("\n") + "\n", "utf8");
-
-  const page1 = reader.after(largeFile, 0, 2);
-  assert.equal(page1.atEnd, false, "large file must paginate across >512KB boundary");
-  assert.equal(page1.start, 0);
-  assert.ok(page1.end > 0);
-  const page2 = reader.after(largeFile, page1.end, 2);
-  assert.equal(page2.start, page1.end, "second page starts exactly where first page ended");
-  assert.ok(page2.end > page1.end);
-  const page1Ids = new Set(page1.messages.map((m) => m.id));
-  for (const msg of page2.messages) {
-    assert.equal(page1Ids.has(msg.id), false, `duplicate message ${msg.id} across forward pages`);
-  }
-  const allForwardIds = [...page1.messages, ...page2.messages].map((m) => m.id);
-  let cursor = page2.end;
-  let atEnd = page2.atEnd;
-  while (!atEnd) {
-    const next = reader.after(largeFile, cursor, 2);
-    assert.equal(next.start, cursor);
-    assert.ok(next.end > cursor);
-    allForwardIds.push(...next.messages.map((m) => m.id));
-    cursor = next.end;
-    atEnd = next.atEnd;
-  }
-  assert.deepEqual(allForwardIds, expectedIds, "chained forward pages must cover every record once");
-
-  const back1 = reader.before(largeFile, cursor, 2);
-  assert.equal(back1.end, cursor);
-  assert.equal(back1.atStart, false);
-  const back2 = reader.before(largeFile, back1.start, 2);
-  assert.equal(back2.end, back1.start);
-  const back1Ids = new Set(back1.messages.map((m) => m.id));
-  for (const msg of back2.messages) {
-    assert.equal(back1Ids.has(msg.id), false, `duplicate message ${msg.id} across backward pages`);
-  }
-  const allBackwardIds = [...back2.messages, ...back1.messages].map((m) => m.id);
-  let backCursor = back2.start;
-  let atStart = back2.atStart;
-  while (!atStart) {
-    const prev = reader.before(largeFile, backCursor, 2);
-    assert.equal(prev.end, backCursor);
-    assert.ok(prev.start < backCursor);
-    allBackwardIds.unshift(...prev.messages.map((m) => m.id));
-    backCursor = prev.start;
-    atStart = prev.atStart;
-  }
-  assert.deepEqual(allBackwardIds, expectedIds, "chained backward pages must cover every record once");
-
-  const sizeBefore = reader.size(file)!;
-  assert.ok(sizeBefore > 0);
-  assert.equal(reader.since(file, sizeBefore).messages.length, 0);
-
-  // Append a new user + gemini reply and verify incremental `since` / `appended` / `replyEvidenceAfter`
-  const appendedUser = JSON.stringify({
-    id: "msg-5",
-    timestamp: "2026-12-07T02:10:00.000Z",
-    type: "user",
-    content: "Now summarize the findings.",
-  });
-  const appendedReply = JSON.stringify({
-    id: "msg-6",
-    timestamp: "2026-12-07T02:10:05.000Z",
-    type: "gemini",
-    model: "gemini-3.1-pro-preview",
-    content: "All checks are green.",
-    tokens: { input: 209_715, output: 120, cached: 50_000, thoughts: 40, total: 209_875 },
-  });
-  appendFileSync(file, `\n${appendedUser}\n${appendedReply}\n`);
-
-  const delta = reader.since(file, sizeBefore);
-  assert.equal(delta.messages.length, 2);
-  assert.equal(delta.messages[1]?.text, "All checks are green.");
-
-  const appended = reader.appended(file, sizeBefore);
-  assert.equal(appended.messages.length, 2);
-  assert.ok(appended.pos > sizeBefore);
-
-  const evidence = reader.replyEvidenceAfter?.(file, sizeBefore, 20);
-  assert.ok(evidence);
-  const assistantRecord = evidence.records.find(
-    (rec) => rec.kind === "message" && rec.role === "assistant",
-  );
-  assert.ok(assistantRecord && assistantRecord.kind === "message");
-  assert.equal(assistantRecord.text, "All checks are green.");
-  assert.equal(assistantRecord.final, true);
-
-  // Passive read extracts 1M window, modelId, ~20% context, and idle activity
-  const passive = geminiPassiveRead(file);
-  assert.ok(passive?.meta);
-  assert.equal(passive.meta.modelId, "gemini-3.1-pro-preview");
-  assert.equal(passive.meta.contextWindow, 1_048_576);
-  assert.equal(passive.meta.contextTokens, 209_715);
-  assert.equal(passive.meta.contextPct, 20);
-  assert.equal(passive.activity?.state, "idle");
+  const size = reader.size(path)!;
+  appendFileSync(path, step(6, "PLANNER_RESPONSE", { content: "Done." }) + "\n");
+  assert.deepEqual(reader.since(path, size).messages.map((m) => m.text), ["Done."]);
 });
 
-test("Gemini legacy .json transcript reads messages, passive metadata, and incremental deltas without replay", () => {
-  const legacyFile = join(root, "legacy-growth.json");
-  copyFileSync(join(fixturesDir, "session-transcript-legacy.json"), legacyFile);
-  const reader = geminiTranscript.messages!;
-  const win = reader.window(legacyFile, 2, 12);
-  assert.equal(win.messages.length, 2);
-  assert.equal(win.messages[0]?.role, "user");
-  assert.equal(win.messages[1]?.role, "assistant");
-  assert.match(win.messages[1]?.text ?? "", /Node\.js >=24/);
-
-  const init = reader.initial(legacyFile);
-  assert.equal(init.messages.length, 2);
-  assert.equal(init.atStart, true);
-  const oldSize = reader.size(legacyFile)!;
-  assert.equal(init.pos, oldSize);
-  assert.equal(reader.since(legacyFile, oldSize).messages.length, 0);
-  assert.equal(reader.appended(legacyFile, oldSize).messages.length, 0);
-
-  // Grow the legacy JSON snapshot from [u1, g1] to [u1, g1, u2] and verify continuation
-  // yields only the newly appended message without replaying earlier turns.
-  const parsed = JSON.parse(readFileSync(legacyFile, "utf8")) as {
-    lastUpdated: string;
-    messages: Array<Record<string, unknown>>;
-  };
-  parsed.lastUpdated = "2026-12-07T09:01:00.000Z";
-  parsed.messages.push({
-    id: "leg-u-2",
-    timestamp: "2026-12-07T09:01:00.000Z",
-    type: "user",
-    content: "Now check tsconfig.json too.",
-  });
-  writeFileSync(legacyFile, JSON.stringify(parsed, null, 2) + "\n", "utf8");
-
-  const deltaSince = reader.since(legacyFile, oldSize);
-  assert.deepEqual(
-    deltaSince.messages.map((m) => m.id),
-    ["leg-u-2"],
-    "since(oldSize) must return only newly added messages",
-  );
-  const deltaAppended = reader.appended(legacyFile, oldSize);
-  assert.deepEqual(
-    deltaAppended.messages.map((m) => m.id),
-    ["leg-u-2"],
-    "appended(oldSize) must return only newly added messages",
-  );
-  assert.equal(deltaAppended.pos, reader.size(legacyFile));
-
-  const deltaAfter = reader.after(legacyFile, oldSize, 20);
-  assert.deepEqual(
-    deltaAfter.messages.map((m) => m.id),
-    ["leg-u-2"],
-    "after(oldSize) must return only newly added messages",
-  );
-
-  // Whole-document read at cursor 0 still returns all 3 messages.
-  assert.deepEqual(
-    reader.since(legacyFile, 0).messages.map((m) => m.id),
-    ["leg-u-1", "leg-g-1", "leg-u-2"],
-  );
-
-  // Cold caller using raw statSync size without prior watermark still uses byte spans without replay.
-  const coldFile = join(root, "legacy-cold.json");
-  copyFileSync(join(fixturesDir, "session-transcript-legacy.json"), coldFile);
-  const rawOldSize = statSync(coldFile).size;
-  const coldDoc = JSON.parse(readFileSync(coldFile, "utf8")) as {
-    lastUpdated: string;
-    messages: Array<Record<string, unknown>>;
-  };
-  coldDoc.messages.push({
-    id: "cold-u-2",
-    timestamp: "2026-12-07T09:02:00.000Z",
-    type: "user",
-    content: "Cold follow-up prompt.",
-  });
-  writeFileSync(coldFile, JSON.stringify(coldDoc, null, 2) + "\n", "utf8");
-  assert.deepEqual(
-    reader.since(coldFile, rawOldSize).messages.map((m) => m.id),
-    ["cold-u-2"],
-    "cold byte-span continuation must not replay earlier messages",
-  );
-
-  const passive = geminiPassiveRead(join(fixturesDir, "session-transcript-legacy.json"));
-  assert.equal(passive?.meta?.modelId, "gemini-2.5-flash");
-  assert.equal(passive?.meta?.contextWindow, 1_048_576);
-  assert.equal(passive?.activity?.state, "idle");
+test("the passive read takes the model and non-overlapping context use from the newest model response", () => {
+  const path = transcriptFile("passive", TRANSCRIPT.split("\n").slice(0, 4).join("\n") + "\n");
+  const { meta, activity } = agyPassiveRead(path);
+  assert.equal(meta?.modelId, "gemini-4-neon");
+  // agy's input excludes cached reads, so the context in use is their sum.
+  assert.equal(meta?.contextTokens, 2100 + 9000);
+  assert.equal(meta?.contextWindow, 1_048_576);
+  assert.equal(activity?.state, "idle", "a plain reply ends the turn");
 });
 
-test("Gemini legacy .json after() honors wantTurns pagination and falls back safely on compaction/rewrite", () => {
-  const reader = geminiTranscript.messages!;
-  const pagedFile = join(root, "legacy-paged.json");
-  const makeMsg = (index: number, id = `p-${index}`) => ({
-    id,
-    timestamp: new Date(Date.UTC(2026, 11, 7, 11, 0, index)).toISOString(),
-    type: index % 2 === 0 ? "user" : "gemini",
-    content: `Legacy turn ${index} content`,
-  });
+test("activity: a prompt or a tool call is work, a cancelled step is not", () => {
+  const working = transcriptFile("working", TRANSCRIPT.split("\n").slice(0, 2).join("\n") + "\n");
+  assert.equal(agyPassiveRead(working).activity?.state, "working");
+  const prompt = transcriptFile("prompt", TRANSCRIPT.split("\n").slice(0, 5).join("\n") + "\n");
+  assert.equal(agyPassiveRead(prompt).activity?.state, "working");
+  const cancelled = transcriptFile("cancelled");
+  assert.equal(agyPassiveRead(cancelled).activity?.state, "idle");
+});
 
-  writeFileSync(
-    pagedFile,
-    JSON.stringify(
-      {
-        sessionId: "gem-legacy-paged",
-        messages: [makeMsg(0), makeMsg(1), makeMsg(2), makeMsg(3), makeMsg(4)],
-      },
-      null,
-      2,
-    ) + "\n",
-    "utf8",
-  );
-  const fullSize = reader.size(pagedFile)!;
+test("agy's context windows: 1,048,576 for Gemini, 1,000,000 for Claude through agy", () => {
+  assert.equal(agyContextWindowSize("gemini-4-neon-high"), 1_048_576);
+  assert.equal(agyContextWindowSize("claude-sonnet-5-5-medium"), 1_000_000);
+});
 
-  // Paginate 5 turns in pages of 2: atEnd must be false until the final page and cursors must chain.
-  const page1 = reader.after(pagedFile, 0, 2);
-  assert.equal(page1.start, 0);
-  assert.equal(page1.atEnd, false);
-  assert.ok(page1.end > 0 && page1.end < fullSize);
-  assert.deepEqual(page1.messages.map((m) => m.id), ["p-0", "p-1"]);
-
-  const page2 = reader.after(pagedFile, page1.end, 2);
-  assert.equal(page2.start, page1.end);
-  assert.equal(page2.atEnd, false);
-  assert.ok(page2.end > page1.end && page2.end < fullSize);
-  assert.deepEqual(page2.messages.map((m) => m.id), ["p-2", "p-3"]);
-
-  const page3 = reader.after(pagedFile, page2.end, 2);
-  assert.equal(page3.start, page2.end);
-  assert.equal(page3.end, fullSize);
-  assert.equal(page3.atEnd, true);
-  assert.deepEqual(page3.messages.map((m) => m.id), ["p-4"]);
-
-  // Compaction drops earlier messages while keeping the last observed id (`p-4`) and adds new turns
-  // growing past fullSize: continuation resumes right after `p-4` without skipping `p-5`.
-  writeFileSync(
-    pagedFile,
-    JSON.stringify(
-      {
-        sessionId: "gem-legacy-paged",
-        messages: [
-          makeMsg(4, "p-4"),
-          { ...makeMsg(5, "p-5"), content: "Post-compaction user prompt " + "a".repeat(240) },
-          { ...makeMsg(6, "p-6"), content: "Post-compaction assistant reply " + "b".repeat(240) },
-          { ...makeMsg(7, "p-7"), content: "Another post-compaction turn " + "c".repeat(240) },
-        ],
-      },
-      null,
-      2,
-    ) + "\n",
-    "utf8",
-  );
-  assert.ok(statSync(pagedFile).size > fullSize);
-  assert.deepEqual(
-    reader.since(pagedFile, fullSize).messages.map((m) => m.id),
-    ["p-5", "p-6", "p-7"],
-    "compaction with preserved tail ID must resume without skipping new records",
-  );
-
-  // Full rewrite replaces every earlier message (no preserved ID) and grows past the prior watermark:
-  // continuation must fall back safely without skipping the newly rewritten records.
-  const beforeRewriteSize = reader.size(pagedFile)!;
-  writeFileSync(
-    pagedFile,
-    JSON.stringify(
-      {
-        sessionId: "gem-legacy-paged",
-        messages: [
-          { ...makeMsg(0, "rw-0"), content: "Compacted summary " + "d".repeat(350) },
-          { ...makeMsg(1, "rw-1"), content: "Fresh reply after rewrite " + "e".repeat(350) },
-          { ...makeMsg(2, "rw-2"), content: "Follow-up after rewrite " + "f".repeat(350) },
-        ],
-      },
-      null,
-      2,
-    ) + "\n",
-    "utf8",
-  );
-  assert.ok(statSync(pagedFile).size > beforeRewriteSize);
-  const rewrittenIds: string[] = [];
-  let cursor = beforeRewriteSize;
-  let atEnd = false;
-  while (!atEnd) {
-    const page = reader.after(pagedFile, cursor, 2);
-    assert.ok(page.end > cursor || page.atEnd, "rewrite fallback pagination must advance monotonically");
-    rewrittenIds.push(...page.messages.map((m) => m.id));
-    cursor = page.end;
-    atEnd = page.atEnd;
+test("detection recognises agy and treats its own subcommands as background", () => {
+  assert.deepEqual(geminiDetect.commands, ["agy"]);
+  for (const sub of ["acp", "models", "usage", "login", "update"]) {
+    assert.ok(geminiDetect.background?.subcommands?.includes(sub), sub);
   }
-  assert.deepEqual(
-    rewrittenIds,
-    ["rw-0", "rw-1", "rw-2"],
-    "full rewrite fallback must never skip records and must paginate to completion",
-  );
-
-  // Compaction that shrinks the file reports reset on since().
-  const largeSize = reader.size(pagedFile)!;
-  writeFileSync(
-    pagedFile,
-    JSON.stringify({ sessionId: "gem-legacy-paged", messages: [makeMsg(0, "shrunk-0")] }) + "\n",
-    "utf8",
-  );
-  assert.ok(statSync(pagedFile).size < largeSize);
-  const shrunk = reader.since(pagedFile, largeSize);
-  assert.equal(shrunk.reset, true);
-  assert.deepEqual(shrunk.messages, []);
 });
 
-test("computeGeminiSessionActivity keeps tool-call records working and reports text-only replies idle", () => {
-  // Narration + completed tool call is still awaiting the model's final text answer.
-  const withCompletedTool = computeGeminiSessionActivity([
-    {
-      id: "u-1",
-      type: "user",
-      timestamp: "2026-12-07T10:00:00.000Z",
-      content: "Check health.ts",
-    },
-    {
-      id: "g-1",
-      type: "gemini",
-      timestamp: "2026-12-07T10:00:02.000Z",
-      content: "Let me read health.ts first.",
-      toolCalls: [{ id: "tc-1", name: "read_file", status: "success" }],
-    },
+test("the model catalog reads `agy models` and collapses effort-suffixed rows into base models", () => {
+  const stdout = [
+    "Fetching available models...",
+    "gemini-4-neon-high\tGemini 4 Neon (High)",
+    "gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)",
+    "gemini-4-neon-medium\tGemini 4 Neon (Medium)",
+    "gemini-4-neon-low\tGemini 4 Neon (Low)",
+    "gemini-pro-orchestrator-neon\tOrchestrator (Neon)",
+    "claude-sonnet-5-5-low\tClaude Sonnet 5.5 (Low)",
+    "claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)",
+    "not a row",
+    "",
+  ].join("\n");
+  assert.deepEqual(parseAgyModels(stdout).map((c) => [c.id, c.label, c.contextWindow]), [
+    ["gemini-4-neon", "Gemini 4 Neon", 1_048_576],
+    ["gemini-pro-orchestrator-neon", "Orchestrator (Neon)", 1_048_576],
+    ["claude-sonnet-5-5", "Claude Sonnet 5.5", 1_000_000],
   ]);
-  assert.equal(withCompletedTool?.state, "working");
-
-  // Pending tool call stays working.
-  const withPendingTool = computeGeminiSessionActivity([
-    {
-      id: "g-1",
-      type: "gemini",
-      timestamp: "2026-12-07T10:00:03.000Z",
-      content: "",
-      toolCalls: [{ id: "tc-1", name: "run_shell_command", status: "executing" }],
-    },
-  ]);
-  assert.equal(withPendingTool?.state, "working");
-
-  // Subsequent text-only Gemini record without tool calls transitions to idle.
-  const finalReply = computeGeminiSessionActivity([
-    {
-      id: "g-1",
-      type: "gemini",
-      timestamp: "2026-12-07T10:00:02.000Z",
-      content: "Reading health.ts...",
-      toolCalls: [{ id: "tc-1", name: "read_file", status: "success" }],
-    },
-    {
-      id: "g-2",
-      type: "gemini",
-      timestamp: "2026-12-07T10:00:05.000Z",
-      content: "health.ts exports healthStatus.",
-    },
-  ]);
-  assert.equal(finalReply?.state, "idle");
-
-  // Cancelled/aborted turn reports idle even if tool calls were attached.
-  const aborted = computeGeminiSessionActivity([
-    {
-      id: "g-3",
-      type: "gemini",
-      timestamp: "2026-12-07T10:00:06.000Z",
-      content: "Partial text",
-      status: "cancelled",
-      toolCalls: [{ id: "tc-2", name: "read_file", status: "pending" }],
-    },
-  ]);
-  assert.equal(aborted?.state, "idle");
-
-  // Standalone error record with a valid timestamp closes a prior tool-bearing turn as idle.
-  const errorTs = Date.parse("2026-12-07T10:00:08.000Z");
-  const afterError = computeGeminiSessionActivity([
-    {
-      id: "g-4",
-      type: "gemini",
-      timestamp: "2026-12-07T10:00:07.000Z",
-      content: "Running tool...",
-      toolCalls: [{ id: "tc-3", name: "run_shell_command", status: "executing" }],
-    },
-    {
-      id: "err-1",
-      type: "error",
-      timestamp: "2026-12-07T10:00:08.000Z",
-      content: "API error: request timed out",
-    },
-  ]);
-  assert.deepEqual(afterError, { state: "idle", lastActivity: errorTs });
-
-  // Standalone error record without a valid timestamp is ignored during reverse scan.
-  const invalidError = computeGeminiSessionActivity([
-    {
-      id: "g-5",
-      type: "gemini",
-      timestamp: "2026-12-07T10:00:09.000Z",
-      content: "Running tool...",
-      toolCalls: [{ id: "tc-4", name: "read_file", status: "executing" }],
-    },
-    {
-      id: "err-no-ts",
-      type: "error",
-      content: "Transient warning without timestamp",
-    },
-  ]);
-  assert.equal(invalidError?.state, "working");
-});
-
-test("parseGeminiMessages handles error/info system records cleanly", () => {
-  const errMsgs = parseGeminiMessages([
-    {
-      id: "m-err",
-      timestamp: "2026-12-07T02:11:00.000Z",
-      type: "error",
-      content: "Rate limit exceeded",
-    },
-  ]);
-  assert.equal(errMsgs.length, 1);
-  assert.equal(errMsgs[0]?.role, "assistant");
-  assert.match(errMsgs[0]?.text ?? "", /Rate limit exceeded/);
-});
-
-test("Gemini hooks model every declared event, work cycles, prompts, and Notification", () => {
-  assert.equal(geminiHooks.scope, "launch");
-  assert.equal(HARNESSES.gemini.hooks, geminiHooks);
-
-  const FALLBACK = JSON.stringify({ state: "working", activity: null });
-  const filled = {
-    prompt: "Implement phase 1",
-    toolName: "run_shell_command",
-    message: "Approve shell command",
-    source: "startup",
-    reason: "exit",
-  };
-  for (const event of GEMINI_HOOK_EVENTS) {
-    const reading = geminiHooks.toState({ agent: "gemini", event, env: {}, ...filled } as never);
-    assert.notEqual(JSON.stringify(reading), FALLBACK, `${event} fell through toState`);
-  }
-
-  assert.equal(
-    geminiHooks.toState({ agent: "gemini", event: "Notification", message: "Approve?", env: {} } as never).state,
-    "awaiting_input",
-  );
-  assert.equal(
-    geminiHooks.toState({ agent: "gemini", event: "SessionEnd", reason: "exit", env: {} } as never).state,
-    "exited",
-  );
-  assert.equal(
-    geminiHooks.toState({ agent: "gemini", event: "AfterAgent", env: {} } as never).state,
-    "idle",
-  );
-  assert.equal(
-    geminiHooks.workCycleSignal({ agent: "gemini", event: "BeforeAgent", env: {} } as never),
-    "work_started",
-  );
-  assert.equal(
-    geminiHooks.workCycleSignal({ agent: "gemini", event: "AfterAgent", env: {} } as never),
-    "turn_completed",
-  );
-  assert.equal(
-    geminiHooks.promptText?.({ agent: "gemini", event: "BeforeAgent", prompt: "  Run tests  ", env: {} } as never),
-    "Run tests",
-  );
-  assert.equal(
-    geminiHooks.submittedPromptText?.({ agent: "gemini", event: "BeforeAgent", prompt: "  Run tests  ", env: {} } as never),
-    "Run tests",
+  assert.equal(HARNESSES.gemini.models.shipped, AGY_SHIPPED_MODELS);
+  assert.ok(AGY_SHIPPED_MODELS.every((model) => !model.id.startsWith("gemini-2")), "shipped ids are agy's, not Gemini CLI's");
+  assert.ok(
+    AGY_SHIPPED_MODELS.every((model) => !/-(?:low|medium|high|xhigh|max)$/i.test(model.id)),
+    "shipped agy ids do not embed effort suffixes",
   );
 });
 
-test("prepareGeminiLaunch writes launch-scoped system defaults and preserves existing defaults without touching ~/.gemini", () => {
-  const stateHome = join(root, "launch-state");
-  const priorDefaults = join(root, "existing-defaults.json");
-  writeFileSync(
-    priorDefaults,
-    JSON.stringify({
-      theme: "dark",
-      hooks: { BeforeTool: [{ matcher: "custom", hooks: [] }] },
-    }),
-  );
-
-  const prevHookEnv = process.env.MISSION_GEMINI_HOOK;
-  process.env.MISSION_GEMINI_HOOK = hookBridgeSource;
-  try {
-    const prep = prepareGeminiLaunch(stateHome, {
-      GEMINI_CLI_SYSTEM_DEFAULTS_PATH: priorDefaults,
-    });
-    assert.equal(prep.instrumented, true);
-    assert.deepEqual(prep.args, []);
-    const defaultsFile = prep.env.GEMINI_CLI_SYSTEM_DEFAULTS_PATH;
-    assert.ok(defaultsFile && existsSync(defaultsFile));
-    assert.ok(defaultsFile.startsWith(stateHome), "defaults file lives in disposable stateHome");
-
-    const parsed = JSON.parse(readFileSync(defaultsFile, "utf8")) as {
-      theme?: string;
-      hooks: Record<string, Array<{ matcher: string; hooks: Array<{ type: string; command: string }> }>>;
-    };
-    assert.equal(parsed.theme, "dark", "existing defaults preserved");
-    assert.equal(parsed.hooks.BeforeTool?.length, 2, "existing BeforeTool hook preserved alongside Mission Control hook");
-    for (const event of GEMINI_HOOK_EVENTS) {
-      const entries = parsed.hooks[event];
-      assert.ok(Array.isArray(entries) && entries.length >= 1, `missing hook entry for ${event}`);
-      const mcEntry = entries.at(-1)!;
-      assert.equal(mcEntry.hooks[0]?.type, "command");
-      assert.ok(mcEntry.hooks[0]?.command.includes(event));
-    }
-
-    const electronRuntime = resolveOwnedRuntime({
-      executable: "/Applications/Mission Control.app/Contents/MacOS/Mission Control",
-      kind: "electron",
-    });
-    const builtElectron = buildGeminiHooksConfig("/path/with \"quote\"/gemini-hook.mjs", electronRuntime);
-    assert.match(
-      builtElectron.AfterAgent![0]!.hooks[0]!.command,
-      /^ELECTRON_RUN_AS_NODE="1" "\/Applications\/Mission Control\.app\/Contents\/MacOS\/Mission Control" "\/path\/with \\"quote\\"\/gemini-hook\.mjs" "AfterAgent"$/,
-    );
-
-    const nodeRuntime = resolveOwnedRuntime({
-      executable: "/usr/local/bin/node",
-      kind: "node",
-    });
-    const builtNode = buildGeminiHooksConfig("/opt/mission/gemini-hook.mjs", nodeRuntime);
-    assert.equal(
-      builtNode.BeforeAgent![0]!.hooks[0]!.command,
-      '"/usr/local/bin/node" "/opt/mission/gemini-hook.mjs" "BeforeAgent"',
-    );
-    assert.doesNotMatch(builtNode.BeforeAgent![0]!.hooks[0]!.command, /ELECTRON_RUN_AS_NODE/);
-  } finally {
-    if (prevHookEnv === undefined) delete process.env.MISSION_GEMINI_HOOK;
-    else process.env.MISSION_GEMINI_HOOK = prevHookEnv;
-  }
-});
-
-test("hooks/gemini-hook.mjs always writes valid JSON {} to stdout for every fixture payload", () => {
-  const payloads = JSON.parse(readFileSync(join(fixturesDir, "hook-payloads.json"), "utf8")) as Record<
-    string,
-    Record<string, unknown>
-  >;
-  for (const [event, payload] of Object.entries(payloads)) {
-    const res = spawnSync(process.execPath, [hookBridgeSource, event], {
-      input: JSON.stringify(payload),
-      encoding: "utf8",
-      env: {
-        PATH: process.env.PATH ?? "",
-        // Unreachable local port so post fails quietly without talking to any real daemon.
-        MISSION_PORT: "1",
-      },
-      timeout: 5_000,
-    });
-    assert.equal(res.status, 0, `hook bridge exited non-zero for ${event}: ${res.stderr}`);
-    assert.deepEqual(JSON.parse(res.stdout.trim()), {}, `stdout must be valid JSON {} for ${event}`);
-  }
-});
-
-test("geminiDetect excludes background ACP and mcp subcommands without hiding prose", () => {
-  assert.deepEqual(geminiDetect.commands, ["gemini"]);
-  assert.ok(geminiDetect.background?.subcommands?.includes("mcp"));
-  for (const flag of ["--acp", "--experimental-acp"]) {
-    assert.ok(geminiDetect.background?.flags?.includes(flag), `missing background flag ${flag}`);
-  }
-});
-
-test("geminiResumeModeArgs maps Gemini allowlisted modes and drops foreign modes", () => {
-  assert.deepEqual(geminiResumeModeArgs("default"), ["--approval-mode", "default"]);
-  assert.deepEqual(geminiResumeModeArgs("acceptEdits"), ["--approval-mode", "auto_edit"]);
-  assert.deepEqual(geminiResumeModeArgs("plan"), ["--approval-mode", "plan"]);
-  assert.deepEqual(geminiResumeModeArgs("bypassPermissions"), ["--approval-mode", "yolo"]);
-  // Foreign Claude/Codex mode names or null are dropped cleanly:
-  assert.deepEqual(geminiResumeModeArgs("dontAsk"), []);
-  assert.deepEqual(geminiResumeModeArgs("fullAccess"), []);
-  assert.deepEqual(geminiResumeModeArgs(null), []);
-
-  assert.deepEqual(HARNESSES.gemini.resume?.argv("gem-id-1", "acceptEdits"), [
-    "--resume",
-    "gem-id-1",
-    "--approval-mode",
-    "auto_edit",
-  ]);
-});
-
-test("discoverGeminiModels is prompt-free: signed-out -> unavailable, signed-in -> catalog + custom model, missing/timeout -> failure", async () => {
-  const signedOutHome = join(root, "catalog-signed-out");
-  mkdirSync(signedOutHome, { recursive: true });
-  const fakeBin = join(root, "fake-gemini-bin");
-  writeFileSync(fakeBin, "#!/bin/sh\necho 0.25.0\n");
-  chmodSync(fakeBin, 0o755);
-
-  // 1. Signed out (no env keys, no ~/.gemini/oauth_creds.json or settings auth)
-  const signedOut = await discoverGeminiModels(fakeBin, {
-    resolve: async () => fakeBin,
+test("discoverAgyModels: signed out -> unavailable, listed -> deduplicated choices, missing or slow -> failure", async () => {
+  const ok = { stderr: "", outcomeUnknown: false, overflowed: false };
+  const listed = await discoverAgyModels("agy", {
+    resolve: async () => "/bin/agy",
     exec: async (_bin, args) => {
-      assert.deepEqual(args, ["--version"]);
-      return { stdout: "0.25.0\n", stderr: "", code: 0, outcomeUnknown: false, overflowed: false };
+      assert.deepEqual(args, ["models"]);
+      return { ...ok, stdout: "Fetching available models...\ngemini-4-neon-high\tGemini 4 Neon (High)\ngemini-4-neon-low\tGemini 4 Neon (Low)\n", code: 0 };
     },
-    env: () => ({ HOME: signedOutHome, GEMINI_CLI_HOME: signedOutHome }),
+  });
+  assert.equal(listed.ok, true);
+  if (listed.ok) assert.deepEqual(listed.choices.map((c) => [c.id, c.label]), [["gemini-4-neon", "Gemini 4 Neon"]]);
+
+  const signedOut = await discoverAgyModels("agy", {
+    resolve: async () => "/bin/agy",
+    exec: async () => ({ ...ok, stdout: "", stderr: "Not signed in. Run agy acp --login", code: 1 }),
   });
   assert.deepEqual(signedOut, { ok: false, problem: "unavailable" });
-
-  // 2. Signed in via ~/.gemini/oauth_creds.json + custom configured model
-  const signedInHome = join(root, "catalog-signed-in");
-  mkdirSync(join(signedInHome, ".gemini"), { recursive: true });
-  writeFileSync(join(signedInHome, ".gemini", "oauth_creds.json"), "{}");
-  writeFileSync(
-    join(signedInHome, ".gemini", "settings.json"),
-    JSON.stringify({ model: { name: "gemini-3.5-custom" } }),
-  );
-  const signedIn = await discoverGeminiModels(fakeBin, {
-    resolve: async () => fakeBin,
-    exec: async () => ({ stdout: "0.25.0\n", stderr: "", code: 0, outcomeUnknown: false, overflowed: false }),
-    env: () => ({ HOME: signedInHome, GEMINI_CLI_HOME: signedInHome }),
+  assert.deepEqual(await discoverAgyModels("agy", { resolve: async () => null }), { ok: false, problem: "process_failed" });
+  const slow = await discoverAgyModels("agy", {
+    resolve: async () => "/bin/agy",
+    exec: async () => ({ ...ok, stdout: "", code: 124, outcomeUnknown: true }),
   });
-  assert.equal(signedIn.ok, true);
-  if (signedIn.ok) {
-    assert.equal(signedIn.choices[0]?.id, "gemini-3.5-custom");
-    for (const shipped of MODEL_CATALOG.gemini) {
-      assert.ok(
-        signedIn.choices.some((c) => c.id === shipped.id),
-        `missing shipped model ${shipped.id}`,
-      );
-    }
-  }
+  assert.deepEqual(slow, { ok: false, problem: "timeout" });
+});
 
-  // 3. Missing binary -> process_failed
-  const missing = await discoverGeminiModels("gemini", {
-    resolve: async () => null,
-  });
-  assert.deepEqual(missing, { ok: false, problem: "process_failed" });
+test("Gemini is SDK-only on agy: no terminal runtime, no hooks, no terminal resume, no chat-file usage", () => {
+  const caps = capabilitiesFor("gemini");
+  assert.deepEqual(caps.runtimes, ["sdk"]);
+  assert.deepEqual(caps.interrupt?.runtimes, ["sdk"]);
+  assert.equal(caps.resumes, false, "no command-line resume: agy reopens a conversation through the driver, never in a terminal");
+  assert.equal(caps.mcp, null, "no `gemini mcp add` integration");
+  assert.deepEqual(caps.standingInstructions?.outOfBand, { sdk: "agy-system-prompt-append" });
+  assert.deepEqual(caps.permissionModes?.pickable, ["default", "acceptEdits", "plan", "auto", "bypassPermissions"]);
+  assert.deepEqual(caps.multiRepoDispatch, { kind: "session-field", field: "additionalDirectories", sdk: true });
+  assert.equal(HARNESSES.gemini.hooks, null);
+  assert.equal(HARNESSES.gemini.tui, null);
+  assert.equal(HARNESSES.gemini.resume, null);
+  assert.equal(HARNESSES.gemini.usage, null);
+  assert.equal(HARNESSES.gemini.sdk?.answersRequests, true);
+  assert.equal(AGENT_IDENTITY.gemini.label, "Gemini (Antigravity)");
+});
 
-  // 4. Timed out --version -> timeout
-  const timedOut = await discoverGeminiModels(fakeBin, {
-    resolve: async () => fakeBin,
-    exec: async () => ({ stdout: "", stderr: "", code: 124, outcomeUnknown: true, overflowed: false }),
-    env: () => ({ GEMINI_API_KEY: "test-key" }),
-  });
-  assert.deepEqual(timedOut, { ok: false, problem: "timeout" });
+test("a saved terminal runtime for Gemini is read as sdk, and says so", () => {
+  assert.deepEqual(resolveSessionRuntime("gemini", "terminal"), { runtime: "sdk", unknown: null, unsupported: "terminal" });
+  assert.deepEqual(resolveSessionRuntime("gemini", "sdk"), { runtime: "sdk", unknown: null, unsupported: null });
+  assert.deepEqual(resolveSessionRuntime("gemini", "nonsense"), { runtime: "sdk", unknown: "nonsense", unsupported: null });
+  // Every other harness still falls back to its terminal.
+  assert.equal(resolveSessionRuntime("claude", "nonsense").runtime, "terminal");
+});
+
+test("persisted ids stay: the retired standing mechanism and the gemini executable are kept, the new one appended", () => {
+  const mechanisms = STANDING_INSTRUCTIONS_MECHANISMS as readonly string[];
+  assert.ok(mechanisms.includes("gemini-home-memory"));
+  assert.equal(mechanisms.at(-1), "agy-system-prompt-append");
+  assert.ok((EXECUTABLE_IDS as readonly string[]).includes("gemini"));
+  assert.ok((EXECUTABLE_IDS as readonly string[]).includes("agy"));
 });
 
 test("preview flag capability gate hides Gemini when off and retains saved values cleanly", () => {
   assert.equal(capabilitiesFor("gemini").previewFlag, GEMINI_INTEGRATION_FLAG_ID);
   assert.equal(capabilitiesFor("claude").previewFlag, null);
-  assert.notEqual(HARNESSES.gemini.sdk, null);
-  assert.equal(HARNESSES.gemini.sdk?.answersRequests, true);
-  // Phase 3: the chat-recording reader is the single `usage_ledger` writer for every Gemini session.
-  assert.equal(HARNESSES.gemini.usage?.estimate, estimateGeminiApiUsage);
-
   assert.equal(visibleAgentTypes(false).includes("gemini"), false);
   assert.equal(visibleAgentTypes(true).includes("gemini"), true);
   assert.equal(pickableAgentTypes(false, "gemini").includes("gemini"), true);
   assert.equal(pickableAgentTypes(false, "claude").includes("gemini"), false);
-
   assert.match(harnessUnavailableWhy("gemini", false) ?? "", /gemini-integration/);
   assert.equal(harnessUnavailableWhy("gemini", true), null);
-  assert.equal(harnessUnavailableWhy("claude", false), null);
-
   assert.deepEqual(portableEffortLevels(visibleAgentTypes(false)), ["low", "medium", "high", "xhigh"]);
-  assert.deepEqual(
-    portableEffortLevels(visibleAgentTypes(true)),
-    [],
-    "portableEffortLevels returns empty when Gemini (which has no effort control) is enabled",
-  );
+  assert.deepEqual(portableEffortLevels(visibleAgentTypes(true)), ["low", "medium", "high"]);
 });
 
-test("scripts/probe-gemini-harness.ts preserves subprocess startup error code and message", () => {
-  const scriptPath = fileURLToPath(new URL("../scripts/probe-gemini-harness.ts", import.meta.url));
-  const res = spawnSync(
-    process.execPath,
-    ["--import", "tsx", scriptPath, "--bin", join(root, "does-not-exist-gemini-bin")],
-    { encoding: "utf8", timeout: 15_000 },
-  );
-  assert.equal(res.status, 0, res.stderr);
-  const summary = JSON.parse(res.stdout) as {
-    versionExit: number | null;
-    errors?: Record<string, { code: string | null; message: string }>;
-  };
-  assert.equal(summary.versionExit, null);
-  assert.equal(summary.errors?.version?.code, "ENOENT");
-  assert.match(summary.errors?.version?.message ?? "", /ENOENT/);
+test("agy offers xhigh on Neon and Hydrogen, no effort on Orchestrator, and common levels elsewhere", () => {
+  const effort = capabilitiesFor("gemini").effort!;
+  assert.deepEqual(effort.launchArgs("high"), []);
+  for (const model of ["gemini-4-neon", "gemini-4-neon-low", "gemini-4-hydrogen", "gemini-4-hydrogen-high"]) {
+    assert.deepEqual(effort.levelsFor(model), ["low", "medium", "high", "xhigh"]);
+  }
+  for (const model of [null, "gemini-4-carbon", "gemini-4-carbon-medium", "claude-sonnet-5-5", "claude-sonnet-5-5-low"]) {
+    assert.deepEqual(effort.levelsFor(model), ["low", "medium", "high"]);
+  }
+  for (const model of ["gemini-pro-orchestrator", "gemini-pro-orchestrator-neon", "gemini-pro-orchestrator-argon"]) {
+    assert.deepEqual(effort.levelsFor(model), []);
+  }
+});
+
+test("normalizeHarnessModelSelection splits legacy effort-suffixed Gemini ids without overriding explicit effort", () => {
+  assert.deepEqual(normalizeHarnessModelSelection("gemini", "gemini-4-neon-high", null), {
+    model: "gemini-4-neon",
+    effort: "high",
+  });
+  assert.deepEqual(normalizeHarnessModelSelection("gemini", "gemini-4-neon-high", "low"), {
+    model: "gemini-4-neon",
+    effort: "low",
+  });
+  assert.deepEqual(normalizeHarnessModelSelection("gemini", "gemini-4-carbon-xhigh", null), {
+    model: "gemini-4-carbon",
+    effort: null,
+  });
+  assert.deepEqual(normalizeHarnessModelSelection("gemini", "gemini-pro-orchestrator-neon", null), {
+    model: "gemini-pro-orchestrator-neon",
+    effort: null,
+  });
+  assert.deepEqual(normalizeHarnessModelSelection("claude", "claude-opus-5-5", "high"), {
+    model: "claude-opus-5-5",
+    effort: "high",
+  });
 });

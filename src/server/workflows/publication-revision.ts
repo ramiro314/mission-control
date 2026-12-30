@@ -3,14 +3,36 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CaptureCheckoutGuard, WorkflowCaptureRead } from "./context.ts";
 import { Worker } from "node:worker_threads";
+import { z } from "zod";
 import { confirmReceivedTranscript, type TranscriptHandoff } from "../transcript-boundary.ts";
 import type { WorkflowContextSnapshot } from "@shared/workflow.ts";
 import { openCheckoutWatch } from "./checkout-watch.ts";
 import { readCheckoutRevision } from "./checkout-revision.ts";
 import { locateExecutableSync } from "../executables/locator.ts";
 import { isolatedGitEnvironment } from "../git/worktree-tree.ts";
+import { envVar } from "@shared/harness-runtime.mjs";
 
-export const PUBLICATION_REVISION_BUDGET_MS = 500;
+const DEFAULT_PUBLICATION_REVISION_BUDGET_MS = 500;
+/** The widest budget the override accepts: a budget bounds how long the daemon may block, so it stays short. */
+const MAX_PUBLICATION_REVISION_BUDGET_MS = 30_000;
+
+/**
+ * The budget as configured: a whole number of milliseconds between 1 and 30 000, else the default. Only the
+ * override name (`PUBLICATION_REVISION_BUDGET_MS`, under any of the daemon's environment prefixes) is read.
+ */
+export function publicationRevisionBudget(raw: string | undefined): number {
+  const value = raw === undefined ? Number.NaN : Number(raw);
+  return Number.isInteger(value) && value >= 1 && value <= MAX_PUBLICATION_REVISION_BUDGET_MS ? value : DEFAULT_PUBLICATION_REVISION_BUDGET_MS;
+}
+
+/**
+ * How long the synchronous git read behind a publication comparison may block the daemon (500 ms by default).
+ * It is wall-clock, so a daemon on a machine that is busy with other work can miss it without the checkout
+ * being any different, and a miss is answered the safe way: the comparison is abandoned and the work gets a fresh
+ * review instead of being recognised as already published. A test daemon on a loaded runner widens it with
+ * `MISSION_PUBLICATION_REVISION_BUDGET_MS`; production keeps the default.
+ */
+export const PUBLICATION_REVISION_BUDGET_MS = publicationRevisionBudget(envVar("PUBLICATION_REVISION_BUDGET_MS"));
 
 /**
  * A short-lived revision for a publication probe. The full asynchronous evidence probe
@@ -29,12 +51,36 @@ export function publicationCheckoutRevision(checkout: string, retained: readonly
 type CaptureEvidence = Pick<WorkflowContextSnapshot["evidence"], "standards" | "publication" | "coderabbit" | "transcriptAnchor" | "transcriptSeal">;
 type CaptureRevision = { revision: string | null; head?: string | null; inventory?: string; partialWatch?: boolean; version?: string; changed?: string };
 
+function captureRevisionPaths(evidence: CaptureEvidence) {
+  const retained: { path: string }[] = [...evidence.standards, ...(evidence.publication?.localArtifacts ?? [])];
+  if (evidence.coderabbit?.source) retained.push({ path: evidence.coderabbit.source });
+  return retained.map(({ path }) => ({ path }));
+}
+
+/** Preserve the accepted capture guard, including paths outside Git's ordinary inventory. */
+export function restoreCheckpoint(revision: string, evidence: CaptureEvidence) {
+  return { revision, retained: captureRevisionPaths(evidence) };
+}
+
+const RestoreCheckpointSchema = z.object({
+  revision: z.string().regex(/^[0-9a-f]{64}$/),
+  retained: z.array(z.object({ path: z.string().min(1).refine(path => !path.startsWith("/") && !path.split("/").includes("..")) })),
+});
+
+/** A bounded final check after acquiring the pane lock. Missing or unverifiable proof blocks reset. */
+export function restoreCheckoutUnchanged(checkout: string, checkpoint: unknown): boolean {
+  const parsed = RestoreCheckpointSchema.safeParse(checkpoint);
+  const git = locateExecutableSync("git");
+  if (!parsed.success || !git) return false;
+  const revision = readCheckoutRevision(checkout, parsed.data.retained, performance.now() + PUBLICATION_REVISION_BUDGET_MS,
+    git.path, isolatedGitEnvironment({ PATH: git.env.PATH, GIT_OPTIONAL_LOCKS: "0" }), "capture");
+  return revision === parsed.data.revision;
+}
+
 function captureRevisionInputs(checkout: string | null | undefined, evidence: CaptureEvidence) {
   const git = checkout && locateExecutableSync("git");
   if (!git) return null;
-  const retained: { path: string }[] = [...evidence.standards, ...(evidence.publication?.localArtifacts ?? [])];
-  if (evidence.coderabbit?.source) retained.push({ path: evidence.coderabbit.source });
-  return { gitPath: git.path, retained: retained.map(({ path }) => ({ path })),
+  return { gitPath: git.path, retained: captureRevisionPaths(evidence),
     env: isolatedGitEnvironment({ PATH: git.env.PATH, GIT_OPTIONAL_LOCKS: "0" }) };
 }
 

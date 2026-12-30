@@ -235,7 +235,10 @@ out: its hottest call paths may include work from after the stall, and the profi
 counts as a capture nor supplies `top`. The profile's clock is not the heartbeat's: on a Mac, V8's
 profile clock stops while the machine sleeps and `process.hrtime` does not, so they differ by every
 second slept since boot. The watchdog measures that offset when the profile stops and places the
-stall's end with it. When the offset cannot be measured, or it does not hold for the whole profile,
+stall's end with it. Each measurement round starts and stops a short profile between
+`process.hrtime` reads. On a machine busy enough to stall the daemon, one round can be preempted
+too long to place the offset closely enough, so the watchdog takes up to five rounds and combines
+their readings. When the offset still cannot be measured, or it does not hold for the whole profile,
 for example because the Mac slept while the profile ran, `error` says so and `boundedToStall` is
 false. Either way, the `.cpuprofile` keeps every sample. When the
 report itself could not be written or kept, there is no report to say so: the recovery line shows
@@ -422,6 +425,16 @@ prints an error. The **Claude Code hooks** row in Settings -> Setup says so; re-
 Codex differs: its hooks are launch-scoped, so only a Mission Control-dispatched Codex
 session receives them. See [precise session status](sessions.md#precise-status-claude-hooks) and
 [the Codex hook behavior](sessions.md#precise-status-for-codex-hooks-that-ride-on-the-dispatch).
+
+### A hook arrives but binds to no session
+
+When a hook reaches the daemon and matches no session, `daemon.log` carries one
+`[registry] hook <event> from <agent> session <id> matched no session (<reason>[, cwd <path>]); further hooks from it are counted, not logged`
+line per retained agent session id, not per event. `ambiguous_cwd` means several sessions share the hook's directory and
+the cwd fallback refused to guess; `no_match` means nothing matched at all. Both point at broken
+session binding. A session hidden by discovery (`terminals.externalSessions` off) is counted
+under `hidden_by_admission` and never logged, because that is by design. The record is capped at
+256 agent session ids; the oldest leaves first, and an id that was evicted warns again on its next miss.
 
 ## Every Claude turn prints a hook error with `MODULE_NOT_FOUND`
 
@@ -683,6 +696,89 @@ once, with `--channel alpha` if you follow `main`. It replaces the app in the sa
 keeps the state home. Later in-app updates use the corrected check. Installs from before #1216
 update from source and are unaffected.
 
+## Mission Control quits right after an update, or an update keeps rolling back
+
+An in-place update that fails before the new build opens rolls itself back. While the update
+helper is still running, opening the app brings up its progress dialog. Once the helper has
+exited, opening the app starts recovery: it shows **Mission Control is restoring the previous
+version after an interrupted update. It will reopen on its own.** and quits so the bundle can be
+restored. Wait for it to reopen. `update-outcome.json` and the dialog then say why the update did
+not commit.
+
+- **The message says there is not enough free disk space.** Mission Control backs up its database
+  before upgrading it, which takes twice the database's size plus a margin while the backup is made. The
+  margin is 10% of the database's size or 64 MiB, whichever is larger. The message gives the space
+  needed and available. Free up that much, then install the update again. The previous version and
+  your data are unchanged. If the startup screen says this instead, free the space and leave the
+  app open: it continues on its own. After rolling back, the restarted daemon also raises a
+  **Database backup** alert under **System alerts** in the Attention Inbox (while
+  `system-notifications` is on) with **Fix with agent**, **Open backup settings**, **Retry**, and
+  **Acknowledge**; scheduled backup failures raise the same kind of alert automatically.
+- **The outcome says Mission Control could not reopen it automatically.** The previous version
+  was restored and verified; only the reopen failed. Open Mission Control from Finder or the Dock.
+- **The update error says LaunchServices still lists an old instance that is still running (pid
+  N).** That pid is a running copy of the app. Quit it, then retry the update. A row whose process
+  has already exited blocks no launch: not an in-place update, the installer, or a recovery.
+- **Recovery says the arguments of a Mission Control process could not be read.** Recovery could
+  not prove that the update's new build never started, so it signalled nothing and changed
+  nothing. Quit that process (`ps -p N`), then open Mission Control again to rerun recovery.
+
+Opening the app again is always the next step after an interrupted in-place update. There is no
+separate system app to reopen. Do not delete `install-migration.json`, `install-receipt.json` or
+the `install-attempts` recovery copy. Recovery needs them.
+
+An in-place update runs the update helper of the build you are leaving, so a build from before
+this recovery behavior can still fail its update the old way. The new build's recovery then
+restores the previous version on the next open. If in-place updates keep rolling back, quit
+Mission Control and run the installer command from the [README](../README.md#installation) once,
+with `--channel alpha` if you follow `main`. It runs the downloaded build's own installer, keeps
+the state home, and later updates use the new checks. The installer steps past the leftover
+LaunchServices row of the app you quit, so it does not wait on processes your agent sessions left
+running.
+
+## The Dock offers "Stop running in background" for an app I quit
+
+`lsappinfo list` shows the app's row ending `(exited-with-subordinates)`. macOS keeps a quit app's row for as long as any process the app started is alive, even
+after its parent exited and launchd adopted it. Mission Control's agent sessions start such
+processes: dev servers (`next dev`, `storybook`), `jest` runs, a `git push` held in a pre-push hook,
+headless browsers. They also keep holding their ports, such as 3126 or 6026.
+
+A current build stops them when it quits. After the daemon has stopped its embedded sessions it
+signals each process that the kernel puts in the app's coalition, that is no longer attached to the
+app, that works inside a checkout one of those sessions ran in, and that is not a terminal
+multiplexer or the update helper. Agents in tmux, Herdr, WezTerm or cmux panes are left running. The daemon log says
+`[sdk] stopped N processes that session agents left running`. See
+[Updates from the installed app](desktop-and-packaging.md#updates-from-the-installed-app) for the
+exact rules.
+
+What a quit left running before this, or after a crash, is not swept. You can leave it: those processes
+block no update, the installer or a recovery, which step past the row.
+
+The Dock's **Stop running in background** stops EVERYTHING that app started and still runs, which is
+more than the sweep stops. That can include what Mission Control means to outlive Quit: an update helper
+that is still installing a build, and a tmux or Herdr server together with the agents in its panes.
+Use it only when none of those is running. It is not a way to stop just the agent leftovers.
+
+If you want to look first, the commands below only find CANDIDATES. `ps` has no coalition column, and
+`lsappinfo`'s `coalition:` line lists at most 80 members, so neither says who started a process. An
+orphan whose directory is a worktree can just as well be a dev server you started in a terminal, which
+has the same shape and belongs to another coalition:
+
+```sh
+lsappinfo list | grep -A8 'exited-with-subordinates'   # confirms a dead app's row is being held
+ps -axo pid,ppid,etime,command | awk '$2 == 1' | grep -E 'next|storybook|jest|chrome-headless'
+lsof -a -d cwd -p 3230,3291   # the candidates' working directories
+```
+
+Those are clues, not proof. A server another tool started in the same checkout during the same hours can
+match all of them. Neither is a session's transcript or work log proof: it shows that the session ran a
+command, not that the process running now is that one, because a terminal or another tool can run the same
+command in the same checkout after the session's own copy has exited. What links a live process to a session
+is a record of that exact process: a pid the session printed or recorded when it started the process, together
+with a start time (`ps -o lstart= -p <pid>`) that matches the moment the session started it. Mission Control
+does not keep those pids for what an agent's tools start. If you cannot establish that link, leave the process
+running. Never stop processes by pattern.
+
 ## Mission Control is not open anymore, or an update relaunch fails
 
 A Dock error saying **The application "Mission Control" is not open anymore**, especially with
@@ -707,7 +803,10 @@ ps -axww -o pid,ppid,stat,comm
 
 Use the actual job label reported by the update error. In `lsappinfo list`, look for
 `bundleID="com.mission-control.app"`, your exact bundle path, the matching PID and
-`type="Foreground"`. A process with state `T` is stopped. A running process whose executable
+`type="Foreground"`. A row whose PID no longer appears in `ps` is stale and harmless: macOS can
+keep a quit app's row for a while after the app exits, and every launch (updates, the installer and
+recoveries) ignores it. See [The Dock offers "Stop running in background"](#the-dock-offers-stop-running-in-background-for-an-app-i-quit)
+for why it lingers. A process with state `T` is stopped. A running process whose executable
 is the app's `Contents/MacOS/Mission Control` but has no matching Foreground registration is an
 unmanaged start. Electron helper processes normally have no separate Foreground entry.
 
@@ -749,3 +848,27 @@ the failed call**. A denied path or a history boundary can be an ordinary query 
 If the error is `artifact_unavailable`, choose **Cancel run**, then submit the checkout
 again to capture a new artifact. Confirm the checkout contains the work you want reviewed.
 [Provider isolation and the executable gate](repository-review-workloads.md#provider-isolation-and-the-executable-gate)
+
+## SDK sessions, checks or Git subprocesses run slowly on macOS
+
+Mission Control launches managed SDK agents and workflow check supervisors with
+`/usr/sbin/taskpolicy -c utility`. Their commands inherit that priority. This lets them yield CPU
+to interactive work while reducing startup delays on a busy Mac. Background Git readers still use
+`taskpolicy -b`. The policies apply at launch. Relaunch existing sessions to pick up the change.
+
+If a check reports **the check supervisor did not start within 30000ms**, its command never
+started. The supervisor has 30 seconds of awake time to report ready. If the run blocks, let
+other builds finish and retry the failed step. This timeout does not indicate a missing tool
+or a CodeRabbit sign-in problem.
+
+Builds and tests at utility priority can run on the performance cores. The Mac voice listener
+runs live previews and final recognition at user-interactive priority, above that work.
+If dictation still feels slow while sessions are busy, look in `daemon.log` for
+`event=phrase-decoded` lines (see [Voice](voice.md)). Large `decodeMs` values mean the recognition call itself was slow.
+Small ones rule out only that call: a released hold can also wait behind an earlier hold and for
+vocabulary priming before it decodes, and for the POST and the daemon afterwards.
+
+To compare performance without either policy, restart Mission Control with
+`MISSION_DISABLE_BACKGROUND_QOS=1` (see [Configuration](configuration.md)).
+If macOS lacks or denies a particular mode, Mission Control launches those processes
+directly. Linux and Windows always skip both policies.

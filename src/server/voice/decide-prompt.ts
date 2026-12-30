@@ -1,4 +1,4 @@
-import type { VoiceQuestion } from "@shared/voice-decide.ts";
+import { VOICE_ENDPOINT_CHOICES, type VoiceQuestion } from "@shared/voice-decide.ts";
 
 // What the model step says to a model, in one place for every rung and for the evaluation:
 // the `voice-routing` job's system prompt, user prompt and response schema, and each decision
@@ -24,6 +24,7 @@ export const VOICE_NOT_SURE = "not sure";
  * the same are numbered so neither is lost.
  */
 export function voiceChoiceValues(question: VoiceQuestion): { value: string; id: string; detail: string }[] {
+  if (question.kind === "endpoint") return VOICE_ENDPOINT_CHOICES.map(id => ({ id, value: id, detail: "" }));
   const raw = question.kind === "split"
     ? [
         { value: "split", id: "split", detail: "The later name starts a separate instruction." },
@@ -32,7 +33,7 @@ export function voiceChoiceValues(question: VoiceQuestion): { value: string; id:
     : (question.kind === "who" ? question.candidates : question.options).map((choice) => ({
         value: oneLine(choice.label, 120),
         id: choice.id,
-        detail: question.kind === "option" ? oneLine(choice.detail, 200) : "",
+        detail: question.kind === "option" || question.kind === "recipient" ? oneLine(choice.detail, 200) : "",
       }));
   const counts = new Map<string, number>();
   for (const entry of raw) counts.set(entry.value.toLowerCase(), (counts.get(entry.value.toLowerCase()) ?? 0) + 1);
@@ -69,6 +70,10 @@ export function voiceQuestionName(index: number): string {
  */
 export function voiceQuestionInstructions(question: VoiceQuestion): string {
   switch (question.kind) {
+    case "recipient":
+      return 'Keep a work request with the current speaker even if a name is mentioned. Choose a guest only to take their announced question. If ambiguous choose "not sure".';
+    case "endpoint":
+      return 'Is this spoken thought finished? Choose "complete" only for a clear ending, "continue" for an unfinished thought, or "not sure".';
     case "who":
       return [
         "The speech starts with a name the recognizer heard unclearly. Pick the agent whose name it is,",
@@ -116,7 +121,9 @@ export function decisionInput(questions: readonly VoiceQuestion[]): string {
   const lines = [...bySpeech].map(([text, names]) => `Speech for ${names.join(", ")}: ${JSON.stringify(text)}`);
   for (const [index, question] of questions.entries()) {
     const name = voiceQuestionName(index);
-    if (question.kind === "split") {
+    if (question.kind === "recipient") {
+      lines.push(`Spoken context for ${name}: ${JSON.stringify(question.options.map(({ id, detail }) => [id, detail]))}`);
+    } else if (question.kind === "split") {
       const roster = { first: oneLine(question.first.label, 120), later: oneLine(question.second.label, 120) };
       lines.push(`Roster for ${name}: ${JSON.stringify(roster)}`);
     } else if (question.kind === "option") {

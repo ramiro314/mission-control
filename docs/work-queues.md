@@ -102,7 +102,11 @@ The prompted trigger doesn't fire on idleness alone, because idle isn't finished
 the same verifier queued items get - a fresh tool-less model call reading the branch diff
 against the reconciled durable objective - and acts only on a **complete** verdict; an empty diff
 decides itself without a model call. A session that still needs you is left alone, and a
-checkout that *has* a work queue belongs to the drain trigger, which wins. It fires once
+checkout that *has* a work queue belongs to the drain trigger, which wins. It needs a recent
+signal that the agent stopped: a fresh hook, or a fresh idle state the transcript poller
+read from disk. A session whose hooks went quiet for 30 minutes, or any session just after a
+daemon restart, is therefore still judged once its transcript shows it idle and settled. A
+session that has never reported a hook is never judged. It fires once
 per completed **work cycle**. Mission Control records work starting and the matching turn
 completion as a durable generation, and Foreman consumes that exact generation before it asks,
 ships, or claims a Workflow. Repeated ticks and daemon restarts therefore stay quiet on the same
@@ -183,10 +187,14 @@ pre-PR recovery. When a bound Workflow has parked but is still active, Workflow 
 Once any task-owned pull request appears, the shepherd stops and the existing GitHub Inspector
 findings and CI follow-through path owns later idle periods. It never adds a second PR poller.
 
+At the moment of a new hold, an open task-owned PR still permits one immediate relay of
+the blocking gaps to an idle, unowned session. The [Foreman relay rules](foreman.md) cap
+this at three distinct claims per PR. A skipped post-PR relay has no later retry.
+
 The **Keep pre-PR ship tasks moving** setting governs both immediate held-gap delivery and the
 quiet-window shepherd. It covers `ship`, `bugfix` and `document` tasks, and a repository plan
 whose **Foreman Complete** workflow is started only by Foreman's claim. That plan receives held
-gaps only; see [Foreman](foreman.md). The daemon stores their one current recovery attempt beside the prompted decision. Its identity is task,
+gaps only; see [Foreman](foreman.md). Before publication, the daemon stores their one current recovery attempt beside the prompted decision. Its identity is task,
 logical key, intent episode, reason, and attempt budget. The current work-cycle generation remains
 in each delivery marker, so the worker must claim that exact per-delivery identity through the
 daemon before injection. A positive non-delivery releases only that identity;
@@ -228,17 +236,17 @@ the selected radio quietly do nothing. Workflow completion claiming is durable a
 idempotent, so retries converge on one submission and one run instead of launching the
 review twice.
 
-After a Workflow completes its Pull Request action and reaches End, the author's final
-publication, CI, or evidence turn can settle idle again. For each repository, Foreman claims
-that generation against the completed run when its reviewed checkout and human instruction
-revisions still match. The publication must have the tree accepted by the prior review.
+After a Workflow completes its Pull Request action and reaches End, each prompted completion
+can attach to the latest completed run for that repository. The exact commit, accepted
+content and human intent must still match. This applies across repeated read-only turns,
+skipped generations and restarts while the publication proof is retained.
+The workflow [checks the authorship of transcript decisions](workflows.md#live-repair-delivery-and-foreman-completion)
+so a delivered Pull Request prompt or compaction summary does not change the ask.
 Foreman checks the checkout revision again inside the transaction that claims all repositories
 for the turn. An edit since the evidence probe, or an unavailable revision, starts fresh review. If another
 run supersedes a probed publication, the generation stays available and every repository keeps
-its prior state. The completed run keeps its evidence. This handoff can be claimed once, for
-the generation current at completion or its immediate successor. Later independent cycles,
-changed work, and new instructions can
-start a fresh review, and the operator can choose **Run again** on the same work.
+its prior state. The completed run keeps its evidence. A new commit, an edit or a change
+to the ask starts a fresh review. The operator can also choose **Run again** on the same work.
 
 A run can also reach End through Inspector-only repair rounds under a published Inspector-only
 findings policy, after GitHub Inspector reviews the final pushed head clean. Those rounds capture

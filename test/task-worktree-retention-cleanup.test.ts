@@ -14,6 +14,7 @@ const home = tempDir("mission-retention-cleanup-");
 process.env.HARNESS_HOME = home;
 
 const {
+  closeDb,
   getTaskWorktreeRetention,
   recordTaskWorktreeObservation,
   deleteTaskWorktreeRetention,
@@ -46,7 +47,10 @@ const {
   nextRetryDelayMs,
 } = await import("../src/server/task-worktree-retention.ts");
 
-after(() => rmSync(home, { recursive: true, force: true }));
+after(() => {
+  closeDb();
+  rmSync(home, { recursive: true, force: true });
+});
 
 const DAY = 24 * 60 * 60 * 1000;
 const NOW = 1_900_000_000_000;
@@ -1934,4 +1938,26 @@ test("a due cleanup that arrives during the task's startup reconcile waits for i
   assert.deepEqual(tornDown, [], "and nothing is torn down under it");
   assert.deepEqual(await reclaim, { kind: "reclaimed" });
   assert.deepEqual(teardowns, [id]);
+});
+
+test("source-unavailable holds prevent even a due retention claim without burning another attempt", async () => {
+  const { ArchiveCaptureStore } = await import("../src/server/archives/capture-store.ts");
+  const id = uid("missing");
+  const path = tempDir("held-checkout-");
+  const w = world({ tasks: [baseTask({ id, status: "cancelled", worktreePath: path, provider: "git", dispatchedAt: 1 })] });
+  await ageToDue(w);
+  const store = new ArchiveCaptureStore();
+  const job = store.reserve({ taskId: id, kind: "scout", sessionId: null, episodeId: "initial", producerId: "fixture",
+    title: "Submission", question: null, origin: { agent: null, model: null, source: null },
+    repos: [{ slot: "repo-01", root: path, primary: true, label: null, head: null }] });
+  store.recordSubmission(job.operationKey, { reportPath: "docs/reports/notes/report.html", supporting: [], tags: [], summary: "notes" });
+  store.markFailed(job.operationKey, "unavailable");
+  assert.ok(store.holdUnavailable(store.get(job.operationKey)!));
+  const before = getTaskWorktreeRetention(id);
+  const probes = w.state.probes;
+  for (let pass = 0; pass < 3; pass++) await w.observer.runPass();
+  assert.deepEqual(getTaskWorktreeRetention(id), before);
+  assert.equal(w.state.probes, probes);
+  assert.deepEqual(w.state.teardowns, []);
+  assert.equal(store.get(job.operationKey)!.attempts, 0);
 });

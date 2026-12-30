@@ -9,31 +9,99 @@ import { createHash } from "node:crypto";
 import test from "node:test";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
-const oracle = JSON.parse(readFileSync(join(root, "test/fixtures/route-surface.json"), "utf8")) as Record<string, string>;
+const {
+  "POST /voice/listener/endpoint": pauseCheck,
+  "POST /voice/listener/form-activity": formActivity,
+  "POST /voice/listener/form-coverage": formCoverage,
+  "POST /api/voice/forms": formExchange,
+  "PUT /api/voice/conversation": conversation,
+  "POST /api/voice/conversation/question/cancel": cancelQuestion,
+  "GET /api/tours/voice-practice/preferences": practicePreferences,
+  "POST /api/workflow-runs/:id/cancel-and-publish": cancelAndPublish,
+  "POST /api/workflow-runs/:id/skip-stage": skipStage,
+  "GET /api/worktrees/inbox-cleanup/cases": cleanupCases,
+  "GET /api/worktrees/inbox-cleanup/force-choices": cleanupForceChoices,
+  "GET /api/worktrees/inbox-cleanup/history": cleanupHistory,
+  "GET /api/worktrees/inbox-cleanup/operations/:id": cleanupReceipt,
+  "POST /api/worktrees/inbox-cleanup/cancel": cleanupCancel,
+  "POST /api/worktrees/inbox-cleanup/preview": cleanupPreview,
+  "POST /api/worktrees/inbox-cleanup/recheck": cleanupRecheck,
+  "POST /api/worktrees/inbox-cleanup/retry": cleanupRetry,
+  "POST /api/worktrees/inbox-cleanup/snooze": cleanupSnooze,
+  "POST /api/worktrees/inbox-cleanup/execute": cleanupExecute,
+  "POST /api/task-sources/:id/sync/resolve": bulkSyncResolve,
+  "POST /mcp/work-streams/create": createWorkStream,
+  "POST /mcp/work-streams/move-tasks": moveTasksToWorkStream,
+  "POST /mcp/cost/report": costReport,
+  ...oracle
+} = JSON.parse(readFileSync(join(root, "test/fixtures/route-surface.json"), "utf8")) as Record<string, string>;
 
 test("guard 2: the route oracle's Focus and terminal entries are the ones `main` recorded", () => {
   // Copied from `main`'s oracle before headless mode. Changing one is a Focus change and must
   // be a deliberate edit of this table, not a side effect of regenerating the oracle.
   const recorded: Record<string, string> = {
     "GET /api/terminal-targets": "200 fields{targets}",
-    "GET /api/terminals/config": "200 {\"externalSessions\":false,\"multiplexerTerminal\":{\"cmux\":null,\"herdr\":null,\"tmux\":null}}",
+    "GET /api/terminals/config": "200 {\"externalSessions\":false,\"multiplexerTerminal\":{\"cmux\":null,\"herdr\":null,\"herdr-app\":null,\"tmux\":null}}",
     "POST /api/sessions/:id/focus": "404 {\"error\":\"no such session\"}",
     "PUT /api/terminals/config": "400 {\"error\":\"[\\n  {\\n    \\\"code\\\": \\\"custom\\\",\\n    \\\"path\\\": [],\\n    \\\"message\\\": \\\"empty config update\\\"\\n  }\\n]\"}",
   };
   // A voice focus ("focus Steve") shares only the word: its request routes are voice routes, gated
   // by the `voice` flag, and the digest below records them. They are not the terminal Focus feature.
+  // Send /remote-control (`POST /api/sessions/:id/remote-control/terminal`) shares only the word
+  // too: it types a command into a terminal session, and the digest below records it.
   const current = Object.fromEntries(Object.entries(oracle).filter(([key]) => /focus|terminal/i.test(key) && !key.includes("/dispatch/")
-    && !key.includes("/api/voice/focus-requests/")));
+    && !key.includes("/api/voice/focus-requests/") && !key.includes("/remote-control/")));
   assert.deepEqual(current, recorded);
 });
 
 test("guard 2: the regenerated oracle adds /dispatch entries and changes no other entry", () => {
   const isDispatch = (key: string) => key.split(" ")[1]?.startsWith("/dispatch/") === true;
   const dispatch = Object.keys(oracle).filter(isDispatch);
-  // 15, plus editable intent's GET and POST /dispatch/tasks/:taskId/intent, its
-  // POST /dispatch/tasks/:taskId/intent-stop-asking and POST /dispatch/tasks/:taskId/adopt-intent.
-  assert.equal(dispatch.length, 19);
+  // 17 (with `GET /dispatch/sessions` and its live form `GET /dispatch/sessions/stream`), plus editable intent's GET and POST /dispatch/tasks/:taskId/intent, its
+  // POST /dispatch/tasks/:taskId/intent-stop-asking and POST /dispatch/tasks/:taskId/adopt-intent, and
+  // `GET /dispatch/catalog/:name` for `mctl get`, and `GET /dispatch/residents/profile-defaults` and
+  // `POST /dispatch/residents/profiles` for `mctl resident create`,
+  // `GET /dispatch/open-targets` and `GET /dispatch/open-acks/:nonce` for `mctl open`, and `POST /dispatch/run` and `GET /dispatch/runs/:taskId` for `mctl run`,
+  // and `GET /dispatch/runs/:taskId/events` for `mctl run --watch`.
+  // The two routes of `mctl complete` and `mctl kill` (`GET /dispatch/sessions/:id/end-plan` and
+  // `POST /dispatch/sessions/:id/end`).
+  // `GET /dispatch/residents/profiles` and `POST /dispatch/residents/profiles/:id/launch` for `mctl resident ls` and `start`.
+  // `GET /dispatch/workers/:workerSessionId/launch-context` for a headless dispatcher reading a worker's launch context.
+  // `GET /dispatch/launch-context` for `mctl describe` and `get_launch_context`.
+  // `POST /dispatch/run-task` for the operator MCP tool `run_task`.
+  // `POST /dispatch/workflow-fixes` for running a fix a blocked workflow run offers in the inbox.
+  // `GET /dispatch/workflow-runs` and `GET /dispatch/workflow-runs/:id` for the workflow band above the Claude Code prompt.
+  // `GET /dispatch/retros` for the retro band above the Claude Code prompt.
+  // `POST /dispatch/repo-setup` for a choice pressed on the Claude Code agent setup row (`docs/repo-setup.md`),
+  // and `POST /dispatch/repo-setup/pending` for the one read after a registration answered `repoSetupPending`.
+  assert.equal(dispatch.length, 46);
   for (const key of dispatch) assert.match(oracle[key]!, /^404 /, `${key} is disabled in the oracle's default build`);
+  // Pin the recovery routes independently so the digest still checks every pre-existing route.
+  assert.equal(cancelAndPublish, '409 {"code":"feature_disabled","error":"Workflow attention is disabled."}');
+  assert.equal(skipStage, '503 {"error":"Workflow manager unavailable"}');
+  assert.equal(cleanupCases, '404 {"error":"Cleanup inspection is disabled"}');
+  assert.equal(cleanupForceChoices, '404 {"error":"Cleanup recovery disabled"}');
+  assert.equal(cleanupHistory, '404 {"error":"Cleanup recovery disabled"}');
+  assert.equal(cleanupReceipt, '404 {"error":"Cleanup recovery disabled"}');
+  assert.equal(cleanupCancel, '403 {"error":"forbidden"}');
+  assert.equal(cleanupPreview, '403 {"error":"forbidden"}');
+  assert.equal(cleanupRecheck, '403 {"error":"forbidden"}');
+  assert.equal(cleanupRetry, '403 {"error":"forbidden"}');
+  assert.equal(cleanupSnooze, '403 {"error":"forbidden"}');
+  assert.equal(cleanupExecute, '403 {"error":"forbidden"}');
+  assert.equal(bulkSyncResolve, '404 {"error":"This feature is disabled.","feature":"task-source-sync-review"}');
+  assert.equal(createWorkStream, '401 {"error":"unauthorized"}');
+  assert.equal(moveTasksToWorkStream, '401 {"error":"unauthorized"}');
+  assert.equal(costReport, '401 {"error":"unauthorized"}');
+  // Pin the capture, form, conversation and practice routes so the historical digest still checks all other routes.
+  const voiceDisabled = '404 {"error":"This feature is disabled.","feature":"voice"}';
+  assert.equal(pauseCheck, voiceDisabled, "POST /voice/listener/endpoint");
+  assert.equal(formActivity, voiceDisabled, "POST /voice/listener/form-activity");
+  assert.equal(formCoverage, voiceDisabled, "POST /voice/listener/form-coverage");
+  assert.equal(formExchange, voiceDisabled, "POST /api/voice/forms");
+  assert.equal(conversation, voiceDisabled, "PUT /api/voice/conversation");
+  assert.equal(cancelQuestion, voiceDisabled, "POST /api/voice/conversation/question/cancel");
+  assert.equal(practicePreferences, '200 {"listeningMode":"always-on","playback":true}', "Voice-off practice exposes only the two saved choices");
   // The entries outside /dispatch include the 418 `main` records, plus the four flag-gated routes
   // of task shaping (the three /api/shaping routes, refreshed when one last changed, and
   // `GET /api/tasks/:id/shaping`), the three flag-gated session control request routes
@@ -116,6 +184,7 @@ test("guard 2: the regenerated oracle adds /dispatch entries and changes no othe
   // POST /api/usage/automation accepts workflow:persona in its spend role enum.
   // POST /voice/listener/onset-check returns 404 with Voice off.
   // Managed session history adds the list, end, and resume routes.
+  // GET /api/health reports `liveRun: "unbounded"` when no live duration is configured.
   // Storage adds GET /api/storage/reconciles for the local walk history.
   // Recovery diffs add POST /api/recovery-items/:id/restore, which refuses a request that is not
   // a trusted loopback JSON request with 403 before reading its body.
@@ -156,6 +225,8 @@ test("guard 2: the regenerated oracle adds /dispatch entries and changes no othe
   // GET /api/ui/config's default body lists `voice-practice` in `announcedTours`.
   // Gemini on Antigravity Phase 1 lists `agy-cli` and `agy-auth` in POST /api/setup/install's
   // schema error (no new route).
+  // Gemini Antigravity MCP trust appends `agy-mcp-trust` to POST /api/setup/install's and
+  // POST /api/setup/service's schema errors (no new route; gated by `gemini-integration`).
   // The listener's open-dictation and discarded-hold reports add POST /voice/listener/dictation and
   // POST /voice/listener/dropped, which answer 404 with Voice off.
   // Editable intent adds GET and PUT /api/sessions/:id/intent and PUT
@@ -187,18 +258,157 @@ test("guard 2: the regenerated oracle adds /dispatch entries and changes no othe
   // /api/copilot/learner/forget, POST /api/copilot/tips/:ruleId and the MCP routes POST
   // /mcp/copilot/learning, POST /mcp/copilot/learning/read and POST /mcp/copilot/progress, which
   // answer 404 with `copilot` off.
-  // Session-scoped skills Phase 4 adds `globalInstall` and `delivery` (null with the preview off)
-  // to GET /api/skills's body (no new route).
+  // Copilot acting adds POST /mcp/copilot/settings (update_copilot_settings), which answers 404
+  // with `copilot` off, and POST /mcp/schedules/:id/update (update_schedule), which answers 401
+  // without the machine token.
+  // Session-scoped skills adds `globalInstall` and `delivery` to GET /api/skills.
+  // With Phase 5 the default response lists per-session delivery for Claude, Codex and Pi.
   // GET /api/task-sources/config's default body gains `repositories: []`, what each source's blank
   // Repository field resolves to, for the editor's hint (no new route).
+  // Antigravity retires the Gemini MCP trust service from POST /api/setup/service.
+  // Pull Request writing adds the operator settings pair and the signed writing and staging tools.
+  // The listener's POST /voice/listener/inbox-rewrite answers 404 with Voice off.
+  // GET /api/ui/config adds operatorName and the one-time upgrade marker namePromptSeen.
+  // PUT /api/ui/name-prompt accepts an answer only while onboarding is pending.
+  // POST /api/whats-new/:id/ack refuses unknown cards.
+  // Trusted folders adds GET, POST and DELETE /api/trust/folders, which answer 404 with
+  // `trusted-folders` off.
+  // The Dispatch trust card adds GET and POST /api/trust/repositories, which answer 404 with
+  // `trusted-folders` off.
+  // The Trust pane's grant changes add POST /api/trust/grants, which answers 404 with
+  // `trusted-folders` off.
+  // Trust's Mark seen adds POST /api/trust/folders/arrivals/seen, which answers 404 with
+  // `trusted-folders` off.
+  // The Trusted folders Setup offer adds GET and POST /api/trust/folders/offer, which answer 404
+  // with `trusted-folders` off.
+  // The background service adds GET /api/service, whose body is host-dependent (fields only), and the
+  // POST /api/service/{install,restart,uninstall} routes, which refuse a non-loopback request with 403.
+  // Automatic worktree cleanup adds GET /api/worktrees/automatic-cleanup/held, which answers 404
+  // with `automatic-worktree-cleanup` off, and POST /api/worktrees/automatic-cleanup/{run,held/:id/restore},
+  // which refuse a request that is not a trusted loopback JSON request with 403.
+  // Backlog delete source closure adds GET /api/tasks/:id/source-close,
+  // POST /api/tasks/:id/delete-with-source-close, and DELETE /api/tasks/:id/source-close, which
+  // answer 404 with `backlog-delete-close-source` off.
+  // POST /api/whats-new/:id/ack refuses unknown cards; POST /api/whats-new/ack validates batch ids.
+  // The voice shell's holders-only message adds POST /voice/shell-holders, which answers 404 with Voice off.
+  // The repository clone preview adds GET and PUT /api/repos/clone/config, POST /api/repos/clone/resolve,
+  // POST /api/repos/clone, GET /api/repos/clones and POST /api/repos/clones/:id/cancel, which answer 404
+  // with `repository-clone` off. `mctl clone` adds POST /api/repos/clone/requests/:requestId/cancel,
+  // which cancels by the request id a start carried and answers 404 with `repository-clone` off.
+  // The GitHub group in the Repo picker adds GET /api/github/repositories, which answers 404 with
+  // `repository-clone` off.
+  // Independent voice surface placement adds PUT /api/voice/placements, which answers 404 while
+  // `voice` or `voice-surface-placement` is off.
+  // Focused Inbox Phase 2 adds DELETE /api/voice/replies/failures/:id, which answers 404 with Voice off.
+  // Focused Inbox Phase 3 adds POST /api/voice/replies/read-batch, which answers 404 with Voice off.
+  // Focused Inbox Phase 4 adds POST /api/reports/:id/read-with-reply, which answers 404 with `focused-inbox` off.
   const others = Object.entries(oracle).filter(([key]) => !isDispatch(key)).sort(([a], [b]) => (a < b ? -1 : 1));
+  // Sitrep history adds GET /api/tasks/sessionless-failures, which answers 404 with its preview off.
+  // The unstarted-workflow safety net adds POST /api/sessions/:id/workflow-unstarted/submit and
+  // /accept-and-start, which answer 404 with its preview off, and `workflow-unstarted` joins the
+  // snooze rules POST /api/attention/snoozes validates. Its automatic start adds GET
+  // /api/workflow-unstarted and POST /api/sessions/:id/workflow-unstarted/hold and /claim, which
+  // answer 404 with the preview off, and `autoSubmitUnstartedWorkflows` joins GET /api/foreman/config.
+  // Agent setup for a repository adds GET and POST /api/repos/setup and GET /api/repos/setup/never,
+  // which answer 404 with `repo-setup` off.
+  // Actionable worktree cleanup Phase 2 adds POST /api/worktrees/inbox-cleanup, which refuses a
+  // request that is not a trusted loopback JSON request with 403.
+  // Remote Control adds POST /api/sessions/:id/remote-control and /remote-control/terminal, which
+  // answer 404 with `remote-control` off (and 403 without the dashboard's own origin once it is on).
+  // Inbox worktree cleanup Q&A (Phase 3) adds POST /api/worktrees/inbox-cleanup/question, which
+  // refuses a non-loopback request with 403, and adds the `worktree-cleanup-qa` job to GET /api/llm/status.
+  // The Remote Control phone inbox (Phase 5) adds POST /mcp/remote-inbox/list and /answer, which
+  // answer 401 without the MCP token.
+  // Workflow publication retires POST /mcp/pull-request-draft.
+  // Work streams Phase 3 adds POST /mcp/work-streams/list, which answers 401 without the MCP token.
+  // Expiring removed worktrees' ignored files adds GET /api/worktrees/automatic-cleanup/ignored-evidence,
+  // which answers 404 with `worktree-evidence-cleanup` off, and POST .../acknowledge-legacy-evidence,
+  // which refuses a request that is not a trusted loopback JSON request with 403.
+  // The cost dashboard adds GET /api/cost/overview, /insights, /spending, /breakdown, /prs, /status and /dashboard,
+  // and PUT /api/cost/dashboard, which answer 404 with `cost-dashboard` off.
+  // Generic system alerts Phase 1 adds POST /api/system-notifications/:id/{acknowledge,fix,retry},
+  // which answer 404 with `system-notifications` off, and `system-alert` joins ATTENTION_SNOOZE_RULES.
   // Fork: the fork's oracle also holds its own 30 routes (History, Commands, PR conflicts,
   // disk reclaim and the rest), so the count and digest are the fork's, re-pinned each sync.
   // The 2026-12-10 sync's digest includes the fork's `xdg-terminal` backend in the enum errors
   // of POST /api/managed-episodes/:id/resume and POST /api/setup/install.
-  assert.equal(others.length, 618);
+  // The 2026-12-29 sync re-pins both on upstream's 663 and digest below.
+  assert.equal(others.length, 693);
+  // `mctl open` adds POST /api/open-ack, the desktop window's acknowledgement of a followed link; it
+  // answers 404 with headless mode off.
+  // `mctl complete` adds POST /api/sessions/:id/complete-and-close, the one operation behind the Complete
+  // dialog's confirm button, which answers 404 for an unknown session.
+  // The automation spend validator now lists voice:form-fill among its accepted roles.
+  // GET /api/health reports the daemon's live-run state (unbounded by default).
+  // `copilot` and `achievements` are on by default, so their routes answer in the default build
+  // instead of 404 (no route added or removed).
+  // The oracle pins Voice off for stable listener state. GET /api/feature-flags reflects that
+  // override. The default-on spoken replies flag exposes the two speaker routes and /mcp/spoken-reply.
+  // `trusted-folders` is on by default too, so the trust routes answer in the default build
+  // instead of 404, beside the two offer routes it adds.
+  // GET /api/health now advertises workflow-evidence-replacements-v1 for explicit proof replacement.
+  // Editable intent now reaches the seven dashboard handlers by default, including the Foreman-only mismatch routes.
+  // What's new bulk dismissal adds POST /api/whats-new/ack, which validates its batch ids array.
+  // Factory registration adds its default fields to GET /api/harnesses/config and the explicit
+  // null advisor to GET /api/harnesses/advisor.
+  // Focused Inbox adds the preview flag to GET /api/feature-flags and `inbox.writtenDetail` to GET /api/ui/config.
+  // Focused Inbox Phase 2 adds DELETE /api/voice/replies/failures/:id (404 with Voice off).
+  // Focused Inbox Phase 3 adds POST /api/voice/replies/read-batch (404 with Voice off).
+  // Focused Inbox Phase 4 adds POST /api/reports/:id/read-with-reply (404 with focused-inbox off).
+  // Disabling the Line by default sets `lineHidden: true` and adds `lineHiddenDefaultApplied: true` in GET /api/ui/config.
+  // Promoting storage-ledger, inbox-direct-answers, relayed-goal-amendments, automatic-worktree-cleanup,
+  // gemini-integration, display-settings-hub, pull-request-writing, and resident-loop-settings to default-on
+  // updates GET /api/feature-flags and the newly default-on routes in the oracle (including GET /api/setup/checks
+  // flagsKey after repository-clone joined SETUP_FLAG_INPUTS).
+  // The Sign-ins Setup family follows `task-shaping` and `shaper-sign-in`, so both join
+  // SETUP_FLAG_INPUTS and GET /api/setup/checks' `flagsKey` gains two characters; GET /api/ui/config's
+  // default body gains `shapingSignInReminders: {}` (no new route).
+  // The workflow library MCP tool adds POST /mcp/workflow-library, which answers 401 without the token.
+  // `repository-clone` is on by default, so its clone, listing and cancel routes answer in the default
+  // build instead of 404 (no route added or removed). The oracle runs against a signed-out fake `gh`.
+  // GET /api/instructions includes the saved resident instructions in the shared document.
+  // Actionable worktree cleanup Phase 2 adds POST /api/worktrees/inbox-cleanup (403 without trusted loopback JSON).
+  // Remote Control's two session routes answer 404 with `remote-control` off.
+  // Workflow attention adds the 15-minute default for inbox.workflowRuns.stallMinutes to GET /api/ui/config.
+  // Inbox worktree cleanup Q&A (Phase 3) adds POST /api/worktrees/inbox-cleanup/question (403 off-loopback)
+  // and registers `worktree-cleanup-qa` in GET /api/llm/status under `automatic-worktree-cleanup`.
+  // Workflow cards add workflowRuns to GET /api/ui/config and workflow-run to POST /api/attention/snoozes.
+  // Dismissing worktree cleanup for a period adds `worktree-cleanup` to the rules POST /api/attention/snoozes lists.
+  // Actionable worktree cleanup Phase 4 adds `inbox.categories.worktreeCleanup` (default true) to GET /api/ui/config.
+  // The Remote Control phone inbox adds POST /mcp/remote-inbox/list and /answer (401 without the token).
+  // Focused Inbox Phase 5 adds `inbox.automaticSummaries: true` to GET /api/ui/config.
+  // GET /api/ui/config includes the off default for inbox.workflowRuns.alerts.
+  // GET /api/health advertises workflow-text-withdrawals-v1.
+  // GET /api/reports/guidance ships the updated default for requested updates and scouts.
+  // Herdr Desktop adds `herdr-app` to the multiplexer enums (managed-episode resume, pipeline console and
+  // install) and Setup install, `herdr-app-open` to Setup service, and one `flagsKey` character to GET /api/setup/checks.
+  // Hiding mode and detailMode by default updates hiddenDisplayItems and hiddenDisplayItemsSeed (4) in GET /api/ui/config.
+  // GET /api/health advertises inbox-scout-reports-v1 for direct scout submissions to Inbox.
+  // GET /api/inspector/status includes localReviewCapability for Local Inspector readiness.
+  // Work streams Phase 3 adds POST /mcp/work-streams/list (401 without the MCP token).
+  // The Pi row in GET /api/setup/checks names "the Pi SDK runtime" instead of "Pi's Agent SDK runtime".
+  // The check concurrency setting adds `checkConcurrency: 2` to GET and PUT /api/workflows/config.
+  // GET /api/health reports `workflowDecisionChannel`, whether the daemon can ask the desktop shell to
+  // confirm a workflow decision (false here: the oracle's process was not started by the app).
+  // Guidance matching's setup tools add POST /mcp/guidance-setup/read and /save (401 without the MCP token).
+  // Focused Inbox is default-on: GET /api/reports/guidance adds `style` and `writtenDetail`, GET
+  // /api/llm/status lists `inbox-summary`, and POST /api/reports/:id/read-with-reply answers in the
+  // default build instead of 404.
+  // Updating Claude's cheap-tier default from claude-haiku-4-5 to claude-haiku-5-5 updates the
+  // default model reported in GET /api/foreman/status (triage) and GET /api/llm/status.
+  // Recording background jobs adds the eight `job:*` roles to the accepted roles POST /api/usage/automation
+  // lists in its 400 body (no new route).
+  // The cost dashboard's eight routes answer 404 with their preview off, and resizing the
+  // session rail adds `sessionRailWidth: null` to GET /api/ui/config.
+  // Generic system alerts Phase 1 adds POST /api/system-notifications/:id/{acknowledge,fix,retry}
+  // (404 with `system-notifications` off) and adds `system-alert` to POST /api/attention/snoozes' rules.
+  // Phase 2 adds `inbox.categories.systemAlerts: true` and `alerts.notify.systemAlerts: false` to GET /api/ui/config.
+  // The Scouts reader layout adds `scoutHeaderCollapsed: false` and `scoutPromptHeight: null` to
+  // GET /api/ui/config.
+  // Raising the default workflow stall threshold from 15 to 30 minutes updates
+  // `inbox.workflowRuns.stallMinutes` to 30 and adds `workflowStallDefaultApplied: true` in GET /api/ui/config.
   assert.equal(createHash("sha256").update(JSON.stringify(others)).digest("hex"),
-    "44ca1a85862bdcaab262f991cd881cec9351f971d128b87a634017f9cee42f0c");
+    "c72766fb325756ecb622a8536e7d8f6e67b5e70ffbf0709297d3b742e93c65d9");
 });
 
 function sourceFiles(dir: string): string[] {

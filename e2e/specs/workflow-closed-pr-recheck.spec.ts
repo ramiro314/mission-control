@@ -9,7 +9,7 @@ import { expectContentClearsBorder } from "../fixtures/modal-inset.ts";
 import { artifactsDir } from "../fixtures/artifacts.ts";
 import type { DaemonHandle } from "../fixtures/daemon.ts";
 import { withDaemonDb } from "../fixtures/daemon-db.ts";
-import { writeGhPullRequests } from "../fixtures/fake-agents.ts";
+import { configureFixtureGitHubOrigin, writeGhPullRequests } from "../fixtures/fake-agents.ts";
 
 const EVIDENCE = artifactsDir("workflow-closed-pr-recheck");
 
@@ -42,7 +42,7 @@ test.use({ daemonEnv: { MISSION_INSPECTOR_POLL_MS: "3600000", MISSION_PR_POLL_MS
 
 const PR_NUMBER = 1494;
 const PR_KEY = `owner/repo#${PR_NUMBER}`;
-const PR_URL = `https://github.example/owner/repo/pull/${PR_NUMBER}`;
+const PR_URL = `https://github.com/owner/repo/pull/${PR_NUMBER}`;
 const FAILED_HEAD = "f".repeat(40);
 const FINDING = "Repair the edge before the gate can pass";
 
@@ -110,6 +110,30 @@ async function dispatch(page: Page, daemon: DaemonHandle): Promise<string> {
 }
 
 /** One single-reviewer run that passes, built through the routes the dashboard itself uses. */
+/**
+ * Wait until no session has shown activity for a while.
+ *
+ * The seeded round settles `completed` while its session is still winding the turn down. That
+ * session's next activity (it went idle about a second after the round ended in CI run
+ * 50717719414, shard 85) is a wakeup that makes the daemon evaluate any waiting gate, and a gate
+ * stranded on a retired row holds as closed on any wakeup. A spec that strands a run straight
+ * after seeding therefore races that last activity. Returning only after a quiet period leaves no
+ * activity to arrive after the stranding write.
+ */
+async function settleSessions(daemon: DaemonHandle, quietMs = 3_000): Promise<void> {
+  let latest = -1;
+  let since = Date.now();
+  await expect.poll(async () => {
+    const sessions = await api<Array<{ lastActivity: number }>>(daemon, "/api/sessions");
+    const newest = Math.max(0, ...sessions.map((session) => session.lastActivity));
+    if (newest !== latest) {
+      latest = newest;
+      since = Date.now();
+    }
+    return Date.now() - since >= quietMs;
+  }, { message: "the seeded session should stop showing activity before the run is stranded", timeout: 30_000, intervals: [250] }).toBe(true);
+}
+
 async function seedRun(page: Page, daemon: DaemonHandle, name = "E2E closed pull request"): Promise<string> {
   const sessionId = await dispatch(page, daemon);
   const persona = await api<{ id: string }>(daemon, "/api/personas", {
@@ -155,6 +179,7 @@ async function seedRun(page: Page, daemon: DaemonHandle, name = "E2E closed pull
     console.log(`DAEMON LOG TAIL:\n${daemon.readLog().split("\n").slice(-60).join("\n")}`);
     throw caught;
   }
+  await settleSessions(daemon);
   return submitted.run.id;
 }
 
@@ -222,13 +247,13 @@ function strandAsClosed(daemon: DaemonHandle, runId: string): void {
 }
 
 /** Script what GitHub answers when the daemon reads this pull request. */
-function scriptGitHub(daemon: DaemonHandle, state: "OPEN" | "CLOSED" | "MERGED", head = FAILED_HEAD): void {
+function scriptGitHub(daemon: DaemonHandle, state: "OPEN" | "CLOSED" | "MERGED", head = FAILED_HEAD, cwd = daemon.repo): void {
   writeGhPullRequests(daemon.home, [{
-    cwd: daemon.repo,
+    cwd,
     url: PR_URL,
     number: PR_NUMBER,
     state,
-    headRefName: "feat/closed-pr",
+    headRefName: "feat/closed-pr", headRepository: "owner/repo",
     headRefOid: head,
     createdAt: new Date(Date.now() - 60_000).toISOString(),
     mergedAt: state === "MERGED" ? new Date().toISOString() : null,
@@ -382,10 +407,30 @@ test("a run waiting on a pull request that merged before its gate opened holds a
     "PUT",
   );
   strandAwaitingMergedRow(daemon, runId);
+  const strandedAt = Date.now();
 
   await dashboard.goto(`${daemon.baseURL}/#/runs/${runId}`);
   const header = dashboard.locator("header.wf-run-head");
-  await expect(header.getByText("Waiting for GitHub Inspector", { exact: true })).toBeVisible();
+  // The wait is a state the daemon is free to leave on its own: its gate evaluation holds a retired row as closed on any
+  // wakeup, and only the pollers are silenced above. CI run 50254580797 (shard 85) found the run already Blocked about
+  // 1.6 s after the stranding write, before the page drew the wait, and the cause of that wakeup was never recorded. When
+  // the wait is not drawn, print how the run moved after the write and what the daemon logged, so the next failure names it.
+  try {
+    await expect(header.getByText("Waiting for GitHub Inspector", { exact: true })).toBeVisible();
+  } catch (error) {
+    const detail = await probe(daemon, runId);
+    const moved = (detail as unknown as { events: Array<{ kind: string; timestamp: number }> }).events
+      .filter((event) => event.timestamp >= strandedAt - 1_000)
+      .map((event) => `+${event.timestamp - strandedAt}ms ${event.kind}`);
+    const sessions = await api<Array<{ id: string; state: string; lastActivity: number }>>(daemon, "/api/sessions");
+    console.log(`STRANDED WAIT NOT DRAWN\n${JSON.stringify({
+      run: detail.run,
+      eventsSinceStranding: moved,
+      sessions: sessions.map((session) => ({ state: session.state, lastActivityMsAfterStranding: session.lastActivity - strandedAt })),
+      daemonLogTail: daemon.readLog().split("\n").slice(-40),
+    }, null, 2)}`);
+    throw error;
+  }
   const checkAgain = header.getByRole("button", { name: "Check again" });
   await expect(checkAgain).toBeVisible();
   await shoot(dashboard, header, "11-stranded-merged-wait-offers-check-again");
@@ -561,6 +606,7 @@ function seedPublishedTreeMismatch(daemon: DaemonHandle, runId: string, head: st
     const parent = db.prepare("SELECT id, context_json FROM workflow_submissions WHERE run_id = ? ORDER BY round DESC LIMIT 1")
       .get(runId) as { id: string; context_json: string };
     const context = JSON.parse(parent.context_json);
+    context.session.branch = "feat/closed-pr";
     Object.assign(context.evidence, { headSha: FAILED_HEAD, contentTreeOid: "a".repeat(40), workingTreeDirty: false, workingTreeStatus: [] });
     delete context.evidence.publication;
     db.prepare("UPDATE workflow_submissions SET context_json = ? WHERE id = ?").run(JSON.stringify(context), parent.id);
@@ -581,6 +627,18 @@ function seedPublishedTreeMismatch(daemon: DaemonHandle, runId: string, head: st
     db.prepare("UPDATE inspector_comments SET github_url = ?, posted_at = ? WHERE pr_key = ?")
       .run(`${PR_URL}#discussion_r1576`, Date.now(), PR_KEY);
   });
+}
+
+// Both Inspector and publication verification query GitHub from the issued checkout.
+function scriptPublishedHead(daemon: DaemonHandle, runId: string, head: string) {
+  const cwd = withDaemonDb(daemon, db => {
+    const binding = db.prepare(`SELECT b.session_cwd FROM workflow_bindings b
+      JOIN workflow_runs r ON r.binding_id = b.id WHERE r.id = ?`).get(runId) as { session_cwd: string };
+    db.prepare("UPDATE inspector_prs SET cwd = ? WHERE key = ?").run(binding.session_cwd, PR_KEY);
+    return binding.session_cwd;
+  });
+  configureFixtureGitHubOrigin(daemon.repo, cwd, "owner/repo");
+  scriptGitHub(daemon, "OPEN", head, cwd);
 }
 
 // Issue #1574: the immutable gate state is seeded because publication and reviews are fake;
@@ -604,6 +662,7 @@ test("a published tree changed after review offers fresh review without another 
     const reviewedTree = parent.evidence.publication?.treeOid ?? parent.evidence.contentTreeOid;
     expect(reviewedTree).not.toBe(tree);
     const child = structuredClone(parent);
+    child.session.branch = "feat/closed-pr";
     Object.assign(child.evidence, { headSha: head, contentTreeOid: tree, workingTreeDirty: false });
     child.evidence.publication = { version: 1, treeOid: tree, unpublishedPaths: [],
       artifactProblems: [], pathsTruncated: false, localArtifacts: [] };
@@ -646,6 +705,7 @@ test("a published tree changed after review offers fresh review without another 
   const sessionId = withDaemonDb(daemon, (db) => (db.prepare(`SELECT b.session_id
     FROM workflow_bindings b JOIN workflow_runs r ON r.binding_id = b.id WHERE r.id = ?`)
     .get(runId) as { session_id: string }).session_id);
+  scriptPublishedHead(daemon, runId, head);
   // Drive the session update that raced the old synthetic fixture on loaded CI runners.
   await api(daemon, `/api/sessions/${encodeURIComponent(sessionId)}/rename`, { name: "Published tree needs review" });
   await expect.poll(() => withDaemonDb(daemon, (db) => (db.prepare(
@@ -686,7 +746,7 @@ test("current-head findings remain visible as a repair packet across the publish
   const head = execFileSync("git", ["-C", daemon.repo, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
   const tree = execFileSync("git", ["-C", daemon.repo, "rev-parse", "HEAD^{tree}"], { encoding: "utf8" }).trim();
   seedPublishedTreeMismatch(daemon, runId, head, tree);
-  scriptGitHub(daemon, "OPEN", head);
+  scriptPublishedHead(daemon, runId, head);
   await dashboard.goto(`${daemon.baseURL}/#/runs/${runId}`);
   const checkAgain = dashboard.locator("header.wf-run-head").getByRole("button", { name: "Check again" });
   await expect(checkAgain).toBeVisible();
@@ -701,4 +761,38 @@ test("current-head findings remain visible as a repair packet across the publish
   await expect(pane).toContainText("not confirmed"); // Preview never claims to have sent it.
   expect((await probe(daemon, runId)).run.status).toBe("waiting_for_session");
   await shoot(dashboard, pane, "10-published-head-finding-packet");
+});
+
+test("a failed Inspector review shows the reason and Retry now releases a six-hour wait", async ({ dashboard, daemon }) => {
+  const runId = await seedRun(dashboard, daemon, "Inspector retry");
+  await api(daemon, "/api/inspector/config", { enabled: true, mode: "live", repoAllowlist: [daemon.repo] }, "PUT");
+  strandAsClosed(daemon, runId);
+  const head = execFileSync("git", ["-C", daemon.repo, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+  const reason = "Gemini returned no text after a denied tool request. stopReason=end_turn thought=false tool=true denied=true promptBytes=3928 model=gemini-4-neon effort=medium.";
+  const deadline = Date.now() + 6 * 60 * 60 * 1000;
+  withDaemonDb(daemon, db => {
+    db.prepare("DELETE FROM inspector_comments WHERE pr_key = ?").run(PR_KEY);
+    db.prepare(`UPDATE inspector_prs SET state='open', observed_state='OPEN', head_sha=NULL,
+      observed_head_sha=?, last_attempt_sha=?, round=0, review_complete=0, last_reviewed_at=NULL, last_error=?, fail_count=10,
+      last_fail_kind='empty-response', next_attempt_at=? WHERE key=?`).run(head, head, reason, deadline, PR_KEY);
+    db.prepare(`UPDATE workflow_runs SET status='waiting_for_inspector', current_phase='inspector_review_backoff',
+      inspector_head_sha=?, gate_state_json=json_set(gate_state_json, '$.waitReason', 'review_backoff', '$.failedHeadSha', NULL,
+        '$.targetHeadSha', ?, '$.observedHeadSha', ?, '$.findingFingerprints', json_array()) WHERE id=?`).run(head, head, head, runId);
+  });
+  const retryAt = () => withDaemonDb(daemon, db => db.prepare(
+    "SELECT next_attempt_at FROM inspector_prs WHERE key=?").get(PR_KEY)?.next_attempt_at);
+  await dashboard.goto(`${daemon.baseURL}/#/runs/${runId}`);
+  const header = dashboard.locator("header.wf-run-head");
+  await expect(header.getByText("Waiting for GitHub Inspector", { exact: false }).first()).toBeVisible();
+  expect(retryAt()).toBe(deadline);
+  await dashboard.getByRole("tab", { name: /^Completion/ }).click();
+  const pane = dashboard.getByRole("tabpanel", { name: /^Completion/ });
+  await expect(pane.locator(".wf-run-sentence")).toContainText(reason);
+  await expect(header).toContainText(reason);
+  await shoot(dashboard, header, "inspector-retry");
+  await header.getByRole("button", { name: "Retry now" }).click();
+  await expect.poll(retryAt).toBeNull();
+  await expect.poll(async () => (await probe(daemon, runId)).run.currentPhase).toBe("inspector_review_error");
+  await expect(header.getByRole("button", { name: "Retry now" })).toHaveCount(0);
+  await expect(pane).toContainText("next Inspector poll");
 });

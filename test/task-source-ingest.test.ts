@@ -32,14 +32,17 @@ import { tempDir } from "./temp-root.mjs";
 const home = tempDir("mission-task-src-");
 process.env.HARNESS_HOME = join(home, "state");
 
-const { openDb, deleteTask, getTask, listTasks, countTaskSourceSeen, forgetTaskSourceSeen } =
+const { closeDb, openDb, deleteTask, getTask, listTasks, countTaskSourceSeen, forgetTaskSourceSeen } =
   await import("../src/server/db.ts");
 const dbMod = await import("../src/server/db.ts");
 const { ingestSweep } = await import("../src/server/task-sources/ingest.ts");
 const { resolveTaskWorkflowId } = await import("../src/server/workflows/config.ts");
 const { NO_MISTAKES_REVIEW_WORKFLOW_ID } = await import("../src/shared/builtin-workflow.ts");
 
-after(() => rmSync(home, { recursive: true, force: true }));
+after(() => {
+  closeDb();
+  rmSync(home, { recursive: true, force: true });
+});
 
 beforeEach(() => {
   openDb().exec("DELETE FROM tasks; DELETE FROM task_source_seen;");
@@ -81,26 +84,28 @@ function sweep(items: TaskCandidate[], error: string | null = null): SweepResult
  * apart, which is exactly the distinction under test.
  */
 function fakeTasks(): TaskManager {
+  const create = (input: CreateTaskInput) => {
+    const task = mkTask({
+      id: `t-${Math.random().toString(36).slice(2, 10)}`,
+      title: input.title ?? "T",
+      intent: input.intent,
+      kind: input.kind,
+      agent: input.agent,
+      priority: input.priority ?? null,
+      labels: input.labels ?? [],
+      enabled: input.enabled ?? true,
+      repoRoot: input.repoRoot,
+      source: input.source ?? null,
+      // The real manager's own resolution, so an omitted id reaches the kind's default.
+      workflowId: resolveTaskWorkflowId(input.workflowId, input.kind),
+      status: "backlog",
+    });
+    dbMod.upsertTask(task);
+    return task;
+  };
   return {
-    create(input: CreateTaskInput) {
-      const task = mkTask({
-        id: `t-${Math.random().toString(36).slice(2, 10)}`,
-        title: input.title ?? "T",
-        intent: input.intent,
-        kind: input.kind,
-        agent: input.agent,
-        priority: input.priority ?? null,
-        labels: input.labels ?? [],
-        enabled: input.enabled ?? true,
-        repoRoot: input.repoRoot,
-        source: input.source ?? null,
-        // The real manager's own resolution, so an omitted id reaches the kind's default.
-        workflowId: resolveTaskWorkflowId(input.workflowId, input.kind),
-        status: "backlog",
-      });
-      dbMod.upsertTask(task);
-      return task;
-    },
+    create,
+    createAutomatedTask: create,
   } as unknown as TaskManager;
 }
 
@@ -374,6 +379,9 @@ test("a failed create rolls its seen row back, so the next sweep retries", async
   const src = mkSource();
   const exploding = {
     create() {
+      throw new Error("db is on fire");
+    },
+    createAutomatedTask() {
       throw new Error("db is on fire");
     },
   } as unknown as TaskManager;

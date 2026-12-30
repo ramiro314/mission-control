@@ -7,6 +7,7 @@ import type { Locator, Page } from "@playwright/test";
 
 import { CONVERSATION_TEXT_MAX_LENGTH } from "../../src/shared/protocol.ts";
 import { WRAPUP_PR } from "../../src/shared/queue.ts";
+import { waitForDashboardReady } from "../fixtures/dashboard-ready.ts";
 import { expect, test } from "../fixtures/test.ts";
 import { artifactsDir } from "../fixtures/artifacts.ts";
 import { argvValue, recordsIn, scopeArgvs } from "../fixtures/records.ts";
@@ -289,6 +290,20 @@ test("an Agent SDK Fable 5 session uses its 1M context window", async ({ dashboa
   await expect(card).toContainText("1M");
   await expect(card).toContainText("18%");
   await expect(card).not.toContainText("92%");
+});
+
+test("a bare Haiku model shows the 1M fallback when the SDK reports no window", async ({ dashboard, daemon }) => {
+  await dispatch(dashboard, daemon, { model: "claude-haiku-4-5" });
+  await dashboard.getByRole("navigation", { name: "Sessions" }).locator("button.rail-row").first().click();
+  const card = dashboard.locator(".console-detail");
+  const model = card.getByRole("button", { name: /^Model: claude-haiku-4-5\. Change model/ });
+  await expect(model).toContainText("Haiku 4.5");
+  await expect(model.getByText("1M", { exact: true })).toBeVisible();
+  if (process.env.MC_E2E_EVIDENCE) {
+    mkdirSync(EVIDENCE, { recursive: true });
+    await dashboard.mouse.move(0, 0);
+    await model.screenshot({ path: join(EVIDENCE, "haiku-context.png") });
+  }
 });
 
 test("Complete closes promptly while an accepted SDK stop drains", async ({ dashboard, daemon }) => {
@@ -670,6 +685,7 @@ test("Foreman removes automatic review and separates CI follow-through from GitH
   }, "PUT");
   await dashboard.goto(daemon.baseURL);
 
+  await waitForDashboardReady(dashboard);
   await dashboard.getByRole("button", { name: /Foreman - the auto-responder/ }).click();
   const popover = dashboard.getByRole("dialog", { name: "Foreman settings" });
   await expect(popover).toBeVisible();
@@ -714,6 +730,7 @@ test("Foreman removes automatic review and separates CI follow-through from GitH
   }).toEqual({ comments: true, ci: false, recovery: false });
 
   await dashboard.reload();
+  await waitForDashboardReady(dashboard);
   await dashboard.getByRole("button", { name: /Foreman - the auto-responder/ }).click();
   const reopened = dashboard.getByRole("dialog", { name: "Foreman settings" });
   await expect(reopened.getByRole("checkbox", {
@@ -997,6 +1014,7 @@ test.describe(() => {
   }) => {
     await api(daemon, "/api/foreman/config", { enabled: true, trackCiFailures: true }, "PUT");
     await dashboard.goto(daemon.baseURL);
+    await waitForDashboardReady(dashboard);
     await dashboard.getByRole("button", { name: /Foreman - the auto-responder/ }).click();
 
     const popover = dashboard.getByRole("dialog", { name: "Foreman settings" });
@@ -1304,7 +1322,7 @@ test("the dispatched agent resolves normal Mission Control state to a disposable
   expect(record.fleetHome).toBeNull();
   expect(record.harnessHome).toBeNull();
   expect(record.resolvedMissionState).toBe(record.missionHome);
-  expect(record.stateProbe).toContain("mission-control-agent-state");
+  expect(record.stateProbe).toContain(join("runtime", "agent-state"));
   expect(existsSync(record.stateProbe)).toBe(true);
   expect(record.hasMissionApiToken).toBe(false);
   expect(record.missionApiTokenFile).toContain(record.missionHome!);
@@ -1500,7 +1518,7 @@ test("a shaped managed launch shows the request, then a task context card that h
   // section: the contract composed around the request stays out of both.
   await expect(yours.locator(".turn-text")).toHaveText(HUMAN_REQUEST);
   const card = yours.getByRole("group", { name: "Task context" });
-  await expect(card.locator("summary")).toHaveText(/^Task context added by Mission Control · 2 entries · /, { timeout: 30_000 });
+  await expect(card.locator("summary")).toHaveText(/^Task context · Acme guidance e2e-1 added 2 entries · /, { timeout: 30_000 });
   await card.locator("summary").click();
   const text = card.getByRole("region", { name: "Task context as delivered" });
   await expect(text).toContainText("### Acme guidance: Idempotent charges");

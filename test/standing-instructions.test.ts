@@ -27,6 +27,7 @@ const { StandingInstructionsConfigSchema, StandingInstructionsUpdateSchema } = a
 );
 const { standingInstructionsChannel } = await import("../src/shared/harness-capabilities.ts");
 const {
+  closeDb,
   openDb,
   insertStandingInstructions,
   getStandingInstructions,
@@ -44,7 +45,10 @@ const {
 const { intentWithRepoManifest } = await import("../src/server/dispatcher.ts");
 const { mkTask } = await import("./helpers/session-fixture.ts");
 
-after(() => rmSync(home, { recursive: true, force: true }));
+after(() => {
+  closeDb();
+  rmSync(home, { recursive: true, force: true });
+});
 
 beforeEach(() => {
   const d = openDb();
@@ -505,7 +509,7 @@ test("standing-instruction mechanisms preserve every persisted index", () => {
   assert.deepEqual(STANDING_INSTRUCTIONS_MECHANISMS, [
     "none", "prompt-prefix", "claude-append-system-prompt",
     "claude-sdk-system-prompt-append", "codex-developer-instructions",
-    "pi-append-system-prompt", "gemini-home-memory",
+    "pi-append-system-prompt", "gemini-home-memory", "agy-system-prompt-append",
   ]);
   // Both Pi runtimes name the SAME mechanism, and that is the point rather than a
   // coincidence: `--append-system-prompt` is the CLI spelling of the resource-loader option
@@ -515,8 +519,8 @@ test("standing-instruction mechanisms preserve every persisted index", () => {
   assert.equal(standingInstructionsChannel("pi", "sdk"), "pi-append-system-prompt");
   // Codex terminal is now the live prover of the prompt-prefix fallback.
   assert.equal(standingInstructionsChannel("codex", "terminal"), null);
-  // Gemini CLI carries the block out of band on both runtimes, in the global memory file of
-  // the launch's private home, so neither runtime's turn one carries it.
-  assert.equal(standingInstructionsChannel("gemini", "sdk"), "gemini-home-memory");
-  assert.equal(standingInstructionsChannel("gemini", "terminal"), "gemini-home-memory");
+  // Gemini runs on agy acp alone, and carries the block in `session/new`'s system-prompt append.
+  // `gemini-home-memory` stays in the list (append-only) but nothing names it any more.
+  assert.equal(standingInstructionsChannel("gemini", "sdk"), "agy-system-prompt-append");
+  assert.equal(standingInstructionsChannel("gemini", "terminal"), null);
 });

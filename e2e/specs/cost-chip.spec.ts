@@ -20,6 +20,10 @@ import type { DaemonHandle } from "../fixtures/daemon.ts";
  * and a row inserted behind its back would only surface on a reload.
  */
 
+// Keep the fake Antigravity CLI signed out so Gemini quota runways do not pre-populate
+// the Spend chip on a fresh daemon before these Claude/Codex telemetry assertions run.
+test.use({ daemonEnv: { FAKE_AGY_SIGNED_OUT: "1" } });
+
 /** The daemon's loopback token, which the two guarded ingest routes require. */
 function token(daemon: DaemonHandle): string {
   return readFileSync(join(daemon.home, "token"), "utf8").trim();
@@ -187,6 +191,44 @@ test("the popover carries the tokens, the automation line and every quota runway
   await popover.getByRole("button", { name: "Cost settings" }).click();
   await expect(dashboard).toHaveURL(/#\/settings\/cost$/);
   await expect(popover).toBeHidden();
+});
+
+test("the app's own background jobs appear as one entry beside the reviewers", async ({
+  dashboard,
+  daemon,
+}) => {
+  await post(daemon, "/v1/metrics", costMetrics("cost-chip-jobs", 2));
+  const report = (role: string, reportedCostUsd: number, context?: unknown) => post(
+    daemon,
+    "/api/usage/automation",
+    {
+      role, runner: "claude", runId: `e2e-${role}`, ts: Date.now(),
+      models: [{
+        modelId: "claude-sonnet-4-5", input: 100, output: 10, reasoningOutput: 0,
+        cacheRead: 0, cacheWrite: 0, reportedCostUsd,
+      }],
+      ...(context ? { context } : {}),
+    },
+    false, // loopback-only route; it takes no token
+  );
+  await report("inspector:review", 1.5);
+  await report("job:task-title", 0.25, { job: "task-title", taskId: "task-1" });
+  await report("job:goal", 0.5, { job: "goal" });
+  // A purpose this build cannot read costs the label, never the money.
+  await report("job:away-digest", 0.25, { round: "third" });
+
+  await dashboard.getByRole("button", { name: /^Spend - / }).click();
+  const popover = dashboard.getByRole("dialog", { name: "Spend today" });
+  await expect(popover.locator(".spend-row", { hasText: "Automation" })).toContainText("≈$2.50");
+  const split = popover.locator(".spend-sub");
+  await expect(split).toContainText("GitHub Inspector review $1.50");
+  await expect(split).toContainText("Background calls $1.00");
+  await expect(split).not.toContainText(/title|goal|digest/i);
+  if (process.env.MC_E2E_EVIDENCE) {
+    mkdirSync("e2e/.artifacts/cost-chip", { recursive: true });
+    await popover.getByRole("heading", { name: "Spend · today" }).click();
+    await popover.screenshot({ path: "e2e/.artifacts/cost-chip/background-calls.png" });
+  }
 });
 
 test("a quota window about to close escalates the chip and names itself on it", async ({

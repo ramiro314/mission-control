@@ -11,10 +11,11 @@ import { ensembleIsTerminal } from "@shared/ensemble.ts";
 import {
   workflowRunAttentionParts,
   workflowRunAttentionSplit,
-  workflowRunIsOpen,
+  workflowRunInReview,
+  workflowRunBlockedWithoutAttention,
 } from "@shared/workflow.ts";
 import { blockedPhaseClause } from "@shared/workflow-lifecycle.ts";
-import { costPerPrToday, fmtUsd } from "@shared/cost.ts";
+import { perPrFigure } from "@shared/cost.ts";
 import {
   pipelineCommissionAttentionEntries,
   type PipelineCommission,
@@ -251,26 +252,6 @@ function foldWorking(input: LineFoldInput): LineStageSummary {
 }
 
 /**
- * REVIEW - workflow runs still in flight.
- *
- * The amber half is deliberately narrow, and the rule is `workflowRunWaitsOnOperator` rather
- * than a predicate spelled out here: most of `SESSION_ACTION_WAIT_REASONS` is the daemon
- * waiting on itself, and the Review DRAWER marks the same rows amber one grain further in.
- * A strip that says "1 waiting on you" over a drawer that marks none is the surface arguing
- * with itself, so both read the one shared predicate.
- *
- * That amber half is now SAID as two numbers - "1 needs you · 31 stalled" - because one was
- * a lie of aggregation on the fleet it was built for: 32 runs, one of which wanted an answer
- * and 31 of which were dead, reported as "32 waiting on you". A person cannot act on 32
- * anything, so the number went from being the reason to open the drawer to being the reason
- * not to. The predicate is unchanged and so is the total; `workflowRunAttentionSplit` owns
- * the division and `workflowRunAttentionParts` owns the words, in `@shared/workflow.ts`,
- * because the drawer's header prints the same two numbers and the two must never drift.
- *
- * Amber for either, and there is no third tone to give the stalled half: `LineTone` has no
- * red, and inventing one for the strip would be a colour six stages have to learn.
- */
-/**
  * The one reason every stopped run stopped, or how many reasons there are.
  *
  * The strip has room for a handful of words and the drawer beneath it has room for a row per
@@ -286,7 +267,7 @@ function foldWorking(input: LineFoldInput): LineStageSummary {
  * false statement about seven of them, and the reader's next move - dismiss the pile - is
  * exactly the one that wrong statement invites.
  *
- * `status === "blocked"` and not `workflowRunWaitsOnOperator`, so this counts the same runs
+ * Use the same stalled column as the drawer, so this counts the same runs
  * `workflowRunAttentionSplit` calls stalled. The clause explains the number it is printed
  * beside or it explains nothing.
  *
@@ -304,7 +285,7 @@ function foldWorking(input: LineFoldInput): LineStageSummary {
  */
 function blockedCause(live: readonly WorkflowRunSummary[]): string | null {
   const causes = new Set(
-    live.filter((run) => run.status === "blocked").map((run) => blockedPhaseClause(run.phase)),
+    live.filter(workflowRunBlockedWithoutAttention).map((run) => blockedPhaseClause(run.phase)),
   );
   if (causes.size === 0) return null;
   const only = [...causes];
@@ -312,7 +293,7 @@ function blockedCause(live: readonly WorkflowRunSummary[]): string | null {
 }
 
 function foldReview(input: LineFoldInput): LineStageSummary {
-  const live = input.workflowRuns.filter((r) => workflowRunIsOpen(r.status));
+  const live = input.workflowRuns.filter(workflowRunInReview);
   const pipelineEntries = pipelineCommissionAttentionEntries({
     commissions: input.pipelineCommissions,
     tasks: input.tasks,
@@ -331,6 +312,8 @@ function foldReview(input: LineFoldInput): LineStageSummary {
   if (pipelineAttention > 0) attention.push(`${pipelineAttention} Pipeline ${plural(pipelineAttention, "needs", "need")} you`);
   // Null when nothing is blocked, which is what leaves a healthy strip untouched.
   const cause = blockedCause(live);
+  // On the narrow strip the workflow name can hide the entire verdict.
+  const showAttentionFirst = live.some(run => run.attention !== undefined);
   if (live.length === 0) {
     return {
       stage: "review",
@@ -374,9 +357,10 @@ function foldReview(input: LineFoldInput): LineStageSummary {
      * the accessible name, both of which exist precisely because this line ellipsizes.
      */
     sentence: sentence(
+      ...(showAttentionFirst ? attention : []),
       ...(cause ? [cause] : []),
       `${top.name} v${top.version}${top.runs > 1 ? ` ×${top.runs}` : ""}`,
-      ...attention,
+      ...(showAttentionFirst ? [] : attention),
     ),
     tone: attention.length > 0 ? "attention" : "working",
   };
@@ -432,34 +416,34 @@ function foldDecide(input: LineFoldInput): LineStageSummary {
  * Two windows on purpose, and the sentence says which is which. The COUNT is the week,
  * because a day is too short a window for "did this fleet produce anything" - a Monday
  * morning would read as zero on a fleet that shipped four things on Friday. The per-PR
- * figure is TODAY's, because that is the only window `FleetCost` offers and dividing a
- * day's spend by a week's pull requests would be a number with no meaning.
+ * figure names its own window: today, or the last 7 days while the cost dashboard is on.
+ * That one goes by the day a pull request MERGED, so it can be there in a week that
+ * adopted none. It comes first, since a stage in an ordinary window cuts the end off and
+ * "≈$4.00 per m…" does not say what it is the price of.
  */
 function foldShipped(input: LineFoldInput): LineStageSummary {
   const count = input.prsThisWeek;
-  if (count === 0) {
-    return { stage: "shipped", count: 0, sentence: "nothing this week", tone: "neutral" };
-  }
-
-  const prsToday = input.cost?.prsToday ?? 0;
-  // The one derivation, shared with the spend popover and the Ship log's KPI. It was
+  // The one choice of figure, shared with the spend popover and the Ship log's KPI. It was
   // written out here as well until those three existed; a division whose interesting half
   // is when it REFUSES (unpriced usage in the window, no adoptions to divide by) is exactly
   // the kind that drifts silently once there is more than one copy of it.
-  const perPr = costPerPrToday(input.cost ?? null);
+  const perPr = perPrFigure(input.cost);
+  const price = perPr.text && `${perPr.text} ${perPr.label}`;
+  const tone = count === 0 ? "neutral" : "idle";
+  if (price && perPr.basis === "merged") {
+    return { stage: "shipped", count, sentence: sentence(price, `${count || "none"} opened this week`), tone };
+  }
+  if (count === 0) return { stage: "shipped", count, sentence: "nothing this week", tone };
 
+  const prsToday = input.cost?.prsToday ?? 0;
   return {
     stage: "shipped",
     count,
     sentence: sentence(
       "this week",
-      perPr != null
-        ? `≈${fmtUsd(perPr)} per PR today`
-        : prsToday > 0
-          ? `${prsToday} today`
-          : "none today",
+      price ?? (prsToday > 0 ? `${prsToday} today` : "none today"),
     ),
-    tone: "idle",
+    tone,
   };
 }
 

@@ -351,6 +351,7 @@ async function checkBaseFor(id: string, baseBranch: string | null, bindingRepoRo
         kindWorkflowDefaults: { ship: null },
         retention: { rawEvidenceDays: 30, completedRunDays: 180, maxCompletedRuns: 1_000 },
         checksEnabled: true,
+        checkConcurrency: 2,
         checkTestLease: false,
         checkTestConcurrency: null,
         autoTrustRepos: false,

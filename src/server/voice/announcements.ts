@@ -10,6 +10,7 @@ import {
   VOICE_SPOKEN_REPLIES_FLAG, type AnnouncementCategory, type InboxAnnouncementKind,
 } from "@shared/voice-announcements.ts";
 import type { AnnouncementClaims } from "./announcement-claims.ts";
+import { DictationFreshness } from "./dictation-freshness.ts";
 import type { AnnouncementJob, VoiceSpeechManager } from "./speech.ts";
 import type { SpeakerStore } from "./speakers.ts";
 
@@ -31,6 +32,8 @@ export interface AnnouncerRegistry {
 
 export interface AnnouncerDeps {
   registry: AnnouncerRegistry;
+  conversationQuestion?(review: ReviewItem, current: () => boolean, inboxFallback: boolean,
+    inherit: (predecessorKey: string) => void): boolean;
   speakers: SpeakerStore;
   claims: Pick<AnnouncementClaims, "handedOff" | "inheritHandoff">;
   speech(): Pick<VoiceSpeechManager, "open" | "revalidate" | "withdrawUnplayed">;
@@ -74,6 +77,7 @@ interface Entry {
   kind: InboxAnnouncementKind;
   speaker: Speaker;
   expiresAt: number;
+  freshness: DictationFreshness;
   /** The item it announces: a review id, or a report chain's root id. */
   itemId: string;
   /** The topic last rendered, frozen once handed off so a later edit cannot change the words. */
@@ -97,7 +101,7 @@ export class InboxAnnouncer {
   }
 
   questionFiled(review: ReviewItem, replaced: readonly ReviewItem[]): void {
-    if ((review.kind !== "input" && review.kind !== "plan-decisions") || review.status !== "pending") return;
+    if (review.status !== "pending") return;
     // A retry that replaced a card already heard is the same logical question. One whose line was
     // never delivered (still waiting, or handed off but its audio never fetched) is withdrawn
     // here, before any listener can play it, and the replacement is announced in its place.
@@ -110,11 +114,20 @@ export class InboxAnnouncer {
       this.deps.claims.inheritHandoff(eventKey, announcementKey.question(heard[0].id));
       return;
     }
-    if (!this.categoryOn("inbox-question")) return;
+    const { id, sessionId, createdAt } = review;
+    const current = () => {
+      const live = this.deps.registry.getReview(id);
+      return live?.sessionId === sessionId && live.status === "pending" && live.createdAt === createdAt;
+    };
+    const inboxFallback = (review.kind === "input" || review.kind === "plan-decisions") && this.categoryOn("inbox-question");
+    if (this.deps.now() - review.createdAt < ANNOUNCEMENT_FRESH_MS &&
+        this.deps.conversationQuestion?.(review, current, inboxFallback,
+          predecessor => this.deps.claims.inheritHandoff(eventKey, predecessor))) return;
+    if (!inboxFallback) return;
     this.enqueue(eventKey, {
       category: "inbox-question", kind: review.kind === "plan-decisions" ? "decisions" : "question",
       speaker: resolveSpeaker(this.deps.registry, this.deps.speakers, { sessionId: review.sessionId }),
-      expiresAt: review.createdAt + ANNOUNCEMENT_FRESH_MS, itemId: review.id,
+      expiresAt: review.createdAt + ANNOUNCEMENT_FRESH_MS, freshness: new DictationFreshness(), itemId: review.id,
     });
   }
 
@@ -125,7 +138,7 @@ export class InboxAnnouncer {
     this.enqueue(announcementKey.report(report.rootId), {
       category: "report", kind: "report",
       speaker: resolveSpeaker(this.deps.registry, this.deps.speakers, { sessionId: report.sessionId, taskId: report.taskId }),
-      expiresAt: report.createdAt + ANNOUNCEMENT_FRESH_MS, itemId: report.rootId,
+      expiresAt: report.createdAt + ANNOUNCEMENT_FRESH_MS, freshness: new DictationFreshness(), itemId: report.rootId,
     });
   }
 
@@ -139,6 +152,7 @@ export class InboxAnnouncer {
       speakerName: entry.speaker.name,
       // A question or decision form waits on the operator; a report only tells them something.
       kind: entry.category === "report" ? "update" : "needs-you",
+      freshness: entry.freshness,
       valid: () => this.valid(entry),
       render: () => this.render(entry),
       handedOff: () => { entry.handedTopic = this.topic(entry); },
@@ -163,8 +177,8 @@ export class InboxAnnouncer {
 
   private valid(entry: Entry): boolean {
     if (!this.categoryOn(entry.category) || this.deps.speakers.muted(entry.speaker.sourceKey)) return false;
-    // A line already playing finishes; one still waiting must be fresh.
-    if (entry.handedTopic === undefined && this.deps.now() >= entry.expiresAt) return false;
+    // A line already playing finishes; one still waiting must be fresh (pausing during active dictation).
+    if (entry.handedTopic === undefined && !entry.freshness.isFresh(this.deps.now(), entry.expiresAt)) return false;
     if (entry.category === "inbox-question") return this.deps.registry.getReview(entry.itemId)?.status === "pending";
     const report = this.latestReport(entry.itemId);
     return !!report && !this.deps.registry.listReportMutes().some(mute => mute.authorKey === report.author.key);

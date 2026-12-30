@@ -1,9 +1,11 @@
 import type { ZodTypeAny, TypeOf } from "zod";
-import { LLM_JOB_SPECS, type LlmJobId } from "@shared/llm-jobs.ts";
+import { LLM_JOB_SPECS, LLM_JOB_SPEND_ROLES, type LlmJobId } from "@shared/llm-jobs.ts";
+import type { LlmSpendContext, LlmSpendRole } from "@shared/llm-spend.ts";
 import type { LlmConfig } from "@shared/protocol.ts";
 import { resolveLlmEffort, type LlmRunnerId } from "@shared/llm.ts";
 import type { ThinkingLevel } from "@shared/types.ts";
 import { getLlmConfig, llmJobModel, llmJobRunner } from "./config.ts";
+import { daemonProviderModelIds } from "../harness/model-catalog-service.ts";
 import { llmRunner } from "./index.ts";
 import { runStructured, type ModelReplyMiss } from "./structured.ts";
 import type { StructuredAttemptObserver, StructuredResult } from "./structured.ts";
@@ -62,6 +64,8 @@ export interface JobRunOptions {
    */
   timeoutMs?: number;
   observer?: StructuredAttemptObserver;
+  /** What the call is for, when the caller knows more than the job's own name. */
+  spendContext?: LlmSpendContext;
 }
 
 /** Structured-only options kept off `runJob`, whose callers ask for unconstrained text. */
@@ -82,6 +86,8 @@ export interface StructuredJobRunOptions extends JobRunOptions {
   runner?: LlmRunnerId;
   /** Passed to the runner: see `LlmRunOptions.systemPrompt`. */
   systemPrompt?: string;
+  /** Require a strictly isolated, tool-free, non-persistent call (`LlmRunOptions.isolated`). */
+  isolated?: boolean;
   /**
    * Told the resolved pair ONCE, before the first attempt spends anything.
    *
@@ -113,8 +119,17 @@ export async function runJob(
     effort: execution.effort,
     thinking: LLM_JOB_SPECS[job].fixedThinking,
     timeoutMs: opts.timeoutMs,
+    ...jobSpend(job, opts.spendContext),
   });
   return { text, execution };
+}
+
+/** The spend role and context for one job call. A caller's own `job` names a finer purpose. */
+export function jobSpend(
+  job: LlmJobId,
+  context?: LlmSpendContext,
+): { role: LlmSpendRole; spendContext: LlmSpendContext } {
+  return { role: LLM_JOB_SPEND_ROLES[job], spendContext: { job, ...context } };
 }
 
 /**
@@ -126,8 +141,11 @@ export async function runJob(
  * at runtime and a structured retry must keep the execution settings of its first attempt.
  */
 function jobExecution(job: LlmJobId, cfg: LlmConfig, runnerOverride?: LlmRunnerId): JobExecution {
+  if (LLM_JOB_SPECS[job].originalProviderOnly && !runnerOverride) {
+    throw new Error(`LLM job "${job}" requires an explicit verified runner and may not inherit a default provider`);
+  }
   const runner = runnerOverride ?? llmJobRunner(job, cfg).id;
-  const model = llmJobModel(job, cfg, runner).id;
+  const model = llmJobModel(job, cfg, runner, daemonProviderModelIds()).id;
   const effort = !LLM_JOB_SPECS[job].fixedThinking
     ? resolveLlmEffort(runner, model, cfg.efforts?.[job]).level
     : null;
@@ -160,6 +178,8 @@ export async function runJobStructured<S extends ZodTypeAny = ZodTypeAny, T = Ty
         ...(opts.signal && { signal: opts.signal }),
         thinking: LLM_JOB_SPECS[job].fixedThinking,
         ...(opts.systemPrompt !== undefined ? { systemPrompt: opts.systemPrompt } : {}),
+        ...(opts.isolated ? { isolated: true } : {}),
+        ...jobSpend(job, opts.spendContext),
       }),
     prompt,
     extract,

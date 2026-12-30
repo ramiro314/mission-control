@@ -18,11 +18,14 @@ import { tempDir } from "./temp-root.mjs";
 const home = tempDir("mission-otel-");
 process.env.MISSION_HOME = home;
 
-const { openDb } = await import("../src/server/db.ts");
+const { closeDb, openDb } = await import("../src/server/db.ts");
 const { Registry } = await import("../src/server/registry.ts");
 const { OtlpMetricsSchema } = await import("../src/shared/protocol.ts");
 
-after(() => rmSync(home, { recursive: true, force: true }));
+after(() => {
+  closeDb();
+  rmSync(home, { recursive: true, force: true });
+});
 
 const db = openDb();
 
@@ -44,11 +47,13 @@ function exportBody(o: {
   model?: string;
   querySource?: string;
   temporality?: number;
+  effort?: string;
 }): OtlpMetrics {
   const base = {
     "session.id": o.sessionId,
     model: o.model ?? "claude-opus-4-8[1m]",
     query_source: o.querySource ?? "main",
+    ...(o.effort ? { effort: o.effort } : {}),
     // PII, present on every real datapoint. Must never reach the database.
     "user.email": "someone@example.test",
     "user.account_uuid": "acct-uuid-1",
@@ -115,6 +120,18 @@ test("a token.usage datapoint lands in the column its `type` names", () => {
   // drop most of the tokens, since 99%+ of them are cache reads.
   assert.equal(r.cache_read, 91_000);
   assert.equal(r.cache_write, 27_298);
+});
+
+test("a window keeps the effort its session reported, and drops a level we do not know", () => {
+  const registry = new Registry();
+  registry.applyOtelMetrics(exportBody({ sessionId: "sess-effort", costUsd: 0.25, tokens: { input: 2 }, effort: "high" }));
+  registry.applyOtelMetrics(exportBody({ sessionId: "sess-odd-effort", costUsd: 0.25, effort: "someone@example.test" }));
+  registry.applyOtelMetrics(exportBody({ sessionId: "sess-no-effort", costUsd: 0.25 }));
+  const effortOf = (key: string) => ledgerRows(key).map(({ effort, effort_source }) => ({ effort, effort_source }));
+  assert.deepEqual(effortOf("sess-effort"), [{ effort: "high", effort_source: "recorded" }]);
+  // An unknown level still spends its money. Only the label is refused.
+  assert.deepEqual(effortOf("sess-odd-effort"), [{ effort: null, effort_source: null }]);
+  assert.deepEqual(effortOf("sess-no-effort"), [{ effort: null, effort_source: null }]);
 });
 
 test("re-posting an identical export changes neither the row count nor the sums", () => {

@@ -644,6 +644,19 @@ test("no priceable estimate produces no per-PR figure rather than a zero", () =>
   assert.match(noneToday.sentence, /none today/);
 });
 
+test("with the cost dashboard on, shipped prices a merged pull request over 7 days", () => {
+  const perMergedPr = { usd: 7, merged: 3, unpriced: 0 };
+  assert.equal(fold({ prsThisWeek: 7, cost: mkCost({ perMergedPr }) }, "shipped").sentence, "≈$7.00 per merged PR, 7 days · 7 opened this week");
+  // Not known, or none merged: a count, and not today's price under either label.
+  for (const missing of [null, { usd: null, merged: 0, unpriced: 0 }]) {
+    assert.equal(fold({ prsThisWeek: 7, cost: mkCost({ perMergedPr: missing }) }, "shipped").sentence, "this week · 3 today");
+  }
+  // It goes by the day of the merge, so a week that adopted none can still have one.
+  const none = fold({ prsThisWeek: 0, cost: mkCost({ perMergedPr }) }, "shipped");
+  assert.deepEqual([none.count, none.sentence], [0, "≈$7.00 per merged PR, 7 days · none opened this week"]);
+  assert.equal(fold({ prsThisWeek: 0, cost: mkCost() }, "shipped").sentence, "nothing this week");
+});
+
 test("money is spelled the way the chips spell it", () => {
   // `fmtUsd` moved to @shared/cost.ts precisely so this sentence and the cost chip beside
   // it cannot disagree. Sub-cent is the case a second `toFixed(2)` would get wrong.
@@ -690,4 +703,18 @@ test("relative times are quantised to the minute so the strip cannot emit every 
   const b = fold({ now: NOW + 30_000, taskSources: [source] }, "intake");
   assert.equal(a.sentence, b.sentence);
   assert.match(a.sentence, /swept just now/);
+});
+
+test("Review includes stamped failures, hard blocks and overdue waits, with a cause only for the stalled column", () => {
+  const facts = { since: NOW, cause: "waiting for review", stopKey: "key" };
+  const stage = fold({ workflowRuns: [
+    mkRun({ id: "failure", status: "failed", attention: { ...facts, need: "failed" } }),
+    mkRun({ id: "old", status: "failed", attention: null }),
+    mkRun({ id: "live", status: "blocked", phase: "round_limit", attention: { ...facts, need: "hard" } }),
+    mkRun({ id: "gone", status: "blocked", phase: "session_disappeared", attention: null }),
+    mkRun({ id: "slow", status: "running", attention: { ...facts, need: "stall" } }),
+  ] }, "review");
+  assert.equal(stage.count, 4);
+  assert.match(stage.sentence, /3 need you · 1 stalled/);
+  assert.match(stage.sentence, /session gone/);
 });

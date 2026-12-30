@@ -1,22 +1,41 @@
+import { splitAgyModelId } from "@shared/model.ts";
+import { classifyGeminiFailure } from "../harness/gemini/auth-diagnosis.ts";
+import { liveRun } from "../live-run.ts";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
+import { normalizeHarnessModelSelection } from "@shared/harness-capabilities.ts";
 import type { LlmRunOptions } from "@shared/llm.ts";
 import type { LlmSpendModelUsage } from "@shared/llm-spend.ts";
+import { normalizeAgyPromptUsage } from "@shared/gemini-pricing.ts";
+import {
+  AGY_HEADLESS_ARGS,
+  AGY_HEADLESS_CLIENT_CAPABILITIES,
+  AGY_HEADLESS_MODE,
+  agyConfigOptions,
+  agyCurrentModelId,
+  agyOfferedModels,
+  agyReplyText,
+  agyThoughtLevel,
+  appendAgyTurnChunk,
+  asAgyRecord,
+  classifyAgyRpcError,
+  refusePermission,
+  type AgyTurnText,
+} from "./gemini-agy-acp-helpers.ts";
 import { locateExecutable } from "../executables/locator.ts";
 import { requireAgyVersion } from "../agy/version.ts";
 import { AppServerClient, AppServerError, type AppServerTransport } from "../harness/codex/app-server/client.ts";
 import { readFrames } from "../harness/codex/sdk-deps.ts";
 import type { RequestId } from "../harness/codex/app-server/protocol.ts";
-import { isGeminiUnsupportedAccountText } from "../harness/gemini/auth-diagnosis.ts";
 import { setAwakeTimeout } from "../host-suspend.ts";
 import {
   agentSubprocessEnv,
   cleanupAgentSubprocessEnv,
   dropPaneIdentityEnv,
 } from "../agent-subprocess-env.ts";
-import { isProviderCapacityMessage, ProviderFailure } from "./provider-failure.ts";
+import { ProviderFailure } from "./provider-failure.ts";
 import { processLifetime } from "../platform/process-lifetime.ts";
 
 // Gemini's `headless` offline transport: ONE prompt through a one-shot `agy acp` session on the
@@ -63,7 +82,8 @@ import { processLifetime } from "../platform/process-lifetime.ts";
 // falls back to the saved Google login here; the `sdk` transport is the API-key route.
 
 const DEFAULT_TIMEOUT_MS = Number(process.env.MISSION_GEMINI_TIMEOUT_MS || 120_000);
-const FAILURE_DETAIL_MAX = 300;
+/** A completed turn with no answer, distinct from a refusal or a transport failure. */
+export class AgyEmptyResponseError extends Error {}
 /** How long agy has to exit after its input closes, before its process group is killed. */
 const CLOSE_GRACE_MS = 2_000;
 /** How long the run waits for agy's last frames after it exits on its own. */
@@ -74,17 +94,12 @@ const SESSION_CLOSE_WAIT_MS = 2_000;
 /** The first frame of the quota refusal agy streams as a reply (`spike-findings.md` answer 15). */
 const QUOTA_REFUSAL = /\bindividual quota reached\b/i;
 
-/** The ACP launch flags every headless run uses, before its private `--gemini-dir`. */
-export const AGY_HEADLESS_ARGS = ["acp", "--disable-telemetry"] as const;
-
-/** The ACP permission mode a headless session runs in: every edit and command asks first. */
-export const AGY_HEADLESS_MODE = "default";
-
-/** What the runner tells agy it can do for it: nothing. */
-export const AGY_HEADLESS_CLIENT_CAPABILITIES = {
-  fs: { readTextFile: false, writeTextFile: false },
-  terminal: false,
-} as const;
+export {
+  AGY_HEADLESS_ARGS,
+  AGY_HEADLESS_CLIENT_CAPABILITIES,
+  AGY_HEADLESS_MODE,
+  refusePermission,
+};
 
 const GROUPS = process.platform !== "win32";
 
@@ -111,38 +126,29 @@ function hookExitOnce(): void {
   process.on("exit", killLiveAgyRuns);
 }
 
-/** One bounded, single-line diagnostic. Never the reply text, which may repeat the prompt. */
-function safeFailureText(value: string): string {
-  return value.replace(/\s+/g, " ").trim().slice(0, FAILURE_DETAIL_MAX);
+/** Never reflect arbitrary ACP fields into a background job's logs. */
+function diagnosticId(value: unknown): string {
+  return typeof value === "string" && /^[a-z0-9_.-]{1,80}$/i.test(value) ? value : "unknown";
 }
 
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
-}
-
-function count(value: unknown): number {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.floor(value) : 0;
-}
+const asRecord = asAgyRecord;
 
 /**
  * `PromptResponse.usage` as spend, or null when the turn reported none.
  *
- * agy's counts do not overlap (`totalTokens = inputTokens + cachedReadTokens + cachedWriteTokens
- * + outputTokens` held on every measured turn), unlike Gemini CLI's, whose input included the
- * cached part - so nothing is subtracted here. `thoughtTokens` is outside that sum, so it is part
- * of `outputTokens`, and is recorded as the reasoning share of it.
+ * Uses the shared `normalizeAgyPromptUsage` rule so headless and interactive sessions reconcile
+ * cached reads/writes and thinking tokens identically.
  */
 export function agyPromptUsage(modelId: string, raw: unknown): LlmSpendModelUsage | null {
-  const usage = asRecord(raw);
-  if (!usage) return null;
-  const output = count(usage.outputTokens);
+  const split = normalizeAgyPromptUsage(raw);
+  if (!split) return null;
   return {
     modelId,
-    input: count(usage.inputTokens),
-    output,
-    reasoningOutput: Math.min(count(usage.thoughtTokens), output),
-    cacheRead: count(usage.cachedReadTokens),
-    cacheWrite: count(usage.cachedWriteTokens),
+    input: split.input,
+    output: split.output,
+    reasoningOutput: split.reasoningOutput,
+    cacheRead: split.cacheRead,
+    cacheWrite: split.cacheWrite,
     reportedCostUsd: null,
   };
 }
@@ -155,91 +161,19 @@ export function agyPromptUsage(modelId: string, raw: unknown): LlmSpendModelUsag
  * is ours and stays an ordinary error, so it never reads as the provider being down.
  */
 export function agyRpcFailure(error: AppServerError, during: string): Error {
-  const detail = safeFailureText(error.message);
-  if (error.code === -32602 || error.code === -32601 || error.code === -32700) {
-    return new Error(`agy refused ${during}: ${detail || `error ${error.code}`}`);
+  const classified = classifyAgyRpcError(error, during);
+  if (classified.category === "refused") {
+    return new Error(classified.message);
   }
-  if (/\bauthentication required\b|\bnot (?:signed|logged) in\b|\bplease (?:sign|log) ?in\b/i.test(error.message)
-    || isGeminiUnsupportedAccountText(error.message)) {
-    return new ProviderFailure(`agy ${during}: ${detail}`, "unauthenticated", "authentication");
-  }
-  if (error.code === 429 || /\bresource_exhausted\b/i.test(error.message) || isProviderCapacityMessage(error.message)) {
-    return new ProviderFailure(`agy ${during}: ${detail}`, null, "retryable");
-  }
-  return new ProviderFailure(`agy ${during}: ${detail || `error ${error.code}`}`);
+  return new ProviderFailure(classified.message, classified.code, classified.kind, classified.resetAt);
 }
 
-/** What the run collected from the session's updates. */
-interface TurnText {
-  /** Reply text, one entry per agy message (`messageId`), in order. */
-  messages: Array<{ id: string | null; text: string }>;
-}
-
-function appendChunk(turn: TurnText, update: Record<string, unknown>): void {
-  const content = asRecord(update.content);
-  if (content?.type !== "text" || typeof content.text !== "string") return;
-  const id = typeof update.messageId === "string" ? update.messageId : null;
-  const last = turn.messages.at(-1);
-  if (last && last.id === id) last.text += content.text;
-  else turn.messages.push({ id, text: content.text });
-}
-
-/**
- * The reply: agy's LAST message of the turn.
- *
- * A turn in which the agent tried a tool first is several messages (`step-N`), and the earlier
- * ones are its narration around the refused call ("I'll write the file ..."). The last message is
- * the answer, which is also what print mode's `response` held.
- */
-function replyText(turn: TurnText): string {
-  return turn.messages.at(-1)?.text.trim() ?? "";
-}
-
-/** The permission answer that refuses: agy's `reject_once` option, else a cancelled outcome. */
-export function refusePermission(params: unknown): { outcome: Record<string, unknown> } {
-  const options = Array.isArray(asRecord(params)?.options) ? asRecord(params)!.options as unknown[] : [];
-  const reject = options
-    .map(asRecord)
-    .find((option) => option && typeof option.optionId === "string" && String(option.kind).startsWith("reject"));
-  return reject
-    ? { outcome: { outcome: "selected", optionId: reject.optionId } }
-    : { outcome: { outcome: "cancelled" } };
-}
-
-/** The model ids agy offers in this session: effort-suffixed ids and the base ids of the picker. */
-function offeredModels(session: Record<string, unknown>): Set<string> {
-  const ids = new Set<string>();
-  const models = asRecord(session.models);
-  for (const model of Array.isArray(models?.availableModels) ? models.availableModels : []) {
-    const id = asRecord(model)?.modelId;
-    if (typeof id === "string") ids.add(id);
-  }
-  for (const option of configOptions(session)) {
-    if (option.id !== "model") continue;
-    for (const value of optionValues(option)) ids.add(value);
-  }
-  return ids;
-}
-
-function configOptions(session: Record<string, unknown>): Record<string, unknown>[] {
-  return (Array.isArray(session.configOptions) ? session.configOptions : [])
-    .map(asRecord)
-    .filter((option): option is Record<string, unknown> => option !== null);
-}
-
-function optionValues(option: Record<string, unknown>): string[] {
-  return (Array.isArray(option.options) ? option.options : [])
-    .map((entry) => asRecord(entry)?.value)
-    .filter((value): value is string => typeof value === "string");
-}
-
-/** The thinking level to ask for, when the caller named one and this model offers it. */
-function thoughtLevel(session: Record<string, unknown>, opts: LlmRunOptions): string | null {
-  const wanted = opts.effort ?? (opts.thinking === "off" ? "low" : null);
-  if (!wanted) return null;
-  const option = configOptions(session).find((entry) => entry.id === "thought_level");
-  return option && optionValues(option).includes(wanted) ? wanted : null;
-}
+type TurnText = AgyTurnText;
+const appendChunk = appendAgyTurnChunk;
+const replyText = agyReplyText;
+const offeredModels = agyOfferedModels;
+const configOptions = agyConfigOptions;
+const thoughtLevel = agyThoughtLevel;
 
 /** A transport over one spawned `agy acp`, framed the way every ACP peer here is. */
 function childTransport(child: ChildProcess): AppServerTransport {
@@ -318,6 +252,7 @@ export async function runAgyOneShot(
     executable = await locateExecutable("agy", preflight);
     preflight.throwIfAborted();
     if (!executable) throw new Error('agent binary "agy" not found in the executable environment. Install the Antigravity CLI and sign in with `agy acp --login`.');
+    liveRun.assertCanStart();
     await requireAgyVersion(executable.path, preflight);
     preflight.throwIfAborted();
   } catch (error) {
@@ -338,6 +273,7 @@ export async function runAgyOneShot(
     cwd = join(stateHome, "workspace");
     mkdirSync(geminiDir, { recursive: true, mode: 0o700 });
     mkdirSync(cwd, { recursive: true, mode: 0o700 });
+    liveRun.assertCanStart();
     child = spawn(executable.path, [...AGY_HEADLESS_ARGS, "--gemini-dir", geminiDir], {
       ...(GROUPS ? processLifetime.treeRootOptions : {}),
       cwd,
@@ -350,15 +286,22 @@ export async function runAgyOneShot(
   }
   hookExitOnce();
   live.add(child);
-  // Read and discard: agy logs to stderr, and a pipe nobody drains blocks the writer. Its text can
-  // carry account details, so none of it reaches a failure message.
-  child.stderr?.resume();
+  // Drain the pipe and keep only a bounded tail for classification. Never emit its contents.
+  let stderr = "";
+  child.stderr?.setEncoding("utf8").on("data", (chunk: string) => {
+    stderr = (stderr + chunk).slice(-4096);
+  });
+  let thought = false;
+  let tool = false;
+  let denied = false;
 
   const turn: TurnText = { messages: [] };
   let sessionId = "";
+  let latestConfigOptions: Record<string, unknown>[] = [];
   const client = new AppServerClient(childTransport(child), {
     request(method: string, id: RequestId, params: unknown) {
       if (method === "session/request_permission") {
+        denied = true;
         client.respond(id, refusePermission(params));
         return;
       }
@@ -370,7 +313,12 @@ export async function runAgyOneShot(
       const body = asRecord(params);
       if (sessionId && body?.sessionId !== sessionId) return;
       const update = asRecord(body?.update);
+      if (update?.sessionUpdate === "agent_thought_chunk") thought = true;
+      if (update?.sessionUpdate === "tool_call" || update?.sessionUpdate === "tool_call_update") tool = true;
       if (update?.sessionUpdate === "agent_message_chunk") appendChunk(turn, update);
+      if (update?.sessionUpdate === "config_option_update" && Array.isArray(update.configOptions)) {
+        latestConfigOptions = configOptions(update);
+      }
     },
   }, "agy");
 
@@ -461,26 +409,44 @@ export async function runAgyOneShot(
       }, "session/new")) ?? {};
       if (typeof session.sessionId !== "string" || !session.sessionId) throw new Error("agy opened no session");
       sessionId = session.sessionId;
+      latestConfigOptions = configOptions(session);
       // A fresh private `--gemini-dir` starts in `default`, measured; asserted rather than assumed,
       // because `auto` and `accept-edits` approve calls without asking this runner.
       const modes = asRecord(session.modes);
       if (modes?.currentModeId !== AGY_HEADLESS_MODE) {
         await step("session/set_mode", { sessionId, modeId: AGY_HEADLESS_MODE }, "session/set_mode");
       }
-      let modelId = typeof asRecord(session.models)?.currentModelId === "string"
-        ? asRecord(session.models)!.currentModelId as string
-        : "";
+      let modelId = agyCurrentModelId(session) ?? "";
+      const available = offeredModels(session);
+      const normalized = opts.model
+        ? normalizeHarnessModelSelection("gemini", opts.model, opts.effort ?? null)
+        : { model: null, effort: opts.effort ?? null };
+      const requestedModel = normalized.model && available.has(normalized.model)
+        ? normalized.model
+        : opts.model && available.has(opts.model)
+          ? opts.model
+          : null;
       // A Gemini CLI model id (`gemini-2.5-flash`) is not one agy offers, and agy answers it with
       // `-32602 Unknown model ID`. Until the job catalog lists agy's own ids, a model agy does not
       // offer runs on the account's default instead of failing every job that names one.
-      if (opts.model && offeredModels(session).has(opts.model)) {
-        await step("session/set_model", { sessionId, modelId: opts.model }, "session/set_model");
-        modelId = opts.model;
+      if (requestedModel) {
+        const switched = asRecord(await step<unknown>("session/set_model", { sessionId, modelId: requestedModel }, "session/set_model"));
+        if (Array.isArray(switched?.configOptions)) {
+          latestConfigOptions = configOptions(switched);
+        }
+        modelId = requestedModel;
       }
-      const level = thoughtLevel(session, opts);
+      const effectiveEffort = requestedModel ? normalized.effort : opts.effort ?? null;
+      const level = thoughtLevel(
+        latestConfigOptions,
+        modelId,
+        requestedModel !== null,
+        effectiveEffort ? { ...opts, effort: effectiveEffort } : opts,
+      );
       if (level) {
         await step("session/set_config_option", { sessionId, configId: "thought_level", value: level }, "session/set_config_option");
       }
+      liveRun.assertCanStart();
       const answer = asRecord(await step<unknown>("session/prompt", {
         sessionId,
         prompt: [{ type: "text", text: prompt }],
@@ -494,15 +460,25 @@ export async function runAgyOneShot(
       // Best effort, and bounded: the answer is already in hand, and an agy that never
       // acknowledges the close must not hold the run until its budget reports a timeout.
       await boundedWait(client.request("session/close", { sessionId }).catch(() => {}), SESSION_CLOSE_WAIT_MS);
-      return { answer, usage };
+      const effort = level ?? latestConfigOptions.find(o => o.id === "thought_level")?.currentValue
+        ?? splitAgyModelId(modelId).effort;
+      return { answer, usage, modelId, effort };
     })().then(
-      ({ answer, usage }) => settle(() => {
+      ({ answer, usage, modelId, effort }) => settle(() => {
         const text = replyText(turn);
         const stop = typeof answer.stopReason === "string" ? answer.stopReason : "";
         // The quota refusal is not an error frame: it is a warning streamed as the reply, on an
         // ordinary `end_turn`, with no usage (`spike-findings.md` answer 15).
-        if (!usage && QUOTA_REFUSAL.test(text)) {
-          reject(new ProviderFailure(`agy: ${safeFailureText(text)}`, "usage_limit_reached", "token_exhausted"));
+        const diagnostic = `stopReason=${diagnosticId(stop)} thought=${thought} tool=${tool} denied=${denied}`
+          + ` promptBytes=${Buffer.byteLength(prompt)} model=${diagnosticId(modelId)} effort=${diagnosticId(effort)}`;
+        const refusal = !text && !usage ? classifyGeminiFailure(stderr).kind : null;
+        if (!usage && (QUOTA_REFUSAL.test(text) || refusal === "quota")) {
+          reject(new ProviderFailure(`Antigravity: Individual quota reached. ${diagnostic}`, "usage_limit_reached", "token_exhausted"));
+          return;
+        }
+        if (refusal === "unsupported-account" || refusal === "signed-out") {
+          const reason = refusal === "signed-out" ? "Sign in again" : "Account unsupported";
+          reject(new ProviderFailure(`Antigravity: ${reason}. ${diagnostic}`, "unauthenticated", "authentication"));
           return;
         }
         if (stop === "max_turn_requests") {
@@ -518,7 +494,8 @@ export async function runAgyOneShot(
           return;
         }
         if (!text) {
-          reject(new Error("gemini returned an empty response"));
+          const reason = denied ? "Gemini returned no text after a denied tool request" : "Gemini returned an empty response";
+          reject(new AgyEmptyResponseError(`${reason}. ${diagnostic}`));
           return;
         }
         resolve(text);

@@ -1,6 +1,8 @@
 import { run } from "../util/exec.ts";
+import { classifyGitHubFailure, type GitHubTransient } from "../github/quota.ts";
 import { FULL_SHA } from "../workflows/commit-id.ts";
 import { isBareRepository } from "../util/git.ts";
+import { isGitBranchName } from "./branch-name.ts";
 
 /**
  * Probing a repository's remote default branch, fail-closed.
@@ -20,14 +22,20 @@ import { isBareRepository } from "../util/git.ts";
  * wrong: refusing costs an error on a card, guessing costs an agent working from the wrong
  * base and a branch nobody chose.
  */
-export type RemoteProbe<T> =
-  | { ok: true; value: T }
-  | { ok: false; reason: string; outcomeUnknown: boolean; code?: "branch_missing" };
+export type RemoteProbe<T> = { ok: true; value: T } | RemoteFailure;
+type RemoteFailure = {
+  ok: false;
+  reason: string;
+  outcomeUnknown: boolean;
+  code?: "branch_missing" | "default_sha_mismatch";
+  transient?: GitHubTransient;
+};
 
 /** Bounded because these run in front of a dispatch a person is waiting on. */
 const LOCAL_TIMEOUT_MS = 15_000;
 const NETWORK_TIMEOUT_MS = 30_000;
 const MAX_FETCH_ATTEMPTS = 3;
+const MAX_DEFAULT_OBSERVATIONS = 3;
 
 type Run = typeof run;
 
@@ -49,7 +57,7 @@ function failure(
   result: Awaited<ReturnType<Run>>,
   timeoutMs: number,
   timeoutCause?: string,
-): Extract<RemoteProbe<never>, { ok: false }> {
+): RemoteFailure {
   const said = result.stderr.trim();
   const unanswered = result.timedOut && timeoutCause
     ? `${timeoutCause}: ${step} timed out after ${timeoutMs / 1000} s`
@@ -64,6 +72,17 @@ function failure(
     // matters as "what is true", that is still an unknown rather than a "no".
     outcomeUnknown: result.outcomeUnknown || result.overflowed,
   };
+}
+
+// Git transport may use SSH, a mirror or a different credential from gh. Reuse
+// the retry policy without charging or pausing a REST or GraphQL bucket. Keep
+// ref names and remote URLs (which can contain "rate-limit") out of diagnostics.
+function branchReadFailure(step: string, result: Awaited<ReturnType<Run>>): RemoteFailure {
+  const problem = failure(step, result, NETWORK_TIMEOUT_MS);
+  const stderr = result.stderr.replace(/(?:refs\/|\w+:\/\/)\S+/g, "");
+  const transient = classifyGitHubFailure({ ...result, stderr, stdout: "" });
+  if (transient) problem.transient = transient;
+  return problem;
 }
 
 /**
@@ -205,50 +224,17 @@ export async function fetchOrigin(root: string, execute: Run = run): Promise<Rem
   throw new Error("unreachable fetch attempt state");
 }
 
-/**
- * Prove the fetch brought down the exact commit `origin` advertised for `branch`.
- *
- * The local remote-tracking ref has to agree with the advertised id: a caller is about to
- * check that commit out, and an id no local object backs would fail later, inside a leased
- * slot. Disagreement is a refusal, not a repair - the remote moved mid-observation. `label`
- * names the branch in the refusal ("origin's default branch main", "base branch next").
- */
-async function fetchedTipMatches(
-  root: string,
-  branch: string,
-  advertised: string,
-  label: string,
-  execute: Run,
-): Promise<RemoteProbe<string>> {
-  const ref = `refs/remotes/origin/${branch}`;
-  const resolved = await execute(
-    "git",
-    ["-C", root, "rev-parse", "--verify", "--quiet", `${ref}^{commit}`],
-    { timeoutMs: LOCAL_TIMEOUT_MS },
-  );
-  // `--quiet` makes a genuine miss an exit 1 with empty stderr, which is byte-identical to
-  // a killed child - so the uncertainty flags are read before the exit code.
-  if (resolved.outcomeUnknown || resolved.overflowed) {
-    return failure(`git rev-parse ${ref}`, resolved, LOCAL_TIMEOUT_MS);
-  }
-  const local = resolved.stdout.trim();
-  if (resolved.code !== 0 || !FULL_SHA.test(local)) {
-    return {
-      ok: false,
-      reason: `${label} is not in this repository's remote-tracking refs`,
-      outcomeUnknown: false,
-    };
-  }
-  if (local !== advertised) {
-    return {
-      ok: false,
-      reason:
-        `origin advertised ${branch} at ${advertised} but this repository fetched ${local} - ` +
-        "the remote moved during the observation",
-      outcomeUnknown: false,
-    };
-  }
-  return { ok: true, value: advertised };
+/** Read origin's default branch and its tip together without updating a local ref. */
+export async function advertisedRemoteDefault(root: string, execute: Run = run): Promise<RemoteProbe<{ branch: string; head: string }>> {
+  const symref = await execute("git", ["-C", root, "ls-remote", "--symref", "origin", "HEAD"], {
+    timeoutMs: NETWORK_TIMEOUT_MS,
+  });
+  if (failed(symref)) return failure("git ls-remote --symref origin HEAD", symref, NETWORK_TIMEOUT_MS, "network probe timeout");
+  const branch = parseSymrefHeadBranch(symref.stdout);
+  if (!branch) return { ok: false, reason: "origin did not advertise a branch as its HEAD", outcomeUnknown: false };
+  const head = parseLsRemoteHeadSha(symref.stdout);
+  if (!head) return { ok: false, reason: `origin advertised ${branch} as its HEAD without a commit id`, outcomeUnknown: false };
+  return { ok: true, value: { branch, head } };
 }
 
 /**
@@ -264,37 +250,45 @@ async function fetchedTipMatches(
  * So both halves of one answer are used together: the advertised branch and the advertised
  * object id. The local remote-tracking ref then has to agree with that object id, which is
  * what proves the fetch actually brought this commit down - a caller is about to check it
- * out, and an id no local object backs would fail later, inside a leased slot. Disagreement
- * is a refusal, not a repair: it means the remote moved mid-observation, and one retry
- * (which costs nothing, since nothing has been provisioned) sees a settled answer.
+ * out, and an id no local object backs would fail later, inside a leased slot. Only two
+ * valid but different ids let the caller retry the whole observation.
  */
 export async function currentRemoteDefaultSha(
   root: string,
   execute: Run = run,
 ): Promise<RemoteProbe<string>> {
-  const symref = await execute("git", ["-C", root, "ls-remote", "--symref", "origin", "HEAD"], {
-    timeoutMs: NETWORK_TIMEOUT_MS,
-  });
-  if (failed(symref)) return failure("git ls-remote --symref origin HEAD", symref, NETWORK_TIMEOUT_MS, "network probe timeout");
-  const branch = parseSymrefHeadBranch(symref.stdout);
-  if (!branch) {
-    return {
-      ok: false,
-      reason: "origin did not advertise a branch as its HEAD",
-      outcomeUnknown: false,
-    };
-  }
-  const advertised = parseLsRemoteHeadSha(symref.stdout);
-  if (!advertised) {
-    return {
-      ok: false,
-      reason: `origin advertised ${branch} as its HEAD without a commit id`,
-      outcomeUnknown: false,
-    };
-  }
-  const fetched = await fetchedTipMatches(root, branch, advertised, `origin's default branch ${branch}`, execute);
-  if (!fetched.ok) return fetched;
+  const remote = await advertisedRemoteDefault(root, execute);
+  if (!remote.ok) return remote;
+  const { branch, head: advertised } = remote.value;
   const ref = `refs/remotes/origin/${branch}`;
+  const resolved = await execute(
+    "git",
+    ["-C", root, "rev-parse", "--verify", "--quiet", `${ref}^{commit}`],
+    { timeoutMs: LOCAL_TIMEOUT_MS },
+  );
+  // `--quiet` makes a genuine miss an exit 1 with empty stderr, which is byte-identical to
+  // a killed child - so the uncertainty flags are read before the exit code.
+  if (resolved.outcomeUnknown || resolved.overflowed) {
+    return failure(`git rev-parse ${ref}`, resolved, LOCAL_TIMEOUT_MS);
+  }
+  const local = resolved.stdout.trim();
+  if (resolved.code !== 0 || !FULL_SHA.test(local)) {
+    return {
+      ok: false,
+      reason: `origin's default branch ${branch} is not in this repository's remote-tracking refs`,
+      outcomeUnknown: false,
+    };
+  }
+  if (local !== advertised) {
+    return {
+      ok: false,
+      reason:
+        `origin advertised ${branch} at ${advertised} but this repository fetched ${local} - ` +
+        "the remote moved during the observation",
+      code: "default_sha_mismatch",
+      outcomeUnknown: false,
+    };
+  }
   if (isBareRepository(root)) {
     // Bare clones also lack origin/HEAD. Keep the verified default available to local
     // worktree status/reset operations, including defaults other than main or master.
@@ -317,9 +311,17 @@ export async function freshRemoteDefaultSha(
   root: string,
   execute: Run = run,
 ): Promise<RemoteProbe<string>> {
-  const fetched = await fetchOrigin(root, execute);
-  if (!fetched.ok) return fetched;
-  return currentRemoteDefaultSha(root, execute);
+  // A successful fetch can already be stale by the time origin answers ls-remote.
+  // Repeat both reads, including the branch name, before either caller uses the SHA.
+  for (let attempt = 1; ; attempt += 1) {
+    const fetched = await fetchOrigin(root, execute);
+    if (!fetched.ok) return fetched;
+    const observed = await currentRemoteDefaultSha(root, execute);
+    if (observed.ok || observed.code !== "default_sha_mismatch") return observed;
+    if (attempt === MAX_DEFAULT_OBSERVATIONS) {
+      return { ...observed, reason: `${observed.reason} on all ${attempt} attempts` };
+    }
+  }
 }
 
 /**
@@ -505,17 +507,35 @@ export async function resolveBaseBranch(
   return { ok: true, baseBranch: parseSymrefHeadBranch(listed.stdout) === branch ? null : branch };
 }
 /** A branch name that is safe to splice into a refspec: no option, no ref syntax. */
-function safeBranchName(branch: string): boolean {
-  return (
-    branch.length > 0 &&
-    branch.length <= 255 &&
-    !branch.startsWith("-") &&
-    !branch.includes("..") &&
-    !/[\s~^:?*[\\]/.test(branch) &&
-    ![...branch].some((ch) => ch.charCodeAt(0) < 0x20 || ch.charCodeAt(0) === 0x7f) &&
-    !branch.endsWith("/") &&
-    !branch.endsWith(".lock")
-  );
+function remoteBranchProblem(branch: string, remote: string): RemoteProbe<never> | null {
+  if (branch.length > 255 || !isGitBranchName(branch)) {
+    return { ok: false, reason: `"${branch.slice(0, 80)}" is not a branch name this can read`, outcomeUnknown: false };
+  }
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(remote)) {
+    return { ok: false, reason: `"${remote.slice(0, 80)}" is not a remote name this can read`, outcomeUnknown: false };
+  }
+  return null;
+}
+
+/** Read the exact branch tip advertised by the remote without updating any local ref. */
+export async function advertisedRemoteBranchSha(root: string, branch: string, execute: Run = run,
+  remote = "origin"): Promise<RemoteProbe<string>> {
+  const problem = remoteBranchProblem(branch, remote);
+  if (problem) return problem;
+  const remoteRef = `refs/heads/${branch}`;
+  const listed = await execute("git", ["-C", root, "ls-remote", remote, remoteRef], { timeoutMs: NETWORK_TIMEOUT_MS });
+  if (failed(listed)) return branchReadFailure(`git ls-remote ${remote} ${branch}`, listed);
+  let exactRefListed = false;
+  for (const line of listed.stdout.split("\n")) {
+    const [oid, name] = line.split("\t");
+    if (name?.trim() !== remoteRef) continue;
+    exactRefListed = true;
+    if (oid && FULL_SHA.test(oid.trim())) return { ok: true, value: oid.trim() };
+  }
+  if (!exactRefListed) {
+    return { ok: false, reason: `${remote} has no branch ${branch}`, outcomeUnknown: false, code: "branch_missing" };
+  }
+  return { ok: false, reason: `${remote} did not advertise a verifiable tip for ${branch}`, outcomeUnknown: false };
 }
 
 /**
@@ -538,12 +558,8 @@ export async function freshRemoteBranchSha(
   execute: Run = run,
   remote = "origin",
 ): Promise<RemoteProbe<string>> {
-  if (!safeBranchName(branch)) {
-    return { ok: false, reason: `"${branch.slice(0, 80)}" is not a branch name this can fetch`, outcomeUnknown: false };
-  }
-  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(remote)) {
-    return { ok: false, reason: `"${remote.slice(0, 80)}" is not a remote name this can fetch from`, outcomeUnknown: false };
-  }
+  const problem = remoteBranchProblem(branch, remote);
+  if (problem) return problem;
   const remoteRef = `refs/heads/${branch}`;
   const trackingRef = `refs/remotes/${remote}/${branch}`;
   let fetched: Awaited<ReturnType<Run>> | null = null;
@@ -558,7 +574,8 @@ export async function freshRemoteBranchSha(
       // A fetch error alone cannot distinguish deletion from access/network trouble.
       // Only a successful empty advertisement proves the branch is absent. Keep unknown
       // fetch outcomes as failures, and never classify them by localized stderr text.
-      if (!fetched.outcomeUnknown && !fetched.overflowed) {
+      const problem = branchReadFailure(`git fetch ${remote} ${branch}`, fetched);
+      if (!problem.transient && !problem.outcomeUnknown) {
         const advertised = await execute("git", ["-C", root, "ls-remote", remote, remoteRef], {
           timeoutMs: NETWORK_TIMEOUT_MS,
         });
@@ -566,24 +583,11 @@ export async function freshRemoteBranchSha(
           return { ok: false, reason: `${remote} has no branch ${branch}`, outcomeUnknown: false, code: "branch_missing" };
         }
       }
-      return failure(`git fetch ${remote} ${branch}`, fetched, NETWORK_TIMEOUT_MS);
+      return problem;
     }
   }
-  const listed = await execute("git", ["-C", root, "ls-remote", remote, remoteRef], {
-    timeoutMs: NETWORK_TIMEOUT_MS,
-  });
-  if (failed(listed)) return failure(`git ls-remote ${remote} ${branch}`, listed, NETWORK_TIMEOUT_MS);
-  if (listed.stdout.trim() === "") {
-    return { ok: false, reason: `${remote} has no branch ${branch}`, outcomeUnknown: false, code: "branch_missing" };
-  }
-  let advertised: string | null = null;
-  for (const line of listed.stdout.split("\n")) {
-    const [oid, name] = line.split("\t");
-    if (name?.trim() === remoteRef && FULL_SHA.test(oid?.trim() ?? "")) advertised = oid!.trim();
-  }
-  if (!advertised) {
-    return { ok: false, reason: `${remote} has no branch ${branch}`, outcomeUnknown: false };
-  }
+  const advertised = await advertisedRemoteBranchSha(root, branch, execute, remote);
+  if (!advertised.ok) return advertised;
   const resolved = await execute(
     "git",
     ["-C", root, "rev-parse", "--verify", "--quiet", `${trackingRef}^{commit}`],
@@ -596,12 +600,12 @@ export async function freshRemoteBranchSha(
   if (resolved.code !== 0 || !FULL_SHA.test(local)) {
     return { ok: false, reason: `${trackingRef} is not in this repository after the fetch`, outcomeUnknown: false };
   }
-  if (local !== advertised) {
+  if (local !== advertised.value) {
     return {
       ok: false,
-      reason: `${remote} advertised ${branch} at ${advertised} but this repository fetched ${local} - the branch moved during the observation`,
+      reason: `${remote} advertised ${branch} at ${advertised.value} but this repository fetched ${local} - the branch moved during the observation`,
       outcomeUnknown: false,
     };
   }
-  return { ok: true, value: advertised };
+  return advertised;
 }

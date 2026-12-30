@@ -202,7 +202,22 @@ Persisted ID tuples are append-only. Never rename, reorder, or reuse values. Thi
   `prompt-prefix`, so a reordered vocabulary would silently re-prefix text that was in fact
   delivered out of band
 - LLM spend roles (`LLM_SPEND_ROLES`) - these are written into `usage_ledger.note_key` and
-  queried back by exact value, so a rename orphans every historical row it wrote
+  queried back by exact value, so a rename orphans every historical row it wrote. A background
+  job's role is `job:<LlmJobId>`; a new job needs one in `LLM_JOB_SPEND_ROLES`
+- Spend context (`spend_context`, keyed by `(role, run_id)`, the run's ledger `note_key` and
+  `window_end_ns`) - its `link` values `exact` and `matched`, and `usage_ledger.effort_source`'s
+  `recorded` and `estimated`, are stored and queried by exact value
+- Cost summary values (`COST_PARTS`, `cost_dims.link`'s `exact`, `matched` and `shared`, and the
+  `kind` columns of `cost_names`, `cost_dirty` and `spend_shares`) - kept forever, long after the
+  raw charge they describe can be read again. A new spend role must choose its part in
+  `src/shared/cost-parts.ts`. The ledger is pruned only through `pruneSummarizedUsage`, because a
+  day deleted before it is sealed is lost from the summary. A trigger that marks a ledger row must
+  name its index: without one, storing a charge took twenty times as long. See
+  [Cost summaries](../database-and-migrations.md#cost-summaries)
+- Exported judges (`USAGE_JUDGES` in `src/shared/usage-judge.ts`) - a label value downstream, so
+  never rename one. A new built-in Persona needs its id in `BUILTIN_JUDGE_IDS`, or its spend is
+  exported as `custom`; `test/builtin-personas.test.ts` holds the two together. Never export an
+  operator's own judge by name or id
 - Usage ledger writer names (`usage_ledger.writer`: `otel`, `driver`, `rollout`, `report`,
   `conductor`) -
   which ingest produced a row, and the only thing that tells Claude's two session writers apart,
@@ -543,6 +558,14 @@ One receipt may cross submissions, and only one: the attempt a child segment nam
 cross-submission source would let a node activated on one evidence snapshot advance a graph
 running on another.
 
+The opt-in serial Local Inspector adds an attempt-local operation under the same
+submission. Its versioned digest binds repository, run, round, segment, node, attempt,
+comparison and publication tree, active artifact, Phase 1 inventory, policy, goal,
+prior issues, severity, prompt, execution and time allowance. Never reuse a unit
+across these boundaries. Each child has its own call and workload ID. All children
+share the attempt's Command claim. See [Checkpoints](../repository-review-workloads.md#checkpoints)
+for the serial Local Inspector publication rules.
+
 Criterion coverage follows the same evidence identity. One current mutable registration is keyed
 by `(note_key, client_criterion_id)` and carries the staged generation. Earlier versions may remain
 in the same staging table for sibling repositories after a scope change. Freezing selects one
@@ -736,7 +759,7 @@ that run is reviewed against the copy. The session Goal remains live and remains
 conversation's displayed objective; it is simply not what a review is judged by.
 
 The copy changes only when the operator approves a new intent (editable intent, behind the
-`editable-intent` preview). `workflow_runs.intent_json` and `run_criteria_json` stay write-once:
+`editable-intent` flag). `workflow_runs.intent_json` and `run_criteria_json` stay write-once:
 they are the intent the run was created with. Each later intent the operator applied to the run
 is a row of the append-only `workflow_run_intent_adoptions`, keyed by `(run_id, sequence)`: the
 full snapshot, its criteria once compacted, the change-log row that caused it, the actor, the
@@ -791,6 +814,8 @@ than by the code under review.
   fingerprint, and derived criteria stay frozen. Personas apply an explicit answer to the
   requirement it changes. Workflow capture, judge reuse, and Foreman share one digest of the
   ordered decision records. The daemon validates it within the completion claim transaction.
+  A verified operational retry on the current recovery form stays in review history with
+  decision eligibility cleared. Extra text or a different form keeps normal eligibility.
   See [input-review eligibility and the freeze cutoff](../workflows.md#operator-decision-cutoff)
   and [Foreman's run selection](../foreman.md#workflow-decision-history).
 - **Direct run decisions use the same evaluation path.** The operator-only write records an
@@ -1038,11 +1063,25 @@ A SessionAction is a durable side effect, not an evaluator:
   Known changed work, including commits on a detached HEAD, waits for PR adoption even when
   the accepted content tree is missing. No timeout or agent assertion is treated as proof of publication.
 - New publication requires a durable adoption in Mission Control's ledger. Repository,
-  branch, head and content comparisons are advisory for a newly opened PR; differences are
-  recorded as warnings. Earlier open adoptions use the existing session/checkout checks.
+  head and content comparisons are advisory for a newly opened PR; differences are
+  recorded as warnings. The branch name is evidence of nothing here: a review can capture a
+  detached checkout, or a branch the session renames before it publishes, so never compare the
+  PR's branch with the reviewed one. Use the PR's own `headRefName` to read its push history. Earlier open adoptions use the existing session/checkout checks.
   `Session.prUrl` alone proves nothing. Earlier merged publication follows the stricter
   content proof below.
-- It never talks to a provider. The GitHub Inspector poller is the only thing that does, and
+- When Pull Request leads only to End, including with Inspector, the first full
+  `pull_request_adoption_verified` receipt for that delivery and PR pins publication.
+  A later head does not replace the published commit or inherit the earlier review.
+  A final `inspector_only` opening can differ when the reviewed commit is in its Git history.
+  For a private snapshot, require a commit with the reviewed tree and captured HEAD as its
+  sole parent. Pin `openingChanges` on that receipt, the action expectation and Inspector
+  provenance. Keep the reviewed tree separate from the opening tree and carry the disclosure
+  through repairs. Save the latest observed push separately as `unreviewedHeadOid`. Older ungated receipts
+  can leave the head unknown. A historical gated receipt with only a base SHA cannot establish
+  the opening. Require the reviewed tree or proof of its original publication in that case.
+  Inspector verifies the current head and base independently. The base tip may advance on
+  the intended branch. Further workflow stages still require proof for the head they consume.
+- The adapter itself never talks to a provider. The GitHub Inspector poller records observations, and
   `inspector_prs.observed_head_sha` / `observed_state` / `head_ref_name` are the durable form
   of what it saw. A second poll loop would double the API cost of every open pull request to
   answer a question the first one already answers.
@@ -1127,7 +1166,12 @@ A SessionAction is a durable side effect, not an evaluator:
   detail (`SESSION_LOST_RECOVERY`) outlives the binding, so it conditions the re-check on the
   workflow still being bound and names Reattach or Cancel for a detached one. It must stay true
   after an orphan, when only Cancel is projected. A session that returns in another conversation
-  never reaches Retry at all: the same `session_upsert` pauses the binding.
+  never reaches Retry at all. The same `session_upsert` pauses the binding.
+- Reattachment requires the same unfinished task or recorded work unit as well as agent and
+  checkout compatibility. Never infer a workflow owner from a directory. Retain event-time
+  session attribution. Completing the task closes its open run. Reattachment requires explicit
+  fresh review, and a new round on a changed HEAD or tree must start with new checks, judge
+  decisions and evidence. A pending publication must match the reviewed head and tree at send.
 - The authored prompt ceiling is DERIVED (`sessionActionPromptBytes` = `sessionActionPacketBytes`
   less `sessionActionEnvelopeBytes`), never set beside it. An action packet is the operator's
   own instruction frozen into an immutable version, so it is refused when it cannot be sent
@@ -1405,10 +1449,10 @@ the instruction as one steering note with the rationale prefix `Kept by you:`, a
 operator-confirmed fields), and the refiner's `unclear` verdict under a stop-asking grant, which
 resolves as steering with the prefix `Kept automatically:` and no operator-confirmed fields. While
 an intent card is open for a conversation the refiner classifies nothing for it, and for a judged
-session with the preview on a `replace` or `unclear` verdict files a card instead of writing. A
+session with the flag on a `replace` or `unclear` verdict files a card instead of writing. A
 stop-asking grant or revoke writes its row directly through `insertSessionIntentChange`
 (`stop_asking_granted`, `stop_asking_revoked`, equal versions, clicked), from the card's answer
-or `setIntentStopAsking` in `src/server/intent/stop-asking.ts`. With the preview on, the accept
+or `setIntentStopAsking` in `src/server/intent/stop-asking.ts`. With the flag on, the accept
 route answers 409 while an intent card is open for the conversation.
 
 After an operator's edit or revert the session is sent an intent notice through
@@ -1701,7 +1745,8 @@ them and never edits another phase's entry:
   An older build never drops what a newer one wrote: request bodies stay strictly validated, the
   store carries every stored section or field the request does not know forward on edit
   (`preserveUnknownResidentSettings`), and settings snapshots carry and restore each revision as
-  stored.
+  stored. The store clears a fallback that uses the primary harness when reading a revision
+  written by the earlier buggy save or when merging an omitted fallback.
 - `RESIDENT_EDITOR_SECTIONS` (`src/web/residents/editor-sections.tsx`) - how each section is
   edited on `#/residents`, keyed by the same section id. The editor and create API use the
   section registry and share the MCP creation default. A new profile defaults to all native
@@ -1727,7 +1772,8 @@ These rules hold across phases:
    `sdk_sessions` row carrying the task id; the task existing is never evidence. Later phases add
    columns with `addColumn` and an upgrade test.
 4. **Persona and instructions are standing instructions**, appended after repository standing
-   instructions by the composer at the dispatcher's one resident call site, recorded in
+   instructions and the preview's shared resident-only section by the composer at the
+   dispatcher's one resident call site, recorded in
    `session_standing_instructions` and replayed on resume.
 5. **Session control comes only from desktop Launch or Restart on new profile clicks.**
    `launchResident()` arms it, the launch route's `ResidentManager.launch` consumes it, and the Registry's existing grant is
@@ -1783,19 +1829,28 @@ These rules hold across phases:
    agent-facing route or tool that writes `resident_profile_revisions` or a Persona's guidance
    directly; a live run still reads only its pinned revision (rule 2).
 9. **An unexpected exit recovers only through `ResidentRecovery`** (`src/server/residents/recovery.ts`).
-   It acts only on a session `SdkSupervisor.endedUnexpectedly` names, which reads the durable
-   `sdk_sessions.ended_unexpectedly_at`. That covers a driver that ended with no stop,
-   hibernation, handoff or shutdown in progress, and a live managed row that a dead daemon left
-   behind for `prepareRestore`. Adoption clears the mark. The migration that added the column
+   It is the one recover-or-complete path for a lost resident; never add a special case beside it.
+   It reopens or relaunches only a session `SdkSupervisor.endedUnexpectedly` names, which reads the
+   durable `sdk_sessions.ended_unexpectedly_at`, or one whose restore was deferred
+   (`resumeDeferred`). The mark covers a driver that ended with no stop, hibernation, handoff or
+   shutdown in progress, a live managed row that a dead daemon left behind for `prepareRestore`,
+   and a restore that was refused. Adoption clears the mark. The migration that added the column
    backfilled it once, for resident episodes an older build left recoverable with their task
    still running. A deliberate end is never in that set, so
-   recovery can never undo one. It reopens in place only after
+   recovery can never undo one: it completes a lost resident without the mark, and never brings it
+   back. It reopens in place only after
    `TaskManager.managedRuntimeDepartureBlocker` clears and `claimEpisodeInPlaceReopen` wins the
    episode. Otherwise it relaunches through `ResidentManager.launch` with
    `residentRecoveryRequestId(oldRunId)`, so it relaunches at most once, and then completes the
    old episode. The departure wait is a deadline per run with one retry timer, never a count of
    scans, because a scan runs on every `session_remove`. A run reopened `DEFAULT_REOPEN_LIMIT`
-   times inside the window is left in Session history instead of reopened or relaunched. A
+   times inside the window, or whose relaunch is refused, is completed with the reason on its
+   task's outcome. Nothing is completed while the daemon drains or a reopen or relaunch is pending,
+   and a completion that fails is retried.
+   A reopen that `ResumeDeferred` holds up leaves the session owed its conversation, and recovery
+   retries it instead of relaunching until `MAX_RESUME_DEFERRALS` daemons have deferred it. `episodeHistory` leaves out residents with no checkout
+   and marks the rest `resident`, which removes Resume and Complete from their cards. Copilot's own
+   supervisor (`src/server/copilot/supervisor.ts`) keeps every other end of a system resident. A
    relaunch never consumes a Launch click (rule 5). `prepareRestore` keeps the
    guarded behaviour for every managed episode, so never add a resident branch there.
 
@@ -1891,6 +1946,11 @@ A skin is CSS only, and it is added in four places:
    paint wrong on your background (inks, text on solid fills, the failure family, the
    canvas, the `--select-chevron` data URI). Add an `@import` for it to
    `src/web/skins/index.css` in registry order. Default has no file: it is `:root`.
+   The shared chrome roles that buttons, fields, menus and dialogs paint with
+   (`--primary-fill`, `--primary-ink`, `--control-surface`, `--surface-hover`,
+   `--dialog-surface`, `--dialog-border`, `--elevation-floating`, `--focus-ring` and their
+   siblings in `:root`) default to mixes of the palette above, so a skin restates one only to
+   look different from that default. The Orca skins restate them all.
 3. **Pass `test/skins.test.ts`.** Against `--bg`, `--panel` and `--panel-2`, `--fg`, `--muted`,
    `--dim`, `--working`, `--idle`, `--attention`, `--danger` and `--held` must clear 4.5:1 and
    `--exited` 3:1, and the swatches must equal the file's values. Fix the skin, never the

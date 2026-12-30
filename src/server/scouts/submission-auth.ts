@@ -1,13 +1,13 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join, relative, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import {
-  AGENT_CAPABILITIES_ROOT,
-  agentRuntimeRoot,
   isolatedScoutSubmissionCredentialPath,
-  legacyAgentRuntimeRoot,
+  legacySessionScoutCredentialPath,
+  runtimeDir,
   scoutSubmissionCredentialPath,
   sessionScoutCredentialPath,
+  stateDir,
 } from "@shared/harness-runtime.mjs";
 import { STATE_DIR } from "../config.ts";
 
@@ -82,24 +82,6 @@ function encode(authority: ScoutSubmissionAuthority): string {
 }
 
 /**
- * Where `path` sits in the pre-upgrade temp-dir capability root on Linux, while that root exists
- * and is private, because a child started before the upgrade still resolves its paths there.
- * Null when there is no such root.
- */
-function legacyCapabilityPath(path: string): string | null {
-  const root = agentRuntimeRoot(AGENT_CAPABILITIES_ROOT);
-  const legacy = legacyAgentRuntimeRoot(AGENT_CAPABILITIES_ROOT);
-  return legacy ? join(legacy, relative(root, path)) : null;
-}
-
-/** Every capability path an MCP child may read `path` from, creating the current root. */
-function capabilityPaths(path: string): string[] {
-  agentRuntimeRoot(AGENT_CAPABILITIES_ROOT, { create: true });
-  const legacy = legacyCapabilityPath(path);
-  return legacy ? [path, legacy] : [path];
-}
-
-/**
  * Mint and atomically publish the credential an MCP server in `cwd` will read at call time.
  *
  * Reading at call time matters for an assigned agent: its MCP process can outlive several
@@ -108,9 +90,11 @@ function capabilityPaths(path: string): string[] {
 export function provisionScoutSubmissionCredential(taskId: string, cwd: string): string {
   const canonical = resolve(cwd);
   const token = encode({ taskId, cwd: canonical });
+  const home = stateDir();
+  mkdirSync(runtimeDir(home), { recursive: true, mode: 0o700 });
   for (const file of [
     scoutSubmissionCredentialPath(canonical),
-    ...capabilityPaths(isolatedScoutSubmissionCredentialPath(canonical)),
+    isolatedScoutSubmissionCredentialPath(canonical, home),
   ]) {
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
     const tmp = `${file}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
@@ -135,12 +119,21 @@ export function sessionScoutCredentialLocator(sessionId: string): string {
 /** The daemon publishes only identities established by the Registry. */
 export function provisionSessionScoutCredential(
   authority: ScoutSubmissionAuthority & { sessionId: string; episodeId: string; pid: number; agentSessionId: string | null },
+  options: { includeLegacy?: boolean } = {},
 ): string[] {
   const identities = [`session:${sessionScoutCredentialLocator(authority.sessionId)}`];
   if (authority.pid > 0) identities.push(`pid:${authority.pid}`);
 
   const token = encode(authority);
-  const paths = identities.map(sessionScoutCredentialPath).flatMap(capabilityPaths);
+  const home = stateDir();
+  mkdirSync(runtimeDir(home), { recursive: true, mode: 0o700 });
+  const paths = identities.map((identity) => sessionScoutCredentialPath(identity, home));
+  if (options.includeLegacy) {
+    for (const identity of identities) {
+      const legacy = legacySessionScoutCredentialPath(identity);
+      if (!paths.includes(legacy)) paths.push(legacy);
+    }
+  }
   for (const file of paths) {
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
     const temporary = `${file}.${randomBytes(6).toString("hex")}.tmp`;

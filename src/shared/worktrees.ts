@@ -1,6 +1,7 @@
 import type { WorktreeClaim, WorktreesConfig } from "./protocol.ts";
 import type { ProcessSession } from "./storage-health.ts";
 import type { TerminalBackendId } from "./terminal.ts";
+import type { AutomaticCleanupView } from "./worktree-automatic-cleanup.ts";
 
 export const WORKTREE_INVENTORY_LIMITS = {
   repositories: 128,
@@ -257,7 +258,6 @@ export interface NativeWorktreeSlotView {
   provider: "mission";
   ordinal: number;
   state: string;
-  returnCleanupPending?: true;
   version: number;
   path: string;
   owner: WorktreeOwnerView | null;
@@ -435,6 +435,8 @@ export interface WorktreeInventory {
   operations: WorktreeOperationView[];
   /** Present only while the leftover checkouts preview is on. */
   leftovers?: WorktreeLeftoversView;
+  /** Present only while the automatic worktree cleanup preview is on. */
+  automaticCleanup?: AutomaticCleanupView;
 }
 
 /**

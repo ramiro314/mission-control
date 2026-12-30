@@ -1,3 +1,4 @@
+import { decisionField } from "@shared/voice-form-inbox.ts";
 import type { HintName } from "@shared/inbox.ts";
 import { VOICE_CARD_FILL_FLAG } from "@shared/voice.ts";
 import { useFeatureFlag } from "../useFeatureFlag.ts";
@@ -5,38 +6,39 @@ import { PlanVoiceHint } from "./VoiceAnswerFooter.tsx";
 import { VoiceIcon } from "./VoiceCardView.tsx";
 import { ordinal, spokenOrdinal, optionLetter } from "@shared/voice-answers.ts";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { MessageSquare } from "lucide-react";
+import { Icon } from "./Icon.tsx";
 import type { PlanDecision, PlanDecisionAnswer } from "@shared/types.ts";
 import { CHAT_ABOUT_IT, formatResponse, selectedOptions } from "@shared/review-item.ts";
+import { mergeDecisionText } from "@shared/request-input.ts";
 import { isAnswered } from "../lib/reviews.ts";
 import { ForemanPickMark } from "./ForemanRecommendation.tsx";
 import { Tooltip } from "./Tooltip.tsx";
+import { InlineLinks } from "./InlineLinks.tsx";
+import { plainLinkText } from "@shared/inbox-links.ts";
 import { readReviewDraft, type DecisionAnswer, type DecisionAnswers } from "../lib/review-drafts.ts";
+
+export interface PlanVoiceSubmission { submitId: string; claim: string; work?: Promise<void> }
 
 /**
  * Per-decision answer state: the review draft's shape (`DecisionAnswer`), with `note`
  * optional because the opening state never has one.
- *
- * `otherChosen` means something only on a single-choice question, where Other is one more
- * radio in the group: true when Other is the choice, in which case `selected` is empty. The
- * text is kept when a listed option is chosen instead, so switching back does not lose it,
- * but it is not sent. A multi-choice question's Other is additive and ignores the flag. A
- * draft parked before the flag existed reads Other as chosen when nothing listed is and the
- * box has text - see `otherIsChosen`.
  */
 type Answer = Omit<DecisionAnswer, "note"> & { note?: string };
 type Answers = Record<string, Answer>;
 
-const EMPTY: Answer = { selected: [], other: "", note: "", otherChosen: false };
-
-function otherIsChosen(a: Answer): boolean {
-  return a.otherChosen ?? (a.selected.length === 0 && a.other.trim() !== "");
-}
+const EMPTY: Answer = { selected: [], other: "", note: "" };
 
 /** Mirrors the review-draft store's emptiness rule: an answer map it would forget. */
 function isUntouched(answers: Answers): boolean {
   return Object.values(answers).every(
-    (a) => a.selected.length === 0 && !a.other && !a.note && !a.chat && !a.otherChosen,
+    (a) => a.selected.length === 0 && !a.other && !a.note && !a.chat,
   );
+}
+
+/** Unified text value for one decision, adopting any legacy parked `note` without losing text. */
+function decisionText(answer: Answer | undefined): string {
+  return mergeDecisionText(answer);
 }
 
 /** Stable inside one review form, shared with its Foreman recommendation matcher. */
@@ -51,38 +53,82 @@ export function decisionChoiceKey(decisionId: string, optionId: string): string 
  * form indexes by decision id on every keystroke, which a map does well and an array does
  * not. Every decision is emitted, answered or not - an unanswered one is a real fact about
  * a submission, and dropping it would make a form that could not have been submitted look
- * like one that never asked. Blank "Other" text normalizes to null and a blank note is
- * omitted, so "typed nothing" and "typed and cleared it" are the same record.
+ * like one that never asked. Blank text normalizes to null and a blank note is omitted, so
+ * "typed nothing" and "typed and cleared it" are the same record.
+ *
+ * When `preferNoteWithChoice` is true (plan-decisions), text typed alongside a chosen option
+ * or "Chat about it" travels in `note` (keeping `approvesFinalBundle` valid when approving
+ * with a note and preserving Note replay), while text typed with no option selected travels
+ * in `other` as a direct free-form answer.
  */
 export function toDecisionAnswers(
   decisions: PlanDecision[],
   answers: Answers,
-  draftOthers: ReadonlyMap<string, string> = new Map(),
+  options: {
+    preferNoteWithChoice?: boolean;
+    unifiedFreeform?: boolean;
+    /** Foreman's drafted Other text per decision, to mark an answer that still matches it. */
+    draftOthers?: ReadonlyMap<string, string>;
+  } = {},
 ): PlanDecisionAnswer[] {
-  return decisions.map((d) => {
-    const a = answers[d.id] ?? EMPTY;
-    const note = a.note?.trim() ?? "";
-    // Moved to chat: nothing picked before the move is an answer, only the note travels.
-    if (a.chat) {
-      return { decisionId: d.id, selected: [], other: null, chat: true, ...(note ? { note } : {}) };
+  const unified = options.unifiedFreeform ?? options.preferNoteWithChoice ?? false;
+  const draftOthers = options.draftOthers ?? new Map<string, string>();
+  return decisions.map((d) => markDraftAccepted(answerFor(d), draftOthers.get(d.id)));
+
+  function answerFor(d: PlanDecision): PlanDecisionAnswer {
+    const a = answers[d.id];
+    const rawOther = a?.other?.trim() ?? "";
+    const rawNote = a?.note?.trim() ?? "";
+    // Moved to chat: nothing picked before the move is an answer. Any typed text travels,
+    // because beside a moved question it says what is unclear.
+    if (a?.chat) {
+      if (options.preferNoteWithChoice && !rawNote && rawOther) {
+        return { decisionId: d.id, selected: [], other: null, chat: true, note: rawOther };
+      }
+      return {
+        decisionId: d.id,
+        selected: [],
+        other: rawOther ? rawOther : null,
+        chat: true,
+        ...(rawNote ? { note: rawNote } : {}),
+      };
     }
-    // Single choice: Other is a radio of its own, so its text goes out only while it is the
-    // choice, and then alone. Kept text beside a listed option is not an answer.
-    const single = !d.multiSelect;
-    const chosen = single && otherIsChosen(a);
-    const text = a.other.trim();
-    const other = text && (!single || chosen) ? text : null;
+    const selected = a?.selected ?? [];
+    if (selected.length > 0 && options.preferNoteWithChoice && !rawNote && rawOther) {
+      return {
+        decisionId: d.id,
+        selected,
+        other: null,
+        note: rawOther,
+      };
+    }
+    if (selected.length === 0 && d.allowOther && unified) {
+      const direct = mergeDecisionText({ other: rawOther, note: rawNote });
+      return {
+        decisionId: d.id,
+        selected: [],
+        other: direct ? direct : null,
+      };
+    }
     return {
       decisionId: d.id,
-      selected: chosen ? [] : a.selected,
-      other,
+      selected,
+      other: rawOther ? rawOther : null,
       // Present only when typed, so an answer without one keeps the shape it always had.
-      ...(note ? { note } : {}),
-      // Provenance: this Other text is still exactly Foreman's draft. Edited by a single
-      // character, it is the human's words, and it goes out unmarked.
-      ...(other !== null && draftOthers.get(d.id) === other ? { foremanDraftAccepted: true } : {}),
+      ...(rawNote ? { note: rawNote } : {}),
     };
-  });
+  }
+}
+
+/**
+ * Provenance: the text this answer sends is still exactly Foreman's draft. Read through
+ * `mergeDecisionText`, because drafted text beside a pick travels as `note`, not `other`.
+ * Edited by a single character, it is the human's words, and it goes out unmarked.
+ */
+function markDraftAccepted(answer: PlanDecisionAnswer, drafted: string | undefined): PlanDecisionAnswer {
+  if (!drafted) return answer;
+  const sent = mergeDecisionText({ other: answer.other ?? "", note: answer.note ?? "" }).trim();
+  return sent === drafted ? { ...answer, foremanDraftAccepted: true } : answer;
 }
 
 /**
@@ -102,12 +148,11 @@ export function draftedAnswers(
     const offered = new Set(decision.options.map((o) => o.id));
     const selected = d.selected.filter((id) => offered.has(id));
     const other = decision.allowOther ? (d.other ?? "") : "";
-    // A drafted Other on a single-choice question is chosen, exactly as typing it would be.
-    const otherChosen = !decision.multiSelect && other.trim() !== "";
+    // A drafted Other on a single-choice question answers on its own, as text typed with no pick does.
+    const answersAlone = !decision.multiSelect && other.trim() !== "";
     answers[d.decisionId] = {
-      selected: otherChosen ? [] : decision.multiSelect ? selected : selected.slice(0, 1),
+      selected: answersAlone ? [] : decision.multiSelect ? selected : selected.slice(0, 1),
       other,
-      otherChosen,
     };
   }
   return answers;
@@ -116,8 +161,7 @@ export function draftedAnswers(
 /**
  * Whether two form states would submit the same answer.
  *
- * Compared as payloads, so Other text kept beside a listed option - shown, never sent - does
- * not count as a difference.
+ * Compared as payloads, so two form states that would send the same answer are the same.
  */
 function sameAnswers(decisions: PlanDecision[], a: Answers, b: Answers): boolean {
   const pa = toDecisionAnswers(decisions, a);
@@ -147,7 +191,7 @@ export function recommendedAnswers(decisions: PlanDecision[]): Answers {
   const answers: Answers = {};
   for (const d of decisions) {
     const ids = d.options.filter((o) => o.recommended).map((o) => o.id);
-    if (ids.length) answers[d.id] = { selected: d.multiSelect ? ids : ids.slice(0, 1), other: "", otherChosen: false };
+    if (ids.length) answers[d.id] = { selected: d.multiSelect ? ids : ids.slice(0, 1), other: "" };
   }
   return answers;
 }
@@ -163,7 +207,9 @@ function selectionSummary(decisions: PlanDecision[], payload: PlanDecisionAnswer
     const a = payload[i];
     if (a?.chat) return [CHAT_ABOUT_IT];
     const labels = selectedOptions(d, a).map((o) => o.label);
-    if (a?.other) labels.push(`Other: ${a.other}${a.foremanDraftAccepted ? " (Foreman's draft)" : ""}`);
+    const draftMark = a?.foremanDraftAccepted ? " (Foreman's draft)" : "";
+    if (a?.other) labels.push(`Other: ${a.other}${a.note ? "" : draftMark}`);
+    if (a?.note) labels.push(`Note: ${a.note}${draftMark}`);
     return labels.length ? [labels.join(", ")] : [];
   });
   return parts.length ? `Selected: ${parts.join(" · ")}` : null;
@@ -222,72 +268,6 @@ export function draftOnChange(
 }
 
 /**
- * A single-choice question's Other: one more radio in the group, with its text box in the row.
- *
- * A pointer click on the radio, a pointer press in the box, or typing chooses Other. Focus
- * alone never does, so tabbing through the form leaves the selection as it was - which is why
- * the box listens for `pointerdown` and not `focus`. A pointer click on the radio moves focus
- * into the box; a keyboard-driven click (`detail === 0`, from Space or the arrow keys) leaves
- * focus on the radio, as a radio group normally does. A click on the radio while Other is
- * already the choice clears it, as it does for a listed option (`clearOnReclick`); the text stays.
- */
-function OtherChoice({
-  name,
-  value,
-  chosen,
-  busy,
-  onChoose,
-  onClear,
-  onText,
-  voicePending = false,
-}: {
-  name: string;
-  value: string;
-  chosen: boolean;
-  /** A voice answer is waiting to be confirmed: the box reads as picked or dimmed beside it. */
-  voicePending?: boolean;
-  busy: boolean;
-  onChoose: () => void;
-  onClear: () => void;
-  onText: (text: string) => void;
-}): React.JSX.Element {
-  const box = useRef<HTMLInputElement>(null);
-  return (
-    <div className="decision-option decision-other-choice">
-      <label className="decision-other-choice-label">
-        <Tooltip label="Answer with your own text instead of a listed option">
-          <input
-            type="radio"
-            // Named outright: the tooltip's hidden description sits inside the label too.
-            aria-label="Other"
-            name={name}
-            checked={chosen}
-            onChange={onChoose}
-            onClick={(e) => {
-              // `chosen` is this render's state, read before the click lands.
-              if (chosen) onClear();
-              else if (e.detail > 0) box.current?.focus();
-            }}
-            disabled={busy}
-          />
-        </Tooltip>
-        <span className="decision-option-label">Other</span>
-      </label>
-      <input
-        ref={box}
-        className={`decision-other${voicePending ? (value ? " av-picked" : " av-dim") : ""}`}
-        placeholder="Other…"
-        aria-label="Other answer"
-        value={value}
-        onPointerDown={onChoose}
-        onChange={(e) => onText(e.target.value)}
-        disabled={busy}
-      />
-    </div>
-  );
-}
-
-/**
  * Renders each decision as a radio group (choose one) or checkbox group (choose many),
  * with an optional free-text "Other". Its Submit hands up both the formatted response the
  * agent will read and the structured selections behind it, so the caller can resolve the
@@ -295,6 +275,51 @@ function OtherChoice({
  * `onDismiss` is supplied, Dismiss resolves the whole request without submitting any
  * selections.
  */
+type FreeformRole = "chat" | "context" | "direct";
+
+interface FreeformPresentation {
+  label: string;
+  badge: string;
+  roleClass: string;
+  placeholder: string;
+  hint: string;
+}
+
+function freeformPresentation(
+  role: FreeformRole,
+  pickedCount: number,
+  hasText: boolean,
+): FreeformPresentation {
+  switch (role) {
+    case "chat":
+      return {
+        label: "What to discuss in chat",
+        badge: "For chat",
+        roleClass: " is-chat",
+        placeholder: "Note what is unclear or what you want explained (optional)…",
+        hint: "Sent to the conversation so the agent knows where to start.",
+      };
+    case "context":
+      return {
+        label: "Optional context",
+        badge: pickedCount > 1 ? `With ${pickedCount} choices` : "With your choice",
+        roleClass: " is-context",
+        placeholder: "Add constraints, tweaks, or a note for the agent (optional)…",
+        hint: "Sent alongside your choice. Clear your choice to submit text alone.",
+      };
+    case "direct":
+      return {
+        label: "Your answer",
+        badge: hasText ? "Answers directly" : "Answers directly or adds context",
+        roleClass: hasText ? " is-direct" : "",
+        placeholder: "Type your own answer directly, or pick an option above…",
+        hint: hasText
+          ? "Submitting text alone answers this directly - no option required."
+          : "Typing here answers this on its own - no option required.",
+      };
+  }
+}
+
 export function DecisionForm({
   decisions,
   busy,
@@ -328,12 +353,21 @@ export function DecisionForm({
    */
   namePrefix = "d",
   /**
-   * Draw an optional note box under every decision, so the human can pick an option AND send
-   * instructions with it. Off by default: a form whose resolution never reaches an agent as
-   * prose - the product-issue confirmation, which acts on the selection alone - must not
-   * offer a box whose text would go nowhere.
+   * When true (`plan-decisions` with the Direct decision answers preview on), text typed alongside
+   * a selected option or "Chat about it" is emitted in `note` (keeping `approvesFinalBundle` valid
+   * when approving with a note), while text typed alone with no choice selected is emitted in
+   * `other` as a direct answer.
+   */
+  preferNoteWithChoice = false,
+  /**
+   * Render the legacy separate optional note textarea beneath each decision when the Direct
+   * decision answers preview is off.
    */
   allowNote = false,
+  /**
+   * Render the unified multiline direct answer / context textarea (preview `inbox-direct-answers`).
+   */
+  unifiedFreeform = false,
   /**
    * Offer "Chat about it" on every question, plus "Chat about all" when there are several.
    *
@@ -345,23 +379,31 @@ export function DecisionForm({
   allowChat = false,
   foremanRecommended,
   foremanDraft,
-  besideSubmit, footer, voiceLetters, voicePending, planAddress,
+  besideSubmit, footer, voiceLetters, voicePending, planAddress, unsure, onEdit, holdSubmit = false,
   answers: heldAnswers,
   onAnswersChange,
 }: {
   decisions: PlanDecision[];
   busy: boolean;
   /**
+   * Hold the Submit button, and only it, while the caller learns whether this answer can be sent as
+   * it would like. The fields stay editable: a held send is a wait of milliseconds, and disabling a
+   * field would drop the focus of someone already typing.
+   */
+  holdSubmit?: boolean;
+  /**
    * `response` is the agent's tool result, `selections` the record kept beside it. Handed
    * up together, from one derivation, so the two can never describe different answers.
    */
-  onSubmit: (response: string, selections: PlanDecisionAnswer[], submitId?: string) => void;
+  onSubmit: (response: string, selections: PlanDecisionAnswer[], submitId?: string, claim?: string) => void | Promise<void>;
   /** Resolve this decision request without sending any of its options as an answer. */
   onDismiss?: () => void;
   lead?: string;
   hideQuestions?: boolean;
   namePrefix?: string;
+  preferNoteWithChoice?: boolean;
   allowNote?: boolean;
+  unifiedFreeform?: boolean;
   allowChat?: boolean;
   /**
    * Exact decision-option keys Foreman's prose names.
@@ -381,6 +423,8 @@ export function DecisionForm({
   besideSubmit?: React.ReactNode;
   footer?: React.ReactNode;
   planAddress?: HintName;
+  unsure?: string[];
+  onEdit?: (id: string) => void;
   voiceLetters?: boolean;
   voicePending?: boolean;
   /**
@@ -491,6 +535,7 @@ export function DecisionForm({
   }
 
   function choose(d: PlanDecision, optionId: string, checked: boolean): void {
+    onEdit?.(decisionField(d));
     editDecision(d.id, true, (cur) => {
       let selected: string[];
       if (!checked) {
@@ -500,21 +545,8 @@ export function DecisionForm({
       } else {
         selected = [optionId]; // radio: single choice replaces
       }
-      // Picking a listed radio deselects Other; its text stays in the box, unsent.
-      return { ...cur, selected, otherChosen: false, chat: false, voice: false };
+      return { ...cur, selected, chat: false, voice: false };
     });
-  }
-
-  /** Single choice: Other is no longer the choice. Its text stays in the box, unsent. */
-  function clearOther(d: PlanDecision): void {
-    editDecision(d.id, true, (cur) => ({ ...cur, selected: [], otherChosen: false, voice: false }));
-  }
-
-  /** Single choice: make Other the choice, clearing the listed option. */
-  function chooseOther(d: PlanDecision): void {
-    const cur = get(d.id);
-    if (otherIsChosen(cur) && !cur.chat) return;
-    editDecision(d.id, true, (cur) => ({ ...cur, selected: [], otherChosen: true, chat: false, voice: false }));
   }
 
   /**
@@ -529,30 +561,42 @@ export function DecisionForm({
     if (!d.multiSelect && wasChecked) clear();
   }
 
+  function clearChoice(id: string): void {
+    // Clears selected options and Chat about it while keeping any typed text as a direct answer.
+    const decision = decisions.find((d) => d.id === id);
+    if (decision && onEdit) onEdit(decisionField(decision));
+    editDecision(id, true, (cur) => ({ ...cur, selected: [], chat: false, voice: false }));
+    // Clearing unmounts the focused Clear choice button; keep keyboard focus on this decision's
+    // textarea rather than letting focus fall out of the modal and jump back to the first control.
+    textareaRefs.current.get(id)?.focus();
+  }
+
   function moveToChat(id: string, chat: boolean): void {
-    editDecision(id, true, (cur) =>
-      chat ? { ...cur, selected: [], other: "", otherChosen: false, chat: true, voice: false } : { ...cur, chat: false });
+    // Moving replaces the picks but keeps the typed context for the conversation.
+    if (onEdit) onEdit(decisionField(decisions.find(d => d.id === id)!));
+    editDecision(id, true, cur => chat ? { ...cur, selected: [], chat: true, voice: false } : { ...cur, chat: false });
   }
 
-  function setText(d: PlanDecision, field: "other" | "note", text: string): void {
-    editDecision(d.id, field === "other", (cur) => {
-      if (field === "note") return { ...cur, note: text };
-      // Typing an answer outside the options is answering, so non-blank text leaves chat. On a
-      // single-choice question it also chooses Other, as a pointer click in the box does; blank
-      // text on a question moved to chat is no answer, so the question stays in chat.
-      const leaves = !cur.chat || text.trim() !== "";
-      return d.multiSelect || !leaves
-        ? { ...cur, other: text, chat: leaves ? false : cur.chat }
-        : { ...cur, other: text, selected: [], otherChosen: true, chat: false };
-    });
+  function setText(id: string, text: string): void {
+    // Typing never changes the pick. The box is an answer of its own only when nothing is
+    // picked; beside a pick, or beside "Chat about it", it is context for that choice.
+    if (onEdit) onEdit(decisionField(decisions.find(d => d.id === id)!, "other"));
+    editDecision(id, true, cur => ({ ...cur, other: text, note: "" }));
   }
 
+  function setLegacyText(id: string, field: "other" | "note", text: string): void {
+    if (onEdit) onEdit(decisionField(decisions.find(d => d.id === id)!, field));
+    editDecision(id, field === "other", cur => ({ ...cur, [field]: text }));
+  }
+
+  const answerOptions = { preferNoteWithChoice, unifiedFreeform };
   // Built once per render and used for both the completeness test and the submit, so the
   // button's enabled state is decided over exactly the payload it would send.
-  const payload = toDecisionAnswers(decisions, answers, draftOthers);
+  const payload = toDecisionAnswers(decisions, answers, { ...answerOptions, draftOthers });
   const complete = decisions.length > 0 && decisions.every((d, i) => isAnswered(d, payload[i]));
   const summary = selectionSummary(decisions, payload);
   const formRef = useRef<HTMLDivElement>(null);
+  const textareaRefs = useRef(new Map<string, HTMLTextAreaElement>());
   const [refused, setRefused] = useState<string>();
   const missing = decisions.findIndex((d, i) => !isAnswered(d, payload[i]));
   const marked = missing >= 0 && decisions[missing]?.id === refused;
@@ -561,12 +605,18 @@ export function DecisionForm({
     const reviewId = card?.dataset.voiceId;
     if (!planAddress || !card || !reviewId) return;
     const submit = (event: Event) => {
-      const id = (event as CustomEvent<string>).detail;
+      const detail = (event as CustomEvent<string | PlanVoiceSubmission>).detail;
+      const request = typeof detail === "string" ? undefined : detail;
+      const id = typeof detail === "string" ? detail : detail.submitId;
+      if (!request && card.hasAttribute("data-voice-form")) return;
       if (busy) return;
       // A fill event can update the parked draft just before this event, between renders.
-      const current = toDecisionAnswers(decisions, readReviewDraft(reviewId).decisions, draftOthers);
+      const current = toDecisionAnswers(decisions, readReviewDraft(reviewId).decisions, { ...answerOptions, draftOthers });
       const firstMissing = decisions.findIndex((d, i) => !isAnswered(d, current[i]));
-      if (firstMissing < 0 && decisions.length) onSubmit(formatResponse(decisions, current, lead), current, id);
+      if (firstMissing < 0 && decisions.length) {
+        const work = onSubmit(formatResponse(decisions, current, lead), current, id, request?.claim);
+        if (request) request.work = Promise.resolve(work);
+      }
       else if (firstMissing >= 0) {
         setRefused(decisions[firstMissing]!.id);
         void fetch("/api/voice/form-submit/" + id + "/refuse", { method: "POST",
@@ -582,9 +632,26 @@ export function DecisionForm({
     const all = toDecisionAnswers(
       decisions,
       Object.fromEntries(decisions.map((d) => [d.id, { ...get(d.id), chat: true }])),
+      answerOptions,
     );
     onSubmit(formatResponse(decisions, all, lead), all);
   }
+
+  const unansweredDecisions = decisions.filter((d, i) => !isAnswered(d, payload[i]!));
+  const unansweredAllowOther = unansweredDecisions.length > 0 && unansweredDecisions.every((d) => d.allowOther);
+  const completionWays = [
+    "pick an option",
+    ...(unansweredAllowOther ? ["write an answer"] : []),
+    ...(allowChat ? ["move it to chat"] : []),
+  ];
+  const completionWaysText = completionWays.length === 1
+    ? completionWays[0]
+    : completionWays.length === 2
+      ? `${completionWays[0]} or ${completionWays[1]}`
+      : `${completionWays.slice(0, -1).join(", ")}, or ${completionWays[completionWays.length - 1]}`;
+  const incompleteSubmitTip = unifiedFreeform
+    ? `Answer every decision above (${completionWaysText}) first`
+    : `Answer every decision above${allowChat ? ", or move it to chat," : ""} first`;
 
   return (
     <div className="decisions" ref={formRef}>
@@ -602,26 +669,28 @@ export function DecisionForm({
           </Tooltip>
         </div>
       )}
-      {decisions.map((d, i) => (
+      {decisions.map((d, position) => (
         <fieldset
           key={d.id}
-          className={planAddress && marked && i === missing ? "decision pd-missing" : "decision"}
-          aria-label={hideQuestions ? d.question : undefined}
+          className={planAddress && marked && position === missing ? "decision pd-missing" : "decision"}
+          aria-label={hideQuestions ? plainLinkText(d.question) : undefined}
+          data-voice-unsure={unsure?.some(id => id === decisionField(d) || id === decisionField(d, "other") || (!unifiedFreeform && id === decisionField(d, "note"))) || undefined}
         >
           {!hideQuestions && (
             <legend className="decision-q">
-              {planAddress && <span className={`pd-ord${marked && i === missing ? " is-missing" : get(d.id).voice ? " is-voice" : ""}`}>
-                {get(d.id).voice && <VoiceIcon name="mic" />}{ordinal(i + 1)}
+              {planAddress && <span className={`pd-ord${marked && position === missing ? " is-missing" : get(d.id).voice ? " is-voice" : ""}`}>
+                {get(d.id).voice && <VoiceIcon name="mic" />}{ordinal(position + 1)}
               </span>}
-              {d.question}
+              <InlineLinks text={d.question} />
             </legend>
           )}
           {d.options.map((o, index) => {
             const foremanPick = foremanRecommended?.has(decisionChoiceKey(d.id, o.id));
+            const picked = get(d.id).selected.includes(o.id);
             return (
             <label
               key={o.id}
-              className={`decision-option${planAddress && get(d.id).voice && get(d.id).selected.includes(o.id) ? " pd-picked" : ""}${voicePending ? (get(d.id).selected.includes(o.id) ? " av-picked" : " av-dim") : ""}${foremanPick ? " decision-foreman-pick" : ""}`}
+              className={`decision-option${picked ? " is-picked" : ""}${planAddress && get(d.id).voice && picked ? " pd-picked" : ""}${voicePending ? (picked ? " av-picked" : " av-dim") : ""}${foremanPick ? " decision-foreman-pick" : ""}`}
             >
               {/*
                 No `Tooltip`: it repeated the detail printed below, and picking an option
@@ -631,10 +700,10 @@ export function DecisionForm({
               <input
                 type={d.multiSelect ? "checkbox" : "radio"}
                 name={`${namePrefix}-${d.id}`}
-                checked={get(d.id).selected.includes(o.id)}
+                checked={picked}
                 onChange={(e) => choose(d, o.id, e.target.checked)}
                 onClick={() =>
-                  clearOnReclick(d, get(d.id).selected.includes(o.id), () => choose(d, o.id, false))
+                  clearOnReclick(d, picked, () => choose(d, o.id, false))
                 }
                 disabled={busy}
               />
@@ -642,37 +711,16 @@ export function DecisionForm({
               {voiceLetters && <span className="av-key">{optionLetter(index)}</span>}
               <span className="decision-option-body">
                 <span className="decision-option-label">
-                  {o.label}
+                  <InlineLinks text={o.label} />
                   {o.recommended && <span className="decision-rec"> · recommended</span>}
                 </span>
-                {o.detail && <span className="decision-option-detail">{o.detail}</span>}
+                {o.detail && <span className="decision-option-detail"><InlineLinks text={o.detail} /></span>}
               </span>
               {foremanPick && <ForemanPickMark />}
             </label>
             );
           })}
-          {d.allowOther && !d.multiSelect && (
-            <OtherChoice
-              name={`${namePrefix}-${d.id}`}
-              value={get(d.id).other}
-              chosen={otherIsChosen(get(d.id)) && !get(d.id).chat}
-              busy={busy}
-              onChoose={() => chooseOther(d)}
-              onClear={() => clearOther(d)}
-              onText={(text) => setText(d, "other", text)}
-              voicePending={voicePending}
-            />
-          )}
-          {d.allowOther && d.multiSelect && (
-            <input
-              className={`decision-other${voicePending ? (get(d.id).other ? " av-picked" : " av-dim") : ""}`}
-              placeholder="Other…"
-              value={get(d.id).other}
-              onChange={(e) => setText(d, "other", e.target.value)}
-              disabled={busy}
-            />
-          )}
-          {payload[i]?.foremanDraftAccepted && (
+          {payload[position]?.foremanDraftAccepted && (
             <span className="decision-other-draft">◆ Foreman&apos;s draft</span>
           )}
           {allowChat && (
@@ -696,18 +744,90 @@ export function DecisionForm({
               </span>
             </label>
           )}
-          {allowNote && (
-            <textarea
-              className="decision-note"
-              aria-label={`Note to the agent: ${d.question}`}
-              placeholder="Optional note to the agent…"
-              rows={3}
-              value={get(d.id).note ?? ""}
-              onChange={(e) => setText(d, "note", e.target.value)}
-              disabled={busy}
-            />
+          {/*
+            After "Chat about it", not before it: that row is one of the group's choices and
+            belongs with the others, and the unified multiline textarea below answers directly
+            on its own when nothing is picked or qualifies whichever choice is picked.
+          */}
+          {unifiedFreeform ? (
+            d.allowOther && (() => {
+              const cur = get(d.id);
+              const text = decisionText(cur);
+              const hasText = Boolean(text.trim());
+              const pickedCount = cur.selected.length;
+              const role: FreeformRole = cur.chat === true ? "chat" : pickedCount > 0 ? "context" : "direct";
+              const hasChoice = role !== "direct";
+              const answeringDirectly = role === "direct" && hasText;
+              const boxId = `${namePrefix}-${position}-answer`;
+              const hintId = `${namePrefix}-${position}-hint`;
+              const presentation = freeformPresentation(role, pickedCount, hasText);
+              const plainQuestion = plainLinkText(d.question);
+              return (
+                <div className="decision-freeform">
+                  <div className="decision-freeform-head">
+                    <label className="decision-freeform-label" htmlFor={boxId}>
+                      <span>{presentation.label}</span>
+                      <span className={`decision-freeform-role${presentation.roleClass}`}>{presentation.badge}</span>
+                    </label>
+                    {hasChoice && (
+                      <Tooltip label="Clear your selection while keeping any text you typed">
+                        <button
+                          type="button"
+                          className="decision-freeform-clear"
+                          aria-label={`${pickedCount > 1 ? "Clear choices" : "Clear choice"} for ${plainQuestion}`}
+                          disabled={busy}
+                          onClick={() => clearChoice(d.id)}
+                        >
+                          {pickedCount > 1 ? "Clear choices" : "Clear choice"}
+                        </button>
+                      </Tooltip>
+                    )}
+                  </div>
+                  <textarea
+                    ref={(el) => {
+                      if (el) textareaRefs.current.set(d.id, el);
+                      else textareaRefs.current.delete(d.id);
+                    }}
+                    id={boxId}
+                    className={`decision-other${answeringDirectly ? " is-answering" : ""}${voicePending ? (text ? " av-picked" : " av-dim") : ""}`}
+                    aria-label={`${presentation.label}: ${plainQuestion}`}
+                    aria-describedby={hintId}
+                    placeholder={presentation.placeholder}
+                    rows={3}
+                    value={text}
+                    onChange={(e) => setText(d.id, e.target.value)}
+                    disabled={busy}
+                  />
+                  <p className="decision-freeform-hint" id={hintId}>{presentation.hint}</p>
+                </div>
+              );
+            })()
+          ) : (
+            <>
+              {d.allowOther && (
+                <input
+                  className={voicePending ? (get(d.id).other ? "decision-other av-picked" : "decision-other av-dim") : "decision-other"}
+                  aria-label={`Other answer or context: ${plainLinkText(d.question)}`}
+                  placeholder="Other answer, or add context…"
+                  value={get(d.id).other}
+                  onChange={(e) => setLegacyText(d.id, "other", e.target.value)}
+                  disabled={busy}
+                />
+              )}
+              {allowNote && (
+                <textarea
+                  className="decision-note"
+                  aria-label={`Note to the agent: ${plainLinkText(d.question)}`}
+                  placeholder="Optional note to the agent…"
+                  rows={3}
+                  value={get(d.id).note ?? ""}
+                  onChange={(e) => setLegacyText(d.id, "note", e.target.value)}
+                  disabled={busy}
+                />
+              )}
+            </>
           )}
-          {planAddress && marked && i === missing && <p className="pd-miss" role="alert"><VoiceIcon name="warn" />Not sent. The {spokenOrdinal(i + 1)} one has no answer yet.</p>}
+          {planAddress && marked && position === missing && <p className="pd-miss" role="alert"><VoiceIcon name="warn" />Not sent. The {spokenOrdinal(position + 1)} one has no answer yet.</p>}
         </fieldset>
       ))}
       {footer || <div className="decisions-actions">
@@ -738,7 +858,7 @@ export function DecisionForm({
         <Tooltip
           label={
             !complete
-              ? `Answer every decision above${allowChat ? ", or move it to chat," : ""} first`
+              ? incompleteSubmitTip
               : chatCount
                 ? "Send these answers, and ask the agent to discuss the rest in the conversation"
                 : "Send these decisions back to the agent"
@@ -747,7 +867,7 @@ export function DecisionForm({
           <button
             className="btn btn-approve"
             data-dialog-default
-            disabled={busy || !complete}
+            disabled={busy || holdSubmit || !complete}
             aria-describedby={summary ? `${namePrefix}-selected` : undefined}
             onClick={() => onSubmit(formatResponse(decisions, payload, lead), payload)}
           >
@@ -755,22 +875,12 @@ export function DecisionForm({
           </button>
         </Tooltip>
       </div>}
-      {planAddress && <PlanVoiceHint address={planAddress} decisions={decisions} missing={missing} unnamed={cardFill}
+      {planAddress && !onEdit && <PlanVoiceHint address={planAddress} decisions={decisions} missing={missing} unnamed={cardFill}
         answered={payload.filter((answer, i) => isAnswered(decisions[i]!, answer)).length} refused={marked} />}
     </div>
   );
 }
 
 export function ChatGlyph(): React.JSX.Element {
-  return (
-    <svg className="chat-glyph" viewBox="0 0 16 14" aria-hidden="true" focusable="false">
-      <path
-        d="M2 1.5h12a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1H7l-3.5 2.7V10.5H2a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1z"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.4"
-        strokeLinejoin="round"
-      />
-    </svg>
-  );
+  return <Icon icon={MessageSquare} size="md" className="chat-glyph" />;
 }

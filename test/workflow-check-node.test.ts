@@ -906,3 +906,18 @@ test("an affected-tests gate is configured by any target, and hands every target
   assert.equal(other.seen[0]!.affectedTargets, undefined);
   assert.equal(other.seen[0]!.workingSubpath, "apps/web");
 });
+
+test("the executor marks a command deadline as a typed execution failure", async () => {
+  const result = await runCheck(READY(), {
+    execute: executorReturning({
+      kind: "infrastructure", reason: "deadline reached", commandTimeoutMs: 600_000,
+    }).execute,
+  });
+  assert.equal(result.kind, "infrastructure");
+  assert.equal(result.failureKind, "command_timeout");
+  const denied = await runCheck(READY(), {
+    execute: executorReturning({ kind: "infrastructure", reason: "worktree lease unavailable", ranNothing: true }).execute,
+  });
+  assert.equal(denied.kind, "infrastructure");
+  assert.equal(denied.failureKind, undefined);
+});

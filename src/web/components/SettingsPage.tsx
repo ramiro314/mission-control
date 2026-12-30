@@ -1,4 +1,40 @@
+import {
+  Activity,
+  ArrowLeft,
+  ArrowRight,
+  AudioWaveform,
+  Bot,
+  CheckCircle2,
+  Compass,
+  Cpu,
+  DollarSign,
+  FilePenLine,
+  Flag,
+  GitBranch,
+  GitPullRequestArrow,
+  HardDrive,
+  Inbox,
+  Keyboard,
+  Layers,
+  LayoutGrid,
+  ListOrdered,
+  Mail,
+  Play,
+  Plus,
+  Rocket,
+  RotateCcw,
+  Search,
+  SearchCode,
+  ShieldCheck,
+  SlidersHorizontal,
+  Sparkles,
+  Trophy,
+  Wand2,
+  Workflow,
+  type LucideIcon,
+} from "lucide-react";
 import { FeatureFlagsPanel } from "./FeatureFlagsPanel.tsx";
+import { Icon } from "./Icon.tsx";
 import type { FeatureFlagsSettings } from "../useFeatureFlagsSettings.ts";
 import { FeatureFlagsContext } from "../useFeatureFlag.ts";
 import { TaskShapingPanel } from "./TaskShapingPanel.tsx";
@@ -7,7 +43,9 @@ import { InboxSettingsPanel } from "./InboxSettingsPanel.tsx";
 import { AchievementsSettingsPanel } from "./AchievementsSettingsPanel.tsx";
 import type { ReportMute } from "@shared/reports.ts";
 import type { ReplyMute } from "@shared/voice-replies.ts";
-import { VoiceSettingsPanel } from "./VoiceSettingsPanel.tsx";
+import { ListeningModeRow, VoiceSettingsPanel } from "./VoiceSettingsPanel.tsx";
+import { SpeechPlaybackRow } from "./SpokenReplies.tsx";
+import { SavedPracticePreferences, VoiceActivation } from "./VoiceActivation.tsx";
 import type { VoiceConfigState } from "../useVoiceConfig.ts";
 import { VOICE_FLAG, type VoiceState } from "@shared/voice.ts";
 import { resolveFeatureFlag } from "@shared/feature-flags.ts";
@@ -17,7 +55,6 @@ const NO_SESSIONS: readonly Session[] = [];
 const NO_RESIDENT_PROFILES: readonly ResidentProfile[] = [];
 const NO_TASKS: readonly Task[] = [];
 import type { ShapingSettings } from "../useShapingSettings.ts";
-import type { ShapingSignInView } from "@shared/shaping.ts";
 import { useCallback, useContext, useEffect, useRef, useState } from "react";
 import { PauseControlsPanel } from "./PauseControlsPanel.tsx";
 import { KeyboardPanel } from "./KeyboardPanel.tsx";
@@ -26,6 +63,8 @@ import { useSkills } from "../useSkills.ts";
 import { useInspector } from "../useInspector.ts";
 import { ForemanSettingsPanel } from "./ForemanSettingsPanel.tsx";
 import { CostSettingsPanel } from "./CostSettingsPanel.tsx";
+import { CostTabs } from "./cost/CostTabs.tsx";
+import type { CostView } from "../lib/cost-view.ts";
 import { TelemetrySettingsPanel } from "./TelemetrySettingsPanel.tsx";
 import { useTelemetry } from "../useTelemetry.ts";
 import { RestoreSettingsPanel } from "./RestoreSettingsPanel.tsx";
@@ -36,7 +75,9 @@ import { ShippingSettingsPanel } from "./ShippingSettingsPanel.tsx";
 import { useShipping } from "../useShipping.ts";
 import { HarnessesPanel } from "./HarnessesPanel.tsx";
 import { WorktreeSettingsPanel } from "./WorktreeSettingsPanel.tsx";
-import { TaskSourcesPanel } from "./TaskSourcesPanel.tsx";
+import { WorktreesSplitView } from "./worktrees/WorktreesSplitView.tsx";
+import { TaskSourcesPanel, type TaskSourceReassignHighlight } from "./TaskSourcesPanel.tsx";
+import type { WorkStreamsPickerContext } from "./work-streams/WorkStreamCombobox.tsx";
 import { StandingInstructionsPanel } from "./StandingInstructionsPanel.tsx";
 import { ConductorPanel } from "./ConductorPanel.tsx";
 import { TrustPanel } from "./TrustPanel.tsx";
@@ -52,9 +93,14 @@ import { ConversationViewPanel } from "./ConversationViewPanel.tsx";
 import { BoardCardPanel } from "./BoardCardPanel.tsx";
 import { TopbarPanel } from "./TopbarPanel.tsx";
 import { AppearancePanel } from "./AppearancePanel.tsx";
+import { DisplaySettingsPanel } from "./DisplaySettingsPanel.tsx";
 import { UpdateSettingsPanel } from "./UpdateSettingsPanel.tsx";
 import { IntegrationsSettingsPanel } from "./IntegrationsSettingsPanel.tsx";
+import { BackgroundServicePanel } from "./BackgroundServicePanel.tsx";
 import { DispatchSettingsPanel } from "./DispatchSettingsPanel.tsx";
+import { COST_DASHBOARD_FLAG_ID, DISPLAY_SETTINGS_HUB_FLAG_ID, SETUP_TOURS_FLAG_ID, WORKTREES_SPLIT_VIEW_FLAG_ID } from "@shared/feature-flag-registry.ts";
+import { SetupTabs } from "./SetupTabs.tsx";
+import type { TourCatalogEntry } from "../tour/catalog.ts";
 import { SetupPanel } from "./SetupPanel.tsx";
 import type { SetupChecksState } from "../useSetupChecks.ts";
 import { useHarnesses } from "../useHarnesses.ts";
@@ -72,15 +118,15 @@ import type { StorageHealth } from "@shared/storage-health.ts";
 import type { WorkflowSummary } from "@shared/workflow.ts";
 import { repoAllowlisted } from "@shared/allowlist.ts";
 import {
-  visibleSettingsCategories,
+  SETTINGS_CATEGORIES,
   SETTINGS_GROUPS,
   SETTINGS_SCOPES,
   DEFAULT_SETTINGS_CATEGORY,
-  settingsCategoriesIn,
   settingsCategoryAvailable,
   settingsCategory,
   type SettingsCategoryId,
 } from "../lib/settings-registry.ts";
+import { inboxSettingsHubDrawn } from "../lib/inbox-settings-sections.ts";
 import { settingsRailDot, storageDotTone, type SettingsDotTone } from "../lib/settings-dots.ts";
 import { Tooltip } from "./Tooltip.tsx";
 import type { TourId } from "../tour/contracts.ts";
@@ -91,6 +137,37 @@ import { useTourTargetRef } from "../tour/target-context.tsx";
 function tabDomId(id: SettingsCategoryId): string {
   return `settings-tab-${id}`;
 }
+
+/** One uniform Lucide chrome icon per settings category, mapped here so shared/ stays pure data. */
+const SETTINGS_CATEGORY_ICONS: Record<SettingsCategoryId, LucideIcon> = {
+  display: LayoutGrid,
+  keyboard: Keyboard,
+  dispatch: Plus,
+  setup: CheckCircle2,
+  "feature-flags": Flag,
+  harnesses: SlidersHorizontal,
+  tasks: Layers,
+  "task-shaping": Sparkles,
+  worktrees: GitBranch,
+  skills: Wand2,
+  "standing-instructions": FilePenLine,
+  reports: Mail,
+  achievements: Trophy,
+  inbox: Inbox,
+  voice: AudioWaveform,
+  cost: DollarSign,
+  telemetry: Activity,
+  storage: HardDrive,
+  restore: RotateCcw,
+  foreman: Bot,
+  workflows: Workflow,
+  "task-sources": GitPullRequestArrow,
+  conductor: ListOrdered,
+  models: Cpu,
+  inspector: SearchCode,
+  shipping: Rocket,
+  trust: ShieldCheck,
+};
 
 /**
  * How long the `settings-flash` class stays on a deep-linked control - the full length of
@@ -225,10 +302,11 @@ export function SettingsPage({
   onNavigate,
   onOpenRuns,
   onOpenPipelines,
-  onOpenSession,
   onLeave,
   foreman,
   cost,
+  costView,
+  onCostView,
   llm,
   setup,
   layout,
@@ -240,13 +318,14 @@ export function SettingsPage({
   worktreesRevision = 0,
   workflowSummaries = [],
   onOpenPalette,
+  tours,
   onStartTour,
   onBrowseTours,
   onOpenForemanProfile,
   onOpenSessionIntent,
+  onOpenSession,
   featureFlagsSettings,
   shapingSettings,
-  shapingSignIns,
   reportMutes = [],
   replyMutes,
   voice = null,
@@ -254,7 +333,12 @@ export function SettingsPage({
   sessions = NO_SESSIONS,
   residentProfiles = NO_RESIDENT_PROFILES,
   tasks = NO_TASKS,
+  onReturnToPractice,
+  onReturnToInbox,
+  voiceNavigation,
   jump = null,
+  workStreams,
+  taskSourceReassignHighlight = null,
 }: {
   /** Settings > Reports' muted agents, App's because the event stream holds them (`report_mutes`). */
   reportMutes?: readonly ReportMute[];
@@ -263,8 +347,6 @@ export function SettingsPage({
   featureFlagsSettings?: FeatureFlagsSettings;
   /** Settings > Task shaping's state, App's because its confirmed config is the event stream's. */
   shapingSettings?: ShapingSettings;
-  /** Shaper sign-in's list, the event stream's, which Settings > Task shaping's marked rows show. */
-  shapingSignIns?: readonly ShapingSignInView[];
   /** `MissionState.voice`, which Settings > Voice's mode line and roster draw. */
   voice?: VoiceState | null;
   voiceConfig: VoiceConfigState;
@@ -297,11 +379,6 @@ export function SettingsPage({
    * mount the page without a router.
    */
   onOpenPipelines?: () => void;
-  /**
-   * Leave settings for one session on the fleet. A slot card's Open session uses it, for
-   * `onOpenRuns`' own reason, and it is optional for the same render tests.
-   */
-  onOpenSession?: (sessionId: string) => void;
   /** Escape, and the page's own way back. App points this at the fleet route. */
   onLeave: () => void;
   /**
@@ -317,6 +394,9 @@ export function SettingsPage({
    * would leave the strip on the old choice after an edit, and poll for it twice.
    */
   cost: CostState;
+  /** What the cost dashboard shows, from the address. */
+  costView: CostView;
+  onCostView: (view: CostView) => void;
   llm: LlmState;
   /** App-owned because the first-run banner reads the same uncached machine snapshot. */
   setup: SetupChecksState;
@@ -354,13 +434,22 @@ export function SettingsPage({
    * of its own - there is one input over everything, and this page is not a second one.
    */
   onOpenPalette?: () => void;
-  /** Start a user-invoked tour from the rail's permanent learning entry. */
+  tours: readonly TourCatalogEntry[];
   onStartTour: (tourId: TourId) => void;
   onBrowseTours: () => void;
   /** Leave Settings for Foreman's fixed System profile in Library. */
   onOpenForemanProfile?: () => void;
   /** Land on the fleet with a session's Intent tab open (Foreman's Intent changes list). */
   onOpenSessionIntent?: (sessionId: string) => void;
+  /**
+   * Land on the fleet with a session focused: Task shaping's last shaped launch, and (fork) a
+   * worktree slot card's Open session. Optional for render tests.
+   */
+  onOpenSession?: (sessionId: string) => void;
+  onReturnToPractice?: () => void;
+  /** Return to the Inbox with preserved filter, selection, scroll, and drafts. */
+  onReturnToInbox?: () => void;
+  voiceNavigation?: React.ReactNode;
   /**
    * A control to scroll to and flash, handed down by App when the palette lands on a setting.
    *
@@ -371,13 +460,26 @@ export function SettingsPage({
    * not a location worth a history entry.
    */
   jump?: { anchor: string; nonce: number } | null;
+  /** Shared Work streams catalogue for Settings > Task sources when the preview flag is on. */
+  workStreams?: WorkStreamsPickerContext;
+  /** Reassignment highlight when Settings > Task sources was opened from a Work stream Delete refusal. */
+  taskSourceReassignHighlight?: TaskSourceReassignHighlight | null;
 }): React.JSX.Element {
   // A category this build does not offer (Conductor, while the ai-conductor integration is
   // hidden), or one whose feature flag is off, renders the default panel, so no caller can
   // mount it by naming it directly. The flags are the event stream's, so a category behind one
   // appears and disappears here the moment it changes in any window.
   const flags = useContext(FeatureFlagsContext);
-  const shown = settingsCategoryAvailable(category, flags) ? category : DEFAULT_SETTINGS_CATEGORY;
+  const setupTours = resolveFeatureFlag(SETUP_TOURS_FLAG_ID, flags);
+  const displaySettingsHub = resolveFeatureFlag(DISPLAY_SETTINGS_HUB_FLAG_ID, flags);
+  const worktreesSplitView = resolveFeatureFlag(WORKTREES_SPLIT_VIEW_FLAG_ID, flags);
+  const costDashboard = resolveFeatureFlag(COST_DASHBOARD_FLAG_ID, flags);
+  // Only a practice detour can expose the two read-only rows with Voice off. Keep the
+  // full settings panel and its live API readers behind the actual flag.
+  const voiceActivation = onReturnToPractice && !resolveFeatureFlag(VOICE_FLAG, flags) ? featureFlagsSettings : undefined;
+  const categories = SETTINGS_CATEGORIES.filter(({ id }) =>
+    settingsCategoryAvailable(id, flags) || (id === "voice" && voiceActivation));
+  const shown = categories.some(c => c.id === category) ? category : DEFAULT_SETTINGS_CATEGORY;
   // The Setup rail row, for the tour that teaches where Setup is. One row of the same
   // registry-driven loop below, so it is registered from that loop's ref callback rather
   // than by lifting Setup out of the list it belongs to.
@@ -452,9 +554,25 @@ export function SettingsPage({
     },
     [onNavigate, requestFlash],
   );
+  // Replay the requested preference when activation replaces the read-only rows with
+  // the tabbed panel, so the operator can edit the same control immediately.
+  const previewingPreference = !!voiceActivation && !!jump?.anchor.startsWith("voice/");
   useEffect(() => {
     if (jump) requestFlash(jump.anchor);
-  }, [jump, requestFlash]);
+  }, [jump, requestFlash, previewingPreference]);
+  // Replay a Display, Worktrees, Inbox or Cost deep link if the flag that picks its layout flips after
+  // hydration while the operator is there and the initial render already consumed the link.
+  const drawnLayout = shown === "display" ? displaySettingsHub
+    : shown === "worktrees" ? worktreesSplitView
+      : shown === "inbox" ? inboxSettingsHubDrawn(flags)
+        : shown === "cost" ? costDashboard
+          : null;
+  const prevLayout = useRef({ shown, drawnLayout });
+  useEffect(() => {
+    const flipped = prevLayout.current.shown === shown && prevLayout.current.drawnLayout !== drawnLayout;
+    prevLayout.current = { shown, drawnLayout };
+    if (flipped && jump?.anchor.startsWith(`${shown}/`)) requestFlash(jump.anchor);
+  }, [drawnLayout, shown, jump, requestFlash]);
   useEffect(() => {
     // Consumed once, tracked in a ref so recording it cannot re-render and cancel the run it
     // is recording.
@@ -592,7 +710,7 @@ export function SettingsPage({
   // order (see `SETTINGS_CATEGORIES`) - otherwise Down moves the selection somewhere the
   // eye is not. The stopPropagation keeps these keys inside the rail.
   function onTablistKey(e: React.KeyboardEvent<HTMLButtonElement>): void {
-    const walk = visibleSettingsCategories(flags);
+    const walk = categories;
     const last = walk.length - 1;
     const idx = walk.findIndex((c) => c.id === shown);
     let next: number;
@@ -631,31 +749,22 @@ export function SettingsPage({
   function renderCategory(id: SettingsCategoryId): React.JSX.Element {
     switch (id) {
       case "display":
-        // Layout, the Line, Conversation and Appearance stacked, not four rail peers: all
-        // of them are one browser's preference about this screen, and a category holding a
-        // single checkbox sat as a visual equal of the one that merges pull requests.
-        // Stacked outside in: how sessions are arranged, how the strip ABOVE every
-        // arrangement is drawn, how a conversation is read, how the messages inside it are
-        // formatted.
-        return (
+        return displaySettingsHub ? (
+          <DisplaySettingsPanel
+            layout={layout}
+            onLayoutChange={onLayoutChange}
+            jumpAnchor={unhandledJump?.anchor ?? null}
+            jumpRequestId={unhandledJump?.id ?? null}
+          />
+        ) : (
           <>
             <LayoutPanel layout={layout} onLayoutChange={onLayoutChange} />
-            {/* Beside Layout: where residents are drawn is part of how sessions are arranged. */}
             <ResidentPlacementPanel />
             <BlockedPlacementPanel />
             <ConversationViewPanel />
             <AppearancePanel />
-            {/* Last, and inside out like the three above it: having chosen an arrangement,
-                a rendering and a format, this is what an individual card inside that
-                arrangement states. It is also the tallest panel here, because it carries a
-                live card, so it belongs at the bottom of the scroll rather than pushing
-                the three one-line choices below the fold. */}
             <BoardCardPanel />
-            {/* Beside the card panel: which pause controls those cards and the console draw,
-                each with its own preview. */}
             <PauseControlsPanel />
-            {/* After the card, because it is the one panel here about the chrome around every
-                page rather than about sessions - and it carries a whole bar as its preview. */}
             <TopbarPanel />
           </>
         );
@@ -668,35 +777,57 @@ export function SettingsPage({
         // that category into a drawer of browser preferences, which is the thing its own
         // stacking comment above exists to avoid.
         return <DispatchSettingsPanel />;
-      case "setup":
+      case "setup": {
         // Handed the jump as well as the state: the panel shows one family at a time, so a
         // link to a row in an unselected family has to move the rail before this page's
         // flash observer can ever find that row in the DOM.
-        return (
+        const checks = (
           <UpdateSettingsPanel>
             <IntegrationsSettingsPanel />
             <SetupPanel
               state={setup}
               voice={voice}
+              voiceActivation={voiceActivation}
               jumpAnchor={unhandledJump?.anchor ?? null}
               jumpRequestId={unhandledJump?.id ?? null}
             />
           </UpdateSettingsPanel>
         );
+        return (
+          <SetupTabs enabled={setupTours} tours={tours} onStartTour={onStartTour} onBrowseTours={onBrowseTours} jump={unhandledJump}>
+            {checks}
+            <BackgroundServicePanel />
+          </SetupTabs>
+        );
+      }
       case "feature-flags":
         return <FeatureFlagsPanel state={featureFlagsSettings} jumpAnchor={unhandledJump?.anchor} />;
       case "task-shaping":
-        return <TaskShapingPanel state={shapingSettings} signIns={shapingSignIns} />;
+        return (
+          <TaskShapingPanel state={shapingSettings} tasks={tasks} sessions={sessions} onOpenSession={onOpenSession}
+            onOpenFlag={(flag) => navigateWithAnchor("feature-flags", `feature-flags/${flag}`)}
+            jumpAnchor={unhandledJump?.anchor ?? null} jumpRequestId={unhandledJump?.id ?? null} />
+        );
       case "reports":
-        return <ReportsSettingsPanel mutes={reportMutes} />;
+        return <ReportsSettingsPanel mutes={reportMutes} onNavigate={navigateWithAnchor} />;
       case "inbox":
-        return <InboxSettingsPanel />;
+        return (
+          <InboxSettingsPanel
+            voiceConfig={voiceConfig}
+            replyMutes={replyMutes}
+            reportMutes={reportMutes}
+            onNavigate={navigateWithAnchor}
+            onReturnToInbox={onReturnToInbox}
+            jumpAnchor={unhandledJump?.anchor ?? null}
+            jumpRequestId={unhandledJump?.id ?? null}
+          />
+        );
       case "achievements":
         return <AchievementsSettingsPanel onNavigate={navigateWithAnchor} />;
       case "skills":
         return <SkillsPanel state={skills} />;
       case "harnesses":
-        return <HarnessesPanel state={harnesses} setup={setup.view} />;
+        return <HarnessesPanel state={harnesses} setup={setup} />;
       case "tasks":
         return (
           <TaskSettingsPanel
@@ -707,21 +838,43 @@ export function SettingsPage({
           />
         );
       case "worktrees":
-        return <WorktreeSettingsPanel state={worktrees} storageHealth={storageHealth} onOpenSession={onOpenSession} />;
+        return worktreesSplitView
+          ? <WorktreesSplitView state={worktrees} jumpAnchor={unhandledJump?.anchor ?? null} jumpRequestId={unhandledJump?.id ?? null} />
+          : <WorktreeSettingsPanel state={worktrees} storageHealth={storageHealth} onOpenSession={onOpenSession} />;
       case "task-sources":
         return (
           <TaskSourcesPanel
             state={taskSources}
             workflows={workflowSummaries}
             kindWorkflowDefaults={workflowSettings.config?.kindWorkflowDefaults ?? null}
+            workStreams={workStreams}
+            jumpAnchor={unhandledJump?.anchor ?? null}
+            jumpRequestId={unhandledJump?.id ?? null}
+            reassignHighlight={taskSourceReassignHighlight}
           />
         );
       case "standing-instructions":
         return <StandingInstructionsPanel state={standingInstructions} />;
       case "voice":
+        if (voiceActivation) return (
+          <section className="settings-section">
+            <VoiceActivation activation={voiceActivation}>
+              Turn on Voice for all windows to edit these preferences, or return to practice to keep your saved choices.
+            </VoiceActivation>
+            <SavedPracticePreferences>
+              {saved => (
+                <div className="settings-group" role="group" aria-label="Saved Voice preferences">
+                  <ListeningModeRow mode={saved.listeningMode} />
+                  <SpeechPlaybackRow playback={saved.playback} />
+                </div>
+              )}
+            </SavedPracticePreferences>
+          </section>
+        );
         return (
           <VoiceSettingsPanel
             state={voiceConfig}
+            featureFlagsSettings={featureFlagsSettings}
             voice={voice}
             replyMutes={replyMutes}
             sessions={sessions}
@@ -767,7 +920,11 @@ export function SettingsPage({
           />
         );
       case "cost":
-        return <CostSettingsPanel state={cost} />;
+        return costDashboard ? (
+          <CostTabs view={costView} onView={onCostView} jump={unhandledJump}>
+            <CostSettingsPanel state={cost} />
+          </CostTabs>
+        ) : <CostSettingsPanel state={cost} />;
       case "telemetry":
         return <TelemetrySettingsPanel state={telemetry} />;
       case "storage":
@@ -826,11 +983,22 @@ export function SettingsPage({
         <div className="settings-page-title">
           <h2>Settings</h2>
           <Tooltip label="Back to the fleet (Escape)">
-            <button className="settings-leave" onClick={onLeave}>
-              ← Fleet
+            <button type="button" className="settings-leave" aria-label="← Fleet" onClick={onLeave}>
+              <Icon icon={ArrowLeft} size="sm" />
+              <span>Fleet</span>
             </button>
           </Tooltip>
         </div>
+        {onReturnToPractice && (
+          <Tooltip label="Go back to where you left voice practice">
+            <button type="button" className="btn" onClick={onReturnToPractice}>Return to voice practice</button>
+          </Tooltip>
+        )}
+        {onReturnToInbox && (
+          <Tooltip label="Return to the Inbox with your filter, selection, scroll position, and drafts preserved">
+            <button type="button" className="btn" onClick={onReturnToInbox}>Return to Inbox</button>
+          </Tooltip>
+        )}
         {/* Phase 1 deliberately shipped no rail box - a dead one would lie. This is that box,
             showing the current chord so it doubles as the shortcut's discovery point. It
             opens the app-wide palette rather than a settings-only one: the same input, from
@@ -843,8 +1011,8 @@ export function SettingsPage({
             onClick={() => onOpenPalette?.()}
             aria-label="Search everything"
           >
-            <span className="settings-rail-search-glyph" aria-hidden>
-              ⌕
+            <span className="settings-rail-search-glyph" aria-hidden="true">
+              <Icon icon={Search} size="sm" />
             </span>
             <span className="settings-rail-search-text">Search everything…</span>
             {/* Answers to "Show keybindings on buttons" like every other on-button
@@ -867,7 +1035,7 @@ export function SettingsPage({
                 {group.label}
                 <ScopeBadge scope={group.scope} />
               </p>
-              {settingsCategoriesIn(group.id, flags).map((c) => (
+              {categories.filter(c => c.group === group.id).map((c) => (
                 <Tooltip key={c.id} label={c.blurb}>
                   <button
                     id={tabDomId(c.id)}
@@ -887,8 +1055,8 @@ export function SettingsPage({
                     // On each tab rather than the tablist: only a tab holds focus here.
                     onKeyDown={onTablistKey}
                   >
-                    <span className="settings-nav-icon" aria-hidden>
-                      {c.icon}
+                    <span className="settings-nav-icon" aria-hidden="true">
+                      <Icon icon={SETTINGS_CATEGORY_ICONS[c.id]} size="md" />
                     </span>
                     {c.label}
                     <RailDot
@@ -908,47 +1076,50 @@ export function SettingsPage({
             </div>
           ))}
         </div>
-        <div
-          className="settings-rail-footer"
-          role="group"
-          aria-labelledby="settings-help-title"
-        >
-          <p className="settings-rail-footer-label" id="settings-help-title">
-            Help &amp; tours
-          </p>
-          <Tooltip label="Preview all available tours and choose a walkthrough">
-            <button type="button" className="settings-tour-start" onClick={onBrowseTours} aria-label="Browse tours">
-              <span className="settings-tour-start-icon" aria-hidden>☷</span>
-              <span className="settings-tour-start-copy"><strong>Browse tours</strong><small>Choose a walkthrough</small></span>
-              <span className="settings-tour-start-arrow" aria-hidden>→</span>
-            </button>
-          </Tooltip>
-          {/* Direct shortcuts retain registry order. */}
-          {availableTourEntries({ voice: resolveFeatureFlag(VOICE_FLAG, flags) }).map((tour) => (
-            <Tooltip key={tour.id} label={tour.settings.tooltip}>
-              <button
-                type="button"
-                className="settings-tour-start"
-                onClick={() => onStartTour(tour.id)}
-                aria-label={tour.settings.ariaLabel}
-              >
-                <span className="settings-tour-start-icon" aria-hidden>
-                  ▶
-                </span>
-                <span className="settings-tour-start-copy">
-                  <strong>{tour.settings.heading}</strong>
-                  <small>{tour.settings.hint}</small>
-                </span>
-                <span className="settings-tour-start-arrow" aria-hidden>
-                  →
-                </span>
+        {!setupTours && (
+          <div
+            className="settings-rail-footer"
+            role="group"
+            aria-labelledby="settings-help-title"
+          >
+            <p className="settings-rail-footer-label" id="settings-help-title">
+              Help &amp; tours
+            </p>
+            <Tooltip label="Preview all available tours and choose a walkthrough">
+              <button type="button" className="settings-tour-start" onClick={onBrowseTours} aria-label="Browse tours">
+                <span className="settings-tour-start-icon" aria-hidden="true"><Icon icon={Compass} size="sm" /></span>
+                <span className="settings-tour-start-copy"><strong>Browse tours</strong><small>Choose a walkthrough</small></span>
+                <span className="settings-tour-start-arrow" aria-hidden="true"><Icon icon={ArrowRight} size="sm" /></span>
               </button>
             </Tooltip>
-          ))}
-        </div>
+            {/* Direct shortcuts retain registry order. */}
+            {availableTourEntries({ voice: resolveFeatureFlag(VOICE_FLAG, flags) }).map((tour) => (
+              <Tooltip key={tour.id} label={tour.settings.tooltip}>
+                <button
+                  type="button"
+                  className="settings-tour-start"
+                  onClick={() => onStartTour(tour.id)}
+                  aria-label={tour.settings.ariaLabel}
+                >
+                  <span className="settings-tour-start-icon" aria-hidden="true">
+                    <Icon icon={Play} size="xs" />
+                  </span>
+                  <span className="settings-tour-start-copy">
+                    <strong>{tour.settings.heading}</strong>
+                    <small>{tour.settings.hint}</small>
+                  </span>
+                  <span className="settings-tour-start-arrow" aria-hidden="true">
+                    <Icon icon={ArrowRight} size="sm" />
+                  </span>
+                </button>
+              </Tooltip>
+            ))}
+          </div>
+        )}
       </div>
 
       <div className="settings-pane" role="tabpanel" aria-labelledby={tabDomId(shown)}>
+        {voiceNavigation}
         {/* The precise claim, beside the panel it is about. The rail's badge is its
             group's - a summary that can be gentler than a member's own, which is why the
             header repeats it rather than trusting the nav to have said it. */}

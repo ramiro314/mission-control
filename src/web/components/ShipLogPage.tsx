@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useState } from "react";
+import { TrendingDown, TrendingUp } from "lucide-react";
 import type { FleetCost, InspectorInspection } from "@shared/types.ts";
-import { costPerPrToday, fmtUsd } from "@shared/cost.ts";
+import { PER_MERGED_PR_TIP, perPrFigure } from "@shared/cost.ts";
 import { ExecutionPage } from "../workflows/ExecutionPage.tsx";
 import { PrLink, SessionRef, sessionHandle } from "./settings-console.tsx";
 // The Line's Shipped drawer draws the same three marks beside the same rows, one click
 // shallower, so the drawing moved out of this file rather than being copied into that one.
 import { StandingIcon } from "./pr-standing-bits.tsx";
+import { Icon } from "./Icon.tsx";
 import { Tooltip } from "./Tooltip.tsx";
 import { fetchInspectorPrs } from "../lib/api.ts";
 import { RelativeTime } from "./ClockText.tsx";
@@ -22,6 +24,7 @@ import {
   sparklinePoints,
   weeklyTrend,
   type ShipLogRange,
+  type ShipLogSummary,
 } from "../lib/ship-log.ts";
 
 // The Ship log: the Inspector's adoption ledger, read as the record of what the fleet
@@ -60,13 +63,49 @@ const SPARK_W = 68;
 const SPARK_H = 28;
 const SPARK_PLOT_H = 22;
 
+/**
+ * The volume KPI's delta line: signed text with a decorative directional glyph when the prior
+ * period is known and non-zero. Exported so rendering tests can pin every branch directly,
+ * including the unknown-prior guard that the shipped 84-day window does not hit at runtime.
+ */
+export function ShipLogTrendNote({
+  summary,
+  priorLabel,
+}: {
+  summary: Pick<ShipLogSummary, "delta" | "priorKnown">;
+  priorLabel: string;
+}): React.JSX.Element {
+  const tone: "up" | "down" | "flat" =
+    !summary.priorKnown || summary.delta === 0 ? "flat" : summary.delta > 0 ? "up" : "down";
+  // The arrow is DECORATION over a signed number that already says the direction, so it is
+  // hidden rather than read out - unhidden, a screen reader announces the icon beside every
+  // delta.
+  const glyph =
+    !summary.priorKnown || summary.delta === 0
+      ? null
+      : summary.delta > 0
+        ? <Icon icon={TrendingUp} size="xs" />
+        : <Icon icon={TrendingDown} size="xs" />;
+  const note = !summary.priorKnown
+    ? "no earlier comparison in range"
+    : summary.delta === 0
+      ? `level ${priorLabel}`
+      : `${summary.delta > 0 ? "+" : ""}${summary.delta} ${priorLabel}`;
+  return (
+    <div className={`shiplog-kpi-note is-${tone}`}>
+      {glyph && <span className="shiplog-kpi-glyph" aria-hidden>{glyph}</span>}
+      {note}
+    </div>
+  );
+}
+
 /** One KPI tile. `figure` is the number; everything else is what makes it readable. */
 function Kpi({
   label,
   figure,
   unit,
   note,
-  noteGlyph = null,
+  noteNode,
   tone = "flat",
   tip,
   children,
@@ -74,9 +113,8 @@ function Kpi({
   label: string;
   figure: string;
   unit?: string;
-  note: string;
-  /** A mark in front of the note that repeats what the note already says. Never read out. */
-  noteGlyph?: string | null;
+  note?: string;
+  noteNode?: React.ReactNode;
   tone?: "up" | "down" | "flat";
   tip: string;
   children?: React.ReactNode;
@@ -89,13 +127,37 @@ function Kpi({
           {figure}
           {unit && <span className="shiplog-kpi-unit"> {unit}</span>}
         </div>
-        <div className={`shiplog-kpi-note is-${tone}`}>
-          {noteGlyph && <span aria-hidden>{noteGlyph} </span>}
-          {note}
-        </div>
+        {noteNode ?? <div className={`shiplog-kpi-note is-${tone}`}>{note}</div>}
         {children}
       </div>
     </Tooltip>
+  );
+}
+
+/** What one pull request costs: the cost dashboard's figure while it is on, else today's average. */
+export function PerPrKpi({ fleetCost }: { fleetCost: FleetCost | null }): React.JSX.Element {
+  const { basis, text, prs } = perPrFigure(fleetCost);
+  if (basis === "merged") {
+    return (
+      <Kpi
+        label="Per merged PR, 7 days"
+        figure={text ?? "-"}
+        note={text !== null ? `over ${prs} merged, fleet-wide` : fleetCost?.perMergedPr?.merged === 0 ? "none merged in 7 days" : "not measured yet"}
+        tip={`${PER_MERGED_PR_TIP}\nAlways the last 7 days, not this range, and not attributable to any one row.`}
+      />
+    );
+  }
+  return (
+    <Kpi
+      label="Per PR today"
+      figure={text ?? "-"}
+      note={text === null ? "not measured today" : `over ${prs} today, fleet-wide`}
+      tip={
+        text === null
+          ? "Today's estimated fleet spend divided by the pull requests adopted today. Not shown when cost telemetry is off, when part of today's usage is unpriced, or before anything has shipped today."
+          : `Today's estimated API-equivalent fleet spend over the ${prs} pull request${prs === 1 ? "" : "s"} adopted today. A fleet-wide average of one day, not this range, and not attributable to any one row.`
+      }
+    />
   );
 }
 
@@ -271,7 +333,6 @@ export function ShipLogPage({
     () => groupByDay(repo === null ? inRange : inRange.filter((r) => `${r.owner}/${r.repo}` === repo)),
     [inRange, repo],
   );
-  const perPr = costPerPrToday(fleetCost);
 
   const chips = (
     <div className="shiplog-ranges" role="group" aria-label="Range">
@@ -316,20 +377,7 @@ export function ShipLogPage({
             <Kpi
               label={range.kpiLabel}
               figure={String(summary.total)}
-              // The arrow is DECORATION over a signed number that already says the
-              // direction, so it is hidden rather than read out - unhidden, a screen reader
-              // announces the triangle's character name in front of every delta.
-              noteGlyph={
-                !summary.priorKnown || summary.delta === 0 ? null : summary.delta > 0 ? "▲" : "▼"
-              }
-              note={
-                !summary.priorKnown
-                  ? "no earlier comparison in range"
-                  : summary.delta === 0
-                    ? `level ${range.priorLabel}`
-                    : `${summary.delta > 0 ? "+" : ""}${summary.delta} ${range.priorLabel}`
-              }
-              tone={summary.delta === 0 || !summary.priorKnown ? "flat" : summary.delta > 0 ? "up" : "down"}
+              noteNode={<ShipLogTrendNote summary={summary} priorLabel={range.priorLabel} />}
               tip={
                 `${summary.total} pull request${summary.total === 1 ? "" : "s"} adopted in this range, against ${summary.prior} in the range before it.\n` +
                 "Adopted means Mission Control can prove one of its agents opened it. The range is whole local days ending today, so it is not the Line's rolling seven days to the minute.\n" +
@@ -381,20 +429,7 @@ export function ShipLogPage({
                 "Merged counts what GitHub last reported as merged, whoever pressed the button."
               }
             />
-            <Kpi
-              label="Per PR today"
-              figure={perPr === null ? "-" : `≈${fmtUsd(perPr)}`}
-              note={
-                perPr === null
-                  ? "not measured today"
-                  : `over ${fleetCost?.prsToday ?? 0} today, fleet-wide`
-              }
-              tip={
-                perPr === null
-                  ? "Today's estimated fleet spend divided by the pull requests adopted today. Not shown when cost telemetry is off, when part of today's usage is unpriced, or before anything has shipped today."
-                  : `Today's estimated API-equivalent fleet spend over the ${fleetCost?.prsToday ?? 0} pull request${fleetCost?.prsToday === 1 ? "" : "s"} adopted today. A fleet-wide average of one day, not this range, and not attributable to any one row.`
-              }
-            />
+            <PerPrKpi fleetCost={fleetCost} />
             <Kpi
               label="Repos"
               figure={String(summary.repos)}

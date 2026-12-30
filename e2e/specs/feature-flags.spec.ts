@@ -2,6 +2,9 @@ import { mkdirSync } from "node:fs";
 import { test, expect } from "../fixtures/test.ts";
 import { artifactsDir } from "../fixtures/artifacts.ts";
 
+// The panel as an untouched install shows it: no flag switched off, so Enable all asks nothing.
+test.use({ shippedFlagDefaults: true });
+
 /** A desktop update bridge whose alpha switch starts off and publishes each change. */
 function fakeAlphaBridge(): void {
   let snapshot = { phase: "up-to-date", alpha: false, currentVersion: "1.2.3" };
@@ -25,6 +28,33 @@ function fakeAlphaBridge(): void {
   } });
 }
 
+test("workflow Persona model fallback is on by default under Advanced, and the operator can switch it off and on", async ({ dashboard, daemon }) => {
+  await dashboard.goto(`${daemon.baseURL}/#/settings/feature-flags`);
+  // A filter that matches only Advanced opens it.
+  const filter = dashboard.getByRole("textbox", { name: "Filter feature flags" });
+  await filter.fill("Workflow Persona model fallback");
+  await expect(dashboard.getByRole("button", { name: /Advanced/ })).toHaveAttribute("aria-expanded", "true");
+  const advanced = dashboard.locator("#feature-flags-advanced");
+  const on = advanced.getByRole("button", { name: "Workflow Persona model fallback: on" });
+  await expect(on).toHaveAttribute("aria-pressed", "true");
+  if (process.env.MC_E2E_EVIDENCE) {
+    mkdirSync(artifactsDir("workflow-fallback"), { recursive: true });
+    await dashboard.screenshot({ path: `${artifactsDir("workflow-fallback")}enabled.png` });
+  }
+  await on.click();
+  const off = advanced.getByRole("button", { name: "Workflow Persona model fallback: off" });
+  await expect(off).toHaveAttribute("aria-pressed", "false");
+  // The row shows the choice before the daemon has stored it, so wait for the write to land.
+  await expect.poll(async () => (await (await fetch(`${daemon.baseURL}/api/feature-flags`)).json() as {
+    config: { overrides: Record<string, boolean> };
+  }).config.overrides["workflow-persona-model-fallback"]).toBe(false);
+  await dashboard.reload();
+  await filter.fill("Workflow Persona model fallback");
+  await expect(off).toBeVisible();
+  await off.click();
+  await expect(on).toHaveAttribute("aria-pressed", "true");
+});
+
 test("shipped preview, live master and individual changes, reload, search, and alpha opt-in enabling all", async ({ dashboard: page, context, daemon }) => {
   await page.goto(`${daemon.baseURL}/#/settings/feature-flags`);
   const tabs = await page.getByRole("tab").allTextContents();
@@ -33,10 +63,12 @@ test("shipped preview, live master and individual changes, reload, search, and a
   // `task-shaping-flag.spec.ts`, drives its row and the API gate itself.
   const shapingOff = { name: "Task shaping: off" };
   await expect(page.getByRole("button", shapingOff)).toHaveAttribute("aria-pressed", "false");
-  const cardNames = page.getByRole("button", { name: /^Resident names on cards:/ });
-  await expect(cardNames).toHaveAttribute("aria-pressed", "false");
+  // Shaper sign-in is a shipped preview that no graduation group covers; Resident names on cards,
+  // the example here before, is default-on and listed under Advanced.
+  const signIn = page.getByRole("button", { name: /^Shaper sign-in:/ });
+  await expect(signIn).toHaveAttribute("aria-pressed", "false");
   // A retired preview is no longer a row: its feature is simply on.
-  for (const retired of [/^Automatic PR branch updates:/, /^Resident active hours:/, /^Session control requests:/, /^Awaiting background work:/]) {
+  for (const retired of [/^Automatic PR branch updates:/, /^Resident active hours:/, /^Session control requests:/, /^Awaiting background work:/, /^Task proposal card:/]) {
     await expect(page.getByRole("button", { name: retired })).toHaveCount(0);
   }
   await expect(page.getByRole("button", { name: /^Save/ })).toHaveCount(0);
@@ -44,7 +76,7 @@ test("shipped preview, live master and individual changes, reload, search, and a
   await peer.goto(page.url());
   let peerNavigations = 0;
   peer.on("framenavigated", frame => { if (frame === peer.mainFrame()) peerNavigations++; });
-  const peerCardNames = peer.getByRole("button", { name: /^Resident names on cards:/ });
+  const peerSignIn = peer.getByRole("button", { name: /^Shaper sign-in:/ });
   const master = page.getByRole("checkbox", { name: /Enable all feature flags/ });
   const peerMaster = peer.getByRole("checkbox", { name: /Enable all feature flags/ });
   await expect(peerMaster).toBeEnabled();
@@ -52,19 +84,19 @@ test("shipped preview, live master and individual changes, reload, search, and a
   await master.check();
   await expect(peerMaster).toBeChecked();
   await expect(peer.getByRole("button", { name: "Task shaping: on" })).toBeVisible();
-  await expect(peerCardNames).toHaveAttribute("aria-pressed", "true");
+  await expect(peerSignIn).toHaveAttribute("aria-pressed", "true");
   await expect(page.getByRole("dialog")).toHaveCount(0);
   await page.reload();
   await expect(master).toBeChecked();
   await master.uncheck();
   await expect(peerMaster).not.toBeChecked();
   await expect(peer.getByRole("button", shapingOff)).toHaveAttribute("aria-pressed", "false");
-  // Toggling Resident names on cards in one window changes the other without a reload.
-  await expect(peerCardNames).toHaveAttribute("aria-pressed", "false");
-  await cardNames.click();
-  await expect(peerCardNames).toHaveAttribute("aria-pressed", "true");
-  await cardNames.click();
-  await expect(peerCardNames).toHaveAttribute("aria-pressed", "false");
+  // Toggling Shaper sign-in in one window changes the other without a reload.
+  await expect(peerSignIn).toHaveAttribute("aria-pressed", "false");
+  await signIn.click();
+  await expect(peerSignIn).toHaveAttribute("aria-pressed", "true");
+  await signIn.click();
+  await expect(peerSignIn).toHaveAttribute("aria-pressed", "false");
   expect(peerNavigations, "the peer window never reloaded").toBe(0);
   await page.getByRole("button", { name: "Search everything" }).click();
   await page.getByRole("combobox", { name: "Search everything" }).fill("Enable all feature flags");
@@ -75,7 +107,7 @@ test("shipped preview, live master and individual changes, reload, search, and a
     await page.screenshot({ path: `${artifactsDir("feature-flags")}preview.png` });
   }
   // The alpha control belongs to the desktop bridge, not to the daemon. Opting in to alpha
-  // switches on Enable all and keeps the explicit off left on Resident names on cards above.
+  // switches on Enable all and keeps the explicit off left on Shaper sign-in above.
   await page.addInitScript(fakeAlphaBridge);
   await page.goto(`${daemon.baseURL}/#/settings/setup`);
   await page.reload();
@@ -88,7 +120,7 @@ test("shipped preview, live master and individual changes, reload, search, and a
   await expect(alpha).toBeChecked();
   await expect(peerMaster).toBeChecked();
   await expect(peer.getByRole("button", { name: "Task shaping: on" })).toBeVisible();
-  await expect(peerCardNames).toHaveAttribute("aria-pressed", "false");
+  await expect(peerSignIn).toHaveAttribute("aria-pressed", "false");
   // Leaving alpha changes no flag.
   await alpha.uncheck();
   await expect(alpha).not.toBeChecked();
@@ -102,7 +134,7 @@ test("shipped preview, live master and individual changes, reload, search, and a
 test("Feature flags omits the retired Codex resident native MCP preview", async ({ dashboard: page, daemon }) => {
   await page.goto(`${daemon.baseURL}/#/settings/feature-flags`);
   const flags = page.getByRole("region", { name: "Feature flags", exact: true });
-  await expect(flags.getByRole("button", { name: /^Resident names on cards:/ })).toBeVisible();
+  await expect(flags.getByRole("button", { name: /^Shaper sign-in:/ })).toBeVisible();
   await expect(flags.getByText("Codex resident native MCP", { exact: true })).toHaveCount(0);
 
   await flags.getByRole("textbox", { name: "Filter feature flags" }).fill("Codex resident native MCP");
@@ -111,6 +143,39 @@ test("Feature flags omits the retired Codex resident native MCP preview", async 
     mkdirSync(artifactsDir("feature-flags"), { recursive: true });
     await flags.screenshot({ path: `${artifactsDir("feature-flags")}retired-codex-native-mcp.png` });
   }
+});
+
+test("Feature flags shows Independent voice surface placement as an opt-in preview that stays off with Enable all", async ({ dashboard: page, daemon }) => {
+  await page.goto(`${daemon.baseURL}/#/settings/feature-flags`);
+  const flags = page.getByRole("region", { name: "Feature flags", exact: true });
+  const master = flags.getByRole("checkbox", { name: /Enable all feature flags/ });
+  const signIn = flags.getByRole("button", { name: /^Shaper sign-in:/ });
+  const placement = flags.getByRole("button", { name: /^Independent voice surface placement:/ });
+
+  await expect(master).not.toBeChecked();
+  await expect(placement).toHaveAttribute("aria-pressed", "false");
+  await master.check();
+  await expect(master).toBeChecked();
+
+  // Ordinary previews turn on with Enable all, while opt-in Independent voice surface placement stays off until chosen.
+  await expect(signIn).toHaveAttribute("aria-pressed", "true");
+  await signIn.click();
+  await expect(signIn).toHaveAttribute("aria-pressed", "false");
+  await signIn.click();
+  await expect(signIn).toHaveAttribute("aria-pressed", "true");
+  await expect(placement).toHaveAttribute("aria-pressed", "false");
+
+  const apiConfig = await (await fetch(`${daemon.baseURL}/api/feature-flags`)).json() as {
+    config: { enableAll: boolean; overrides: Record<string, boolean> };
+  };
+  expect(apiConfig.config.enableAll).toBe(true);
+  expect(Object.hasOwn(apiConfig.config.overrides, "voice-surface-placement")).toBe(false);
+
+  const filter = flags.getByRole("textbox", { name: "Filter feature flags" });
+  await filter.fill("Independent voice surface placement");
+  await expect(placement).toBeVisible();
+  await placement.click();
+  await expect(placement).toHaveAttribute("aria-pressed", "true");
 });
 
 test("a failed Enable all write keeps alpha on and offers a retry that survives navigation and never locks alpha", async ({ dashboard: page, context, daemon }) => {
@@ -269,7 +334,7 @@ test("a failure that lands after another window switched Enable all on never com
   await page.getByRole("tab", { name: /Setup/ }).click();
   await expect(alpha).toBeChecked();
   await expect(alert).toHaveCount(0);
-  await expect(tab.getByRole("button", { name: "Retry" })).toHaveCount(0);
+  await expect(tab.getByRole("button", { name: "Retry", exact: true })).toHaveCount(0);
 });
 
 test("a failure landing after Enable all went on and off elsewhere offers no Retry", async ({ dashboard: page, context, daemon }) => {
@@ -313,7 +378,7 @@ test("a failure landing after Enable all went on and off elsewhere offers no Ret
   await expect.poll(() => settled).toBe(true);
   await expect(alpha).toBeChecked();
   await expect(tab.getByRole("alert")).toHaveCount(0);
-  await expect(tab.getByRole("button", { name: "Retry" })).toHaveCount(0);
+  await expect(tab.getByRole("button", { name: "Retry", exact: true })).toHaveCount(0);
   await expect(peerMaster).not.toBeChecked();
 });
 

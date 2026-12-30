@@ -382,6 +382,18 @@ test("the PR policy step polices every pull request except the fork's upstream s
   assert.equal(runs("push", "feature/x"), false, "it runs only on pull requests");
 });
 
+test("make test typechecks with tsrs before running the Node suite", () => {
+  const pkg = JSON.parse(readFileSync(join(repo, "package.json"), "utf8")) as {
+    scripts: Record<string, string>;
+  };
+  assert.equal(pkg.scripts.typecheck, "tsrs --noEmit --fast");
+  const commands = execFileSync("make", ["--no-print-directory", "-n", "test"], {
+    cwd: repo,
+    encoding: "utf8",
+  });
+  assert.match(commands, /^npm run typecheck\nnpm test$/m);
+});
+
 test("init dry-run has no external worktree installer or configuration step", () => {
   const output = execFileSync(
     process.execPath,

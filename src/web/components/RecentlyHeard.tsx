@@ -20,7 +20,7 @@ const ruleLabels: Record<string, string> = {
   "no-name": "no opening name", "no-message": "name without a message",
   "capture-limit": "duration limit", "not-sent": "not sent", "nothing-pending": "nothing to cancel", "ambiguous-name": "ambiguous name",
   "second-name": "second name", cancel: "spoken cancel", pick: "spoken selection",
-  "separator-only": "separator word only",
+  "separator-only": "separator word only", "cut-off": "cut off by a spoken reply",
   "recovered-prefix": "name within the first five words", "suggested-prefix": "possible name within the first five words",
   "unaddressed-hold": "push-to-talk without a clear recipient",
   focus: "focus command", "focus-unsure": "focus: which agent?",
@@ -241,7 +241,7 @@ export function RecentlyHeard({ roster, mode, onFixWord }: { roster: readonly Sp
       <Tooltip label={clearLabel}><button type="button" className="btn rh-btn-sm" disabled={clearing || (knownEmpty && !saved)}
         onClick={() => void clear()}>Clear</button></Tooltip></footer>
   </section>;
-  return <section aria-label="Recently heard" className="rh-dialog" data-anchor="voice/heard">
+  return <section aria-label="Recently heard" className="rh-dialog">
     <header className="rh-dialog-head"><strong>Recently heard</strong><span className="dim">{entries && !readError && `${entries.length} recent`}{log && saved && ` · ${log.stored} in the heard log`}</span>
       <Tooltip label={clearLabel}><button type="button" className="btn rh-btn-sm" disabled={clearing} onClick={() => void clear()}>Clear</button></Tooltip>
     </header>

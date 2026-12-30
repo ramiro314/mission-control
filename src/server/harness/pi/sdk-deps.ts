@@ -15,6 +15,8 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { existsSync, realpathSync } from "node:fs";
 import { isAbsolute } from "node:path";
+// No imports of its own, so loading it eagerly costs nothing the lazy vendor load would save.
+import { isContextOverflow } from "@earendil-works/pi-ai/utils/overflow";
 import { pathToFileURL } from "node:url";
 import { sessionScope, type CommandScopes, type SessionScope } from "../../platform/session-scope.ts";
 import { shellCommand } from "../../terminal/shell.ts";
@@ -128,6 +130,11 @@ function usageOf(usage: {
   };
 }
 
+/** True when a Pi `message_end` carries a user message that SessionManager is about to persist. */
+function isUserMessage(message: unknown): boolean {
+  return Boolean(message && typeof message === "object" && (message as { role?: unknown }).role === "user");
+}
+
 /** Everything the driver reads off one finished assistant message, or null if it is not one. */
 function assistantSummary(message: unknown): PiAssistantSummary | null {
   if (!message || typeof message !== "object") return null;
@@ -151,6 +158,7 @@ function assistantSummary(message: unknown): PiAssistantSummary | null {
     usage: m.usage ? usageOf(m.usage) : null,
     stopReason: typeof m.stopReason === "string" ? m.stopReason : null,
     errorMessage: typeof m.errorMessage === "string" ? redact(m.errorMessage) : null,
+    contextOverflow: isContextOverflow(message as Parameters<typeof isContextOverflow>[0]),
   };
 }
 
@@ -196,7 +204,11 @@ export function narrowPiEvent(event: AgentSessionEvent): PiSessionEvent | null {
     case "message_start":
       return { type: "message_start" };
     case "message_end":
-      return { type: "message_end", assistant: assistantSummary(event.message) };
+      return {
+        type: "message_end",
+        assistant: assistantSummary(event.message),
+        ...(isUserMessage(event.message) ? { user: true as const } : {}),
+      };
     case "tool_execution_start":
       return {
         type: "tool_execution_start",
@@ -288,13 +300,15 @@ function projectSession(session: VendorSession, runtime: ModelRuntime): PiSessio
       return session.prompt(text, {
         ...(options.streamingBehavior ? { streamingBehavior: options.streamingBehavior } : {}),
         ...(options.images?.length ? { images: options.images.map(vendorImage) } : {}),
-        // Pi 1.x reports how it accepted the prompt; this driver only needs to
-        // know that it was accepted. Rejections skip the callback and reject.
-        preflightResult: () => options.preflightResult(true),
+        // Pi 1.x reports how it dispatched the prompt. Rejections skip the callback and reject.
+        preflightResult: (disposition) => options.preflightResult(true, disposition),
       });
     },
     abort() {
       return session.abort();
+    },
+    clearQueue() {
+      session.clearQueue();
     },
     async setModel(ref) {
       await session.setModel(await requireModel(runtime, ref));

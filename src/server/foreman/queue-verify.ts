@@ -1,3 +1,4 @@
+import type { LlmSpendContext } from "@shared/llm-spend.ts";
 import { z } from "zod";
 import { LLM_REPLY_COLLECTION_MAX } from "@shared/llm.ts";
 import { buildVerifyPrompt } from "./queue-prompt.ts";
@@ -5,6 +6,7 @@ import type { VerifyInput } from "./queue-prompt.ts";
 import { llmRunner, DEFAULT_LLM_RUNNER_ID } from "../llm/index.ts";
 import type { LlmRunnerId } from "@shared/llm.ts";
 import type { ThinkingLevel } from "@shared/types.ts";
+import { operatorTurn } from "@shared/types.ts";
 import { nullAsAbsent, providerJsonSchema } from "../llm/json-schema.ts";
 import { parseModelJson, runStructured, parseModelReply } from "../llm/structured.ts";
 import { FOREMAN_MODEL_SPECS } from "@shared/foreman-models.ts";
@@ -188,7 +190,7 @@ export type QueueVerifyResult =
 export const DEFAULT_VERIFY_MODEL = FOREMAN_MODEL_SPECS.verify.fallback;
 
 /**
- * Verify one work item with fresh context; never throws.
+ * Verify one work item with fresh context. A timed drain defers the verification.
  *
  * `model` is required and supplied by the caller - see `reviewSession` for why this is
  * a parameter rather than a lookup, and why it must not be optional.
@@ -198,6 +200,7 @@ export async function verifyItem(
   model: string,
   runnerId: LlmRunnerId = DEFAULT_LLM_RUNNER_ID,
   effort?: ThinkingLevel,
+  spendContext?: LlmSpendContext,
 ): Promise<QueueVerifyResult> {
   const runner = llmRunner(runnerId);
   const schema = input.intentReview ? IntentReviewVerdictSchema : QueueVerdictSchema;
@@ -207,11 +210,14 @@ export async function verifyItem(
         model,
         effort,
         role: "foreman:verify",
+        spendContext,
         schema: input.intentReview ? INTENT_REVIEW_VERDICT_JSON_SCHEMA : QUEUE_VERDICT_JSON_SCHEMA,
       }),
     buildVerifyPrompt(input),
     (raw) => parseModelReply(raw, schema),
     "Foreman verify",
+    undefined,
+    { deferOnDrain: true },
   );
   if (r.kind !== "ok") return { kind: "failed", reason: r.reason };
   const verdict = r.value as QueueVerdict;
@@ -228,7 +234,7 @@ export async function verifyItem(
 
 /** Whether the operator's own words (a user turn no automation or unknown sender wrote) came after `at`. */
 function operatorSpokeSince(transcript: VerifyInput["transcript"], at: number): boolean {
-  return transcript.some((m) => m.role === "user" && m.origin === undefined && !m.originUnresolved && m.ts > at);
+  return transcript.some((m) => operatorTurn(m) && m.ts > at);
 }
 
 /**

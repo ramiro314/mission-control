@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { Session } from "../src/shared/types.ts";
-import type { SkillsConfig } from "../src/shared/protocol.ts";
+import type { SkillsConfig } from "../src/shared/skills-config.ts";
 import { pendingReloads, reloadTargets } from "../src/server/skills/reload.ts";
 import { HARNESSES } from "../src/server/harness/index.ts";
 import { mkMuxHandle } from "./helpers/session-fixture.ts";
@@ -20,6 +20,7 @@ function mkSession(over: Partial<Session> = {}): Session {
   return {
     id: "s1",
     agent: "claude",
+    runtime: "terminal",
     name: "work",
     nameSource: "tmux",
     state: "idle",
@@ -63,7 +64,7 @@ function mkSession(over: Partial<Session> = {}): Session {
 
 /** A generation that moved at NOW - 100_000, i.e. before every default session. */
 function mkCfg(over: Partial<SkillsConfig> = {}): SkillsConfig {
-  return { enabled: true, alwaysDraftPr: false, commitPlanHtml: false, planStorage: "repository" as const, grillFirstKinds: [], defaultSkillEnabled: false, globalInstall: false, skills: {}, generation: 3, generationAt: NOW - 100_000, ...over };
+  return { enabled: true, alwaysDraftPr: false, pullRequestSkillMarkdown: null, commitPlanHtml: false, planStorage: "repository" as const, grillFirstKinds: [], defaultSkillEnabled: false, globalInstall: false, skills: {}, generation: 3, generationAt: NOW - 100_000, ...over };
 }
 
 const acks = (m: Record<string, number> = {}): Map<string, number> => new Map(Object.entries(m));
@@ -291,19 +292,49 @@ test("pendingReloads reaches zero once everyone has acked", () => {
   assert.equal(pendingReloads(sessions, acks({ "a-c1": 3 }), mkCfg()), 0);
 });
 
-test("a Gemini session is owed `/skills reload` in a terminal and nothing on the embedded runtime", () => {
-  // `gemini --acp` 0.72.1 has no `/skills` command, so the line would reach the model as a
-  // prompt. An embedded session reads the directory at its next launch instead.
+test("a Gemini session on agy acp is owed no reload: it reads its skills when it next opens", () => {
+  // agy acp has no `/skills` command, so the line would reach the model as a prompt.
   const transcript = HARNESSES.gemini.transcript!;
   const locate = transcript.locate;
-  transcript.locate = () => "/tmp/gemini-chat.jsonl";
+  transcript.locate = () => "/tmp/agy-transcript.jsonl";
   try {
-    const terminal = mkSession({ id: "gemini-terminal", agent: "gemini", runtime: "terminal", hooksSeen: false });
     const embedded = mkSession({ id: "gemini-sdk", agent: "gemini", runtime: "sdk", terminals: [], hooksSeen: false });
-    assert.equal(pendingReloads([terminal, embedded], acks(), mkCfg()), 1);
-    assert.deepEqual(picked([terminal, embedded]), ["gemini-terminal"]);
-    assert.deepEqual(HARNESSES.gemini.skills?.reloadRuntimes, ["terminal"]);
+    assert.equal(pendingReloads([embedded], acks(), mkCfg()), 0);
+    assert.deepEqual(picked([embedded]), []);
+    assert.equal(HARNESSES.gemini.skills?.reloadCommand, null);
   } finally {
     transcript.locate = locate;
   }
+});
+
+test("an embedded Claude SDK session is owed no reload: it watches its skill folders live", () => {
+  // Regression for issue #2361: SDK sessions have no pane for `/reload-skills`, and Claude Code
+  // 2.1.341+ watches its skill folders live. Counting or selecting them would promise a reload
+  // the pane-only reloader never sends.
+  const embedded = mkSession({
+    id: "claude-sdk",
+    agent: "claude",
+    runtime: "sdk",
+    terminals: [],
+    hooksSeen: true,
+    startedAt: 0,
+  });
+  assert.equal(pendingReloads([embedded], acks(), mkCfg()), 0);
+  assert.deepEqual(picked([embedded]), []);
+});
+
+test("an embedded Pi SDK session is owed no reload: SDK prompt() does not run /reload", () => {
+  const embedded = mkSession({
+    id: "pi-sdk",
+    agent: "pi",
+    runtime: "sdk",
+    terminals: [],
+    hooksSeen: false,
+    instrumented: false,
+    startedAt: 0,
+  });
+  withPiTranscriptPath("/tmp/pi-sdk.jsonl", () => {
+    assert.equal(pendingReloads([embedded], acks(), mkCfg()), 0);
+    assert.deepEqual(picked([embedded]), []);
+  });
 });

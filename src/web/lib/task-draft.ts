@@ -91,6 +91,12 @@ export type DispatchDraft = {
    * task, null explicitly opts out, and an id selects that published Workflow.
    */
   workflowId: string | null | undefined;
+  /** Optional work stream membership (`null` = Default). */
+  workStreamId: string | null;
+  /** UI hint: true while `workStreamId` was preselected from the active Fleet filter. */
+  workStreamSeeded?: boolean;
+  /** True when the operator explicitly chose or reset to Default so reopening preserves that choice. */
+  workStreamExplicitDefault?: boolean;
   planStorage?: "repository" | "local" | null;
   /**
    * Grill me first. Undefined follows the kind's default on Settings -> Tasks (the daemon pins
@@ -103,6 +109,8 @@ export type DispatchDraft = {
   dependencies: TaskDependencyInput[];
   /** Images dropped on the task box; sent as paths appended to the intent. */
   attachments: PendingAttachment[];
+  /** A native voice write follows this draft across close and reopen. */
+  voiceWrite?: { claim: string; status: "pending" | "unknown" };
 };
 
 export const EMPTY_DISPATCH_DRAFT: DispatchDraft = {
@@ -129,6 +137,7 @@ export const EMPTY_DISPATCH_DRAFT: DispatchDraft = {
   personaId: "",
   callSign: "",
   workflowId: undefined,
+  workStreamId: null,
   grillFirst: undefined,
   enabled: true,
   dependencies: [],
@@ -146,6 +155,30 @@ export const EMPTY_DISPATCH_DRAFT: DispatchDraft = {
  */
 export function parseLabelInput(raw: string): string[] {
   return normalizeLabels(raw.split(/[,\n]/));
+}
+
+/** New labels need a spoken label request and a corresponding whole phrase.
+ * Keep earlier labels unless the speaker asked to remove or replace them. */
+export function voiceLabelInput(current: string, proposed: string, speech: string): string | undefined {
+  const request = /\b(?:labels?|tags?)\b([\s\S]*)/iu.exec(speech);
+  if (!request) return;
+  const words = (text: string) => " " + text.toLowerCase().replace(/[^\p{L}\p{N}_-]+/gu, " ").trim() + " ";
+  const spoken = words(request[1]!);
+  const next = parseLabelInput(proposed);
+  const existing = parseLabelInput(current);
+  if (next.some(label => !existing.includes(label) &&
+    (!words(label).trim() || !spoken.includes(words(label))))) return;
+  // Bind destructive verbs to the label noun. "Label it auth and remove
+  // dead code" describes a task, not a request to discard earlier labels.
+  const prefix = speech.slice(0, request.index).trimEnd();
+  if (/\b(?:clear|replace|change|remove|delete|only)(?:\s+(?:the|all|existing|current))*$/iu.test(prefix) ||
+      /^\s+(?:it\s+)?(?:only|instead)\b/iu.test(request[1]!)) return next.join(", ");
+  const removal = /\b(?:remove|delete)\s+(?:the\s+)?([^,.!?]+)$/iu.exec(prefix);
+  if (removal && existing.some(label => words(label) === words(removal[1]!))) {
+    return existing.filter(label => words(label) !== words(removal[1]!)).join(", ");
+  }
+  if (!next.length) return;
+  return parseLabelInput([...existing, ...next].join(", ")).join(", ");
 }
 
 /** The Grill me first pin a task holds, as the form reads it: none on a kind that lacks it. */
@@ -196,6 +229,7 @@ export function draftFromTask(t: Task): DispatchDraft {
     personaId: t.personaId ?? "",
     callSign: t.callSign ?? "",
     workflowId: t.workflowId,
+    workStreamId: t.workStreamId ?? null,
     planStorage: t.kind === "plan" ? t.planPolicy?.storage ?? "repository" : undefined,
     // A pin reads back as a choice; a kind without Grill me first has none, so switching the
     // editor to a kind with it shows that kind's Settings default until the box is touched.
@@ -239,6 +273,7 @@ export function draftsEqual(a: DispatchDraft, b: DispatchDraft): boolean {
     a.personaId === b.personaId &&
     a.callSign === b.callSign &&
     a.workflowId === b.workflowId &&
+    a.workStreamId === b.workStreamId &&
     a.planStorage === b.planStorage &&
     a.grillFirst === b.grillFirst &&
     a.enabled === b.enabled &&
@@ -343,6 +378,9 @@ export function taskUpdatePatch(task: Task, draft: DispatchDraft, intent: string
   const becomesPlan = draft.kind === "plan" && task.kind !== "plan";
   if (draft.workflowId !== undefined && (becomesPlan || draft.workflowId !== task.workflowId)) {
     patch.workflowId = draft.workflowId;
+  }
+  if (draft.workStreamId !== (task.workStreamId ?? null)) {
+    patch.workStreamId = draft.workStreamId;
   }
   if (
     draft.kind === "plan"

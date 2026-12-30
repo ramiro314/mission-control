@@ -1,10 +1,12 @@
-import { useEffect, useImperativeHandle, useRef, useState } from "react";
+import { useEffect, useImperativeHandle, useRef, useState, type ReactNode } from "react";
+import { Bot, ChevronDown, Terminal } from "lucide-react";
 import type { Session } from "@shared/types.ts";
 import type { TerminalBackendId, TerminalTargetView } from "@shared/terminal.ts";
 import { AGENT_IDENTITY } from "@shared/agent.ts";
 import { agentLaunchAction, agentLaunchBlockedReason, shellLaunchBlockedReason } from "@shared/session-launch.ts";
 import { useTerminalTargets } from "../lib/terminalTargets.ts";
 import { api } from "../lib/api.ts";
+import { Icon } from "./Icon.tsx";
 import { Keycap } from "./Keycap.tsx";
 import { Tooltip } from "./Tooltip.tsx";
 
@@ -112,7 +114,7 @@ function Launcher({
   ref,
 }: {
   label: string;
-  glyph: string;
+  glyph: ReactNode;
   action: "terminal" | "agent";
   /** Why this cannot be used, as a sentence, or null when it can. */
   blocked: string | null;
@@ -213,13 +215,15 @@ function Launcher({
           disabled={Boolean(blocked)}
           onClick={() => setOpen((value) => !value)}
         >
-          <span className="launch-glyph-lead" aria-hidden>{glyph}</span>
+          <span className="launch-glyph-lead" aria-hidden="true">{glyph}</span>
           <Keycap action={action} />
           {/* In a span so the console detail's tab-strip ladder can take the word back when
               that row runs out of width, leaving the glyph and this button's accessible
               name. See `detailTabsLadder.ts`; in every other host the span is inert. */}
           <span className="launch-word">{label}</span>
-          <span className="launch-caret" aria-hidden>▾</span>
+          <span className="launch-caret" aria-hidden="true">
+            <Icon icon={ChevronDown} size="xs" />
+          </span>
         </button>
       </Tooltip>
       {open && (
@@ -331,7 +335,7 @@ export function SessionLaunchers({
       <Launcher
         ref={terminalRef}
         label="Terminal"
-        glyph="❯_"
+        glyph={<Icon icon={Terminal} size="sm" />}
         action="terminal"
         blocked={noCheckout}
         heading="Open a shell in the worktree with"
@@ -343,7 +347,9 @@ export function SessionLaunchers({
       {action === "focus" ? (
         <Tooltip label={`Go to the terminal ${agentLabel} is running in`}>
           <button type="button" className="launch-btn launch-agent" onClick={() => void focusPane()}>
-            <span className="launch-glyph-lead" aria-hidden>◆</span>
+            <span className="launch-glyph-lead" aria-hidden="true">
+              <Icon icon={Bot} size="sm" />
+            </span>
             <Keycap action="agent" />
             <span className="launch-word">{agentLabel}</span>
           </button>
@@ -352,7 +358,7 @@ export function SessionLaunchers({
         <Launcher
           ref={agentRef}
           label={agentLabel}
-          glyph="◆"
+          glyph={<Icon icon={Bot} size="sm" />}
           action="agent"
           blocked={null}
           heading={`${agentLabel} · resume this conversation in`}
@@ -362,7 +368,9 @@ export function SessionLaunchers({
       ) : (
         <Tooltip label={agentBlocked ?? "this session is unavailable"}>
           <button type="button" className="launch-btn launch-agent" disabled>
-            <span className="launch-glyph-lead" aria-hidden>◆</span>
+            <span className="launch-glyph-lead" aria-hidden="true">
+              <Icon icon={Bot} size="sm" />
+            </span>
             <Keycap action="agent" />
             <span className="launch-word">{agentLabel}</span>
           </button>

@@ -1,10 +1,10 @@
-import { MISSION_PI_DISPATCH_INSTRUCTIONS_ENV } from "@shared/harness-runtime.mjs";
+import { MISSION_PI_DISPATCH_INSTRUCTIONS_ENV, stateDir } from "@shared/harness-runtime.mjs";
 import { operatorInputGuidance } from "../ask-channel-prompt.ts";
 import { claudeAdvisorEnvironment } from "./claude/advisor-environment.ts";
 import { piHooks } from "./pi/hooks.ts";
-import { claudeResumeTools, codexResumeTools, geminiResumeStandingInstructions, geminiResumeTools, piResumeTools } from "./resume-tools.ts";
+import { claudeResumeTools, codexResumeTools, geminiResumeTools, piResumeTools } from "./resume-tools.ts";
 import { AGENT_TYPES } from "@shared/types.ts";
-import type { AgentType, PermissionMode, Session } from "@shared/types.ts";
+import type { AgentType, PermissionMode, Session, SessionRuntime } from "@shared/types.ts";
 import { HARNESS_CAPABILITIES } from "@shared/harness-capabilities.ts";
 import { MODEL_CATALOG } from "@shared/model.ts";
 import { resolveBinSpec } from "./bin.ts";
@@ -49,15 +49,22 @@ import { piControl } from "./pi/control.ts";
 import { discoverConfiguredPiModels } from "./pi/model-catalog.ts";
 import { piSdk } from "./pi/sdk.ts";
 import { geminiTranscript } from "./gemini/transcript.ts";
-import { geminiHooks } from "./gemini/hooks.ts";
 import { geminiDetect } from "./gemini/detect.ts";
 import { geminiBin } from "./gemini/bin.ts";
 import { geminiControl } from "./gemini/control.ts";
 import { geminiTui } from "./gemini/tui.ts";
-import { discoverGeminiModels } from "./gemini/model-catalog.ts";
+import { AGY_SHIPPED_MODELS, discoverAgyModels } from "./gemini/model-catalog.ts";
 import { geminiSdk } from "./gemini/sdk.ts";
-import { geminiUsage } from "./gemini/usage.ts";
 import { resolveBinPath } from "../util/exec.ts";
+import { createFactorySdk } from "../factory-droid/sdk.ts";
+import { factoryTranscript } from "../factory-droid/transcript.ts";
+import { discoverFactoryModels, factoryBin, factoryDispatchEnabled } from "./factory.ts";
+import {
+  claudeReplyProvider,
+  codexReplyProvider,
+  geminiReplyProvider,
+  piReplyProvider,
+} from "./reply-provider.ts";
 
 // The registry of agent harnesses. Extend this; do not start a parallel list.
 //
@@ -110,24 +117,6 @@ function claudeResumeModeArgs(mode: PermissionMode | null): string[] {
   return [...spec.launchArgs(mode)];
 }
 
-/**
- * The four permission modes that map cleanly onto Gemini CLI's `--approval-mode` flag
- * (`default`, `auto_edit`, `plan`, `yolo`). Any mode outside this allowlist (e.g. a
- * Claude-only `dontAsk` or a Codex profile) rides as no flag rather than guessing.
- */
-const GEMINI_MODES: ReadonlySet<PermissionMode> = new Set([
-  "default",
-  "acceptEdits",
-  "plan",
-  "bypassPermissions",
-]);
-
-export function geminiResumeModeArgs(mode: PermissionMode | null): string[] {
-  const spec = HARNESS_CAPABILITIES.gemini.permissionModes;
-  if (!mode || !spec?.launchArgs || !GEMINI_MODES.has(mode)) return [];
-  return [...spec.launchArgs(mode)];
-}
-
 export const HARNESSES: Record<AgentType, Harness> = {
   claude: {
     resumeTools: claudeResumeTools,
@@ -171,6 +160,7 @@ export const HARNESSES: Record<AgentType, Harness> = {
     // Stream-json stdin embedded, a pane paste in a terminal: neither has a byte ceiling.
     turnOne: { sdk: DRIVER_TURN_ONE, terminal: PASTE_TURN_ONE },
     terminalInputGuidance: null,
+    replyProvider: claudeReplyProvider,
   },
   // `hooks` was null here, as a statement rather than a gap - "Codex pushes nothing at
   // us". The spike that was supposed to test that claim did, and refuted it: Codex takes
@@ -237,6 +227,7 @@ export const HARNESSES: Record<AgentType, Harness> = {
     turnOne: { sdk: DRIVER_TURN_ONE, terminal: PASTE_TURN_ONE },
     // Carry the full request format in turn one. The startup hook supplies the Plan Mode rule.
     terminalInputGuidance: async () => ({ turnOneSuffix: `\n\n${operatorInputGuidance()}` }),
+    replyProvider: codexReplyProvider,
   },
   // Pi (`@earendil-works/pi-coding-agent`), the Phase 5 acceptance harness. The mirror image
   // of Codex on this axis: `hooks: null` (pi pushes nothing - its extensions are in-process
@@ -305,39 +296,54 @@ export const HARNESSES: Record<AgentType, Harness> = {
         },
       };
     },
+    replyProvider: piReplyProvider,
   },
   gemini: {
     resumeTools: geminiResumeTools,
-    resumeStandingInstructions: geminiResumeStandingInstructions,
     ...HARNESS_CAPABILITIES.gemini,
     transcript: geminiTranscript,
     // No History reader yet: implementing this slot is all Gemini needs to appear in History.
     history: null,
-    // The chat file both runtimes write is the one ledger writer; `geminiSdk` reports a
-    // turn's tokens for the card only, with no `turnId`, so no request is counted twice.
-    usage: geminiUsage,
-    hooks: geminiHooks,
+    // `geminiSdk` writes each turn's tokens to the ledger itself (a `turnId` per agy reply), so
+    // there is no second, file-reading writer to count a request twice.
+    usage: null,
+    hooks: null,
     detect: geminiDetect,
     bin: geminiBin,
     models: {
-      shipped: MODEL_CATALOG.gemini,
-      discover: (signal) => discoverGeminiModels(resolveAgentBin("gemini"), { signal }),
+      shipped: AGY_SHIPPED_MODELS,
+      discover: (signal) => discoverAgyModels(resolveAgentBin("gemini"), { signal }),
     },
     tui: geminiTui,
     control: geminiControl,
-    // `gemini --acp`, the Agent Client Protocol over stdio. A transferred session reopens in a
-    // terminal through `resume` below, with the same session id the driver bound.
+    // `agy acp --disable-telemetry`, the Agent Client Protocol over stdio. There is no terminal
+    // runtime: a conversation reopens through the driver's `session/resume`.
     sdk: geminiSdk,
-    resume: {
-      argv: (agentSessionId, permissionMode) => [
-        "--resume",
-        agentSessionId,
-        ...geminiResumeModeArgs(permissionMode),
-      ],
-    },
+    resume: null,
     advisorEnvironment: null,
     turnOne: { sdk: DRIVER_TURN_ONE, terminal: PASTE_TURN_ONE },
     terminalInputGuidance: null,
+    replyProvider: geminiReplyProvider,
+  },
+  factory: {
+    ...HARNESS_CAPABILITIES.factory,
+    resumeTools: async () => { throw new Error("Factory Droid does not hand off to a terminal."); },
+    transcript: factoryTranscript,
+    // No History reader yet: implementing this slot is all Factory Droid needs to appear in History.
+    history: null,
+    usage: null,
+    hooks: null,
+    detect: { commands: [], argvSignatures: [], background: { subcommands: [], flags: [] } },
+    bin: factoryBin,
+    models: { shipped: [], discover: discoverFactoryModels },
+    tui: null,
+    control: { kind: "stream-json" },
+    sdk: createFactorySdk({ enabled: factoryDispatchEnabled, stateDir, binary: () => resolveBinSpec(factoryBin) }),
+    resume: null,
+    advisorEnvironment: null,
+    turnOne: { sdk: DRIVER_TURN_ONE, terminal: PASTE_TURN_ONE },
+    terminalInputGuidance: null,
+    replyProvider: null,
   },
 };
 
@@ -375,6 +381,11 @@ export function allHarnesses(): Harness[] {
 /** A session's transcript capability, or null when its harness records nothing readable. */
 export function transcriptFor(session: Pick<Session, "agent">): TranscriptSpec | null {
   return HARNESSES[session.agent].transcript;
+}
+
+/** Only compare text after the caller has identified a delivery by its receipt or send boundary. */
+export function matchesDeliveredText(session: Pick<Session, "agent">, sent: string, recorded: string): boolean {
+  return sent.trim() === recorded.trim() || transcriptFor(session)?.matchesUserMessage?.(sent, recorded) === true;
 }
 
 /** A session's durable request-usage capability, if its harness records one locally. */
@@ -447,6 +458,31 @@ export async function resumeArgvFor(
 }
 
 /**
+ * Whether this harness on `runtime` can detect the Foreman Complete boundary.
+ *
+ * The capability-only half of `foremanAutomationAuthorized`, shared with Workflow launch
+ * and binding guards so pre-session dispatch checks and live-session checks agree on the
+ * same two-arm rule:
+ *
+ *  - Embedded (`sdk`) sessions are instrumented by construction through the driver's
+ *    `state` / `turn_done` stream, so `harness.hooks` is the wrong question; they need a
+ *    work queue and a driver that can surface requests (`answersRequests`).
+ *  - Terminal (`terminal`) sessions need a work queue and a hook spec (`harness.hooks`).
+ */
+export function foremanCompleteSupported(agent: AgentType, runtime: SessionRuntime): boolean {
+  const harness = HARNESSES[agent];
+  if (!harness.workQueue) return false;
+  if (harness.workQueue.runtimes && !harness.workQueue.runtimes.includes(runtime)) return false;
+  // An embedded session is instrumented by construction - but Foreman must also be able to
+  // ANSWER it, and a driver that cannot surface its harness's questions would hand back a
+  // session stopped somewhere nobody can reach. `answersRequests` is where that is declared;
+  // see `SdkSpec`. A build with no driver for this harness answers false here too, which is
+  // the honest reading of a stored `sdk` runtime it can no longer serve.
+  if (runtime === "sdk") return harness.sdk?.answersRequests === true;
+  return harness.hooks !== null;
+}
+
+/**
  * Whether Foreman may automate this session.
  *
  * TWO ARMS, split by RUNTIME rather than by agent, and the split is the whole of it: the
@@ -472,17 +508,10 @@ export async function resumeArgvFor(
  * The human-visible half of the same decision is `workQueueBlockedReason`.
  */
 export function foremanAutomationAuthorized(session: Session): boolean {
-  const harness = HARNESSES[session.agent];
-  if (!harness.workQueue) return false;
-  if (harness.workQueue.runtimes && !harness.workQueue.runtimes.includes(session.runtime)) return false;
-  // An embedded session is instrumented by construction - but Foreman must also be able to
-  // ANSWER it, and a driver that cannot surface its harness's questions would hand back a
-  // session stopped somewhere nobody can reach. `answersRequests` is where that is declared;
-  // see `SdkSpec`. A build with no driver for this harness answers false here too, which is
-  // the honest reading of a stored `sdk` runtime it can no longer serve.
-  if (session.runtime === "sdk") return harness.sdk?.answersRequests === true;
-  if (!harness.hooks) return false;
-  return harness.hooks.scope === "machine" || session.hooksSeen;
+  if (!foremanCompleteSupported(session.agent, session.runtime)) return false;
+  if (session.runtime === "sdk") return true;
+  const hooks = HARNESSES[session.agent].hooks;
+  return hooks !== null && (hooks.scope === "machine" || session.hooksSeen);
 }
 
 /**

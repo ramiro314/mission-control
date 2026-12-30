@@ -1,6 +1,7 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { SetupChecksSnapshot } from "../../src/shared/setup-catalog.ts";
+import { waitForDashboardReady } from "../fixtures/dashboard-ready.ts";
 import { expect, test } from "../fixtures/test.ts";
 import { expectRowStatus, setupRow } from "../fixtures/setup-panel.ts";
 
@@ -18,13 +19,14 @@ test("Factory Droid readiness follows its own switch in an open Setup panel", as
     const result = await page.request.put(`${daemon.baseURL}/api/feature-flags`, { data: body });
     expect(result.ok()).toBe(true);
   };
-  // Factory must remain outside the dispatch request contract in both flag states.
+  // Readiness must not release Factory Dispatch in either flag state.
   const checkDispatchRefused = async () => {
     const response = await page.request.post(`${daemon.baseURL}/api/tasks`, { data: {
       repoRoot: daemon.repo, title: "Factory preview must not dispatch", intent: "Fixture only", agent: "factory",
+      kind: "document", workflowId: null,
     } });
     expect(response.status()).toBe(400);
-    expect(await response.text()).toContain("agent");
+    expect(await response.text()).toContain("Factory Droid is unavailable");
   };
   await expect(family).toHaveCount(0);
   await checkDispatchRefused();
@@ -69,6 +71,7 @@ for (const enabled of [false, true]) {
     const snapshot = await checks.json() as SetupChecksSnapshot;
     expect(snapshot.rows.some(({ rowId }) => rowId.source === "dependency" && rowId.id === "factory-droid-cli"))
       .toBe(enabled);
+    await waitForDashboardReady(page);
     await page.getByRole("button", { name: "Dispatch" }).click();
     const dialog = page.getByRole("dialog", { name: "Dispatch an agent" });
     const agent = dialog.getByRole("combobox", { name: "Agent", exact: true });

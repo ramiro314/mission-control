@@ -1,10 +1,12 @@
 import {
   WORKFLOW_LIMITS,
+  freshReviewNextStep,
   manualWorkflowTriggerRequestId,
   workflowRunGaveUp,
   workflowRunHasNoRepairsLeft,
   workflowRunIsOpen,
   type WorkflowBindingState,
+  type WorkflowDelivery,
   type WorkflowRun,
   type WorkflowCompletionPolicy,
   type WorkflowInspectorGateState,
@@ -13,7 +15,7 @@ import {
   type WorkflowRunStatus,
   type WorkflowSubmission,
 } from "@shared/workflow.ts";
-import { isRepositoryCaptureSpaceCode, WORKFLOW_OPERATOR_DECISION_REFRESH_PHASE, workflowCaptureFailure,
+import { isRetryableRepositoryCaptureCode, isRepositoryCaptureSpaceCode, WORKFLOW_OPERATOR_DECISION_REFRESH_PHASE, workflowCaptureFailure,
   workflowRunPhaseRecognized, type WorkflowRunPhase } from "@shared/workflow-lifecycle.ts";
 import { WAIT_FOR_CI_BLOCK_CODES, type WaitForCiBlockCode } from "@shared/wait-for-ci.ts";
 
@@ -50,9 +52,13 @@ export const WORKFLOW_PHASE_RECOVERY = {
   pr_handoff: "resume",
   pr_handoff_prepare_error: "resume",
   preflight_refinement_exhausted: "resume",
+  pull_request_draft_preflight: "resume",
+  pull_request_draft_preflight_exhausted: "resume",
+  pull_request_draft_capture: "resume",
   reattached_resubmit_required: "resume",
   resumption_failed: "resume",
   round_limit: "dismiss",
+  judge_repair_limit: "decision",
   session_action: "resume",
   session_action_blocked: "resume",
   session_action_capture: "resume",
@@ -92,6 +98,39 @@ export const WORKFLOW_PHASE_RECOVERY = {
   ci_checks_truncated: "retry",
 } satisfies Record<WorkflowRunPhase, PhaseRecovery>;
 
+// The delivery row persists the guard's exact error, including String(error) for
+// publication exceptions. Unknown failures (including pane errors) remain retryable.
+export const REVIEW_REQUIRED = {
+  checkoutChanged: "The checkout changed after review. Submit a fresh review before publishing.",
+  unverified: "The reviewed checkout could not be verified. Submit a fresh review before publishing.",
+  obsolete: "Obsolete PR writing instructions. Start a fresh review.",
+  baseChanged: "The intended pull request base changed since review. Submit a fresh review before publishing.",
+  scopeChanged: "The reviewed work belongs to a different work episode or checkout. Start a fresh review.",
+  missingBase: "The reviewed pull request base could not be recovered. Submit a fresh review.",
+  missingCheckout: "The reviewed pull request checkout could not be recovered. Submit a fresh review.",
+  missingScope: "The reviewed publication scope could not be recovered. Submit a fresh review.",
+  missingLegacyCheckout: "The reviewed checkout could not be recovered. Submit a fresh review.",
+} as const;
+
+export function freshReviewCause(error: string | null): string | undefined {
+  switch (error?.replace(/^Error: /, "")) {
+    case REVIEW_REQUIRED.checkoutChanged: return "The checkout changed after review.";
+    case REVIEW_REQUIRED.unverified: return "The reviewed checkout could not be verified.";
+    case REVIEW_REQUIRED.obsolete: return "The pull request instructions are obsolete.";
+    case "required_skill_invocation_stale": return "The required skill command changed.";
+    case "pull_request_review_missing": return "This packet has no current pull request review.";
+    case REVIEW_REQUIRED.baseChanged:
+      return "The pull request base changed after review.";
+    case REVIEW_REQUIRED.scopeChanged:
+    case REVIEW_REQUIRED.missingBase:
+    case REVIEW_REQUIRED.missingCheckout:
+    case REVIEW_REQUIRED.missingScope:
+    case REVIEW_REQUIRED.missingLegacyCheckout:
+      return "The saved review no longer identifies this publication.";
+    default: return undefined;
+  }
+}
+
 export interface WorkflowRecoveryContext {
   status: WorkflowRunStatus;
   phase: string;
@@ -108,10 +147,11 @@ export interface WorkflowRecoveryContext {
   gate: WorkflowInspectorGateState | null;
   completionPolicy: WorkflowCompletionPolicy | null;
   bindingHasOtherRun: boolean;
-  captureNeedsSpace?: boolean;
+  captureRetryAvailable?: boolean;
   /** The current block owns a prepared, unsent Inspector feedback packet. */
   recoverableInspectorFeedback?: boolean;
   credentialRepairRequired?: boolean;
+  inspectorNeedsSnapshot?: boolean;
   /**
    * The current block is a `session_lost` session action the run can observe again.
    *
@@ -120,15 +160,17 @@ export interface WorkflowRecoveryContext {
    * rounds were used up was `cancel`.
    */
   recoverableSessionAction?: boolean;
-  /** The block is a session action whose packet was refused, so `retry` re-sends it once with no
-   * round spent. See `WorkflowStore.recoverableRefusedSessionAction`. */
-  redeliverableSessionAction?: boolean;
+  /** Only the packet linked to the current blocked action can determine recovery. */
+  refusedSessionAction?: Pick<WorkflowDelivery, "freshReviewCause">;
+  recheckablePullRequest?: boolean;
 }
 
-export function repositoryCaptureNeedsSpace(run: Pick<WorkflowRun, "status" | "currentPhase" | "gateState">): boolean {
+export function repositoryCaptureRetryAvailable(run: Pick<WorkflowRun, "status" | "currentPhase" | "gateState">,
+  explicit = true): boolean {
   if (run.status !== "blocked" || (run.currentPhase !== "capture_error" && run.currentPhase !== "round_limit")) return false;
   const code = workflowCaptureFailure({ status: run.status, phase: run.currentPhase, gateState: run.gateState ?? null })?.code;
-  return isRepositoryCaptureSpaceCode(code);
+  // A replay of the original trigger must not restart an unstable checkout.
+  return explicit ? isRetryableRepositoryCaptureCode(code) : isRepositoryCaptureSpaceCode(code);
 }
 
 export function supportsRepositoryCaptureRetry(bindingId: string, submission: NonNullable<WorkflowRecoveryContext["latest"]>) {
@@ -137,8 +179,8 @@ export function supportsRepositoryCaptureRetry(bindingId: string, submission: No
       || manualWorkflowTriggerRequestId(bindingId, submission.triggerKey) !== null)));
 }
 
-export function canGrantRepairBudget(run: Parameters<typeof workflowRunGaveUp>[0], captureNeedsSpace: boolean) {
-  return workflowRunGaveUp(run) || (captureNeedsSpace && workflowRunHasNoRepairsLeft(run));
+export function canGrantRepairBudget(run: Parameters<typeof workflowRunGaveUp>[0], captureRetryAvailable: boolean) {
+  return workflowRunGaveUp(run) || (captureRetryAvailable && workflowRunHasNoRepairsLeft(run));
 }
 
 /** Whether `retry` re-checks a session action blocked only because its session was away. */
@@ -203,8 +245,13 @@ export function projectWorkflowRecovery(c: WorkflowRecoveryContext): WorkflowRun
     return recovery;
   }
   recovery.operations.push("cancel");
-  if (!phaseKnown || !c.completionPolicy) return recovery;
+  if (!phaseKnown || !c.completionPolicy || c.phase === "judge_repair_limit") return recovery;
   const policy = WORKFLOW_PHASE_RECOVERY[c.phase as WorkflowRunPhase];
+  if (c.recheckablePullRequest) {
+    recovery.operations.push("retry");
+    recovery.primary = "retry";
+    return recovery;
+  }
   const decisionRefresh = c.phase === WORKFLOW_OPERATOR_DECISION_REFRESH_PHASE || c.externalDecisionRefresh;
   const inspectorOnly = !decisionRefresh && Boolean(c.gate && c.latest?.mode === "inspector_only");
   const withinBudget = c.round <= c.maxRepairRounds;
@@ -238,14 +285,15 @@ export function projectWorkflowRecovery(c: WorkflowRecoveryContext): WorkflowRun
   // Ahead of the round budget on purpose: re-observing an action whose session was briefly
   // away is not a repair round, so a run that has spent every round must still be offered it.
   // Resubmission stays listed beside it for the operator who wants fresh evidence instead.
-  const redelivery = c.status === "blocked" && c.redeliverableSessionAction === true;
+  const refused = c.status === "blocked" && active ? c.refusedSessionAction : undefined;
+  const redelivery = !!refused && !refused.freshReviewCause;
   if (active && (sessionActionRecheckAvailable(c) || redelivery)) {
     recovery.operations.push("retry");
     recovery.primary = "retry";
     recovery.triage = "retry";
     if (redelivery) recovery.redeliversSessionAction = true;
   }
-  if (policy === "retry" && infrastructureRecoveryAvailable(c, c.latest, c.attempts.some((a) => a.state === "error"))) {
+  if (policy === "retry" && !c.inspectorNeedsSnapshot && infrastructureRecoveryAvailable(c, c.latest, c.attempts.some((a) => a.state === "error"))) {
     recovery.operations.push("retry");
     if (c.credentialRepairRequired) return recovery;
     recovery.primary = "retry";
@@ -254,15 +302,16 @@ export function projectWorkflowRecovery(c: WorkflowRecoveryContext): WorkflowRun
     // report added to CI, say), a new round is the way on, so it is described as well.
     if (!waitForCiRetryPhase(c.phase)) return recovery;
   }
-  if (canGrantRepairBudget(c, Boolean(c.captureNeedsSpace)) && c.latest && active && (inspectorOnly || !c.external)
+  if (canGrantRepairBudget(c, Boolean(c.captureRetryAvailable)) && c.latest && active && (inspectorOnly || !c.external)
     && c.maxRepairRounds < WORKFLOW_LIMITS.repairRoundsMax) {
     recovery.operations.push("grant-rounds");
     recovery.primary = "grant-rounds";
     recovery.grantRounds = Math.min(2, WORKFLOW_LIMITS.repairRoundsMax - c.maxRepairRounds);
   }
-  if (active && !c.external && c.captureNeedsSpace && c.latest?.status === "failed" && supportsRepositoryCaptureRetry(c.bindingId, c.latest)) {
+  if (active && !c.external && c.captureRetryAvailable && c.latest?.status === "failed" && supportsRepositoryCaptureRetry(c.bindingId, c.latest)) {
     recovery.resubmit = {
       resuming: true, refusal: null, unchanged: null, captureSubmissionId: c.latest.id,
+      expectedSubmissionId: c.latest.id,
       requestId: manualWorkflowTriggerRequestId(c.bindingId, c.latest.triggerKey),
       freshRoundAvailable: withinBudget,
     };
@@ -276,7 +325,7 @@ export function projectWorkflowRecovery(c: WorkflowRecoveryContext): WorkflowRun
     && c.latest?.status === "failed" && c.latest.triggerSource === "manual"
     ? manualWorkflowTriggerRequestId(c.bindingId, c.latest.triggerKey) : null;
   const refusal = !active ? "The bound session is gone. Reattach the workflow to a live session in the same"
-      + " checkout to resume this run"
+      + " checkout for the same unfinished task or work unit, then submit evidence for a fresh review. Otherwise cancel the run."
     : c.external && !decisionRefresh ? "An externally sourced run cannot take a manual round"
     : !withinBudget && !unchangedRequestId ? "This run has used every repair round its binding allows"
     : !c.latest || !c.completionPolicy ? "The run's submission or immutable workflow version is unavailable"
@@ -285,7 +334,16 @@ export function projectWorkflowRecovery(c: WorkflowRecoveryContext): WorkflowRun
     resuming: c.status === "blocked", refusal,
     unchanged: policy === "repository" ? "repository" : policy === "snapshot" ? "snapshot" : null,
     requestId: unchangedRequestId,
+    expectedSubmissionId: c.latest?.id,
   };
+  if (refused?.freshReviewCause) {
+    recovery.retryRefusal = `${refused.freshReviewCause} ${freshReviewNextStep(refusal)}`;
+    if (!refusal) {
+      recovery.operations.push("resubmit");
+      recovery.primary = recovery.triage = "resubmit";
+    }
+    return recovery;
+  }
   if (recovery.primary || refusal || (c.status === "blocked" && policy === "decision")) return recovery;
   recovery.primary = recovery.resubmit.unchanged ? "resubmit-unchanged" : "resubmit";
   recovery.operations.push(recovery.primary);
