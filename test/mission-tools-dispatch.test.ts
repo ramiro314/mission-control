@@ -131,7 +131,6 @@ for (const agent of ["claude", "codex"] as const) {
       .replace(/"PATH"="[^"]*"/, '"PATH"="<PATH>"')
       .replace(/"GOCACHE"="(?:\\.|[^"\\])*"/, '"GOCACHE"="<GO_CACHE>"')
       .replace(/"MISSION_HOME"="[^"]*"/, '"MISSION_HOME"="<AGENT_HOME>"')
-      .replace(/"MISSION_AGENT_RUNTIME_DIR"="[^"]*"/, '"MISSION_AGENT_RUNTIME_DIR"="<AGENT_RUNTIME_DIR>"')
       .replace(/"MISSION_SCOUT_SUBMISSION_CREDENTIAL_FILE"="[^"]*"/,
         '"MISSION_SCOUT_SUBMISSION_CREDENTIAL_FILE"="<CREDENTIAL_FILE>"'));
     const serialized = JSON.stringify(stable, null, 2)

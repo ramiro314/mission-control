@@ -3,7 +3,7 @@
 // Written by `scripts/copilot-knowledge.ts` from `copilot/manifest.json` and the docs, recipes
 // and registries it names. Edit those and run `npm run copilot-knowledge`.
 
-/** Copilot's always-loaded knowledge digest, about 49320 estimated tokens. See `docs/copilot.md`. */
+/** Copilot's always-loaded knowledge digest, about 49229 estimated tokens. See `docs/copilot.md`. */
 export const COPILOT_DIGEST = `# Mission Control knowledge digest
 
 Generated from Mission Control's docs and code registries for this build by \`scripts/copilot-knowledge.ts\`. Cite a doc as \`docs/<file>.md#<anchor>\`. Anything this digest does not cover is in the docs: find it with \`copilot_search_docs\` and read it with \`copilot_read_doc\`.
@@ -1949,8 +1949,6 @@ Source: docs/worktrees-and-checks.md#settings--worktrees
 - The daemon will not start because port 7317 is already in use: \`docs/troubleshooting.md#the-daemon-will-not-start-because-port-7317-is-already-in-use\`
 - The daemon says the state home is already owned: \`docs/troubleshooting.md#the-daemon-says-the-state-home-is-already-owned\`
 - The desktop shell says the Mission Control service is not answering: \`docs/troubleshooting.md#the-desktop-shell-says-the-mission-control-service-is-not-answering\`
-- A launch fails with "Mission Control refused" a path: \`docs/troubleshooting.md#a-launch-fails-with-mission-control-refused-a-path\`
-- A launch fails because \`XDG_RUNTIME_DIR\` does not exist: \`docs/troubleshooting.md#a-launch-fails-because-xdg_runtime_dir-does-not-exist\`
 - Focus or Open in says "No graphical session is reachable": \`docs/troubleshooting.md#focus-or-open-in-says-no-graphical-session-is-reachable\`
 - \`make init\` says the native build tools are missing: \`docs/troubleshooting.md#make-init-says-the-native-build-tools-are-missing\`
 - Worktree release or cleanup is refused because \`lsof\` is missing: \`docs/troubleshooting.md#worktree-release-or-cleanup-is-refused-because-lsof-is-missing\`
@@ -2056,4 +2054,4 @@ Every guide \`copilot_search_docs\` and \`copilot_read_doc\` can open, by file. 
 `;
 
 /** The sha256 of `COPILOT_DIGEST`, hex. A run that pinned another hash is running older knowledge. */
-export const COPILOT_DIGEST_HASH = "1708df8225a121e6e1b9a68d9b0ac26aeb6e0a0fc3b4c97452dc9342f9fd73d4";
+export const COPILOT_DIGEST_HASH = "7b8f6db06312c3b5852331253c5821f1f86922975aa88af5060ac9d715a002fe";

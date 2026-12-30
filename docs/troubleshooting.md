@@ -45,28 +45,6 @@ unit. `journalctl --user -u mission-control` shows why the unit's daemon is not 
 window loads as soon as it does. To run the shell's own daemon instead, stop the unit with
 `systemctl --user stop mission-control`, then quit and reopen the shell.
 
-## A launch fails with "Mission Control refused" a path
-
-Each launch writes its wrapper script and disposable state home under
-`mission-control-agent-state`, and scout credentials under `mission-control-agent-capabilities`.
-Both live in `$XDG_RUNTIME_DIR/mission-control` on Linux and in the temp dir on macOS (see
-`MISSION_AGENT_RUNTIME_DIR` in [Configuration](configuration.md)). Mission Control refuses a root
-that is a symlink, is owned by another uid, or carries any group or other mode bits, because
-another local user could then swap a launch wrapper or read a credential. It never falls back to
-a different directory. The error names the path, its owner and its mode: check who created it,
-remove it, and retry. Mission Control recreates it with mode `0700`.
-
-## A launch fails because `XDG_RUNTIME_DIR` does not exist
-
-On Linux the agent runtime roots live in `$XDG_RUNTIME_DIR/mission-control`. logind creates
-`$XDG_RUNTIME_DIR` (usually `/run/user/<uid>`) at login and removes it when your last login
-session ends, unless lingering is enabled. A daemon that keeps running after you log out, such
-as one started in tmux over SSH, then loses every running agent's launch wrapper and state
-home, and every later launch fails with "Mission Control cannot create ...: XDG_RUNTIME_DIR
-(...) does not exist". Mission Control never creates that directory itself. Run
-`loginctl enable-linger` so it survives logout, or set `MISSION_AGENT_RUNTIME_DIR` to a private
-directory (see [Configuration](configuration.md)), then restart Mission Control.
-
 ## Focus or Open in says "No graphical session is reachable"
 
 On Linux the daemon gives every window it opens a display from its own environment or the
