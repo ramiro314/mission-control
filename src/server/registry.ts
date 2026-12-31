@@ -3646,7 +3646,14 @@ export class Registry extends EventEmitter {
     return recorded;
   }
 
-  private emitSession(s: Session): void {
+  /**
+   * `observeManaged: false` republishes the session without observing its managed episode and
+   * keeps the view it already had. Only the fork's agent-session refresh after a work-episode
+   * bind passes it (fork:session-history): that republish exists to carry the task summary's
+   * `agentSessionId`, and observing there would enroll the episode before upstream's own next
+   * session upsert, ahead of the checkout and provider the enrollment checks.
+   */
+  private emitSession(s: Session, { observeManaged = true }: { observeManaged?: boolean } = {}): void {
     // Wait bookkeeping writes SQLite, and must never stop a publish: a failure is logged, and the
     // wait is left to a later reading, `pruneAwaitings` or its own deadline.
     try {
@@ -3654,7 +3661,7 @@ export class Registry extends EventEmitter {
     } catch (err) {
       console.error(`[registry] could not judge the wait of session ${s.id}:`, err);
     }
-    s.managedEpisode = this.managedViewFor(s);
+    if (observeManaged) s.managedEpisode = this.managedViewFor(s);
     s.sessionControlEnabled = this.sessionControlEnabled(s.id);
     s.sessionInspectionOnly = !s.sessionControlEnabled && this.sessionControlEnabled(s.id, "read");
     s.sessionControlRequest = this.sessionControlRequests.get(s.id) ?? null;
@@ -10692,7 +10699,9 @@ export class Registry extends EventEmitter {
     if (next === current) return;
     this.tasks.set(taskId, next);
     this.emitEvent({ type: "task_upsert", task: next });
-    if (next.sessionId) this.resyncSessionTask(next.sessionId);
+    // Carries the summary's agentSessionId only: the managed episode enrolls on the session's
+    // next real upsert, as upstream's does (see `emitSession`).
+    if (next.sessionId) this.resyncSessionTask(next.sessionId, false, false);
   }
 
   /**
@@ -11924,7 +11933,7 @@ export class Registry extends EventEmitter {
    * Per-session rather than per-worktree because an assigned task binds to a single
    * session id, not to a directory that may hold several agents.
    */
-  private resyncSessionTask(id: string, forcePublish = false): void {
+  private resyncSessionTask(id: string, forcePublish = false, observeManaged = true): void {
     const observed = this.sessions.get(id);
     if (!observed) return;
     const s = { ...observed, terminals: this.launchedEmulatorTerminals(id, observed.terminals) };
@@ -11946,7 +11955,7 @@ export class Registry extends EventEmitter {
     ) return;
     const next = { ...s, name, task: summary, pendingReviews, foremanInvite, workspaceRoot: workspace.root, workspace: workspace.view };
     this.sessions.set(id, next);
-    this.emitSession(next);
+    this.emitSession(next, { observeManaged });
   }
 
   /**

@@ -395,12 +395,7 @@ test("it concludes with YOLO mode OFF - a human's merge lands a task just the sa
   assert.equal(f.registry.getTask(f.taskId)?.status, "done");
 });
 
-test("an agent that went away with NO merge still fails, exactly as before", (ctx) => {
-  // Fork (fork:session-history): binding the task re-sends its session, which enrolls a managed
-  // episode at once (upstream enrolls only on the next session upsert). These cases describe
-  // the unmanaged assigned-agent path, so keep managed completion off, as upstream's
-  // idle-transition close case does.
-  overrideFeatureFlag(ctx, "managed-session-completion", false);
+test("an agent that went away with NO merge still fails, exactly as before", () => {
   // The other half of the contract: this must not turn every orphaned task into a
   // success. `failed` keeps its meaning - ended with no outcome recorded.
   setShippingConfig({ closeSessionAfterMerge: false });
@@ -495,12 +490,7 @@ test("with the switch off, a merge leaves the session alone", () => {
   assert.ok(f.registry.getSession(f.id), "the session should still be here");
 });
 
-test("closing after merge records completion before it terminates the agent", async (t) => {
-  // Fork (fork:session-history): binding the task re-sends its session, which enrolls a managed
-  // episode at once (upstream enrolls only on the next session upsert). These cases describe
-  // the unmanaged assigned-agent path, so keep managed completion off, as upstream's
-  // idle-transition close case does.
-  overrideFeatureFlag(t, "managed-session-completion", false);
+test("closing after merge records completion before it terminates the agent", async () => {
   setShippingConfig({ closeSessionAfterMerge: true });
   const closeAttempted = deferred();
   let statusAtClose: string | undefined;
@@ -631,12 +621,7 @@ test("a merged idle session carrying queued work is not completed or closed", as
   assert.equal(f.registry.getSession(f.id)?.queue?.openCount, 1);
 });
 
-test("work resuming during the close probe cancels the pending session close", async (t) => {
-  // Fork (fork:session-history): binding the task re-sends its session, which enrolls a managed
-  // episode at once (upstream enrolls only on the next session upsert). These cases describe
-  // the unmanaged assigned-agent path, so keep managed completion off, as upstream's
-  // idle-transition close case does.
-  overrideFeatureFlag(t, "managed-session-completion", false);
+test("work resuming during the close probe cancels the pending session close", async () => {
   setShippingConfig({ closeSessionAfterMerge: true });
   const probeStarted = deferred();
   const releaseProbe = deferred();
@@ -673,12 +658,7 @@ test("work resuming during the close probe cancels the pending session close", a
   assert.equal(f.registry.getTask(f.taskId)?.status, "running");
 });
 
-test("a failed session close keeps the inferred completion reversible", async (t) => {
-  // Fork (fork:session-history): binding the task re-sends its session, which enrolls a managed
-  // episode at once (upstream enrolls only on the next session upsert). These cases describe
-  // the unmanaged assigned-agent path, so keep managed completion off, as upstream's
-  // idle-transition close case does.
-  overrideFeatureFlag(t, "managed-session-completion", false);
+test("a failed session close keeps the inferred completion reversible", async () => {
   setShippingConfig({ closeSessionAfterMerge: true });
   const closeAttempted = deferred();
   const f = fleet("s-close-failed", false, {
@@ -866,12 +846,7 @@ test("a reopened task stays running when its next idle turn is on an unmerged ep
 });
 
 
-test("managed merge completion closes regardless of the assigned-agent reuse setting", async (t) => {
-  // Fork (fork:session-history): binding the task re-sends its session, so a managed episode is
-  // enrolled before the checkout below exists and is never refused for it. Upstream enrolls on
-  // the worktree upsert, refuses the provider-less checkout, and so takes the worktree closure
-  // this case pins. With managed completion off no episode enrolls and the same path runs.
-  overrideFeatureFlag(t, "managed-session-completion", false);
+test("managed merge completion closes regardless of the assigned-agent reuse setting", async () => {
   setShippingConfig({ closeSessionAfterMerge: false });
   const killed: string[] = [];
   const f = fleet("s-managed-final", false, {

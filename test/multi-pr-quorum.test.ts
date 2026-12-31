@@ -694,11 +694,6 @@ test("a chat retains both checkouts and PR summaries after every repository merg
 test("restart excludes settled managed history while polling the ended episode until its original quorum settles", async () => {
   const { applyFeatureFlagIntent } = await import("../src/server/feature-flags/index.ts");
   const { confirmManagedShutdown, endManagedEpisode, observeManagedEpisode, managedEpisode } = await import("../src/server/managed-episodes.ts");
-  // Fork: fork:session-history's `refreshTaskAgentSession` enrolls the managed episode when the
-  // fixture binds its task, before this test can supply its checkout capability, and that early
-  // enrollment refuses the provider-less git checkout. Keep the flag off through the fixture so
-  // the explicit `observeManagedEpisode` below enrolls it, as upstream's fixture leaves it to.
-  applyFeatureFlagIntent({ kind:"flag", id:"managed-session-completion", enabled:false });
   const f = fixture("managed-reassignment");
   applyFeatureFlagIntent({ kind:"flag", id:"managed-session-completion", enabled:true });
   const original = f.registry.getTask(f.taskId)!;

@@ -46,7 +46,6 @@ import type { DiscoveredSession } from "../src/server/discovery/correlate.ts";
 import { mkMuxHandle, mkTask } from "./helpers/session-fixture.ts";
 import { pipelineCredentialFromDescriptor } from "./helpers/pipeline-credential.ts";
 import { tempDir } from "./temp-root.mjs";
-import { overrideFeatureFlag } from "./helpers/feature-flag-override.ts";
 
 type SdkSupervisor = import("../src/server/sdk/supervisor.ts").SdkSupervisor;
 type Session = import("../src/shared/types.ts").Session;
@@ -2228,12 +2227,7 @@ test("a commission persistence race does not strand local task cancellation", as
   assert.equal(registry.pipelineCommission(authoring.id)?.lifecycle, "settled");
 });
 
-test("cancelling implementation preserves the successful Engineer commission", async (t) => {
-  // Fork: these hosts have no managed episode. Upstream's fixture relied on no session publish
-  // after the episode binding; the fork's task agent-session refresh (session history) publishes
-  // one, and with `managed-session-completion` default-on that enrolls the host as a managed
-  // episode, as any later publish would upstream too. Turn the flag off to keep the scenario.
-  overrideFeatureFlag(t, "managed-session-completion", false);
+test("cancelling implementation preserves the successful Engineer commission", async () => {
   const taskId = "pipeline-post-handoff-cancel";
   const repoRoot = "/repo/post-handoff-cancel";
   const sessionId = `sdk:${taskId}`;
@@ -2663,12 +2657,7 @@ test("idle and merged SDK host evidence cannot complete a provider-owned pipelin
   assert.equal(task?.sessionId, sessionId);
 });
 
-test("an SDK host loss fails before its exact run exists and ignores a different run", (t) => {
-  // Fork: these hosts have no managed episode. Upstream's fixture relied on no session publish
-  // after the episode binding; the fork's task agent-session refresh (session history) publishes
-  // one, and with `managed-session-completion` default-on that enrolls the host as a managed
-  // episode, as any later publish would upstream too. Turn the flag off to keep the scenario.
-  overrideFeatureFlag(t, "managed-session-completion", false);
+test("an SDK host loss fails before its exact run exists and ignores a different run", () => {
   for (const projection of ["none", "different"] as const) {
     const registry = new Registry();
     new TaskManager(registry);
@@ -2701,12 +2690,7 @@ test("an SDK host loss fails before its exact run exists and ignores a different
   }
 });
 
-test("an SDK host loss after the exact provider run appears clears only the stale host", (t) => {
-  // Fork: these hosts have no managed episode. Upstream's fixture relied on no session publish
-  // after the episode binding; the fork's task agent-session refresh (session history) publishes
-  // one, and with `managed-session-completion` default-on that enrolls the host as a managed
-  // episode, as any later publish would upstream too. Turn the flag off to keep the scenario.
-  overrideFeatureFlag(t, "managed-session-completion", false);
+test("an SDK host loss after the exact provider run appears clears only the stale host", () => {
   const registry = new Registry();
   new TaskManager(registry);
   const link = {
@@ -2758,12 +2742,7 @@ test("a processed projection settles an SDK-hosted task with the provider pull r
   assert.equal(task?.sessionId, sessionId, "completion does not tear down the managed host");
 });
 
-test("cancelling a running SDK pipeline stops its managed host without a worktree", async (t) => {
-  // Fork: these hosts have no managed episode. Upstream's fixture relied on no session publish
-  // after the episode binding; the fork's task agent-session refresh (session history) publishes
-  // one, and with `managed-session-completion` default-on that enrolls the host as a managed
-  // episode, as any later publish would upstream too. Turn the flag off to keep the scenario.
-  overrideFeatureFlag(t, "managed-session-completion", false);
+test("cancelling a running SDK pipeline stops its managed host without a worktree", async () => {
   const registry = new Registry();
   const stopped: string[] = [];
   const supervisor = {
