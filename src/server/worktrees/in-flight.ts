@@ -12,11 +12,12 @@ function key(path: string): string {
 /**
  * Trees a creation path is making right now, before any row names them. The task overflow arm
  * and the check fallback both run `git worktree add` before their row records the path, and
- * the orphan sweep skips every path registered here, so it never removes a tree mid-creation.
+ * the unowned tree inventory skips every path registered here, so it never lists or discards a
+ * tree mid-creation.
  *
  * Each path is registered before `git worktree add` and cleared once its row names it or its
  * unwind removed the tree. In memory by design: after a crash nothing is in flight, and the
- * sweep's age grace covers a half-created tree until it is old enough to sweep.
+ * inventory's age grace covers a half-created tree until it is old enough to list.
  */
 export class InFlightTrees {
   private readonly paths = new Set<string>();
@@ -34,5 +35,5 @@ export class InFlightTrees {
   }
 }
 
-/** The daemon's one registry, shared by both creation paths and the sweep. */
+/** The daemon's one registry, shared by both creation paths and the unowned tree inventory. */
 export const inFlightTrees = new InFlightTrees();

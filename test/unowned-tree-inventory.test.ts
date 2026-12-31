@@ -5,24 +5,24 @@ import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, 
 import { join } from "node:path";
 import { tempDir } from "./temp-root.mjs";
 
-const home = tempDir("mission-orphan-sweep-");
+const home = tempDir("mission-unowned-inventory-");
 process.env.HARNESS_HOME = home;
 const { openDb, upsertTask } = await import("../src/server/db.ts");
 const { mkTask } = await import("./helpers/session-fixture.ts");
 const { CheckLeaseStore } = await import("../src/server/workflows/check-lease.ts");
 const { InFlightTrees } = await import("../src/server/worktrees/in-flight.ts");
-const { OrphanTreeSweep, ORPHAN_TREE_GRACE_MS, referencedTreePaths } = await import("../src/server/worktrees/orphan-sweep.ts");
-const { run, stubRun } = await import("../src/server/util/exec.ts");
+const { UnownedTreeInventory, UNOWNED_TREE_GRACE_MS, referencedTreePaths } = await import("../src/server/worktrees/unowned-trees.ts");
 const { setWorktreesConfig } = await import("../src/server/worktrees/config.ts");
 const { WorktreeClaimSchema } = await import("../src/shared/protocol.ts");
-type Deps = ConstructorParameters<typeof OrphanTreeSweep>[0];
+type Deps = ConstructorParameters<typeof UnownedTreeInventory>[0];
 type Occupancy = import("../src/server/worktrees/occupancy.ts").WorktreeOccupancy;
 
 after(() => rmSync(home, { recursive: true, force: true }));
 
-// What is at stake: a folder under `worktrees/` or `check-worktrees/` that no row names is
-// swept, but only when it is provably disposable. Removing a tree with work in it, one a row
-// still owns, one being created, or anything a symlink points at would lose an operator's work.
+// What is at stake: a folder under `worktrees/` or `check-worktrees/` that no row names is listed
+// in Worktrees > Unowned trees when it holds work, and nothing is ever removed without the
+// operator. Automatic worktree cleanup owns unattended removal, so an inspection deletes nothing,
+// and it never lists a tree a row still owns, one being created, or anything a symlink points at.
 
 function git(cwd: string, ...args: string[]): string {
   return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
@@ -30,7 +30,7 @@ function git(cwd: string, ...args: string[]): string {
 
 let fixtures = 0;
 
-/** A state home with both sweep directories and a source repository whose `main` is on origin. */
+/** A state home with both inspected directories and a source repository whose `main` is on origin. */
 function fixture() {
   const root = realpathSync(mkdtempSync(join(home, `case-${fixtures++}-`)));
   const stateHome = join(root, "state");
@@ -62,17 +62,14 @@ function addWorktree(f: Fixture, path: string, branch: string): string {
 const idle = async (paths: readonly string[]) =>
   new Map<string, Occupancy>(paths.map((path) => [path, { status: "known", occupants: [] }]));
 
-/** A sweep over the fixture, an hour in the future so every folder is past its grace. */
-function sweeper(f: Fixture, deps: Deps = {}) {
-  return new OrphanTreeSweep({
+/** An inventory over the fixture, an hour in the future so every folder is past its grace. */
+function inventory(f: Fixture, deps: Deps = {}) {
+  return new UnownedTreeInventory({
     directories: [f.worktrees, f.checks],
-    stateHome: f.stateHome,
     referencedPaths: () => [],
-    slotPaths: () => [],
-    sourceRepositories: () => [f.repo],
     inFlight: new InFlightTrees(),
     occupancy: idle,
-    now: () => Date.now() + 2 * ORPHAN_TREE_GRACE_MS,
+    now: () => Date.now() + 2 * UNOWNED_TREE_GRACE_MS,
     ...deps,
   });
 }
@@ -81,7 +78,13 @@ function branches(f: Fixture): string[] {
   return git(f.repo, "branch", "--format=%(refname:short)").split("\n").filter(Boolean);
 }
 
-test("removes a husk and a clean unreferenced worktree, and keeps and lists a dirty one", async () => {
+/** Uncommitted work in `path`, so the inventory keeps it. */
+function dirty(path: string): string {
+  writeFileSync(join(path, "notes.md"), "work in progress\n");
+  return path;
+}
+
+test("leaves a husk and a clean unreferenced worktree on disk and unlisted, and keeps and lists a dirty one", async () => {
   const f = fixture();
   // The Sep 26 shape: a `.git` file whose gitdir is gone, and empty directories.
   const husk = join(f.worktrees, "husk");
@@ -93,31 +96,24 @@ test("removes a husk and a clean unreferenced worktree, and keeps and lists a di
   writeFileSync(join(clean, "node_modules", "pkg", "index.js"), "x");
   mkdirSync(join(clean, "dist"));
   writeFileSync(join(clean, "dist", "out.js"), "x");
-  const dirty = addWorktree(f, join(f.checks, "dirty"), "harness/dirty");
-  writeFileSync(join(dirty, "notes.md"), "work in progress\n");
+  const kept = dirty(addWorktree(f, join(f.checks, "dirty"), "harness/dirty"));
 
-  const sweep = sweeper(f);
-  const result = await sweep.sweep();
+  const unowned = inventory(f);
+  const result = await unowned.inspect();
 
-  assert.deepEqual(result.removed.sort(), [clean, husk].sort());
-  assert.equal(existsSync(husk), false);
-  assert.equal(existsSync(clean), false);
-  assert.ok(!git(f.repo, "worktree", "list").includes(clean), "the clean tree's registration went with it");
-  assert.ok(!branches(f).includes("harness/clean"), "its harness branch was on origin, so it was deleted");
-  assert.deepEqual(result.kept.map((tree) => tree.path), [dirty]);
+  // Nothing is removed: automatic worktree cleanup owns that.
+  assert.ok(existsSync(join(husk, ".git")));
+  assert.ok(existsSync(join(clean, "node_modules", "pkg", "index.js")));
+  assert.ok(git(f.repo, "worktree", "list").includes(clean), "the clean tree is still registered");
+  assert.ok(branches(f).includes("harness/clean"));
+  assert.deepEqual(result.kept.map((tree) => tree.path), [kept]);
   assert.match(result.kept[0]!.reason, /uncommitted, untracked or ignored work/);
-  assert.ok(existsSync(join(dirty, "notes.md")), "the dirty tree's work is intact");
-
-  const observed = sweep.problems();
-  assert.equal(observed.firstSeen?.length, 1);
-  const problem = observed.firstSeen![0]!.problem(1_000);
-  assert.equal(problem.id, `dirty-orphan-folder:${dirty}:1000`);
-  assert.equal(problem.kind, "dirty-orphan-folder");
-  assert.equal(problem.bannered, true);
-  assert.deepEqual(problem.link, { target: "unowned-tree", path: dirty });
+  assert.deepEqual(unowned.kept(), [{ path: kept, reason: result.kept[0]!.reason }]);
+  assert.deepEqual(unowned.unreferenced().sort(), [clean, husk, kept].sort(), "the process scan still sees every one");
+  assert.ok(existsSync(join(kept, "notes.md")), "the dirty tree's work is intact");
 });
 
-test("the sweep applies the delete rule with the built-in regenerable directories only", async () => {
+test("the inventory applies the delete rule with the built-in regenerable directories only", async () => {
   const f = fixture();
   writeFileSync(join(f.repo, ".git", "info", "exclude"), "node_modules/\n.yarn/install-state.gz\n.idea/\n.env\n");
   // A claim an older build stored with a seed is read without it, so it discounts nothing.
@@ -140,9 +136,9 @@ test("the sweep applies the delete rule with the built-in regenerable directorie
   const idea = plant(addWorktree(f, join(f.worktrees, "idea"), "harness/idea"), "node_modules/pkg/index.js", ".idea/workspace.xml");
   const env = plant(addWorktree(f, join(f.checks, "env"), "harness/env"), ".env");
 
-  const result = await sweeper(f).sweep();
-  assert.deepEqual(result.removed, [install], "only a regenerable directory is discounted");
-  assert.equal(existsSync(install), false);
+  const result = await inventory(f).inspect();
+  assert.ok(!result.kept.some((tree) => tree.path === install), "only a regenerable directory is discounted");
+  assert.ok(existsSync(join(install, "node_modules", "pkg", "index.js")));
   assert.deepEqual(result.kept.map((tree) => tree.path).sort(), [env, idea, state].sort());
   for (const tree of result.kept) assert.match(tree.reason, /ignored work/);
   assert.ok(existsSync(join(state, ".yarn", "install-state.gz")));
@@ -156,31 +152,10 @@ test("a tree with unpublished commits is kept, with its branch", async () => {
   writeFileSync(join(path, "change.txt"), "x");
   git(path, "add", ".");
   git(path, "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "-m", "local only");
-  const result = await sweeper(f).sweep();
-  assert.deepEqual(result.removed, []);
+  const result = await inventory(f).inspect();
   assert.match(result.kept[0]!.reason, /unpublished commits/);
   assert.ok(existsSync(path));
   assert.ok(branches(f).includes("harness/unpushed"));
-});
-
-test("a clean tree whose removal fails is kept and listed with why", async () => {
-  const f = fixture();
-  const clean = addWorktree(f, join(f.worktrees, "stuck"), "harness/stuck");
-  const sweep = sweeper(f, {
-    execute: async (bin, args, options) =>
-      args.includes("remove") && args.includes(clean)
-        ? stubRun({ stdout: "", stderr: "fatal: simulated failure", code: 128 })
-        : run(bin, args, options),
-  });
-  const result = await sweep.sweep();
-  assert.deepEqual(result.removed, []);
-  assert.deepEqual(result.kept.map((tree) => [tree.path, tree.reason]), [
-    [clean, "it could not be removed: fatal: simulated failure"],
-  ]);
-  assert.ok(existsSync(join(clean, "README.md")), "the tree is still there");
-  assert.ok(branches(f).includes("harness/stuck"), "and so is its branch");
-  const [problem] = sweep.problems().firstSeen ?? [];
-  assert.equal(problem?.problem(5).id, `dirty-orphan-folder:${clean}:5`);
 });
 
 test("skips an occupied tree, never touches a referenced one, and never follows a symlink out", async () => {
@@ -189,12 +164,12 @@ test("skips an occupied tree, never touches a referenced one, and never follows 
   const unknown = addWorktree(f, join(f.worktrees, "unknown"), "harness/unknown");
   const referenced = join(f.checks, "referenced");
   mkdirSync(join(referenced, "empty"), { recursive: true });
-  // A husk outside the sweep directories, reachable only through a symlink inside one.
+  // A husk outside the inspected directories, reachable only through a symlink inside one.
   const outside = join(f.root, "outside-husk");
   mkdirSync(join(outside, "empty"), { recursive: true });
   symlinkSync(outside, join(f.worktrees, "link"));
 
-  const result = await sweeper(f, {
+  const result = await inventory(f, {
     referencedPaths: () => [referenced],
     occupancy: async (paths) => new Map<string, Occupancy>(paths.map((path) => [path,
       path === occupied
@@ -203,9 +178,8 @@ test("skips an occupied tree, never touches a referenced one, and never follows 
           ? { status: "unknown", reason: "lsof timed out" }
           : { status: "known", occupants: [] },
     ])),
-  }).sweep();
+  }).inspect();
 
-  assert.deepEqual(result.removed, []);
   assert.deepEqual(result.kept, []);
   assert.deepEqual(
     result.skipped.map((each) => [each.path, each.reason]).sort(),
@@ -231,109 +205,86 @@ test("a folder holding any file outside git's leftovers is listed, not removed",
   mkdirSync(linked);
   symlinkSync("/etc/hosts", join(linked, "hosts"));
 
-  const result = await sweeper(f).sweep();
-  assert.deepEqual(result.removed, []);
+  const result = await inventory(f).inspect();
   assert.deepEqual(result.kept.map((tree) => tree.path).sort(), [linked, lost, stray].sort());
   for (const tree of result.kept) assert.equal(tree.reason, "folder is not a Git worktree but still holds files");
   assert.ok(existsSync(join(lost, "README.md")));
   assert.ok(existsSync(join(stray, "a", "b", ".env")));
 });
 
-test("a tree registered in flight or younger than the grace survives; an unregistered older one is swept", async () => {
+test("a tree registered in flight or younger than the grace is not listed; an unregistered older one is", async () => {
   const f = fixture();
   const inFlight = new InFlightTrees();
   const registered = join(f.worktrees, "registered");
   // Registered before it exists, as a creation path does before `git worktree add`.
   inFlight.add(registered);
-  addWorktree(f, registered, "harness/registered");
-  const old = addWorktree(f, join(f.checks, "old"), "harness/old");
+  dirty(addWorktree(f, registered, "harness/registered"));
+  const old = dirty(addWorktree(f, join(f.checks, "old"), "harness/old"));
 
-  const past = await sweeper(f, { inFlight }).sweep();
-  assert.deepEqual(past.removed, [old], "an unregistered tree past the grace is swept");
+  const past = await inventory(f, { inFlight }).inspect();
+  assert.deepEqual(past.kept.map((tree) => tree.path), [old], "an unregistered tree past the grace is listed");
   assert.deepEqual(past.skipped, [{ path: registered, reason: "being created" }]);
 
-  const young = addWorktree(f, join(f.checks, "young"), "harness/young");
-  const now = await sweeper(f, { inFlight, now: Date.now }).sweep();
-  assert.deepEqual(now.removed, []);
-  assert.deepEqual(now.skipped.map((each) => each.path).sort(), [registered, young].sort());
-  assert.ok(existsSync(registered) && existsSync(young));
+  const young = dirty(addWorktree(f, join(f.checks, "young"), "harness/young"));
+  const now = await inventory(f, { inFlight, now: Date.now }).inspect();
+  assert.deepEqual(now.kept, []);
+  assert.deepEqual(now.skipped.map((each) => each.path).sort(), [old, registered, young].sort());
 
   inFlight.delete(registered);
-  const released = await sweeper(f, { inFlight }).sweep();
-  assert.deepEqual(released.removed.sort(), [registered, young].sort(), "released and past the grace, both go");
+  const released = await inventory(f, { inFlight }).inspect();
+  assert.deepEqual(released.kept.map((tree) => tree.path).sort(), [old, registered, young].sort(), "released and past the grace, all are listed");
+  assert.ok(existsSync(registered) && existsSync(young) && existsSync(old));
 });
 
-test("scoped prune removes only missing registrations under the state home", async () => {
+test("a kept folder stays listed while skipped, and leaves the list once it is gone", async () => {
   const f = fixture();
-  const missingHome = addWorktree(f, join(f.stateHome, "worktree-pools", "p", "gone"), "harness/gone-home");
-  const missingSlot = addWorktree(f, join(f.stateHome, "worktree-pools", "p", "slot"), "harness/gone-slot");
-  const missingOutside = addWorktree(f, join(f.root, "elsewhere"), "harness/gone-outside");
-  const present = addWorktree(f, join(f.stateHome, "worktree-pools", "p", "present"), "harness/present");
-  for (const path of [missingHome, missingSlot, missingOutside]) rmSync(path, { recursive: true });
-
-  const result = await sweeper(f, { slotPaths: () => [missingSlot] }).sweep();
-  assert.deepEqual(result.pruned, [missingHome]);
-  const listed = git(f.repo, "worktree", "list", "--porcelain");
-  assert.ok(!listed.includes(`worktree ${missingHome}\n`));
-  assert.ok(listed.includes(`worktree ${missingSlot}\n`), "a slot row's registration is left to reconcile");
-  assert.ok(listed.includes(`worktree ${missingOutside}\n`), "the operator's own worktree elsewhere is untouched");
-  assert.ok(listed.includes(`worktree ${present}\n`));
-  assert.ok(existsSync(present));
-});
-
-test("a kept folder keeps its problem while skipped, and is reported gone once removed", async () => {
-  const f = fixture();
-  const dirty = addWorktree(f, join(f.worktrees, "dirty"), "harness/dirty");
-  writeFileSync(join(dirty, "work.txt"), "x");
+  const kept = addWorktree(f, join(f.worktrees, "dirty"), "harness/dirty");
+  writeFileSync(join(kept, "work.txt"), "x");
   let occupied = false;
-  const sweep = sweeper(f, {
+  let changes = 0;
+  const unowned = inventory(f, {
     occupancy: async (paths) => new Map<string, Occupancy>(paths.map((path) => [path, {
       status: "known",
       occupants: occupied ? [{ pid: 1, ppid: 0, startRaw: "", startMs: 0, command: "sh", cwd: path, knownOwner: null }] : [],
     }])),
+    changed: () => { changes += 1; },
   });
-  await sweep.sweep();
-  const subject = sweep.problems().firstSeen?.[0]?.subject;
-  assert.ok(subject?.startsWith(`dirty-orphan-folder:${dirty}:`));
+  await unowned.inspect();
+  assert.deepEqual(unowned.kept().map((tree) => tree.path), [kept]);
+  assert.equal(changes, 1, "a new kept tree is a change");
 
   occupied = true;
-  await sweep.sweep();
-  assert.deepEqual(sweep.problems().firstSeen?.map((each) => each.subject), [subject], "an occupied pass keeps it");
+  await unowned.inspect();
+  assert.deepEqual(unowned.kept().map((tree) => tree.path), [kept], "an occupied pass keeps it");
+  assert.equal(changes, 1, "an unchanged list is not a change");
 
-  rmSync(dirty, { recursive: true });
-  await sweep.sweep();
-  const observed = sweep.problems();
-  assert.deepEqual(observed.firstSeen, []);
-  assert.deepEqual(observed.goneSubjects, [subject]);
-  assert.deepEqual(sweep.problems().goneSubjects, [], "reported gone once");
+  rmSync(kept, { recursive: true });
+  await unowned.inspect();
+  assert.deepEqual(unowned.kept(), []);
+  assert.equal(changes, 2);
 });
 
-test("a kept folder the sweep later removes, or a row later references, is reported gone at once", async () => {
+test("a kept folder whose work is published, or that a row later references, leaves the list and stays on disk", async () => {
   const f = fixture();
   const fixed = addWorktree(f, join(f.worktrees, "fixed"), "harness/fixed");
   writeFileSync(join(fixed, "work.txt"), "x");
   const claimed = addWorktree(f, join(f.checks, "claimed"), "harness/claimed");
   writeFileSync(join(claimed, "work.txt"), "x");
   let referenced: string[] = [];
-  const sweep = sweeper(f, { referencedPaths: () => referenced });
-  await sweep.sweep();
-  const subjects = new Map(sweep.problems().firstSeen!.map((each) => [each.problem(0).link, each.subject]));
-  const subjectOf = (path: string) =>
-    [...subjects].find(([link]) => link.target === "unowned-tree" && link.path === path)?.[1];
-  assert.ok(subjectOf(fixed) && subjectOf(claimed));
+  const unowned = inventory(f, { referencedPaths: () => referenced });
+  await unowned.inspect();
+  assert.deepEqual(unowned.kept().map((tree) => tree.path).sort(), [claimed, fixed].sort());
 
-  // The operator commits and pushes the work, so the next pass removes the tree; and a row
-  // starts naming the other one.
+  // The operator commits and pushes the work, and a row starts naming the other one.
   git(fixed, "add", ".");
   git(fixed, "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "-m", "done");
   git(fixed, "push", "-q", "origin", "harness/fixed");
   referenced = [claimed];
-  const result = await sweep.sweep();
-  assert.deepEqual(result.removed, [fixed]);
-
-  const observed = sweep.problems();
-  assert.deepEqual(observed.firstSeen, []);
-  assert.deepEqual(observed.goneSubjects?.sort(), [subjectOf(claimed), subjectOf(fixed)].sort());
+  const result = await unowned.inspect();
+  assert.deepEqual(result.kept, []);
+  assert.deepEqual(unowned.kept(), []);
+  assert.ok(existsSync(join(fixed, "work.txt")), "a clean tree is left for automatic worktree cleanup");
+  assert.ok(existsSync(join(claimed, "work.txt")));
 });
 
 test("referenced paths are every task and task repository path and every live check lease", () => {

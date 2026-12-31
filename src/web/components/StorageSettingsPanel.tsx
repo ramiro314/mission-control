@@ -93,9 +93,7 @@ const REMOVAL_REASON: Record<BackupRemovalReason, string> = {
 const PROBLEM_KIND_LABEL: Record<StorageProblemKind, string> = {
   "backup-failed": "Backup failed",
   "stuck-return": "Stuck return",
-  "quarantined-slot": "Quarantined slot",
   "orphan-process": "Orphan process",
-  "dirty-orphan-folder": "Dirty unowned tree",
   "dirty-settled-tree": "Dirty settled tree",
   "stale-lease": "Stale lease",
   "low-free-space": "Low free space",

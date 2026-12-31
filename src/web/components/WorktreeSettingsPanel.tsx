@@ -16,6 +16,7 @@ import type {
   EmptyPoolOrdinalView,
   LeftoverCheckoutKind,
   NativeWorktreeSlotView,
+  UnownedTreeView,
   WorktreeActionPreview,
   WorktreeActionRequest,
   WorktreeClaimVariableSource,
@@ -646,22 +647,25 @@ function OrphanList({
   );
 }
 
-/** A tree outside the pools, under `worktrees/` or `check-worktrees/`, as Storage reports it. */
+/** A tree outside the pools, under `worktrees/` or `check-worktrees/`. */
 export interface UnownedTreeEntry {
   path: string;
-  /** The `dirty-orphan-folder` problem when the sweep kept this tree for its work. */
-  kept: StorageProblem | null;
+  /** Why the inventory kept this tree, when it holds work; null for a tree only a process holds. */
+  kept: string | null;
   orphans: OrphanProcess[];
 }
 
-/** Every tree a Storage problem links to as an unowned tree, in the order Storage lists them. */
-export function unownedTreeEntries(health: StorageHealth | null): UnownedTreeEntry[] {
+/**
+ * Every tree the Worktrees inventory keeps for its work, then every other tree a Storage problem
+ * links to as an unowned tree, in the order Storage lists them.
+ */
+export function unownedTreeEntries(kept: readonly UnownedTreeView[] | undefined, health: StorageHealth | null): UnownedTreeEntry[] {
   const byPath = new Map<string, UnownedTreeEntry>();
+  for (const tree of kept ?? []) byPath.set(tree.path, { path: tree.path, kept: tree.reason, orphans: [] });
   for (const problem of health?.problems ?? []) {
     if (problem.link.target !== "unowned-tree") continue;
     const path = problem.link.path;
     const entry = byPath.get(path) ?? { path, kept: null, orphans: [] };
-    if (problem.kind === "dirty-orphan-folder") entry.kept = problem;
     if (problem.kind === "orphan-process" && problem.process) entry.orphans.push(problem.process);
     byPath.set(path, entry);
   }
@@ -689,11 +693,11 @@ function UnownedTreeRow({
         {entry.kept && <StateChip label="kept" tone="attention" />}
         {pending && <StateChip label="queued" />}
       </div>
-      {entry.kept && <p className="wt-diagnostic">{entry.kept.message}</p>}
+      {entry.kept && <p className="wt-diagnostic">Kept: {entry.kept}</p>}
       <OrphanList
         label={`Orphan processes in ${entry.path}`}
         orphans={entry.orphans}
-        killHint="Confirm stopping this process, which keeps the unowned tree from being swept"
+        killHint="Confirm stopping this process, which holds the unowned tree"
         onKill={onKill}
         onOpenSession={onOpenSession}
       />
@@ -2164,7 +2168,7 @@ export function WorktreeSettingsPanel({
       setKillBusy(false);
     }
   }
-  const unowned = useMemo(() => unownedTreeEntries(storageHealth), [storageHealth]);
+  const unowned = useMemo(() => unownedTreeEntries(inventory?.unownedTrees, storageHealth), [inventory?.unownedTrees, storageHealth]);
   // Unowned trees disable a row only while an operation still holds its path; Leftover
   // checkouts' `pendingPaths` below also hides entries a finished operation acted on.
   const unownedPendingPaths = useMemo(() => new Set(operations
@@ -2339,11 +2343,11 @@ export function WorktreeSettingsPanel({
         <div className="settings-section-head wt-group-head">
           <div>
             <h4>Unowned trees</h4>
-            <p className="wt-group-note">Folders under the overflow and check directories that no pool slot shows: ones the sweep kept because they hold work, and ones a process still holds.</p>
+            <p className="wt-group-note">Folders under the overflow and check directories that no pool slot shows: ones kept because they hold work, and ones a process still holds.</p>
           </div>
         </div>
         {unowned.length === 0 ? (
-          <p className="settings-hint">No unowned trees. The sweep removes clean ones on its own.</p>
+          <p className="settings-hint">No unowned trees. Automatic worktree cleanup removes clean ones.</p>
         ) : (
           <div className="wt-unowned-list">
             {unowned.map((entry) => (

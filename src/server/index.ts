@@ -210,7 +210,7 @@ import {
 } from "./worktrees/legacy-treehouse.ts";
 import { WorktreeOperationsService } from "./worktrees/operations.ts";
 import { nativeWorktreeOwnerReferenced } from "./worktrees/owners.ts";
-import { OrphanTreeSweep } from "./worktrees/orphan-sweep.ts";
+import { UnownedTreeInventory } from "./worktrees/unowned-trees.ts";
 import { codexProviderModelIds, configureDaemonModelCatalogs, ensureProviderModelCatalog } from "./harness/model-catalog-service.ts";
 import type { LlmRunnerId } from "@shared/llm.ts";
 import { sessionScope } from "./platform/session-scope.ts";
@@ -243,7 +243,6 @@ import { idleCacheSelection } from "./storage-pools.ts";
 import { knownOwnerLabels, observedSessionProcesses } from "./worktrees/known-owners.ts";
 import { finishedTrees, OrphanProcessMonitor } from "./worktrees/orphan-processes.ts";
 import { LeaseActivityObserver } from "./worktrees/lease-activity.ts";
-import { quarantinedSlotProblems } from "./worktrees/storage-problems.ts";
 import { initializeExecutableEnvironment } from "./executables/locator.ts";
 import { holdIdleConnections } from "./http-keep-alive.ts";
 import {
@@ -501,8 +500,7 @@ const databaseBackups = new DatabaseBackupService(database);
 // The storage aggregate behind Settings > Storage. It recomputes after every capture and prune
 // (the backup loop's startup prune seeds it), after every measurement or volume check that
 // moved, after every worktree maintenance pass, whenever the worktree pool publishes a change,
-// so a quarantine raises its problem at once, and when the settled task trees a restart kept
-// change.
+// and when the settled task trees a restart kept change.
 // The state directory's measured size and its volume's free space. `storageHealth` is assigned
 // on the next line, before any measurement or volume check can finish and call back.
 const pacing = storagePacing(process.env.MISSION_STORAGE_PACE_DIVISOR);
@@ -548,7 +546,6 @@ const storageHealth: StorageHealthService = new StorageHealthService({
   // comes with the maintenance pass that follows the hour.
   sources: [
     () => leaseActivity.problems(),
-    () => orphanTrees.problems(),
     stuckReturnSource({
       checkRefusals: () => checkLeases.refusedReturns(),
       slotForLease: (leaseId) => {
@@ -557,7 +554,6 @@ const storageHealth: StorageHealthService = new StorageHealthService({
       },
     }),
     () => tasks.dirtySettledTreeProblems(),
-    () => ({ problems: quarantinedSlotProblems(worktrees.store.slots()) }),
     () => ({ problems: orphanProcesses.problems() }),
   ],
 });
@@ -565,7 +561,7 @@ const storageHealth: StorageHealthService = new StorageHealthService({
 const checkoutStorage = { storageUnitSink: storageUsage };
 // The one daemon-owned native allocator. It is reconciled before Workflow check recovery,
 // then shared by task dispatch, checks, manual leases, routes, and recurring maintenance.
-// A slot entering or leaving quarantine changes the storage aggregate. Its problem sources are
+// A pool change can change the storage aggregate's worktree problems. Their sources are
 // wired further down, after this manager's startup reconciliation has already published. Both the
 // manager and the operations service publish through this one function: an executed preview
 // coalesces its changes into the service's own notice, which never reaches the manager's.
@@ -800,10 +796,10 @@ const reviewScheduler = createReviewScheduler();
 // can build at once is a property of the machine, and the engine's own default is only what an
 // untouched install runs. A CodeRabbit review is not counted (`checkTakesSlot`).
 const checkScheduler = createCheckScheduler(() => getWorkflowPolicy().checkConcurrency);
-// Unreferenced folders under the overflow and check-fallback directories. Husks and clean trees
-// are removed on each maintenance pass; a dirty one is kept and listed as `dirty-orphan-folder`,
-// and Worktrees > Unowned trees discards it through the preview below.
-const orphanTrees = new OrphanTreeSweep();
+// Unreferenced folders under the overflow and check-fallback directories. Nothing here removes
+// one unattended: automatic worktree cleanup owns that. Each maintenance pass lists the ones that
+// hold work for Worktrees > Unowned trees, which discards one through the preview below.
+const unownedTrees = new UnownedTreeInventory({ changed: () => registry.emitWorktreesChanged() });
 // Workflow check leases and the runtime that takes them. The ORDERING here is the whole
 // protection, not tidiness: `workflows.start()` recovers runs and can schedule a check attempt
 // immediately, and a check must not be able to lease a tree before the daemon knows which
@@ -892,7 +888,7 @@ const worktreeOperations = new WorktreeOperationsService(worktrees, {
     onWorktreesChanged();
   },
   staleLeases: () => leaseActivity.staleSinceBySlot(),
-  unownedTrees: orphanTrees,
+  unownedTrees,
   historyResumeLabel: (ownerKey) => history.slotLabel(ownerKey),
   trimIdleSelection: (status) => currentIdleSelection(status),
   // Settings > Worktrees > Leftover checkouts. Ownership is read from the same rows every other
@@ -1089,9 +1085,10 @@ let stopDatabaseBackups = async () => {};
 let stopShaperSignIns = async () => {};
 // Processes still inside a tree whose owner has finished (a pending task return, a check
 // lease stuck in `returning`, a quarantined slot) or that has none (an available slot with no
-// lease, an unreferenced folder the sweep left).
-// Scanned after each maintenance pass, which sweeps first, and reported as `orphan-process`
-// problems; Kill retries a blocked check return at once and sweeps again for an unowned tree.
+// lease, an unreferenced folder).
+// Scanned after each maintenance pass, which inspects unowned trees first, and reported as
+// `orphan-process` problems; Kill retries a blocked check return at once and inspects an unowned
+// tree again.
 // A completed task's tree needs no retry: retention adopts it on its next owner-free pass.
 const orphanProcesses = new OrphanProcessMonitor({
   occupancy: namedOccupancy,
@@ -1099,13 +1096,13 @@ const orphanProcesses = new OrphanProcessMonitor({
     pool: worktrees,
     taskReturns: tasks.pendingWorktreeReturns(),
     returningChecks: checkLeases.returningLeases(),
-    unownedTrees: orphanTrees.unreferenced(),
+    unownedTrees: unownedTrees.unreferenced(),
   }),
   retryReturn: (owner) => {
     if (owner.kind === "task") return;
     if (owner.kind === "check") return checkLeases.retryReturning(owner.attemptId);
     // A fresh pass: one already running may have read occupancy before the kill.
-    if (owner.kind === "unowned") return orphanTrees.sweepFresh().then((): void => recomputeStorageHealth());
+    if (owner.kind === "unowned") return unownedTrees.inspectFresh().then(() => {});
   },
   killFinished: (kill) => worktreeOperations.recordKill(kill),
   changed: () => storageHealth.recompute(),
@@ -1390,7 +1387,7 @@ worktrees.startMaintenance(
   () => checkLeases.reclaimLeaked(checkRuntime.groupRecovery),
   // The scan's change listener recomputes storage health, so the pass ends with one recompute.
   () => orphanProcesses.scan(),
-  () => orphanTrees.sweep(),
+  () => unownedTrees.inspect(),
 );
 leaseActivity.start();
 const stopSkillsReloader = startSkillsReloader(registry);

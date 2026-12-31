@@ -780,7 +780,6 @@
   "test/operator-satellites.test.ts": 648,
   "test/organization-detection.test.ts": 20,
   "test/origin-fetch.test.ts": 39,
-  "test/orphan-tree-sweep.test.ts": 2980,
   "test/oss-readiness.test.ts": 5,
   "test/otel-ingest.test.ts": 189,
   "test/otlp-route.test.ts": 36,

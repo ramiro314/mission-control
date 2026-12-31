@@ -907,8 +907,9 @@ The operations have deliberately narrow meanings:
   state.
 - **Recover** brings back a quarantined slot that no live owner references, in one of two ways,
   and its preview says which. It is offered on every such slot's card, never on an orphaned slot
-  or one whose lease identity is incomplete, and Settings > Storage lists each quarantined slot as
-  a problem whose **Open slot** link jumps to that card. The preview first runs the recovery proof
+  or one whose lease identity is incomplete. A quarantined slot reaches the Attention Inbox as part of
+  automatic worktree cleanup's **Worktree cleanup** item (see
+  [Operator attention](#operator-attention)), not as a Storage problem. The preview first runs the recovery proof
   automatic recovery uses, which changes no file, and shows the slot's original quarantine reason,
   category and time with every check's result, such as "Recorded HEAD: passed" or "Clean tree:
   failed". Execute uses the background queue, shares its 64-operation limit, and refuses a stale
@@ -1010,11 +1011,6 @@ The operations have deliberately narrow meanings:
   with PID, command and start time. The inventory carries at most 16 of those processes per slot,
   each command bounded to 512 bytes, and the card counts the rest. A process already listed with
   its own Kill is not listed twice.
-
-  A quarantined slot raises the bannered storage problem `quarantined-slot:<slot id>:<entered>`,
-  where the entry time is the slot's own `quarantined_at` column, so the id survives a daemon
-  restart. A slot quarantined before that column existed is stamped once by the first start that
-  finds it.
 - **Repair** is the way out for a slot quarantined because Git's registration of it is bare,
   locked, prunable, names another path, or is gone. Each maintenance pass tries Git's own fixes
   with no operator, on every such slot, and a quarantined slot's card offers Repair once the
@@ -1129,8 +1125,8 @@ The operations have deliberately narrow meanings:
 #### Orphan processes
 
 A tree whose owner has finished is one a completed task has not yet handed to
-[retention](#task-worktree-retention), a check lease left in `returning`, or a quarantined slot. An available slot with no lease, and an unreferenced folder the
-[orphan tree sweep](#orphan-tree-sweep) left in place because it is kept or occupied, have no owner
+[retention](#task-worktree-retention), a check lease left in `returning`, or a quarantined slot. An available slot with no lease, and an unreferenced folder that
+[Unowned trees](#unowned-trees) keeps or that a process occupies, have no owner
 at all and count the same way. After each maintenance pass (`MISSION_WORKTREE_SWEEP_MS`,
 5 minutes by default), and whenever Settings > Storage is opened, Mission Control runs the same
 occupancy inspection the return guard uses (`ps` plus one batched `lsof`, with its one retry)
@@ -1187,7 +1183,7 @@ still running. It retries a check's pending return at once, skipping that return
 scans again, so the problem clears with the next `storage_health` event. A completed task's tree
 needs no retry: retention adopts it on its next pass that finds no process in it. An available
 slot has no return, and the next acquisition screens it afresh.
-For an unreferenced folder the retry is another orphan tree sweep. A refusal answers 409 with its
+For an unreferenced folder the retry is another unowned tree inspection. A refusal answers 409 with its
 reason. A tree that is not a pool slot has no slot card, so its Storage link, Open tree, lands on
 its row under [Unowned trees](#unowned-trees), which lists the same processes with the same Kill.
 
@@ -2756,82 +2752,74 @@ local work is still held, and `MISSION_WORKTREE_CLEANUP_PREVIEW=report-only` sti
 archives and fetches nothing. Manual **Return** and **Destroy** keep
 their own previews and acknowledgements.
 
-### Orphan tree sweep
+### Unowned trees
 
 The task fallback keeps its trees in `worktrees/` and the check fallback in `check-worktrees/`,
 both under the state home. A folder there that no live owner references, such as one left by a
-crash, a restart, or a removal that half-failed, is swept. The sweep runs once when worktree
-maintenance starts, after startup reconciliation, and again on every maintenance pass
-(`MISSION_WORKTREE_SWEEP_MS`, which also turns it off).
+crash, a restart, or a removal that half-failed, has no slot card. Mission Control never removes
+one on its own here: [automatic worktree cleanup](#automatic-worktree-cleanup) removes clean
+leftovers and dead registrations, an ownerless dirty leftover reaches the Attention Inbox as its
+**Worktree cleanup** item, and [Leftover checkouts](#leftover-checkouts) reviews the rest.
+**Settings > Worktrees > Unowned trees** lists the folders that hold work, so each can be
+discarded through a preview. The list is read once when worktree maintenance starts, after
+startup reconciliation, and again on every maintenance pass (`MISSION_WORKTREE_SWEEP_MS`, which
+also turns it off).
 
 - A folder is **referenced** when any task or attached-repository row names it as its worktree,
   whatever the task's status, or a check lease in `held` or `returning` names it. A referenced
-  folder is never touched, so task retention still decides when a terminal task's tree goes.
+  folder is never listed, so task retention still decides when a terminal task's tree goes.
 - Every other folder is taken through its real path and must sit directly inside its directory.
-  A symlink is never followed, and nothing it points at is touched.
-- A folder being created is skipped. Both fallbacks register their target path before
+  A symlink is never followed.
+- A folder being created is not listed. Both fallbacks register their target path before
   `git worktree add` and release it once their row names the tree or their unwind removed it.
-  As a backstop, a folder is also skipped while it, or its `.git` file, was modified in the last
+  As a backstop, a folder is also left out while it, or its `.git` file, was modified in the last
   30 minutes. That covers a creation the registry cannot see, and after a crash it is what holds
   off a half-created tree until its grace ends.
-- A folder some process is working in, or whose occupancy cannot be read, is skipped.
+- A folder some process is working in, or whose occupancy cannot be read, is left out of this
+  pass. One already listed stays listed.
 - A **husk**, a folder holding nothing but empty directories and a `.git` file whose Git
-  directory is gone, is removed.
-- A **clean** worktree is removed with `git worktree remove --force`. Clean is the delete rule:
-  nothing uncommitted, untracked or unpushed, and no ignored file outside the regenerable set.
-  That set is the regenerable directories (`node_modules/`, `dist/`, `build/`, `coverage/`,
-  `.cache/`, `.turbo/` and `.next/`). Its `harness/*` branch is deleted only when a remote branch
-  contains it.
-- Anything else is kept: a dirty or unpushed worktree, one whose safety cannot be read, and a
-  folder that is not a worktree but still holds files, such as a tree whose `.git` file was
-  lost. **Settings > Storage** lists each one as a bannered `dirty-orphan-folder` problem, with
-  the reason it was kept. Its id, `dirty-orphan-folder:<path>:<first seen at>`, takes its time
-  from the operational first-seen record, keyed by the folder's path and inode, so a restart or
-  a pass that skips the folder keeps the same id, and a folder removed and created again gets a
-  new one. The sweep never deletes a file it cannot prove is Git's own.
+  directory is gone, and a **clean** worktree are not listed. Clean is the delete rule: nothing
+  uncommitted, untracked or unpushed, and no ignored file outside the regenerable set. That set
+  is the regenerable directories (`node_modules/`, `dist/`, `build/`, `coverage/`, `.cache/`,
+  `.turbo/` and `.next/`).
+- Anything else is **kept** and listed with the reason: a dirty or unpushed worktree, one whose
+  safety cannot be read, and a folder that is not a worktree but still holds files, such as a
+  tree whose `.git` file was lost. `GET /api/worktrees` carries the list as `unownedTrees`, and a
+  change to it publishes `worktrees_changed`.
 
-The sweep also runs a **scoped prune**. For each source repository Mission Control knows (pool
-repositories and the repositories of tasks and checks), it reads `git worktree list --porcelain`
-and removes only the `prunable` registrations whose path is under the state home and no longer
-exists. It never runs an unscoped `git worktree prune`, so the operator's own worktrees
-elsewhere are untouched. A missing path that a task, check lease or native slot row still names
-keeps its registration, because that owner's own cleanup or reconciliation decides it.
+#### Rows and actions
 
-#### Unowned trees
-
-Trees under `worktrees/` and `check-worktrees/` have no slot card, so **Settings > Worktrees >
-Unowned trees** carries their actions. It lists every tree a Storage problem links to as an
-unowned tree, from the live `storage_health` aggregate: each folder the sweep kept as
-`dirty-orphan-folder`, with the reason it was kept, and each tree holding an `orphan-process`.
-Each Storage problem's **Open tree** link lands on that tree's row.
+The list has one row for each kept folder, with the reason it was kept, and one for each tree a
+Storage `orphan-process` problem links to as an unowned tree, from the live `storage_health`
+aggregate. Each such Storage problem's **Open tree** link lands on that tree's row.
 
 - A process in the tree is listed with **Kill**, through the same confirmation and guarded route
-  as a slot card's, or with **Open session** when a live session owns it. A folder the sweep skipped because a process occupies it is inspected by the
-  orphan process scan too, so a process holding a folder nobody owns is reported, not just
-  skipped. After a kill a fresh sweep runs, one that starts after the kill rather than a pass
-  already in flight that may have seen the process: a clean folder is removed, and one holding
-  work is kept and offered for discard.
+  as a slot card's, or with **Open session** when a live session owns it. A folder left out
+  because a process occupies it is inspected by the orphan process scan too, so a process
+  holding a folder nobody owns is reported, not just skipped. After a kill a fresh inspection
+  runs, one that starts after the kill rather than a pass already in flight that may have seen
+  the process, so a folder holding work is kept and offered for discard.
 - A kept folder offers **Discard and remove**. Its preview, the `removeUnowned` worktree action,
   names the path and the work it discards: the reason it was kept, any unpublished commits, and up
   to ten of the paths it deletes (changed, untracked and ignored ones for a worktree, files for
-  any other folder). The work it names follows the sweep's delete rule, so an ignored path in the
+  any other folder). The work it names follows the delete rule, so an ignored path in the
   regenerable set is never called work: it is listed as
   `(regenerable)`, since it is deleted too but loses nothing. Execute needs the discard
   acknowledgement. Cancel leaves the row and the folder in place.
-- Only a folder the sweep keeps right now can be previewed. Any other path, a pool slot, a live
+- Only a folder the list keeps right now can be previewed. Any other path, a pool slot, a live
   task's tree or `$HOME`, is answered 404 before anything on disk is inspected.
 - On Execute, Mission Control rebuilds the preview and refuses one that changed. A preview is
   bound to the size and modification time of every entry under the folder, not just the paths it
   names, so any write after it, such as another edit to a file already listed as changed, refuses
   the run. The walk stops at regenerable directories (`node_modules/`, `dist/` and the rest of
   that list), which count by their own entry only, since they are deleted either way. An entry
-  that vanishes or cannot be read during the walk makes the tree read as changed. The sweep then
-  checks again under its own pass lock that it still keeps the folder, with the same inode, that
-  no row names it, that nothing is creating it, and that no process is in it. A worktree is
-  removed with `git worktree remove --force`, and its `harness/*` branch is deleted only when a
-  remote branch contains it, so unpushed commits on that branch survive. Any other folder is
-  deleted with every file in it. The row and the Storage problem leave with the next
-  `storage_health` event.
+  that vanishes or cannot be read during the walk makes the tree read as changed. Mission Control
+  then checks again, never alongside an inspection pass, that the folder is still kept with the
+  same inode, that no row names it, that nothing is creating it, and that no process is in it. A
+  worktree is removed with `git worktree remove --force`, and its `harness/*` branch is deleted
+  only when a remote branch contains it, so unpushed commits on that branch survive. Any other
+  folder is deleted with every file in it. The row leaves with the next `worktrees_changed`
+  event.
 
 ### Check leases
 

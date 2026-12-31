@@ -16,7 +16,6 @@ import {
 } from "../src/server/worktrees/index-lock.ts";
 import { describeWorktreeOccupants, type WorktreeOccupancy, type WorktreeOccupant } from "../src/server/worktrees/occupancy.ts";
 import { REGISTRATION_OR_IDENTITY_REASONS, registrationRepairQuarantine } from "../src/server/worktrees/quarantine-reasons.ts";
-import { quarantinedSlotProblems } from "../src/server/worktrees/storage-problems.ts";
 import { describeWorktreeWork } from "../src/server/git/worktree-return-safety.ts";
 import { WorktreeOperationsService } from "../src/server/worktrees/operations.ts";
 import { LegacyTreehouseService } from "../src/server/worktrees/legacy-treehouse.ts";
@@ -149,7 +148,7 @@ test("Recover removes index.lock and returns the slot to available, and refuses 
   assert.equal(recovered.activeLeaseId, null);
   assert.equal(recovered.quarantineReason, null);
   assert.equal(gitIn(held.path, "rev-parse", "HEAD"), sha);
-  assert.deepEqual(quarantinedSlotProblems(m.store.slots()), [], "the problem clears with the quarantine");
+  assert.equal(recovered.quarantinedAt, null, "the entry time clears with the quarantine");
 });
 
 test("Recover never removes index.lock while a Git process works in the slot or lsof sees a holder", async () => {
@@ -329,37 +328,22 @@ test("the automatic pass leaves a slot holding work quarantined with that work i
   assert.equal(readFileSync(join(first!.held.path, "keep.txt"), "utf8"), "base\n");
 });
 
-test("a quarantined slot raises one bannered problem keyed by its durable entry time", async () => {
+test("a quarantined slot keeps its entry time until it leaves quarantine, and a re-entry gets a new one", async () => {
   const { clone, sha } = repository("mission-recover-problem-");
   const m = manager();
   const { slot } = await lockQuarantined(m, clone, sha, "task-problem");
   assert.ok(slot.quarantinedAt);
-  const [problem] = quarantinedSlotProblems(m.store.slots());
-  assert.deepEqual(problem, {
-    id: `quarantined-slot:${slot.id}:${slot.quarantinedAt}`,
-    kind: "quarantined-slot",
-    bannered: true,
-    message: `Slot ${slot.ordinal} of clone is quarantined: a stale index.lock blocked its reset`,
-    link: { target: "slot", slotId: slot.id },
-  });
 
   // Quarantining an already quarantined slot continues the same occurrence.
   m.store.quarantine(slot.id, "transition", "slot Git state is unknown", null, slot.quarantinedAt! + 60_000);
   assert.equal(m.store.slot(slot.id)?.quarantinedAt, slot.quarantinedAt);
-  assert.equal(quarantinedSlotProblems(m.store.slots())[0]?.id, problem!.id);
 
-  // Leaving quarantine ends that occurrence. Nothing clears the column on the way out, so a
-  // later quarantine is a new occurrence only because the slot was no longer quarantined, and
-  // a banner dismissed for the first one comes back for the second.
+  // Leaving quarantine ends that occurrence, so a later quarantine is stamped afresh.
   assert.equal((await m.recoverSlot({ slotId: slot.id, allowDirty: false, automatic: false })).outcome, "recovered");
   assert.equal(m.store.slot(slot.id)?.state, "available");
-  assert.deepEqual(quarantinedSlotProblems(m.store.slots()), []);
   const reentered = slot.quarantinedAt! + 120_000;
   m.store.quarantine(slot.id, "transition", "slot Git state is unknown", null, reentered);
   assert.equal(m.store.slot(slot.id)?.quarantinedAt, reentered);
-  const [again] = quarantinedSlotProblems(m.store.slots());
-  assert.equal(again?.id, `quarantined-slot:${slot.id}:${reentered}`);
-  assert.notEqual(again?.id, problem!.id);
 });
 
 /** The slot as the Settings inventory serves it: the view the card renders, after every bound. */

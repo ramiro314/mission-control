@@ -21,7 +21,7 @@ import {
   registrationRepairQuarantine,
   REMOVAL_UNFINISHED,
 } from "../src/server/worktrees/quarantine-reasons.ts";
-import { describeTreeDiscard } from "../src/server/worktrees/orphan-sweep.ts";
+import { describeTreeDiscard } from "../src/server/worktrees/unowned-trees.ts";
 import { diagnoseRegistration, forgetCause } from "../src/server/worktrees/registration-repair.ts";
 import { repairStagingRoot, stageSlotEntries } from "../src/server/worktrees/repair-staging.ts";
 import { CheckLeaseManager } from "../src/server/workflows/check-lease.ts";

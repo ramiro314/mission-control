@@ -719,7 +719,7 @@ export class GitCheckTreeProvider implements CheckTreeProvider {
       );
     }
 
-    // No row names this tree until the manager inserts it, so the orphan sweep is told it is
+    // No row names this tree until the manager inserts it, so the unowned tree inventory is told it is
     // being created. The manager releases the pin once the row is written or the tree handed
     // back; a failure inside this method releases it here.
     inFlightTrees.add(path);

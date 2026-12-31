@@ -872,7 +872,7 @@ export class Dispatcher {
         // Record every worktree BEFORE spawning, so a spawn failure can still tear them down.
         // The collection lands in the SAME patch so every durable native owner becomes visible
         // atomically before provisional allocator state settles. Either the patch names every Git
-        // fallback tree or its unwind removes them, so the orphan sweep's in-flight pin goes after.
+        // fallback tree or its unwind removes them, so the unowned tree inventory's in-flight pin goes after.
         try {
           this.patch(taskId, {
             worktreePath: wt.path,
@@ -3726,7 +3726,7 @@ export async function provisionWorktree(
   if (managedRemovalPendingAt(path) || managedRemovalPendingAt(join(realpathSync(WORKTREES_DIR), basename(path)))) {
     throw new Error(`a managed checkout removal at ${path} is not settled yet; retry once Session history shows it returned or held`);
   }
-  // No row names this tree until the dispatch records it, so the orphan sweep is told it is
+  // No row names this tree until the dispatch records it, so the unowned tree inventory is told it is
   // being created. The dispatch releases the pin once its row names the tree or its unwind
   // removed it; a provision that fails here releases it itself.
   inFlightTrees.add(path);
@@ -3776,7 +3776,7 @@ export function worktreeSlotPath(taskId: string, slot: number): string {
   return join(WORKTREES_DIR, slot === 0 ? taskId : `${taskId}-${slot}`);
 }
 
-/** Release the orphan sweep's in-flight pin on every Git fallback tree a task's dispatch may hold. */
+/** Release the unowned tree inventory's in-flight pin on every Git fallback tree a task's dispatch may hold. */
 function releaseFallbackTrees(taskId: string, extraRepoCount: number): void {
   for (let slot = 0; slot <= extraRepoCount; slot += 1) inFlightTrees.delete(worktreeSlotPath(taskId, slot));
 }

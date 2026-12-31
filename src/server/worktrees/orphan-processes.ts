@@ -25,7 +25,7 @@ export type FinishedTreeOwner =
   | { kind: "slot"; slotId: string }
   /** An available slot with no lease has no owner at all, and no return to wait on. */
   | { kind: "available-slot"; slotId: string }
-  /** An unreferenced folder the orphan tree sweep left in place. Its "return" is the next sweep. */
+  /** An unreferenced folder under `worktrees/` or `check-worktrees/`. Its "return" is the next inspection. */
   | { kind: "unowned" };
 
 /** A tree whose owner has finished or is gone, or that has none, so any process still inside it is an orphan. */
@@ -39,7 +39,7 @@ export interface FinishedTree {
 /**
  * Every tree whose owner has finished: a task's pending return, a check lease stuck in
  * `returning`, a quarantined slot, an available slot with no lease, and an unreferenced folder
- * under `worktrees/` or `check-worktrees/` that the orphan tree sweep left in place. One path
+ * under `worktrees/` or `check-worktrees/` that the unowned tree inventory saw. One path
  * can be several of these; the scan merges them.
  *
  * A pool slot is a finished tree for an owner only while it holds that owner's own lease, or no

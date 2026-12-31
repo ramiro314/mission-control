@@ -113,7 +113,7 @@ import {
   splitObservationFailure,
 } from "./quarantine-reasons.ts";
 import { describeRegistrationFix } from "./registration-repair.ts";
-import { describeTreeDiscard, type TreeDiscard, type UnownedTreeDiscards } from "./orphan-sweep.ts";
+import { describeTreeDiscard, type TreeDiscard, type UnownedTreeDiscards } from "./unowned-trees.ts";
 import type { OrphanKillRecord } from "./orphan-processes.ts";
 import {
   isLeftoverRequest,
@@ -777,6 +777,7 @@ export class WorktreeOperationsService {
       describeTree: describeTreeDiscard,
       historyResumeLabel: () => null,
       unownedTrees: {
+        kept: () => [],
         describe: async () => null,
         discard: async () => "unowned trees are unavailable",
       },
@@ -813,7 +814,7 @@ export class WorktreeOperationsService {
 
   async inventory(): Promise<WorktreeInventory> {
     const { inventory } = await this.sharedObservation();
-    return { ...inventory, operations: this.operationViews() };
+    return { ...inventory, operations: this.operationViews(), unownedTrees: this.deps.unownedTrees.kept() };
   }
 
   /** Leftover checkouts, or null while the preview is off or nothing supplies them. */
@@ -2448,9 +2449,9 @@ export class WorktreeOperationsService {
   }
 
   /**
-   * Discard and remove one unowned tree. Only a tree the orphan sweep keeps right now is a
-   * target, so a request naming any other path - a slot, a live task's tree, `$HOME` - finds
-   * nothing and is refused before anything on disk is inspected. The sweep checks the tree
+   * Discard and remove one unowned tree. Only a tree the unowned tree inventory keeps right now
+   * is a target, so a request naming any other path - a slot, a live task's tree, `$HOME` - finds
+   * nothing and is refused before anything on disk is inspected. The inventory checks the tree
    * again, under its own pass lock, before it removes anything.
    */
   private async buildRemoveUnownedPreview(

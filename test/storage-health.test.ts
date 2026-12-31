@@ -300,16 +300,16 @@ test("advanceFirstSeen keeps an absent subject through the grace, and drops a go
 test("the first-seen record keeps an id across a pass that misses its problem and a restart, and drops it after 1 hour absent", () => {
   let clock = Date.UTC(2026, 9, 27, 12);
   let present = true;
-  // A stand-in for a later problem kind with no timestamp of its own.
+  // A stand-in for any problem kind with no timestamp of its own.
   const source = () => ({
     firstSeen: present
       ? [{
           subject: "/state/worktrees/husk",
           problem: (firstSeenAt: number) => storageProblem(
-            "dirty-orphan-folder",
+            "dirty-settled-tree",
             "/state/worktrees/husk",
             firstSeenAt,
-            "Unowned tree holds uncommitted work",
+            "Settled task tree holds uncommitted work",
             { target: "unowned-tree", path: "/state/worktrees/husk" },
           ),
         }]
@@ -322,11 +322,11 @@ test("the first-seen record keeps an id across a pass that misses its problem an
     now: () => clock,
   });
   const firstSeenAt = clock;
-  const id = `dirty-orphan-folder:/state/worktrees/husk:${firstSeenAt}`;
+  const id = `dirty-settled-tree:/state/worktrees/husk:${firstSeenAt}`;
 
   const first = generation();
   assert.deepEqual(problemIds(first.recompute()), [id]);
-  assert.equal(first.recompute().problems[0]!.bannered, true);
+  assert.equal(first.recompute().problems[0]!.bannered, false);
   assert.deepEqual(
     getAppConfig(APP_CONFIG_ENTRIES.storageFirstSeen),
     { "/state/worktrees/husk": { firstSeenAt, lastSeenAt: firstSeenAt } },
@@ -348,7 +348,7 @@ test("the first-seen record keeps an id across a pass that misses its problem an
   assert.deepEqual(problemIds(later.recompute()), []);
   assert.deepEqual(getAppConfig(APP_CONFIG_ENTRIES.storageFirstSeen), {});
   present = true;
-  assert.deepEqual(problemIds(later.recompute()), [`dirty-orphan-folder:/state/worktrees/husk:${clock}`]);
+  assert.deepEqual(problemIds(later.recompute()), [`dirty-settled-tree:/state/worktrees/husk:${clock}`]);
 });
 
 test("the registry carries the aggregate in the snapshot and emits it as storage_health", () => {

@@ -1112,7 +1112,7 @@ export const ALL_SETTINGS_CONTROLS: readonly SettingsControl[] = [
     description: "Kill a process holding an unowned tree, or preview discarding a kept one's work and removing it.",
     category: "worktrees",
     anchor: "worktrees/unowned-trees",
-    keywords: ["orphan", "overflow", "check", "folder", "dirty", "discard", "remove", "kill", "sweep"],
+    keywords: ["orphan", "overflow", "check", "folder", "dirty", "discard", "remove", "kill"],
     kind: "jump",
     backup: backupNotApplicable("operational-action"),
   },

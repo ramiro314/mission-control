@@ -158,9 +158,7 @@ export const STORAGE_PROBLEM_KINDS = [
   "low-free-space",
   "storage-limit",
   "stuck-return",
-  "quarantined-slot",
   "orphan-process",
-  "dirty-orphan-folder",
   "dirty-settled-tree",
   "stale-lease",
 ] as const;
@@ -178,9 +176,7 @@ export const STORAGE_PROBLEM_BANNERED: Readonly<Record<StorageProblemKind, boole
   "low-free-space": true,
   "storage-limit": true,
   "stuck-return": true,
-  "quarantined-slot": true,
   "orphan-process": true,
-  "dirty-orphan-folder": true,
   "dirty-settled-tree": false,
   "stale-lease": false,
 };
