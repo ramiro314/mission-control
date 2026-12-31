@@ -332,3 +332,38 @@ test("an in-flight path registered before it exists still matches once created t
     rmSync(parent, { recursive: true, force: true });
   }
 });
+
+// Retired with the fork's orphan tree sweep (2026-12-29 sync): its scoped prune removed the
+// registrations of missing worktrees under the state home. Upstream's automatic cleanup owns that
+// now, so an inspection leaves a missing tree's registration exactly where it found it.
+test("an inspection never prunes the registration of a worktree whose folder is gone", async () => {
+  const f = fixture();
+  const gone = addWorktree(f, join(f.worktrees, "gone"), "harness/gone");
+  rmSync(gone, { recursive: true, force: true });
+  assert.match(git(f.repo, "worktree", "list", "--porcelain"), /prunable/);
+
+  await inventory(f).inspect();
+
+  const listed = git(f.repo, "worktree", "list", "--porcelain");
+  assert.ok(listed.includes(`worktree ${gone}`), "the missing tree is still registered");
+  assert.match(listed, /prunable/);
+  assert.ok(branches(f).includes("harness/gone"));
+});
+
+// Retired with the sweep too: its `dirty-orphan-folder` and `quarantined-slot` Storage banners,
+// which upstream's Inbox cleanup cards replace. A kept tree is listed in Worktrees only.
+test("a kept tree raises no storage problem, and the retired banner kinds are gone", async () => {
+  const { STORAGE_PROBLEM_KINDS, StorageProblemSchema } = await import("../src/shared/storage-health.ts");
+  for (const retired of ["dirty-orphan-folder", "quarantined-slot"]) {
+    assert.ok(!(STORAGE_PROBLEM_KINDS as readonly string[]).includes(retired), retired);
+  }
+  assert.equal(StorageProblemSchema.safeParse({
+    id: "dirty-orphan-folder:/x:1", kind: "dirty-orphan-folder", severity: "warning", bannered: true,
+    message: "kept", subject: "/x", link: { target: "unowned-tree", path: "/x" },
+  }).success, false);
+  const f = fixture();
+  const kept = dirty(addWorktree(f, join(f.worktrees, "kept"), "harness/kept"));
+  const result = await inventory(f).inspect();
+  assert.deepEqual(result.kept.map((tree) => tree.path), [kept]);
+  assert.ok(!("problems" in result), "an inspection reports no storage problems");
+});

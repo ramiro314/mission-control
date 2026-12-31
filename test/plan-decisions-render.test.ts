@@ -325,6 +325,20 @@ test("a fully recommended form can be submitted untouched and says what it will 
   assert.match(html, /<button[^>]*aria-describedby="d-selected[ "][^>]*>Submit<\/button>/);
 });
 
+test("the Selected summary names a Markdown-link option by its text, never its link or URL", () => {
+  const html = render([{
+    id: "pr",
+    question: "Which PR ships first?",
+    options: [
+      { id: "mig", label: "Adopt [Migration PR](https://github.com/example/repo/pull/7)", recommended: true },
+      { id: "wait", label: "Wait" },
+    ],
+  }]);
+  const summary = /Selected: [^<]*/.exec(html)?.[0] ?? "";
+  assert.equal(summary, "Selected: Adopt Migration PR");
+  assert.doesNotMatch(summary, /https:|\]\(|\[/);
+});
+
 test("a form without any recommendation opens as before: nothing checked, no summary", () => {
   const html = render([decisions[1]!]);
   assert.doesNotMatch(html, /checked/);
