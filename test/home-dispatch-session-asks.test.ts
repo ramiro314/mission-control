@@ -407,7 +407,7 @@ test("the status command agrees with the banner on the same fleet", async () => 
 test("sessionFiguresOf counts a session once, by the task that owns it, and leaves an exited one out", () => {
   const fleet = parityFleet();
   const figures = sessionFiguresOf({ registry: registryOf(fleet) }, visibleResidents({ registry: registryOf(fleet) }, caller));
-  assert.deepEqual(figures.kinds, { ship: 1, scout: 1, plan: 1, pipeline: 0, chat: 0, bugfix: 1, document: 0, resident: 1, copilot: 1, other: 1 });
+  assert.deepEqual(figures.kinds, { ship: 1, scout: 1, plan: 1, pipeline: 0, chat: 0, bugfix: 1, document: 0, resident: 1, copilot: 1, other: 1, shape: 0 }); // Fork: the shape kind.
   const chat = sessionFiguresOf(
     { registry: registryOf({ sessions: [live("c")], tasks: [running("tc", "c", { kind: "chat" })] }) },
     new Map(),

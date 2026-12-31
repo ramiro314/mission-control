@@ -138,7 +138,7 @@ test("mctl status prints human, --json and --line forms from one daemon read", a
 
 // The inbox's own counts and `sessions` block, as a daemon that sends the figures answers.
 const inboxCounts = { waiting: 1, blocked: 1, ready: 0, running: 4, queued: 2, shelved: 1, failed: 0 };
-const sessionsBlock = { total: 7, kinds: { ship: 2, scout: 1, plan: 0, bugfix: 1, document: 0, resident: 1, pipeline: 0, copilot: 1, chat: 0, other: 1 } };
+const sessionsBlock = { total: 7, kinds: { ship: 2, scout: 1, plan: 0, bugfix: 1, document: 0, resident: 1, pipeline: 0, copilot: 1, chat: 0, other: 1, shape: 0 } }; // Fork: the shape kind (drawn only while open).
 const globalBlock = { ...sample, ready: 2, queued: 2 };
 const withFigures = { global: globalBlock, counts: inboxCounts, sessions: sessionsBlock };
 

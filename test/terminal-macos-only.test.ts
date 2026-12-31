@@ -14,6 +14,7 @@ import { CMUX_BIN } from "../src/server/terminal/cmux.ts";
 import { launchHome, type HomeDeps } from "../src/server/terminal/home.ts";
 import { EMULATORS, MULTIPLEXERS, automaticFocusEmulator } from "../src/server/terminal/registry.ts";
 import { ghosttyEmulator } from "../src/server/terminal/ghostty.ts";
+import { terminalPreviewOff } from "../src/server/terminal/previews.ts";
 import { terminalTargetViews } from "../src/server/terminal/targets.ts";
 import { setupServiceStarters, startSetupService } from "../src/server/setup/service.ts";
 import type { BinSpec } from "../src/server/terminal/types.ts";
@@ -67,8 +68,10 @@ test("terminal pickers keep the fixed list and disable iTerm2 and cmux with the 
     const unavailable = Object.fromEntries(views.map((view) => [view.id, view.unavailable]));
     // Fixed, except the Linux default terminal, which macOS does not list at all. Upstream's
     // macOS Terminal is always listed since its preview flag was retired (2026-12-02 sync).
+    // A backend still behind its preview flag (upstream's Herdr Desktop) is absent while off.
     const listed = EMULATOR_IDS.filter((id) => platform !== "darwin" || id !== "xdg-terminal");
-    assert.deepEqual(views.map((view) => view.id), [...MULTIPLEXER_IDS, ...listed]);
+    const muxes = MULTIPLEXER_IDS.filter((id) => !terminalPreviewOff(id));
+    assert.deepEqual(views.map((view) => view.id), [...muxes, ...listed]);
     if (platform === "darwin") {
       assert.equal(unavailable.iterm, "iTerm2 is not installed");
       assert.equal(unavailable.cmux, "cmux is not installed");

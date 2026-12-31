@@ -206,7 +206,7 @@ function selectionSummary(decisions: PlanDecision[], payload: PlanDecisionAnswer
   const parts = decisions.flatMap((d, i) => {
     const a = payload[i];
     if (a?.chat) return [CHAT_ABOUT_IT];
-    const labels = selectedOptions(d, a).map((o) => o.label);
+    const labels = selectedOptions(d, a).map((o) => plainLinkText(o.label));
     const draftMark = a?.foremanDraftAccepted ? " (Foreman's draft)" : "";
     if (a?.other) labels.push(`Other: ${a.other}${a.note ? "" : draftMark}`);
     if (a?.note) labels.push(`Note: ${a.note}${draftMark}`);

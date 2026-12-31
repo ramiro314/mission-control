@@ -131,12 +131,6 @@ if (process.env.NODE_TEST_CONTEXT) {
   // state dir, instead of starting blind.
   process.env.MISSION_TEST_STATE = JSON.stringify(captured);
 
-  // No test worker, and no child it spawns, reaches the developer's real launchd: the update helper's real
-  // operations stop and start the background service, and a test that ran them once could stop a live one.
-  // `/usr/bin/false` answers every call with a failure (nothing loaded, nothing bootstrapped). A test that
-  // scripts launchd sets `MISSION_LAUNCHCTL_BIN` to its own fake, and an explicit value is never replaced.
-  if (!process.env.MISSION_LAUNCHCTL_BIN) process.env.MISSION_LAUNCHCTL_BIN = "/usr/bin/false";
-
   // The LOWEST-priority alias, on purpose. `envVar("HOME")` reads MISSION_ then FLEET_ then
   // HARNESS_, so seeding MISSION_HOME here would outrank the 128 files that name
   // HARNESS_HOME themselves - and an early attempt at this did exactly that, stealing the
@@ -165,6 +159,14 @@ if (process.env.NODE_TEST_CONTEXT) {
   // The desktop's `$TERMINAL` is the default-terminal emulator's second launcher, so a
   // developer's value would let a test reaching the real registry open a real window.
   delete process.env.TERMINAL;
+
+  // No test worker, and no child it spawns, reaches the developer's real launchd: the update helper's real
+  // operations stop and start the background service, and a test that ran them once could stop a live one.
+  // `/usr/bin/false` answers every call with a failure (nothing loaded, nothing bootstrapped). A test that
+  // scripts launchd sets `MISSION_LAUNCHCTL_BIN` to its own fake in its body. Fork: this default is set
+  // after the executable overrides above are cleared, so an inherited value never survives and the
+  // stand-in is always in place.
+  process.env.MISSION_LAUNCHCTL_BIN = "/usr/bin/false";
 
   // A decision-model key alone switches voice routing's provider on (voice Phase 4), so a key
   // the developer has exported for other tools would let a test that routes an ambiguous

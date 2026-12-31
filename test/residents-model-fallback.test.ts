@@ -3245,6 +3245,11 @@ for (const path of ["confirmed before restart", "marked sent", "newer input", "r
 
 test("late exhausted delivery cannot displace a newer request or reappear in a changed episode", async t => {
   overrideFeatureFlag(t, RESIDENT_MODEL_FALLBACK_FLAG_ID, true);
+  // Fork: fork:session-history's `refreshTaskAgentSession` enrolls the managed episode at bind
+  // time, so the in-place episode rewrite below would strand it on its old incarnation (upstream
+  // enrolls only on a later session upsert, which this test never makes). Run with it off, as
+  // upstream's sibling episode-change cases do.
+  overrideFeatureFlag(t, "managed-session-completion", false);
   const db = await import("../src/server/db.ts");
   const h = harness();
   const view = sessionsView(h);

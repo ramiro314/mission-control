@@ -18,6 +18,11 @@ const { startShapeTicketsFollowup } = await import("../src/server/shape-tickets-
 const { SHAPE_TICKETS_OUTCOME_TEXT, withShapeTicketsCompletion } = await import("../src/server/shape-tickets.ts");
 const { COMPLETE_SHAPE_TICKETS_TOOL } = await import("../src/server/plans/tools.ts");
 const { mkTask } = await import("./helpers/session-fixture.ts");
+const { setSkillsConfig } = await import("../src/server/skills/config.ts");
+// Every skill off, so a follow-up's real launch is refused at the skill gate. Said here rather
+// than assumed: since upstream made session-scoped skills default-on, a fresh test home
+// resolves every skill, and the launch would reach the real dispatcher instead.
+setSkillsConfig({ enabled: false });
 
 after(() => rmSync(home, { recursive: true, force: true }));
 

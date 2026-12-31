@@ -203,8 +203,9 @@ test("with the flag on, describe and every read work for a custom workflow and a
   assert.equal(customRead.sessionAction.promptMarkdown, undefined);
 
   const commands = await f.library("list_commands");
+  // Fork: flake-aware-testing adds the affected-tests check slot after documentation.
   assert.deepEqual(commands.commands.map((entry: { slot: string }) => entry.slot),
-    ["test", "lint", "typecheck", "build", "documentation", "coderabbit", "inspector"]);
+    ["test", "lint", "typecheck", "build", "documentation", "affected-tests", "coderabbit", "inspector"]);
   const test = commands.commands.find((entry: { slot: string }) => entry.slot === "test");
   assert.equal(test.interpreter, "exit_code");
   assert.equal(test.offered, true);

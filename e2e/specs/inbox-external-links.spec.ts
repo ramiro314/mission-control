@@ -315,14 +315,16 @@ test("questions, plan decisions, reports, replies and session-control requests r
   const issueLink = pane.getByRole("link", { name: "Issue #18" });
   await expect(issueLink).toHaveAttribute("target", "_blank");
   const mergeRadio = pane.getByRole("radio", { name: /Merge now/ });
-  await expect(mergeRadio).not.toBeChecked();
+  // Fork (decision-forms): the recommended option opens preselected, so the link click must leave
+  // it checked rather than leave it unchecked; either way the click does not toggle the radio.
+  await expect(mergeRadio).toBeChecked();
   const [popup] = await Promise.all([
     page.waitForEvent("popup"),
     issueLink.click(),
   ]);
   await expect(popup).toHaveURL("https://github.com/example/repo/issues/18");
   await popup.close();
-  await expect(mergeRadio).not.toBeChecked();
+  await expect(mergeRadio).toBeChecked();
 
   // Unsafe `javascript:` link is neutralized in WorkspaceAnchor (QuestionBody) without reloading the dashboard, and in option detail.
   const blockedInBody = pane.locator("a", { hasText: "bad link" });

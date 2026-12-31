@@ -33,6 +33,11 @@ const {
 } = await import("../src/server/db.ts");
 const { stampShapeTicketsAwaitingReview } = await import("../src/server/shape-tickets.ts");
 const { SHAPE_FOLLOW_UP_DECISION_ID } = await import("../src/server/plans/shape.ts");
+const { setSkillsConfig } = await import("../src/server/skills/config.ts");
+// Every skill off, so a follow-up's real launch is refused at the skill gate. Said here rather
+// than assumed: since upstream made session-scoped skills default-on, a fresh test home
+// resolves every skill, and the launch would reach the real dispatcher instead.
+setSkillsConfig({ enabled: false });
 const taskManager = trackedTaskManagers(TaskManager);
 
 after(() => {

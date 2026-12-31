@@ -586,7 +586,9 @@ test("a partition that times out ends the gate there, unrun partitions after it,
   // apps/web, which would have run third, was never spawned.
   assert.deepEqual(h.runs.map((run) => run.workingSubpath), ["", "apps/api"]);
   // The supervisor's own outcome, not a verdict built from the partitions that did finish.
-  assert.deepEqual(result, { kind: "infrastructure", reason: timedOut, artifacts: [] });
+  // Upstream's infrastructure result names the run's working subpath and timeout: the root
+  // partition, which timed out, with no per-Command timeout configured.
+  assert.deepEqual(result, { kind: "infrastructure", reason: timedOut, artifacts: [], commandTimeoutMs: undefined, workingSubpath: "" });
   // A proven-empty group hands the tree back; a command did run, so the budget stays spent.
   assert.equal(h.released(), 1);
   assert.equal(h.handedOff(), 0);

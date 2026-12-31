@@ -322,6 +322,8 @@ test("all six built-in workflows ship their per-workflow round and per-judge lim
     [PLAN_VALIDATION_WORKFLOW_ID, { maxRepairRounds: 10, judgeRepairPolicy: { maxRounds: 3, exhaustion: "skip" } }],
     [LOCAL_PLAN_VALIDATION_WORKFLOW_ID, { maxRepairRounds: 10, judgeRepairPolicy: { maxRounds: 3, exhaustion: "skip" } }],
     [DOCUMENTATION_REVIEW_WORKFLOW_ID, { maxRepairRounds: 10, judgeRepairPolicy: { maxRounds: 3, exhaustion: "skip" } }],
+    // Fork (flake-aware-testing): the fork's seventh built-in, No-Mistakes Review (Affected tests).
+    [builtinWorkflowId("no-mistakes-review-affected-tests"), { maxRepairRounds: 15, judgeRepairPolicy: { maxRounds: 5, exhaustion: "skip" } }],
   ]);
   assert.equal(BUILTIN_WORKFLOWS.length, expected.size);
   for (const builtin of BUILTIN_WORKFLOWS) {

@@ -446,10 +446,20 @@ test("the needs-you hint quotes the session id, so a name with spaces or a share
 
 test("a launcher that outlives the handoff counts as opened, and one that fails does not", async () => {
   const { launchLink, LAUNCH_HANDOFF_MS } = await import("../src/cli/open/system-opener.ts");
+  const { tempDir } = await import("./temp-root.mjs");
+  const { readFileSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  // Fork: the leak guard fails a file that leaves a process running, and the launcher is detached,
+  // so it records its pid for the test to stop once the handoff has been measured.
+  const pidFile = join(tempDir("mctl-open-launcher-"), "pid");
   const started = Date.now();
-  const lingering = await launchLink(process.execPath, ["-e", "setTimeout(() => {}, 30000)"]);
-  assert.equal(lingering.ok, true);
-  assert.ok(Date.now() - started < 10_000 && Date.now() - started >= LAUNCH_HANDOFF_MS - 100, "it answers at the handoff, not when the program exits");
+  const lingering = await launchLink(process.execPath, ["-e", `require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setTimeout(() => {}, 30000)`]);
+  try {
+    assert.equal(lingering.ok, true);
+    assert.ok(Date.now() - started < 10_000 && Date.now() - started >= LAUNCH_HANDOFF_MS - 100, "it answers at the handoff, not when the program exits");
+  } finally {
+    process.kill(Number(readFileSync(pidFile, "utf8")), "SIGKILL");
+  }
   assert.equal((await launchLink(process.execPath, ["-e", "process.exit(3)"])).ok, false);
   assert.equal((await launchLink("/nonexistent/launcher", [])).ok, false);
 });
