@@ -564,7 +564,8 @@ test("Recover records who ran it, and a quarantine records why", async () => {
 
 test("reconcile finishing an interrupted return or a removal is recorded as automatic", async () => {
   const { clone, sha } = repository("mission-history-reconcile-");
-  const m = realManager({ ownerReferenced: async () => true });
+  // Upstream reconcile holds a return whose owner is still referenced, so the interrupted owner is gone.
+  const m = realManager({ ownerReferenced: async () => false });
   const take = async (key: string) => {
     const acquired = await m.acquire({ repositoryPath: clone, baseSha: sha, owner: { kind: "task", key } });
     assert.equal(acquired.outcome, "acquired");
@@ -1775,6 +1776,7 @@ test("Unowned trees operations have no slot, so a removal and a Kill there are l
   const operations = operationsFor(m, {
     occupancy: async (paths: readonly string[]) => new Map(paths.map((path) => [path, { status: "known" as const, occupants: [] }])),
     unownedTrees: {
+      kept: () => [],
       describe: async (path: string) => ({ path, reason: "untracked files", work: [], files: [], moreFiles: false, worktree: false }),
       discard: async () => null,
     } as unknown as WorktreeOperationsDeps["unownedTrees"],

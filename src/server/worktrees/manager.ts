@@ -722,10 +722,6 @@ export function rebuildFinding(slot: WorktreeSlotRow, now: number, taskOwnerGone
   if (slot.state !== "quarantined") return null;
   // A task's slot waits for its archive, and a manual lease for its operator (`rebuildOutlook`).
   if (rebuildOutlook(slot, taskOwnerGone) !== "rebuild") return null;
-  // Fork (slot resilience, 2026-12-29 sync, pending the operator's decision): a quarantine the
-  // daemon can bring back by itself keeps its warm install. Reconcile, or maintenance's automatic
-  // Repair or Recover, answers it instead, as terminal-task cleanup already skips it.
-  if (automaticallyRestorableQuarantine(slot)) return null;
   if (slot.quarantineCategory === "observation" && slot.quarantinedAt !== null &&
       now - slot.quarantinedAt < OBSERVATION_REBUILD_AFTER_MS) return null;
   const kind = slot.quarantineCategory === null ? "an uncategorized legacy" : `a ${bounded(slot.quarantineCategory)}`;
@@ -1104,8 +1100,8 @@ export class WorktreeManager {
   private maintenance: Promise<void> | null = null;
   private reclaimDomainLeases: () => Promise<void> = async () => {};
   private afterMaintenance: () => void | Promise<void> = () => {};
-  private sweepOrphans: () => Promise<unknown> = async () => {};
-  private startupSweep: Promise<void> | null = null;
+  private inspectUnowned: () => Promise<unknown> = async () => {};
+  private startupInspection: Promise<void> | null = null;
   /** Grants protected until their task/check row durably records the random lease ID. */
   private readonly pendingDomainLeases = new Set<string>();
   /** Dependency claims running right now. Maintenance skips their slots; shutdown stops them. */
@@ -5752,7 +5748,7 @@ export class WorktreeManager {
 
   /**
    * `afterPass` runs once each pass has finished, whatever it found, so a reader of what the
-   * pass changed (storage health) recomputes on the same cadence. `sweepOrphans` runs once
+   * pass changed (storage health) recomputes on the same cadence. `inspectUnowned` runs once
    * straight away, since startup reconciliation has already run by the time maintenance
    * starts, and then after domain lease reclamation on every pass, so a check row that pass settled no
    * longer references its tree.
@@ -5760,17 +5756,17 @@ export class WorktreeManager {
   startMaintenance(
     reclaimDomainLeases: () => Promise<void> = async () => {},
     afterPass: () => void | Promise<void> = () => {},
-    sweepOrphans?: () => Promise<unknown>,
+    inspectUnowned?: () => Promise<unknown>,
   ): void {
     this.reclaimDomainLeases = reclaimDomainLeases;
     this.afterMaintenance = afterPass;
-    if (sweepOrphans) this.sweepOrphans = sweepOrphans;
+    if (inspectUnowned) this.inspectUnowned = inspectUnowned;
     this.stopped = false;
     this.claims.resume();
     this.manualRequests.resume();
     const interval = worktreeSweepIntervalMs();
     if (interval === null || this.timer) return;
-    if (sweepOrphans) this.startupSweep ??= this.runOrphanSweep().then(() => this.runAfterMaintenance());
+    if (inspectUnowned) this.startupInspection ??= this.runUnownedInspection().then(() => this.runAfterMaintenance());
     const schedule = () => {
       if (this.stopped) return;
       this.timer = unref(setTimeout(() => {
@@ -5819,15 +5815,15 @@ export class WorktreeManager {
     } catch (error) {
       console.error("[worktrees] domain lease reclamation failed:", error);
     }
-    await this.runOrphanSweep();
+    await this.runUnownedInspection();
     await this.runAfterMaintenance();
   }
 
-  private async runOrphanSweep(): Promise<void> {
+  private async runUnownedInspection(): Promise<void> {
     try {
-      await this.sweepOrphans();
+      await this.inspectUnowned();
     } catch (error) {
-      console.error("[worktrees] orphan tree sweep failed:", error);
+      console.error("[worktrees] unowned tree inspection failed:", error);
     }
   }
 
@@ -5845,7 +5841,7 @@ export class WorktreeManager {
     this.stopped = true;
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
-    await this.startupSweep;
+    await this.startupInspection;
     await this.maintenance;
     await this.settleReplacements();
   }
