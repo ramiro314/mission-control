@@ -2346,7 +2346,11 @@ export function WorktreeSettingsPanel({
             <p className="wt-group-note">Folders under the overflow and check directories that no pool slot shows: ones kept because they hold work, and ones a process still holds.</p>
           </div>
         </div>
-        {unowned.length === 0 ? (
+        {/* Drawn with the inventory, which lists the kept trees, so the pools above it are laid out
+            first and a deep link to a row lands where the row stays. */}
+        {!inventory ? (
+          <p className="settings-hint">Loading unowned trees…</p>
+        ) : unowned.length === 0 ? (
           <p className="settings-hint">No unowned trees. Automatic worktree cleanup removes clean ones.</p>
         ) : (
           <div className="wt-unowned-list">
