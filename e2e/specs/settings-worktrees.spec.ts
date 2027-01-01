@@ -2361,6 +2361,13 @@ test("Recover previews state quarantine checks, preserves warm files and resets 
 
 
 test("Destroy removes a stale task lease from a quarantined slot", async ({ dashboard, daemon }) => {
+  // Fork: hold automatic cleanup's retention pass. The slot below is a quarantine whose task is
+  // gone, which is exactly what upstream's deleted-task rebuild (`destroyTerminalQuarantines`)
+  // takes, and on a loaded runner it won the slot first ("Slot 1 is busy with Destroy"). This
+  // case is about the operator's Destroy, so nothing automatic may race it.
+  expect((await dashboard.request.put(`${daemon.baseURL}/api/worktrees/config`, {
+    data: { automaticCleanup: { pauseRetention: true } },
+  })).ok()).toBe(true);
   const acquired = await dashboard.request.post(`${daemon.baseURL}/api/worktrees/manual/acquire`, {
     data: { repositoryPath: daemon.repo, label: "stale reservation" },
   });

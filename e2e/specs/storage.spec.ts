@@ -1463,6 +1463,18 @@ async function removeMeasuredSlot(dashboard: Page, daemon: DaemonHandle, fixture
     return (await response.json()).health.usage;
   };
   const enable = async () => setStorageLedger(dashboard, daemon, true);
+  // Fork: with the ledger already tracking (the adopted case), the writes and the slot return
+  // above can still be pending in it. On a loaded runner they landed just after Measure now and
+  // moved `updatedAt` past `measuredAt`, which the restart check below compares. Measure once
+  // the ledger has nothing pending and reads the same twice running.
+  let previousUsage = "";
+  await expect.poll(async () => {
+    const current = await usage();
+    const text = JSON.stringify(current);
+    const settled = (current.tracking?.pendingUnits ?? 0) === 0 && !current.measuring && text === previousUsage;
+    previousUsage = text;
+    return settled;
+  }, {timeout: 60_000, intervals: [1_000]}).toBe(true);
   await dashboard.goto(daemon.baseURL + "/#/settings/storage");
   await dashboard.getByRole("button", {name: "Measure now"}).click();
   await expect(dashboard.getByText(adopted ? /^Updated/ : /^Measured .*in \d+s\./)).toBeVisible();
