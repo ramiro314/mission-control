@@ -29,9 +29,14 @@ test("the desktop quits after a timed drain lets the active turn finish", async 
   await daemon.shutdown();
 
   const liveDurationSeconds = 45;
+  const daemonLog = join(daemon.home, "daemon.log");
+  // Fork: only the desktop daemon's own lines. The fixture daemon stopped above wrote
+  // "shutdown finished" into this same log, so polling the whole file passed at once and read
+  // the transcript before the drained turn was answered. The fork's CI runs this spec under
+  // xvfb; upstream's Linux CI has no display and skips it.
+  const logStart = (await readFile(daemonLog, "utf8").catch(() => "")).length;
   const app = await launchTimedDesktop(daemon, `${liveDurationSeconds}s`);
   const child = app.process();
-  const daemonLog = join(daemon.home, "daemon.log");
   try {
     // Admit the turn as soon as the daemon listens, independently of the renderer's first paint.
     await expect.poll(async () => {
@@ -66,7 +71,7 @@ test("the desktop quits after a timed drain lets the active turn finish", async 
     await answer.fill("Finish normally");
     await page.getByRole("button", { name: "Submit custom answer" }).click();
 
-    await expect.poll(() => readFile(daemonLog, "utf8")).toContain("shutdown finished");
+    await expect.poll(async () => (await readFile(daemonLog, "utf8")).slice(logStart)).toContain("shutdown finished");
     const transcript = await readFile(active!.transcriptPath!, "utf8");
     expect(transcript).toContain("pi answered:");
     await expect.poll(() => child.exitCode, { message: "Electron must exit after the daemon finishes shutting down" }).toBe(0);

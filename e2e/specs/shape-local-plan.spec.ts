@@ -4,6 +4,7 @@ import type { Locator, Page } from "@playwright/test";
 
 import { expect, test } from "../fixtures/test.ts";
 import { artifactsDir } from "../fixtures/artifacts.ts";
+import { DASHBOARD_REQUEST_HEADERS } from "../fixtures/dashboard-request.ts";
 import type { DaemonHandle } from "../fixtures/daemon.ts";
 import {
   api,
@@ -70,7 +71,7 @@ async function chooseCreateTickets(daemon: DaemonHandle, session: SessionRow): P
   await api(daemon, `/api/reviews/${id}/resolve`, {
     action: "answer",
     selections: [{ decisionId: "shape-follow-up", selected: ["create-tickets"], other: null }],
-  });
+  }, undefined, DASHBOARD_REQUEST_HEADERS);
 }
 
 test("under local plan storage a shape task defaults to Local Plan Validation and its tickets wait for publication", async ({

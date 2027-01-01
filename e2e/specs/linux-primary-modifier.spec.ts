@@ -3,6 +3,7 @@ import type { Page } from "@playwright/test";
 
 import { expect, test } from "../fixtures/test.ts";
 import { artifactsDir } from "../fixtures/artifacts.ts";
+import { openDisplaySection } from "../fixtures/display-items.ts";
 import type { DaemonHandle } from "../fixtures/daemon.ts";
 
 /**
@@ -94,6 +95,8 @@ test("keycaps and shortcut copy name Ctrl on Linux, never the Mac glyphs", async
   await shoot(dashboard, "03-keyboard-settings-name-ctrl");
 
   await dashboard.goto(`${daemon.baseURL}/#/settings/display`);
+  // Display is a hub of sub-panels now; the Jump shortcut item lives under Board cards.
+  await openDisplaySection(dashboard, "Board cards");
   const jumpItem = dashboard.locator("label").filter({ hasText: "Jump shortcut" }).first();
   await expect(jumpItem).toContainText("The Ctrl+1 … Ctrl+0, Ctrl+-, Ctrl+= keycap on the card");
   await expect(jumpItem).toContainText("gives up Ctrl+0/Ctrl+-/Ctrl+=");

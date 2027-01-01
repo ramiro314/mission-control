@@ -4,6 +4,7 @@ import type { Locator, Page } from "@playwright/test";
 
 import { expect, test } from "../fixtures/test.ts";
 import { artifactsDir } from "../fixtures/artifacts.ts";
+import { DASHBOARD_REQUEST_HEADERS } from "../fixtures/dashboard-request.ts";
 import type { DaemonHandle } from "../fixtures/daemon.ts";
 import {
   api,
@@ -76,7 +77,7 @@ async function chooseFollowUp(daemon: DaemonHandle, session: SessionRow, choice:
   await api(daemon, `/api/reviews/${id}/resolve`, {
     action: "answer",
     selections: [{ decisionId: "shape-follow-up", selected: [choice], other: null }],
-  });
+  }, undefined, DASHBOARD_REQUEST_HEADERS);
 }
 
 /** A dispatched shape task whose plan review chose Create tickets, with its plan PR open. */

@@ -627,7 +627,9 @@ test("a real command with no caller deadline is not killed at the old two-second
 test("a real command killed for its budget says so, and any other failure does not", async () => {
   // A wait may read only a probe killed for running past its budget as "still not settled";
   // every other failure must reach the person as itself (see `poll`).
-  await assert.rejects(realMacAppOps().run("/bin/sh", ["-c", "sleep 5"], 200), (error: Error & {timedOut?: boolean; budget?: number}) => error.timedOut === true && error.budget === 200);
+  // Fork: `exec`, as above, so the SIGKILL lands on `sleep`: CI's dash forks it, and the leak
+  // guard fails the file for the `sleep 5` left running.
+  await assert.rejects(realMacAppOps().run("/bin/sh", ["-c", "exec sleep 5"], 200), (error: Error & {timedOut?: boolean; budget?: number}) => error.timedOut === true && error.budget === 200);
   await assert.rejects(realMacAppOps().run("/nonexistent/fixture-command", []), (error: Error & {timedOut?: boolean}) => error.timedOut === false);
   assert.deepEqual(await realMacAppOps().run("/bin/sh", ["-c", "exit 3"]), {code: 3, stdout: ""});
 });

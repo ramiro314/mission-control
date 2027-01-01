@@ -7,6 +7,7 @@ import { expect, test } from "../fixtures/test.ts";
 import { artifactsDir } from "../fixtures/artifacts.ts";
 import type { DaemonHandle } from "../fixtures/daemon.ts";
 import { withDaemonDb } from "../fixtures/daemon-db.ts";
+import { configureFixtureGitHubOrigin, writeGhPullRequests } from "../fixtures/fake-agents.ts";
 
 /**
  * Wait for CI, authored in the editor and read in the run views.
@@ -314,6 +315,17 @@ async function runToCiWait(
   // The turn opened the pull request, through the daemon's own adoption path.
   const session = (await api<Array<{ id: string; agent: string; cwd: string; agentSessionId: string | null }>>(
     daemon, "/api/sessions")).find((item) => item.id === sessionId)!;
+  // Upstream's publication readback proves the adopted pull request against the checkout's
+  // GitHub origin and the reviewed tree, so the checkout names owner/repo (transport stays
+  // local) and GitHub reports the pull request on the pushed head, as
+  // `workflow-completed-pr-no-inbox-card.spec.ts` does.
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: session.cwd, encoding: "utf8" }).trim();
+  configureFixtureGitHubOrigin(daemon.repo, session.cwd, "owner/repo");
+  writeGhPullRequests(daemon.home, [{
+    cwd: session.cwd, url: PR_URL, number: 77, state: "OPEN", createdAt: new Date().toISOString(), mergedAt: null,
+    headRefOid: git("rev-parse", "HEAD"), headTreeOid: git("rev-parse", "HEAD^{tree}"),
+    headRefName: git("branch", "--show-current"), headRepository: "owner/repo", baseRefName: "main",
+  }]);
   await hook(daemon, session, { prCreated: true, prUrl: PR_URL });
 
   // The Inspector has not polled, so the node watches the head the continuation captured.

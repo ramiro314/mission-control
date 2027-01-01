@@ -103,7 +103,8 @@ test("Restart and Install refuses a known shortage while the current version is 
     });
     const port: UpdaterPort = {
       readSnoozes: () => ({}), writeSnoozes: () => {},
-      packaged: true, arch: "arm64", currentVersion: () => "1.2.3", currentCommit: () => "a".repeat(40), readAlpha: () => false, writeAlpha: () => {},
+      // Fork: the updater is macOS only (fork:linux-support), so the port names the platform.
+      packaged: true, platform: "darwin", arch: "arm64", currentVersion: () => "1.2.3", currentCommit: () => "a".repeat(40), readAlpha: () => false, writeAlpha: () => {},
       installSnapshot: () => ({ receipt, problem: null }),
       latestRelease: async () => ({ tagName: "v1.2.4", name: "1.2.4", body: "Signed binary update.", publishedAt: "2026-10-25T00:00:00Z", isDraft: false, isPrerelease: false, binary: binaryOffer() }),
       latestMainCommit: async () => ({ sha: "b".repeat(40), message: "Main build", committedAt: "2026-10-25T00:00:00Z" }),

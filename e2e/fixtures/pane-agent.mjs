@@ -69,8 +69,15 @@ const CLEAR = "/clear";
 const ESC = String.fromCharCode(27);
 const PASTE_START = `${ESC}[200~`;
 const PASTE_END = `${ESC}[201~`;
-/** How many transcript lines the screen keeps. Enough to read, small enough to stay one screen. */
-const SCROLLBACK = 20;
+/**
+ * How many transcript lines the screen keeps. Enough to read, small enough to stay one screen.
+ *
+ * Fork: 32, not 20. The fork's task authorization and ship handoff are longer than upstream's
+ * (fork:pr-publication-ownership, fork:fix-commit-before-ship-handoff), so a handover body is
+ * 21 lines here and 20 scrolled the `/clear` line off the screen `backlog-reorder.spec.ts`
+ * reads. 32 still fits the 40-row pane with the blank line and the composer.
+ */
+const SCROLLBACK = 32;
 
 let composer = "";
 /** A trailing marker prefix held until the next stdin chunk (at most five characters). */

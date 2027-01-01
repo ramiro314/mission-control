@@ -56,9 +56,15 @@ test("the Herdr Desktop Setup row appears under Terminals only while its preview
   await expect(row).toHaveCount(0);
 
   await setPreview(dashboard, daemon.baseURL, true);
-  await expect(row).toBeVisible();
-  await expect(row.getByText("Herdr Desktop", { exact: true })).toBeVisible();
-  if (process.platform !== "darwin") await expect(row).toContainText(MACOS_ONLY);
+  if (process.platform === "darwin") {
+    await expect(row).toBeVisible();
+    await expect(row.getByText("Herdr Desktop", { exact: true })).toBeVisible();
+  } else {
+    // Fork: Setup leaves out a terminal backend the host cannot run (fork:linux-support), so
+    // off macOS the preview lists no Herdr Desktop row; its pickers show it disabled instead.
+    await expect(setupRow(dashboard, "dependency-herdr")).toBeVisible();
+    await expect(row).toHaveCount(0);
+  }
 
   await setPreview(dashboard, daemon.baseURL, false);
   await expect(row).toHaveCount(0);

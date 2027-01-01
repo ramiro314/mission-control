@@ -185,6 +185,9 @@ test("a configured review reads the catalog over the selector's connection, asks
     const second = await openInbox(page);
     const kept = noNodes.filter((node) => !node.id.endsWith("/go"));
     for (const node of kept) await second.getByRole("group", { name: noQuestion }).getByRole("checkbox", { name: new RegExp(node.id.replaceAll("/", "\\/")) }).check();
+    // Fork: a form opens with its recommended options ticked (fork:decision-forms), so the
+    // override is an untick of the one proposal the user does not accept.
+    await second.getByRole("group", { name: noQuestion }).getByRole("checkbox", { name: /technology\/service\/rest\/go/ }).uncheck();
     await shoot(second, "2-proposed-no-with-override");
     await second.getByRole("button", { name: "Submit" }).click();
     await expect(second).toBeHidden();

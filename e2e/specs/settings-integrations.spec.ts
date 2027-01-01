@@ -77,7 +77,7 @@ test("browser Settings shows no Integrations section", async ({ dashboard }) => 
   await dashboard.getByRole("button", { name: "Settings" }).click();
   await dashboard.getByRole("tab", { name: "Setup" }).click();
   await expect(dashboard.getByRole("tab", { name: "Setup" })).toHaveAttribute("aria-selected", "true");
-  await expect(dashboard.getByRole("tabpanel")).toContainText("This installation");
+  await expect(dashboard.getByRole("tabpanel", { name: "Setup" })).toContainText("This installation");
   await expect(dashboard.getByRole("region", { name: "Integrations" })).toHaveCount(0);
   await expect(dashboard.getByRole("button", { name: "Install Claude integrations" })).toHaveCount(0);
   await capture(dashboard, "browser");

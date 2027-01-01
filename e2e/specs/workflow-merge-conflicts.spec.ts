@@ -6,7 +6,7 @@ import type { Locator, Page } from "@playwright/test";
 import { expect, test } from "../fixtures/test.ts";
 import { artifactsDir } from "../fixtures/artifacts.ts";
 import type { DaemonHandle } from "../fixtures/daemon.ts";
-import { writeGhPullRequests, type FakePullRequest } from "../fixtures/fake-agents.ts";
+import { configureFixtureGitHubOrigin, writeGhPullRequests, type FakePullRequest } from "../fixtures/fake-agents.ts";
 
 /**
  * A workflow-owned session whose pull request conflicts with its base.
@@ -180,7 +180,15 @@ async function runToPullRequestAction(
   return runId;
 }
 
-function conflictingPr(session: SessionRow): FakePullRequest {
+/**
+ * The pull request GitHub reports for the session's pushed head. Upstream's publication readback
+ * proves the adopted pull request against the checkout's GitHub origin and the reviewed tree, so
+ * the checkout names `acme/mission-e2e` (transport stays local) and the pull request carries the
+ * head's branch, repository and tree, as `workflow-completed-pr-no-inbox-card.spec.ts` does.
+ */
+function conflictingPr(daemon: DaemonHandle, session: SessionRow): FakePullRequest {
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: session.cwd, encoding: "utf8" }).trim();
+  configureFixtureGitHubOrigin(daemon.repo, session.cwd, "acme/mission-e2e");
   return {
     cwd: session.cwd,
     url: PR_URL,
@@ -188,7 +196,10 @@ function conflictingPr(session: SessionRow): FakePullRequest {
     state: "OPEN",
     createdAt: new Date().toISOString(),
     mergedAt: null,
-    headRefOid: execFileSync("git", ["rev-parse", "HEAD"], { cwd: session.cwd, encoding: "utf8" }).trim(),
+    headRefOid: git("rev-parse", "HEAD"),
+    headTreeOid: git("rev-parse", "HEAD^{tree}"),
+    headRefName: git("branch", "--show-current"),
+    headRepository: "acme/mission-e2e",
     mergeable: "CONFLICTING",
     baseRefName: "main",
   };
@@ -215,7 +226,7 @@ test("a conflicting pull request fails Wait for CI into one merge-in repair roun
 
   // The agent opened the pull request, and GitHub reports it conflicting on the head it pushed.
   // No CI check ever appears: GitHub runs no `pull_request` workflow on a conflicting PR.
-  const pr = conflictingPr(session);
+  const pr = conflictingPr(daemon, session);
   writeGhPullRequests(daemon.home, [pr]);
   await hook(daemon, session, { prCreated: true, prUrl: PR_URL });
 
@@ -249,7 +260,7 @@ test("a workflow with no Wait for CI puts its conflict in Blocked pull requests"
   // The run sits on its Pull Request action, which leads only to End: no Wait for CI is
   // reachable, so nothing in the workflow will react, and Foreman stays out of its session.
   const runId = await runToPullRequestAction(daemon, session, "not-gating", false);
-  writeGhPullRequests(daemon.home, [conflictingPr(session)]);
+  writeGhPullRequests(daemon.home, [conflictingPr(daemon, session)]);
 
   const inbox = await openInbox(dashboard);
   const row = inbox.getByRole("region", { name: "Blocked pull request acme/mission-e2e #31" });

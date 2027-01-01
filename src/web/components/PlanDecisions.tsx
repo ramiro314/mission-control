@@ -838,12 +838,14 @@ export function DecisionForm({
             </button>
           </Tooltip>
         )}
+        {besideSubmit}
+        {/* Fork: after the slot, not before it, so Remind me later keeps its place beside
+            Dismiss and the summary of what Submit sends stays on Submit's side. */}
         {summary && (
           <p className="decisions-selected" id={`${namePrefix}-selected`} aria-live="polite">
             {summary}
           </p>
         )}
-        {besideSubmit}
         {allowChat && decisions.length > 1 && (
           <Tooltip label="Move every question to the conversation: the agent explains them and waits for you">
             <button

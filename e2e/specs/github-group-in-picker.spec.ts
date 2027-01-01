@@ -296,7 +296,9 @@ test("with cloning switched off the Repo list is the flat local list, and Settin
   const { field } = await openPicker(dashboard);
   await expect(dashboard.getByRole("listbox").getByRole("option", { name: /demo-repo/ })).toBeVisible();
   await expect(dashboard.getByText("On GitHub")).toHaveCount(0);
-  await expect(dashboard.getByText("On this machine")).toHaveCount(0);
+  // Fork: exact, because the fork's History top bar hint ("every agent session this machine
+  // holds on disk") is in the DOM as a tooltip description and matches the loose text.
+  await expect(dashboard.getByText("On this machine", { exact: true })).toHaveCount(0);
   await shoot(dashboard, "09-switched-off");
   await field.blur();
 
