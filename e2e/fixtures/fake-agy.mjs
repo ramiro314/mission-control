@@ -226,7 +226,11 @@ if (argv.length === 1 && argv[0] === "--version") {
 }
 
 function usageEnvelope() {
-  const reset = new Date(Date.now() + 4 * 86_400_000).toISOString();
+  // Fork: anchored to the UTC day, like the fixed instant real agy reports, not to the call.
+  // The daemon reads this every 30 seconds, and a reset that moved with each read republished
+  // `cost_fleet` on every one, re-rendering an idle dashboard (e2e/specs/idle-rerender.spec.ts).
+  const day = 86_400_000;
+  const reset = new Date(Math.floor(Date.now() / day) * day + 4 * day).toISOString();
   return {
     conversation_id: "",
     status: "SUCCESS",
