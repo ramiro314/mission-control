@@ -2,8 +2,10 @@ import { mkdirSync } from "node:fs";
 
 import type { Page } from "@playwright/test";
 
+import { waitForDashboardReady } from "../fixtures/dashboard-ready.ts";
 import { expect, test } from "../fixtures/test.ts";
 import { artifactsDir } from "../fixtures/artifacts.ts";
+import { openDisplaySection } from "../fixtures/display-items.ts";
 
 /**
  * What a brand-new installation opens on, read where an operator reads it.
@@ -61,6 +63,7 @@ test("a new installation opens the dashboard on the Board layout", async ({ page
   await capture(page, "01-board-layout.png");
 
   await page.goto(`${daemon.baseURL}/#/settings/display`);
+  await openDisplaySection(page, "Theme & layout");
   const picker = page.getByRole("radiogroup", { name: "Dashboard layout" });
   await expect(picker.getByRole("radio", { name: /^Board\b/ })).toBeChecked();
   await expect(picker.getByRole("radio", { name: /^Console\b/ })).not.toBeChecked();
@@ -69,6 +72,7 @@ test("a new installation opens the dashboard on the Board layout", async ({ page
   // rather than a stuck render.
   await picker.getByRole("radio", { name: /^Console\b/ }).check();
   await page.reload();
+  await openDisplaySection(page, "Theme & layout");
   await expect(
     page.getByRole("radiogroup", { name: "Dashboard layout" }).getByRole("radio", { name: /^Console\b/ }),
   ).toBeChecked();
@@ -76,6 +80,7 @@ test("a new installation opens the dashboard on the Board layout", async ({ page
 
 test("a new installation runs Foreman in Live mode", async ({ dashboard, daemon }) => {
   await dashboard.goto(daemon.baseURL);
+  await waitForDashboardReady(dashboard);
   await dashboard.getByRole("button", { name: /Foreman - the auto-responder/ }).click();
   const popover = dashboard.getByRole("dialog", { name: "Foreman settings" });
   await expect(popover).toBeVisible();

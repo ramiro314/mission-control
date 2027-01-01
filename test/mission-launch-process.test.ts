@@ -2,7 +2,6 @@ import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
 // What is at stake: with outside sessions hidden (the default), the ONLY thing that keeps a
@@ -18,15 +17,18 @@ process.env.HARNESS_HOME = home;
 after(() => rmSync(home, { recursive: true, force: true }));
 
 const {
-  disposableStateRoots,
+  disposableStateRoot,
   hasMissionLaunchAncestor,
+  isLegacyLaunchHome,
   isMissionLaunchProcess,
+  legacyDisposableStateRoot,
+  missionLaunchHomeOf,
   missionLaunchMarkers,
 } = await import("../src/server/terminal/launch-process.ts");
-const DISPOSABLE_STATE_ROOT = disposableStateRoots()[0]!;
+const { legacyResumeLeaseRootPath } = await import("../src/server/terminal/resume-lease.ts");
 const { cleanupDisposableAgentStateHome, isolatedAgentArgv } = await import("../src/server/agent-subprocess-env.ts");
 const { resumeGuardArgv, managedResumeRoot } = await import("../src/server/harness/resume.ts");
-// `managedResumeRoot` creates this home's lease partition in the shared temp dir.
+// `managedResumeRoot` creates this home's lease partition under `<state>/runtime/resumes`.
 const leaseRoot = managedResumeRoot();
 after(() => rmSync(leaseRoot, { recursive: true, force: true }));
 import type { Proc } from "../src/server/discovery/processes.ts";
@@ -45,7 +47,8 @@ test("a dispatched or agent-button launch is recognized, including Ghostty's log
   const argv = isolatedAgentArgv(["claude", "--model", "opus"]);
   try {
     // The builder's own output, so a change to where the wrapper lives fails here.
-    assert.ok(argv[1]!.startsWith(`${DISPOSABLE_STATE_ROOT}/session-`));
+    assert.ok(argv[1]!.startsWith(`${disposableStateRoot()}/session-`));
+    assert.equal(isLegacyLaunchHome(dirname(argv[1]!)), false);
     for (const command of [psCommand(argv), `-${psCommand(argv)}`]) {
       const wrapper = proc({ pid: 500, ppid: 1, command });
       assert.equal(isMissionLaunchProcess(wrapper), true, command);
@@ -55,6 +58,26 @@ test("a dispatched or agent-button launch is recognized, including Ghostty's log
   } finally {
     cleanupDisposableAgentStateHome(dirname(argv[1]!));
   }
+});
+
+test("pre-upgrade launches under the legacy temp-directory roots stay recognized across upgrades", () => {
+  const markers = missionLaunchMarkers();
+  const legacyHome = join(legacyDisposableStateRoot(), "session-preupgrade1");
+  const legacyWrapper = proc({ pid: 600, ppid: 1, command: `/bin/sh ${legacyHome}/launch-and-cleanup.sh` });
+  assert.equal(isMissionLaunchProcess(legacyWrapper, markers), true);
+  assert.equal(missionLaunchHomeOf(legacyWrapper, markers), legacyHome);
+  assert.equal(isLegacyLaunchHome(legacyHome, markers), true);
+
+  const legacyLeaseRoot = legacyResumeLeaseRootPath(home);
+  const id = randomUUID();
+  const legacyResumeHome = join(legacyLeaseRoot, "homes", id);
+  const legacyResumeWrapper = proc({ pid: 601, ppid: 1, command: `/bin/sh ${legacyResumeHome}/launch-and-cleanup.sh` });
+  const legacyGuard = proc({ pid: 602, ppid: 1, command: psCommand(resumeGuardArgv(process.execPath, markers.resumeGuard!, { root: legacyLeaseRoot, id })) });
+  assert.equal(isMissionLaunchProcess(legacyResumeWrapper, markers), true);
+  assert.equal(missionLaunchHomeOf(legacyResumeWrapper, markers), legacyResumeHome);
+  assert.equal(isMissionLaunchProcess(legacyGuard, markers), true);
+  assert.equal(missionLaunchHomeOf(legacyGuard, markers), legacyResumeHome);
+  assert.equal(isLegacyLaunchHome(legacyResumeHome, markers), true);
 });
 
 test("an agent several processes below the wrapper still counts", () => {
@@ -92,7 +115,7 @@ test("a managed resume wrapper is recognized before it execs the guard, too", ()
   for (const command of [`/bin/sh ${wrapper}`, `-/bin/sh ${wrapper}`]) {
     assert.equal(isMissionLaunchProcess(proc({ pid: 1, ppid: 0, command }), markers), true, command);
   }
-  const foreign = join(dirname(markers.resumeLeaseRoot!), "0".repeat(64), "homes", id, "launch-and-cleanup.sh");
+  const foreign = join("/tmp/foreign-state", "runtime", "resumes", "homes", id, "launch-and-cleanup.sh");
   assert.equal(isMissionLaunchProcess(proc({ pid: 1, ppid: 0, command: `/bin/sh ${foreign}` }), markers), false);
   assert.equal(isMissionLaunchProcess(proc({ pid: 1, ppid: 0,
     command: `/bin/sh ${join(markers.resumeLeaseRoot!, "homes", "not-a-lease", "launch-and-cleanup.sh")}` }), markers), false);
@@ -126,6 +149,7 @@ test("a hand-started agent in tmux is not a Mission launch", () => {
 
 test("look-alike wrappers are not Mission launches", () => {
   const markers = missionLaunchMarkers();
+  const root = disposableStateRoot();
   const script = "launch-and-cleanup.sh";
   for (const command of [
     // Outside the disposable root.
@@ -133,12 +157,12 @@ test("look-alike wrappers are not Mission launches", () => {
     // The right name in somebody's project.
     `/bin/sh /Users/someone/project/${script}`,
     // Under the root but not one session home deep.
-    `/bin/sh ${DISPOSABLE_STATE_ROOT}/session-abc/nested/${script}`,
-    `/bin/sh ${DISPOSABLE_STATE_ROOT}/session-/${script}`,
-    `/bin/sh ${DISPOSABLE_STATE_ROOT}/other-abc/${script}`,
+    `/bin/sh ${root}/session-abc/nested/${script}`,
+    `/bin/sh ${root}/session-/${script}`,
+    `/bin/sh ${root}/other-abc/${script}`,
     // Another interpreter, or extra arguments after the script.
-    `/bin/bash ${DISPOSABLE_STATE_ROOT}/session-abc123/${script}`,
-    `/bin/sh ${DISPOSABLE_STATE_ROOT}/session-abc123/${script} --extra`,
+    `/bin/bash ${root}/session-abc123/${script}`,
+    `/bin/sh ${root}/session-abc123/${script} --extra`,
   ]) {
     assert.equal(isMissionLaunchProcess(proc({ pid: 1, ppid: 0, command }), markers), false, command);
   }
@@ -146,7 +170,7 @@ test("look-alike wrappers are not Mission launches", () => {
 
 test("a resume guard under a foreign lease root, or with a malformed lease id, is not ours", () => {
   const markers = missionLaunchMarkers();
-  const foreign = join(dirname(markers.resumeLeaseRoot!), "0".repeat(64));
+  const foreign = join("/tmp/foreign-state", "runtime", "resumes");
   const guard = markers.resumeGuard!;
   for (const command of [
     // Another daemon's state directory partitions its leases under another hash.
@@ -158,32 +182,6 @@ test("a resume guard under a foreign lease root, or with a malformed lease id, i
     psCommand(resumeGuardArgv(process.execPath, "/tmp/other-guard.mjs", { root: markers.resumeLeaseRoot!, id: randomUUID() })),
   ]) {
     assert.equal(isMissionLaunchProcess(proc({ pid: 1, ppid: 0, command }), markers), false, command);
-  }
-});
-
-test("on Linux, a wrapper under the private runtime root is a Mission launch", { skip: process.platform !== "linux" }, () => {
-  // The fork keeps Linux launch homes in `$XDG_RUNTIME_DIR/mission-control`, not the temp dir,
-  // so discovery must look there or every Mission-launched terminal session would be hidden.
-  const saved = { xdg: process.env.XDG_RUNTIME_DIR, override: process.env.MISSION_AGENT_RUNTIME_DIR };
-  const runtime = tempDir("xdg-runtime-");
-  process.env.XDG_RUNTIME_DIR = runtime;
-  delete process.env.MISSION_AGENT_RUNTIME_DIR;
-  try {
-    const markers = missionLaunchMarkers();
-    const script = "launch-and-cleanup.sh";
-    const wrapper = `/bin/sh ${runtime}/mission-control/mission-control-agent-state/session-abc123/${script}`;
-    assert.equal(isMissionLaunchProcess(proc({ pid: 1, ppid: 0, command: wrapper }), markers), true);
-    // oxlint-disable-next-line repository/test-temp-dirs -- The pre-upgrade root is whatever tmpdir() the source reads, so the test must read the same one.
-    const tempWrapper = `/bin/sh ${tmpdir()}/mission-control-agent-state/session-abc123/${script}`;
-    assert.equal(
-      isMissionLaunchProcess(proc({ pid: 2, ppid: 0, command: tempWrapper }), markers),
-      false,
-      "the temp-dir root counts only while it is the private pre-upgrade root",
-    );
-  } finally {
-    if (saved.xdg === undefined) delete process.env.XDG_RUNTIME_DIR;
-    else process.env.XDG_RUNTIME_DIR = saved.xdg;
-    if (saved.override !== undefined) process.env.MISSION_AGENT_RUNTIME_DIR = saved.override;
   }
 });
 
@@ -203,7 +201,7 @@ test("a missing state directory leaves resume markers null quietly; any other fa
   const fresh = missionLaunchMarkers(failing("ENOENT", "ENOENT: no such file or directory"), warn);
   assert.equal(fresh.resumeGuard, null);
   assert.equal(fresh.resumeLeaseRoot, null);
-  assert.deepEqual(fresh.disposableRoots, disposableStateRoots(), "dispatch wrappers are still recognized");
+  assert.equal(fresh.disposableRoot, disposableStateRoot(), "dispatch wrappers are still recognized");
   assert.deepEqual(warnings, [], "the first-run state is expected, not a fault");
 
   const denied = failing("EACCES", "EACCES: permission denied, realpath '/state'");

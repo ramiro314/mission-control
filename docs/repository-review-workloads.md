@@ -12,7 +12,7 @@ flowchart LR
   Harness[Workflow engine and repository review supervisor] --> Executor[LocalPersonaWorkloadExecutor]
   Executor --> Materializer[Injected artifact materializer]
   Materializer --> Lease[Verified sparse view lease]
-  Executor --> Provider[One Claude or Codex SDK session]
+  Executor --> Provider[Claude, Codex or Local Inspector Gemini worker]
   Provider <-->|stdio tools and repository bodies| MCP[Standalone repository MCP]
   MCP --> Reader[Shared policy and bounded reader]
   Reader --> Git[Private bare Git wrapper]
@@ -138,6 +138,8 @@ at the published name stays in place. Recovery verifies the original files befor
 moving them into a vacant pending slot. The charge survives a deferred move.
 If another claim adopts the same published directory, its verified device and inode
 transfer the charge to that claim. A distinct copy keeps a separate charge.
+A confirmed removal rules out adoption against the old publication record even
+if a later directory reuses the inode before the final parent sync.
 After restart, capture and materialization wait for reconciliation. It measures the
 payload left in each owned candidate or lease that cleanup could not remove. If it
 cannot measure that payload, new writes wait for a successful measurement or cleanup.
@@ -183,12 +185,20 @@ a backlink to its `.git` file. Other separate Git directories need a local
 `core.worktree` setting naming the submitted checkout. Capture holds the validated
 directories open while reading and opens the object store relative to the common
 directory handle. Replacing a directory invalidates capture even when all Git
-contents match. During a linked checkout read, capture watches the common Git
-directory itself for moves and attribute changes. A group or permission change
+contents match. Capture watches the Git administrative and common directories
+themselves for moves and attribute changes, including when they share one directory.
+A status poll can create and release `index.lock` without changing the submitted index.
+If Git replaces the index during a stat refresh, capture compares all parsed metadata once
+more and requires the replacement to stay stable. A real index edit, a restored swap
+or a second replacement rejects the sample. If a read fails, capture checks the held
+directories and Git administrative files, including a linked checkout's shared Git
+config, for changes before releasing the handles.
+Stable inputs preserve the original read error. Capture still checks HEAD, checkout ownership
+and working bytes. A group or permission change
 invalidates the sample even if it is reversed before capture finishes. Packing
 shared refs can proceed during the read on supported local filesystems. On Linux
-network and unrecognized filesystems, capture retains the common directory's
-ctime check because inotify can miss changes from another client. Ref maintenance
+network and unrecognized filesystems, capture retains both Git directories'
+ctime checks because inotify can miss changes from another client. Ref maintenance
 on these mounts can invalidate a sample. Directory identities travel only in the
 local stability fingerprint.
 
@@ -283,7 +293,19 @@ reconciles finished rounds using the same rules, independently of the raw eviden
 After cleanup, query history retains the submission's snapshot digest, retained commit count
 and history boundary. Its snapshot state reads `released`.
 
-Publication records the directory's device and inode. Replacing a missing generation
+Publication records the directory's device and inode. macOS can give the same volume another
+device number after a restart, so a recorded device number identifies an entry only until then.
+The inode does not change. For every recorded identity, cleanup requires the recorded inode on
+the disk that holds the artifact store now. A replaced directory or an entry on another disk is
+refused, even if that disk now has the recorded device number. For a published snapshot, cleanup
+also verifies file contents and refuses changed ones. Staging and lease directories have no such
+check, because an interrupted capture can stop before it has a manifest to compare with. There
+cleanup relies on the directory identities and the ownership marker. Startup and each hourly sweep move the device numbers in
+SQLite to the store's current one, so a snapshot that an earlier daemon could not delete
+recovers without a manual step. Ownership markers, cleanup ticket names and the staging journal
+keep the number they were written with. There it is a label that connects a ticket to its journal.
+
+Replacing a missing generation
 keeps its original charge even while other runs use the new copy. If the directory is missing when
 the final claim and reader lease are released, cleanup records a failure and keeps its
 byte charge through restart. A publication that predates recorded directory identities
@@ -321,7 +343,10 @@ Startup replays interrupted removals by directory identity. Worktrees, command o
 and other workflow evidence keep their own retention policies.
 
 Failed capture, submission deletion and evidence retention also release claims. Cleanup
-records a deletion error for the affected copy so maintenance can retry. Startup releases provisional
+records a deletion error for the affected copy so maintenance can retry. Every sweep retries, and
+logs `repository_digest_cleanup` once for each copy and error code until the daemon restarts or
+the copy is deleted. A capture or reader lease that cannot be removed follows the same rule.
+Startup releases provisional
 claims and reclaims marked pending and lease directories. A submission still capturing
 after restart can replace its released claim in a new promotion transaction, even when
 another active submission holds the original digest. An evidence-recovery child reuses its
@@ -447,15 +472,16 @@ the recorded device and inode to supply a hard link to the marker.
 ln "$owner" "$namespace/$id.$original_dev.$original_ino.$nonce.cleanup.recover"
 ```
 
-Cleanup checks both the directory identity and the hard link against the marker
-inside it. When a pending snapshot has a publication intent, reconciliation first
-recovers the interrupted publication. If verification fails, the proof, rollback
-copy and storage reservation remain available for another attempt. Cleanup can
-issue its removal ticket after publication recovery succeeds. For a supervisor-owned
-lease, maintenance holds the reservation until the supervisor confirms the provider
-group is empty and releases the lease using its recorded nonce. A missing original,
-a replacement carrying the genuine marker, or a copied marker leaves the request
-pending and the bytes reserved.
+Cleanup requires the directory to have the recorded inode on the disk that holds the
+artifact store now. The recorded device number can predate a restart and does not have
+to match. Cleanup also checks the hard link against the marker inside the directory.
+When a pending snapshot has a publication intent, reconciliation first recovers the
+interrupted publication. If verification fails, the proof, rollback copy and storage
+reservation remain available for another attempt. Cleanup can issue its removal ticket
+after publication recovery succeeds. For a supervisor-owned lease, maintenance holds the
+reservation until the supervisor confirms the provider group is empty and releases the
+lease using its recorded nonce. A missing original, a replacement carrying the genuine
+marker, or a copied marker leaves the request pending and the bytes reserved.
 
 Two pending recovery proofs can each hold the full temporary allowance. If both
 publications need additional space to quarantine a damaged digest, both can
@@ -520,6 +546,8 @@ policy and Inspector's secret scrubber. Inspector's historical deny grant remain
 Symlinks expose only their target blob bytes; submodules are metadata, never traversed.
 Binary content is metadata-only in diffs and unavailable as text. Byte reads are refused if
 scrubbing would change the immutable bytes. Multiline scrubbing preserves line coordinates.
+A private key header with no footer also withholds the body. Blame checks the
+complete blob before requesting attributed lines and refuses a scrubbed file.
 Worktree `read` calls can set `verifyAbsence` to confirm that an exact allowed path is
 absent from the captured view. The reader returns an `absent: true` metadata item and
 records its path in the audit. Local Inspector uses this behavior for ordinary worktree
@@ -559,6 +587,10 @@ interrupted file and line, and log resumes at the interrupted revision. A time-l
 page can have zero matches and a continuation cursor. Failed, denied, cancelled and omitted items never mint handles.
 Each admitted call uses one audit slot, including a call cancelled before it reads anything.
 Once the call budget is full, queued requests return `budget_exhausted` before admission.
+For a serial Inspector unit, the sealed journal also records the first search,
+worktree read or assigned base read refused at this boundary. That single metadata-only record
+performs no repository access and blocks acceptance of the unit. The reader, MCP
+server, journal and reconciliation event bound use the same refusal policy.
 
 Cancelled query audits record `cancellationScope` as `call` or `workload`. For a call
 cancellation, Local Inspector can issue a replacement query under the same repository grant,
@@ -591,7 +623,7 @@ contract](https://developers.openai.com/api/docs/guides/structured-outputs) whil
 later result kinds. Null optional fields normalize to absence without changing stored Workflow
 schemas. The repository's provider-schema registry tests both rendering and parsing.
 
-The dedicated adapters use the installed Claude Agent SDK and Codex SDK. They start one session
+The Claude and Codex adapters use the installed Claude Agent SDK and Codex SDK. They start one session
 in an empty temporary home and working directory, use native image inputs and structured output,
 and close the provider/MCP before releasing the view. They do not widen `LlmRunner`.
 
@@ -625,11 +657,20 @@ run record or the daemon log.
 
 Claude has no built-in tools or settings sources, uses strict launch-only MCP configuration,
 and permits only the eight repository names. Its initialization inventory is checked.
-Codex disables native action features and agents, uses read-only/never-approval settings, and
-excludes `functions`, `clock`, and `collaboration` from the Code Mode callable registry.
+Codex disables native action features and agents, uses read-only/never-approval settings,
+disables image viewing through `features.view_image`, and excludes `functions`, `clock`,
+`collaboration`, and `message_user` from the Code Mode callable registry.
 Code Mode's transport wrappers remain, but their callable registry contains only the eight
 repository tools. MCP annotations declare closed, non-destructive reads. A preflight rejects
-any extra enabled MCP server.
+any extra enabled MCP server. Codex 0.177.4 rejects the older `tools.view_image` override
+and exposes an operator-input tool under `message_user` by default. The same configuration
+passed the isolation and cancellation probe on 0.172.0, 0.174.0 and 0.177.4.
+
+If Codex rejects an inventory configuration option, the startup diagnostic names the field.
+Malformed TOML and unreadable configuration files get specific repair guidance without
+disclosing the file path or contents.
+Run `node --import tsx scripts/probe-repository-providers.mjs --codex-only` after
+`npm run build:repository-mcp` to check the installed CLI against the localhost fixture.
 
 Native inventories are not a stable SDK API. These adapters therefore fail closed unless
 `<cli> --version` names a build at or above the oldest verified build for its provider:
@@ -644,7 +685,7 @@ isolation checks: every build
 still faces the Claude initialization inventory check, the Codex MCP server preflight and the
 effort checks, so a build that exposes an extra tool is refused with its own reason. To raise a
 floor, run `node --import tsx scripts/probe-repository-providers.mjs` against the new build, then
-update `MINIMUM_PROVIDER_BUILDS` in `src/server/workflows/persona-workload/providers.ts` after its
+update `MINIMUM_PROVIDER_BUILDS` in `src/server/workflows/persona-workload/provider-build.ts` after its
 isolation assertions pass.
 An unsupported build, tool inventory or effort returns `capability_mismatch` with a closed
 reason code. Script-based CLI launchers resolve `env node` through a private link to the
@@ -658,17 +699,431 @@ tokens, and verifies native images, multiple calls, exact callable inventories, 
 raw-byte and diff ranges, terminal results, cancellation and lease release. The source MCP and
 reader tests run without provider binaries. `npm run smoke` verifies both built MCP entrypoints.
 
+### Gemini Local Inspector workers
+
+Ordinary and serial `inspector_review` workloads support both [Gemini transports](configuration.md#gemini-local-inspector).
+Repository-reading Personas (`persona_review`) still require Claude Code or Codex. The worker
+gets the repository MCP descriptor through the launch contract and the MCP process gets no
+provider credentials. Both workers require audited repository evidence before accepting a pass.
+
+- `sdk` uses `@google/genai` and the MCP client. It checks the eight-tool inventory, runs
+  bounded tool turns and requests a final structured response without tools.
+- `headless` runs `agy acp` in an empty working directory with a private `--gemini-dir`.
+  It preserves the user's home for Google login, disables client filesystem and terminal
+  capabilities and stays in default permission mode. Mission Control approves only allowed
+  repository MCP requests. This is best-effort ACP permission denial. Unlike Claude's
+  disabled built-ins or Codex's read-only sandbox, it depends on agy asking permission.
+  The prompt carries the schema and a malformed verdict gets at most one repair turn.
+
+`GET /api/inspector/status` returns `localReviewCapability` from the workflow preflight helper.
+It checks local credentials or CLI availability and version, and reads cached model IDs without
+calling a model. An uncached catalog cannot confirm availability. An unoffered headless model
+falls back to the account default. Only `blocksExecution: true` stops preflight.
+`authState: "unverified"` means the next review checks authentication. A failed login can
+report `unavailable` with `blocksExecution: false`. After reauthentication a successful review
+clears the warning. The daemon remembers these results in memory, invalidates them on provider
+or transport changes and associates SDK results with the credential digest.
+
+Completed and failed multi-turn workloads record known usage across turns against the actual
+model when identified. Only confirmed `api` billing is eligible for Standard API pricing.
+`quota-only`, `unknown` and missing billing remain unpriced (`costUsd: null`). Exhausted quota
+blocks review without an automatic retry. Transient capacity failures can use bounded backoff.
+
 ## Provider sign-in
 
-Local Inspector and personas with read access resolve the selected provider's credentials before materializing the repository. Explicit daemon credentials take precedence. Claude accepts `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY` and can reuse the current macOS user's standard Claude Code Keychain login. Codex accepts `OPENAI_API_KEY` and can reuse a ChatGPT file login from the daemon's Codex home. Each workload reads the login again and copies only its access token, with identity tokens for Codex, into a private home. Refresh and rotation stay with the original CLI, and the refresh token is never copied. A copy cannot be refreshed, so a login that expires before the review's deadline is not copied and the review does not start. The message says the login has expired or expires too soon, and asks you to open Claude Code (or Codex) so it refreshes the login, or to sign in again. The repository MCP receives a scrubbed environment.
+Local Inspector and personas with read access resolve the selected provider's credentials before materializing the repository. Explicit daemon credentials take precedence. Claude accepts `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY` and can reuse the current macOS user's standard Claude Code Keychain login. Codex accepts `OPENAI_API_KEY` and can reuse a ChatGPT file login from the daemon's Codex home. Each workload reads the login again and copies only its access token, with identity tokens for Codex, into a private home. Refresh and rotation stay with the original CLI, and the refresh token is never copied. A copy must remain valid through the review deadline. The repository MCP receives a scrubbed environment.
 
-A copied access token can be revoked while a review runs, because another Claude Code or Codex process refreshed the login after the copy. The login itself is still healthy. When the provider refuses a copy after it started, the Local Inspector reads the login again and runs the review once more, in the same attempt and before the same deadline. Both workloads share the attempt's one execution, which is spent only if a provider returns. A retry that succeeds adds a **Local inspector login refreshed** line to the run timeline and raises no operator card. The review keeps a digest of each refused copy, never the token, and does not send a refused copy again:
+### Local Inspector login recovery
 
-- If the fresh read returns the same rejected login, the stage blocks without a second launch. The message says the login this review copied was rejected and a fresh read returned the same credential, and asks you to open Claude Code and sign in again with `/login`, or run `codex login`.
-- If a daemon credential such as `ANTHROPIC_API_KEY` was refused, the message names that variable. Configure a valid one.
-- If the fresh read finds a login that has expired or expires before the deadline, the stage says so and asks you to open the provider's CLI so it refreshes the login.
-- If the fresh read finds no login, or the provider also refuses the fresh copy, the stage asks you to sign in or configure a daemon credential.
+For the standard macOS Claude Code login, Local Inspector can ask the installed CLI to run
+its normal renewal once. It runs `claude auth status --json` outside the checkout with no
+input, discarded output and an eight-second limit including version discovery. It requires
+the same supported CLI build as review. This command starts no model turn. Claude Code
+decides whether it can refresh. Only a fresh Keychain read can establish readiness.
 
-Personas with read access do not retry yet. Their refusal asks you to sign in.
+- For an expired login, Inspector tries the CLI and rereads before dispatch. For a login
+  that is valid now but expires before the deadline, it saves the CLI check for expiry.
+  An earlier renewal can release the wait without starting the CLI.
+- If Claude refuses a copied login, Inspector tries the CLI immediately as part of the
+  existing single fresh read. A refused copy cannot launch again. The comparison uses
+  an in-memory digest. A restart that loses that comparison leaves the rejection blocked.
+- When the preflight still fails, the run stays visibly blocked. The daemon checks
+  once a minute for up to 25 minutes, bounded by the serial operation deadline. An
+  unavailable or unreadable Keychain alone permits passive checks only. Neither a
+  CLI success code nor a failed lookup grants permission to start a provider.
+- With a usable login, the engine queues the same attempt on its frozen submission.
+  It rechecks live grants, owner, repository snapshot and normal review limits.
+  Serial reviews verify their accepted prefix and run the missing work. No repair
+  round or extra Command allowance is granted. Only a successful review can verify
+  the change. Cancellation or a newer submission supersedes the wait.
+- At exhaustion, the run remains blocked. Open Claude Code or sign in with `/login`.
+  Submit fresh evidence for [automatic recovery](workflows.md#automatic-local-inspector-recovery).
+  Under the original policy, retry if Runs offers that option.
 
-If a login is missing or expired, sign in again with the named provider or configure its credential in the daemon launcher. Restart the daemon after changing its launcher environment, then retry the review. A GUI launch may have different environment variables from an interactive shell.
+Explicit daemon credentials, other providers, custom configuration directories and
+repository-reading Personas never start this CLI check or login watch. A provider
+refusal still earns at most one immediate reread within the original deadline. An
+unchanged rejected credential or a second refusal leaves the stage blocked. For
+Codex, sign in with `codex login`. If a daemon credential such as `ANTHROPIC_API_KEY`
+was refused, update it in the daemon launcher and restart the daemon. A GUI launch
+may have a different environment from an interactive shell.
+
+## Local Inspector inventory contract
+
+The Phase 1 planner in `src/server/workflows/local-inspector-plan.ts` prepares inputs only.
+The opt-in serial coordinator uses these inputs for new submissions. GitHub Inspector and publication matching keep their current behavior. An inventory is never a
+verdict or evidence that anyone read the code.
+
+### Subject and proof
+
+Use the existing reviewed commit precedence and freeze the comparison once. The optional
+`streamingInventory` mode requires full IDs and tests tree equality without listing names.
+The verified stacked base still wins. Supply `planLocalInspector` with the submission ID,
+artifact digest, active materialized lease, comparison, reviewed commit and publication tree.
+Keep the lease through iteration and call the plan's `close()` before releasing it. The
+materializer owns active-claim validation. The planner checks the returned identity, sealed
+merge base, commit hashes, tree and policy version. A synthetic commit outside the lease
+requires its exact commit body, verified against the submitted ID and captured parent.
+Only the sealed worktree tree or its normalized comparison tree can prove publication.
+A different projection, including one that excluded local artifacts and has no matching
+sealed tree, requires compatible capture. There is no fallback to a checkout or evidence diff.
+
+Two isolated tree walks and a NUL-delimited raw diff must agree on every raw path, mode,
+object ID and status. Renames are independent removals and additions. Symlinks supply
+literal bytes. Submodules are never traversed. A nonzero exit, stderr, malformed record,
+missing object, or incomplete walk refuses the operation. The planner never returns a
+partial listing as an empty comparison.
+
+### Disposition and replay
+
+- `refused` names a failure class and, when known, an opaque entry ID.
+- Under the original policy, `incomplete` has a paged inventory and explicit gaps. It releases no units. Unapproved,
+  undecodable, colliding and tag-like names stay opaque. The planner checks whole blobs for
+  secrets before slicing. Redacted content, binary or invalid text, gitlinks and LFS payloads
+  need separate proof. There is no special-check bypass. Future checks must bind both
+  object IDs, the policy and the consumer scope. Generated and vendored text takes the full
+  text path. No generator, filter, hook or submitted tool runs.
+- `planned` exposes `pages()` and a reproducible async `units()` iterator. The version 1
+  root binds the frozen subject, policy, model, capacity, framing, entries and ordered unit
+  digests. Under the original policy each entry identifies a directory group and obligations for consumers,
+  registrations, schema pairs, tests and, where applicable, removals and surviving callers.
+  These require later review against both sides, including unchanged consumers.
+  `matchesPlan` compares complete inputs in any order. It cannot establish model coverage.
+
+For eligible small inputs the isolated Git renderer uses the same `--minimal` alignment
+as the count check, with ordinary or zero context as selected by the caller. It performs
+no compact retry. It omits optional function labels from hunk headers before replay and
+prompt sizing because only the coordinates are verified. Each aggregate patch section must
+match the sealed paths, mode transition and abbreviated object IDs. A mode-only change
+requires both mode lines even though it has no hunks. Every hunk is replayed against both
+blobs, including skipped spans and final newline state. Only verified unchanged lines
+separate edit blocks, even across hunk headers. If a block removes and adds the same
+complete line, including its terminator, replay refuses the patch before counting its
+ranges. A line can still move between separate blocks. When multiple blocks include
+both removals and additions, the planner checks their totals against a separate
+`git diff --minimal --numstat -z` of the two sealed blobs. This check binds both
+object IDs and caps output at 256 bytes. It rejects extra edits hidden by matching
+different copies of a repeated line before releasing ranges. Larger inputs use per-file edits
+or full replacement extents for type changes and pathological pairs. Each core carries
+a side, half-open byte offsets, one-based line, count of lines completed and content digest.
+Packed prompt headers use the starting line and byte offsets of each piece.
+An unterminated final line counts once. The planner reconciles packed intervals against the
+inventory before exposing any unit. Replaying a unit verifies its exact digest.
+
+### Bounds
+
+- The existing tree and blob limits apply. Each Git stream has a 30-second deadline,
+  a byte cap and a 64 KiB maximum inventory record. A timed-out stream fails even if
+  Git then exits successfully. The reader sends SIGTERM, escalates to SIGKILL after
+  500 ms if necessary and waits for the child to close before releasing the private
+  Git wrapper. Initial planning allows ten minutes. Replay uses the operation's cancellation signal and bounded Git calls. Expanded blob pairs are capped at 1 GiB. Anonymous SQLite scratch space
+  holds metadata only, with a 128 MiB limit and a 2 MiB page cache. Pages hold up to 128
+  entries. The planner itself owns no durable checkpoints.
+- At most 4 MiB of paired source enters a Git patch operation with at most 12 MiB of output.
+  If a multi-file patch exceeds the output cap, the planner discards it and checks each
+  modification separately. A modification over either cap uses both sealed replacement
+  extents. Packing takes whole edits, then lines,
+  then UTF-8 code points, with a positive advance or a refusal. At most 100,000 units
+  are admitted. A unit uses the existing model byte cap for a fitting single patch,
+  otherwise the lower of that cap and 400,000 bytes.
+- Render the local prompt with actual prior findings and recheck UTF-16 length, UTF-8
+  bytes and token headroom. Serialized prompt bytes are reported separately. Without
+  trusted capacity, the planner budgets one token per UTF-8 byte in a 128,000-token
+  window with 32,000 for tools and reads, 16,000 for reasoning and 8,000 for replies.
+  These are planning bounds. The internal serial path measures the complete assignment and reserves room for its reply.
+
+## Serial Local Inspector
+
+[Automatic Local Inspector recovery](workflows.md#automatic-local-inspector-recovery)
+pins `reviewer-v1` on new captures. Older `automatic-v1` submissions keep the original evidence contract. The injected test path also supports the original
+shared deadline. A compact or ordinary patch that fits in one request starts with
+one workload. The review can finish in that call if the first response provides
+enough verified evidence. See [Automatic recovery limits](#automatic-recovery-limits)
+for follow-up calls.
+
+For larger patches, the planner supplies ordered content units and the
+same configured reviewer assesses groups of up to four receipts at a time. The last
+integration call covers all groups, including unrelated directories. Each child queues
+separately on the daemon review scheduler. The entire operation shares one outer
+deadline, one execution reservation and at most one copied-login reread.
+
+### Evidence and limits
+
+For `reviewer-v1`, the daemon verifies the submission, coverage of the assigned
+patch and the origin of cited evidence. Inspector decides which dependencies
+to investigate. The daemon never estimates mandatory work from declaration
+counts or the number of matches for a module name.
+
+- Each call receives up to 16 assignments and a bounded, scrubbed summary of
+  upstream checks and submitted evidence. It includes the command, status, exit
+  code, captured revision, evidence round and any omissions. Image captions
+  provide context only. Inherited evidence and skipped checks cannot establish
+  that a check passed on the current revision.
+- Whole-blob scanning precedes slicing. A modified file with an unchanged
+  sensitive fixture can supply verified edits only when zero-context replay
+  succeeds and the edited lines are identical after scrubbing. Changed or
+  ambiguous sensitive bodies, binary content, LFS pointers, gitlinks and denied
+  paths receive explicit omission markers. Denied names remain opaque. MCP
+  keeps its existing path, redaction and byte-read rules.
+- A verdict names every assignment and cites a successful lookup from the same
+  call and snapshot. Assignments may share a citation. A successful search with
+  no matches can be cited by operation ID. A refusal can explain a request for more
+  evidence, never a pass. Lost audits and mismatched identities still block.
+- For single, content, group and integration calls the daemon uses the repository
+  reader on the sealed worktree before provider dispatch. It requests one line
+  at each distinct prior location (line one for a file-level finding), with
+  absence verification. The daemon stores those queries and handles with the
+  workload before sharing scrubbed results. They precede the sealed MCP journal
+  in the receipt's audit digest. The reads and rendered evidence draw on the
+  unit's tool allowance, reserving at least half the calls and half the
+  query bytes for the reviewer's own MCP lookups.
+  Missing, denied, redacted and over-budget lines provide no closure proof.
+  If escaping a line makes it too large for the prompt, the lookup still
+  counts against the budget and the audit retains no citable handle.
+- To close an issue the reviewer must name its prior fingerprint and cite a
+  successful direct worktree read in this call. The line handle must cover the
+  earlier line on the exact path. For a file-level issue any line on that path
+  qualifies. For an absent file only the exact absence operation ID qualifies.
+  A line past the end of a shorter file does not prove the file is absent.
+  A search hit, a diff, a byte handle or a previous call's ID cannot close it.
+  Omitted findings carry forward even when the pre-read succeeded.
+- Large reviews pass immediate assessments and summaries to the next reviewer.
+  The daemon retains the full source tree, findings and resolution proofs.
+  A clean integration reply cannot erase a child finding or question. Explicit
+  gaps return through the Check's fail edge to the implementing session. Missing
+  permission, failed authentication and unavailable providers still require
+  operational recovery.
+
+The following detailed search, anchor and confirmation rules describe the
+original serial contract, including submissions pinned to `automatic-v1`.
+
+- The supervisor requires both repository evidence and `local_inspector_unit_v1`.
+  The strict `inspector_unit_v1` result names the unit, each assignment, evidence,
+  interactions, findings, resolutions, gaps and saturation. A legacy clean reply cannot
+  satisfy this contract. The validated request selects one shared result contract for
+  provider schema generation, reply parsing and supervisor checks.
+  The first provider return spends the shared Command execution even if validation
+  fails. Each dispatch records its own duration, usage and known cost. Missing cost
+  stays unknown.
+- Phase 1 proves delivery of the exact old and new extents, including split lines.
+  An assignment binds all of one path's extents in this call to their source digests
+  and mode checks. The reviewer must also cite a fresh read of the assigned worktree
+  byte, an exact absence operation for a deletion or an exact listing for an empty file.
+  Ranges use the verified comparison tree. If a worktree blob differs, the planner
+  checks that cleaning CRLF produces the exact comparison digest before mapping
+  the anchor to a raw byte. An unexplained difference blocks the review.
+  The search of each selective module name and indexed top-level or exported declaration must account for every hit,
+  including unchanged consumers. Comments, string literals, non-code documents and indented local
+  bindings are excluded from declaration seeding so prose and local variables do not trigger false
+  mandatory searches. When assignments share a search term, each must
+  report all handles from a complete, untruncated matching search. They can use separate searches.
+  Every hit from every mandatory search needs a disposition. One audited
+  hit can support several edits in one or more assignments. Report each
+  combination of assignment, edit and handle once. Repeated declarations keep
+  their offsets so each split assignment requests its own searches. Within a
+  mixed assignment, one search covers a repeated name only when each declaring
+  edit accounts for every hit. Module-only searches allow the reviewer to choose
+  the responsible edit. The inventory seeds up to 32 distinct top-level or exported names and up to
+  131,072 occurrence offsets per side of a file; additional declarations remain in the diff for review
+  without aborting the operation.
+  A failed search, including one initiated by the reviewer,
+  requires a later complete search with the same inputs in the same call. A queued
+  search keeps its normalized input hash even if cancelled before repository access.
+  Exploratory searches and reads beyond the mandatory assignment may paginate without failing audit
+  verification, and exploratory searches do not require listing every hit in interactions; any
+  interaction reported from them is still validated against the audit journal.
+  The supervisor checks journal availability and ownership. The serial verifier
+  uses the ordered journal for both acceptance and recovery. A denied or
+  unavailable worktree read needs a later successful read of the same normalized
+  request with usable evidence. An empty result, a partial page, another window or a line read in
+  place of a refused byte read cannot clear it. The daemon records unresolved
+  searches and reads by input hash and operation ID. A reviewer may add links with
+  fresh audited reads.
+  The search seeds cannot identify every semantic dependency. Reviewers must flag
+  inconclusive evidence. Unsupported special checks, truncated mandatory searches, conflicting
+  dispositions and missing or foreign handles keep the review incomplete.
+  Opposing dispositions conflict when they concern the same edit and overlap in
+  the same consumer. A block is identified by its path and the number of unchanged
+  bytes before it. Split pieces and both sides of a replacement share that position.
+  Intervening context separates independent edits. Compare half-open byte ranges for two byte reads and line
+  ranges otherwise. The reader uses the same Inspector unit descriptor for
+  worktree byte-to-line coordinates, refusal auditing and assigned base ranges.
+- Each group forwards every assignment's assessment through final integration,
+  including clean conclusions without interactions or findings. The daemon pairs
+  assessments by ID with their original anchors, range digests, modes, checks and
+  searches. Group assessments retain their nested sources. The parent receives
+  inherited interactions, findings and verified resolutions alongside the source tree.
+  Each interaction names its originating assignment and one verified edit ID
+  from its ranges. An assignment without ranges uses edit ID zero. New links
+  discovered during synthesis cite the responsible nested assignment and edit.
+  Child assignment IDs identify the assessments and confirmations due in that call.
+  The daemon keeps call IDs and receipt hashes for replay and omits them from
+  provider prompts.
+  Group and integration calls can reopen an old range from a nested content assignment
+  using repository read with layer `base` and unit `byte`. The reader restricts the
+  window to one assigned extent and checks the entire extent's SHA-256 against the
+  verified inventory before returning bytes from the sealed comparison base. These
+  queries share the call's evidence budget. A failed or incomplete base read blocks
+  publication. Base handles cannot prove a worktree anchor or close a prior finding.
+  If a group needs more than 50 confirmations in a parent item or the bounded
+  prompt cannot fit the evidence, the review stays incomplete. The confirmation limit
+  applies separately to each child in final integration. Each reviewer confirms the
+  assigned child interactions or reports
+  a gap. A parent reopens an anchor for every child. Handles never grant access
+  across calls. The root receipt carries the findings from each child and synthesis
+  call in review order. Those findings drive both resolution conflicts and the
+  aggregate verdict. Each resolution in the daemon
+  carries the prior fingerprint, originating unit and call, audited operation
+  and evidence IDs, and the worktree path with its line range or verified absence.
+  Only resolutions carried into integration or verified in the final call can
+  close a prior finding. Disputed resolutions require a gap.
+  Only the aggregate applies the Command threshold and publishes retained findings.
+  The Command artifact service encodes findings, checks the retained digest and
+  reads the findings back for comparison. The aggregate records the verified
+  artifact ID and digest. A clean review needs no findings artifact.
+- Serial capacity scales with the configured model's context window. Unknown or standard-context
+  models use a conservative 128,000-token envelope (counting UTF-8 bytes against 64,000 for the
+  final prompt, 32,000 for tool framing and 24,576 result bytes, 16,000 for reasoning and 16,000
+  for the reply). Long-context models (1M-token tier) use a 512,000-token envelope with 128 KiB
+  of repository query result bytes (138,496 reserved for tools and framing, 16,000 for reasoning
+  and 16,000 for the reply, leaving 341,504 bytes for the rendered prompt) and a proportionally
+  raised serialized transport ceiling. Each content
+  call takes up to eight paths and 64 core ranges. Before recording a unit, the planner
+  uses the dispatch renderer to count the complete prompt, anchors and searches.
+  Every call reserves reads for both brief candidates and for AGENTS.md and CLAUDE.md
+  at the root. Single and content calls also reserve those two guidance reads in
+  each distinct ancestor directory. An absence check costs a read. Synthesis uses
+  the resulting assessments and can reopen disputed guidance within its own budget.
+  It splits content to fit both the prompt and the 128-call reader budget.
+  The planner counts matching lines for each candidate module and declaration search term across
+  all verified regular text files in the sealed worktree (changed files first, then unchanged files),
+  capped at the 50-interaction saturation ceiling. Any term that reaches 50 matches across the
+  worktree or would overflow a single entry's interaction or query budget is demoted to
+  `advisorySearches` so high-fan-out symbols and generic file stems do not block the review as
+  `unsplittable`. Multi-file units whose combined selective mandatory interactions reach 50 still
+  split across separate units before dispatch.
+  A trusted override can change only the context window. Tool, reasoning and reply
+  reserves stay fixed for explicit overrides. The plan identity binds the resulting prompt budget for
+  sizing, content dispatch, group synthesis and final integration.
+  The operation allows 32 MiB of checkpoints and 2,000 new finding
+  rows within 4 MiB before deduplication. Storage and worker limits still apply.
+  Exhaustion means incomplete. The provider stays fixed.
+
+### Checkpoints
+
+Schema 154 adds `workflow_inspector_operations` and `workflow_inspector_units`.
+The operation stores the manifest root, snapshot and identity digests, generation,
+deadline, allowance, progress, active call, retry count, gap and final receipt.
+The supported call roles are single, content, group and integration. Page references are hashes and ordinals into the reproducible inventory.
+Rebuilding it from the leased artifact avoids storing another copy of source text.
+The daemon commits the audited unit receipt and workload completion in the same
+transaction. Each receipt retains the bounded, validated result with its audit
+and input digests. No prompt or provider reply goes in the workflow event log.
+
+A driver can reopen an identical attempt and verify its committed prefix. A generation
+change fences an old driver. The operation ledger checks the current claim inside
+the workload insertion transaction. The internal Command result carries the accepted
+aggregate's authorization check alongside its outcome. Publication rechecks the same policy,
+frozen comparison, repository binding, running attempt, submission, run and ready
+snapshot as receipt acceptance. That check and the Command receipts share one
+transaction and require the same generation and exact accepted aggregate.
+A rejected call settles in the transaction that records its gap or its bounded
+continuation. If teardown is unconfirmed, the checkpoint keeps the outstanding
+call and unit IDs. A copied-login retry shares the original step deadline.
+Persistent refusals include sign-in guidance without exposing the provider
+diagnostic. A call still in flight or
+an unresolved gap requires reconciliation before any further work. A retained artifact can be reused only with
+the matching digest. The Command sees a verdict only after the aggregate transaction
+checks the ordered receipts, workload and spend records, audits and active authority.
+Only a published aggregate pass qualifies for a Shipping match on the same tree
+and base. An incomplete result never qualifies.
+
+### Automatic recovery limits
+
+Both automatic policies share the outer call and time limits below.
+With [`reviewer-v1`](workflows.md#automatic-local-inspector-recovery), the reviewer
+can finish after an optional query hits its budget. A material gap returns a
+specific evidence request to the implementing session and holds publication.
+The daemon retries a failed Git comparison once before requesting restoration.
+An invalid closure uses the affected reviewer's one correction. Its replacement
+gets fresh reads and handles. Completed units stay accepted, and the correction
+retains new findings and questions from the rejected reply. Another invalid
+closure stops with `resolution` and keeps the merge on hold for Inspector.
+Earlier `automatic-v1` submissions retain the focused checks described below.
+
+Schema 155 adds progress and retry records alongside the existing operation.
+For N admitted units, allow one binary subdivision each. Budget N refused
+parents, up to 2N leaves and 2N - 1 reductions. For each of those 5N - 1 scopes,
+budget an initial review, one clarification, two focused checks and two repeat
+syntheses, plus one correction and two replacement calls shared between
+transport retries and restarts after interruption. Add one copied-login
+reread for the operation. The hard launch limit is `9 × (5N - 1) + 1`. The
+absolute deadline is the earlier of seven days and that limit times the Command
+timeout from admission. Discovery and extra synthesis calls draw from this same
+allowance. No child extends it. Each review retains the bounded query, interaction
+and confirmation limits above. A context refusal must yield smaller prompts.
+A lone range under 256 bytes cannot be split again.
+
+For `automatic-v1`, a reported gap stays attached to the original assignment. A named caller check
+must match exactly one removed declaration of that name. After packing or
+subdivision, the assigned old range must contain the entire indexed proof
+window. A window that crosses a child boundary keeps the merge on hold.
+For a synthesis receipt, the daemon searches only the assignments
+beneath that receipt and focuses on the unique matching source. A second
+occurrence within the cited receipt keeps the request ambiguous, even if the
+reviewer rereads one of the ranges. A single character can name a declaration.
+The index preserves trailing dollar signs, so a search for `caller` cannot
+verify a gap for `caller$`. An exact indexed name such as `review` takes
+precedence over the filter for vague requests.
+An unnamed request requires a single possible declaration before clarification
+can identify it.
+The focused review must reread the indexed base window containing the
+declaration name, search for it by name and account for every surviving
+caller. The window is at most 512 bytes so a large deletion can fit the
+query budget. The reader still checks the digest of the entire assigned range.
+A complete search can return zero hits. An unrelated search, an ambiguous edit
+or a check without a verifier leaves the merge on hold. For example, a symbol
+search cannot establish whether registration happens before initialization.
+For each missing disposition, the verifier records the audited handle and
+the responsible assignment and edit when known. Focused calls repeat required
+searches and verify the same edit and consumer coordinates with fresh handles,
+even when another edit already accounted for that caller.
+The scope shares a two-pass ceiling even if the wording changes. The second
+pass seeks counterexamples in a new context. Repeat synthesis includes the
+accepted evidence. Unverifiable source, unknown ownership, unresolved conflicts
+and exhausted budgets hold the review.
+
+For an authorized automatic review, the supervisor commits a rejected verdict
+and its correction or hold together. A restart can resume that correction
+without spending another Command charge or extending the deadline.
+The ledger checks the shared replacement allowance in the same transaction
+that records a transport retry or an interruption. Transport waits persist a
+due time and release the check and model slots.
+The engine uses the ledger time to resume the same attempt, including on
+startup. A missing retry time holds the review. Only an interrupted attempt
+without a recorded delay can resume immediately. The engine confirms
+cancellation before retrying an interrupted launch. Returned calls
+without verified receipts remain charged. A replacement launch has a separate
+call ID, and a provider may bill both. Verified receipts replay locally on the
+same frozen operation. Changes to the snapshot or execution identity require a
+fresh submission.

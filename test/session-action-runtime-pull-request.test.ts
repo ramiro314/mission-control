@@ -217,7 +217,7 @@ test("a terminal pull request continuation reaches End without starting a new re
   }
 });
 
-test("changed pull request content warns and still reaches End", async () => {
+test("a local tree mismatch warns on continuation when GitHub confirms publication", async () => {
   const h = await harness("terminal-pr-content-changed", { pullRequest: true });
   try {
     const runId = await runToAction(h);
@@ -343,6 +343,14 @@ test("a pull request action waits for adoption, then warns and advances on a dif
     assert.equal(waitingAttempt(h, runId)?.state, "waiting");
     assert.equal(h.store.runSummary(runId)?.actionWait, "awaiting_pull_request");
     assert.equal(h.store.listSubmissions(runId).length, 1, "a segment was captured with no proof");
+    assert.deepEqual(h.store.runSummary(runId)?.recovery?.operations, ["cancel", "retry"]);
+    const request = { requestId: "recheck-pr", nodeAttemptId: waitingActionAttemptId(h, runId) };
+    assert.equal(h.manager.retry(runId, request, SETTLED()).ok, true);
+    assert.partialDeepStrictEqual(h.manager.retry(runId, request, SETTLED()), { ok: true, idempotent: true });
+    await h.manager.settleBackgroundWork();
+    assert.equal(h.store.listEvents(runId).filter(event => event.kind === "pull_request_recheck_requested").length, 1);
+    assert.equal(h.store.runSummary(runId)?.actionWait, "awaiting_pull_request");
+    assert.equal(h.store.listSubmissions(runId).length, 1);
 
     // A pull request appears on the branch, but the poller last saw it at the old commit. The
     // publication is complete, so the mismatch is advisory and downstream review starts.
@@ -378,7 +386,7 @@ test("a pull request action waits for adoption, then warns and advances on a dif
   }
 });
 
-test("a pull request opened on another branch warns and still completes the action", async () => {
+test("a renamed branch in the ledger completes without a warning when the commit matches the review", async () => {
   const h = await harness("pr-wrong", { pullRequest: true });
   try {
     const runId = await runToAction(h);
@@ -388,23 +396,23 @@ test("a pull request opened on another branch warns and still completes the acti
     );
     h.runActionTurn();
 
-    // Same commit, wrong branch - a stacked branch, or one that was never switched.
+    // Same commit, another branch name - the agent named or renamed its branch while publishing.
     h.adoptPr({ branch: "some-other-branch" });
     await h.manager.sweepSessionActions(SETTLED());
     await waitFor(
       () => h.store.getRun(runId)?.status === "completed",
-      "the branch warning stopped the pull request action",
+      "the branch name stopped the pull request action",
     );
     const attempt = h.store.getAttempt(waitingActionAttemptId(h, runId))!;
     const output = attempt.output as { warnings?: Array<{ detail: string }> };
-    assert.match(output.warnings?.[0]?.detail ?? "", /not the checked branch/);
+    assert.deepEqual(output.warnings ?? [], []);
     assert.equal(h.injected.length, 1);
   } finally {
     await h.stop();
   }
 });
 
-test("a pull request closed after opening warns without blocking the run", async () => {
+test("a cached closure warns when the live PR read confirms an open PR", async () => {
   const h = await harness("pr-closed", { pullRequest: true });
   try {
     const runId = await runToAction(h);

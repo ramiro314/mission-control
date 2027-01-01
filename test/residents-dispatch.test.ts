@@ -28,9 +28,11 @@ const { Registry } = await import("../src/server/registry.ts");
 const { RESIDENT_LAUNCH_TASK_CREATE, TaskManager } = await import("./helpers/task-manager-fixture.ts");
 const { ResidentManager } = await import("../src/server/residents/manager.ts");
 const { RESIDENT_STANDING_HEADING, composeResidentLaunch } = await import("../src/server/residents/launch.ts");
-const { openDb, getStandingInstructions } = await import("../src/server/db.ts");
+const { closeDb, openDb, getStandingInstructions } = await import("../src/server/db.ts");
 const { setHarnessesConfig } = await import("../src/server/harnesses.ts");
 const { standingInstructionsView, updateStandingInstructions } = await import("../src/server/instructions/config.ts");
+const { applyFeatureFlagIntent } = await import("../src/server/feature-flags/index.ts");
+const { RESIDENT_STANDING_INSTRUCTIONS_FLAG_ID } = await import("../src/shared/feature-flag-registry.ts");
 const { STANDING_INSTRUCTIONS_HEADING } = await import("../src/server/instructions/compose.ts");
 const { ResidentProfileRevisionSchema, RESIDENT_OPENING_TURN, residentRunSummary } = await import("../src/shared/residents.ts");
 const { getResidentRun } = await import("../src/server/residents/store.ts");
@@ -44,6 +46,7 @@ type Registry = InstanceType<typeof Registry>;
 
 const repos: string[] = [];
 after(() => {
+  closeDb();
   rmSync(home, { recursive: true, force: true });
   for (const repo of repos) rmSync(repo, { recursive: true, force: true });
   delete process.env.MISSION_CLAUDE_BIN;
@@ -267,16 +270,32 @@ test("the resident section follows the repository standing instructions in one d
   const view = standingInstructionsView();
   assert.equal(updateStandingInstructions({
     expectedEtag: view.etag,
-    default: "",
+    default: "Keep the worktree tidy.",
+    residents: "Summarize decisions for the operator.",
     repositories: { [repo]: "Never force-push." },
   }).ok, true);
+  assert.ok(applyFeatureFlagIntent({ kind: "flag", id: RESIDENT_STANDING_INSTRUCTIONS_FLAG_ID, enabled: true }).ok);
   const { supervisor, residents } = residentFixture({ current: PERSONA });
   const created = residents.createProfile(profileSettings("claude", ""));
   assert.ok(created.ok);
   await residents.launch(created.profile.id, { repoRoot: repo, requestId: "req-with-rules" });
   const text = supervisor.starts[0]!.standingInstructions!.delivery.text;
-  assert.ok(text.startsWith(`${STANDING_INSTRUCTIONS_HEADING}\n\nNever force-push.\n\n${RESIDENT_STANDING_HEADING}`), text);
+  assert.ok(text.startsWith([
+    STANDING_INSTRUCTIONS_HEADING,
+    "Keep the worktree tidy.",
+    "Never force-push.",
+    "## Standing instructions for residents",
+    "Summarize decisions for the operator.",
+    `${RESIDENT_STANDING_HEADING}: ${PERSONA.name}`,
+  ].join("\n\n")), text);
+  assert.equal(text.split("Summarize decisions for the operator.").length, 2);
   assert.doesNotMatch(text, /Profile instructions/, "an empty profile instruction adds no heading");
+
+  const off = applyFeatureFlagIntent({ kind: "flag", id: RESIDENT_STANDING_INSTRUCTIONS_FLAG_ID, enabled: false });
+  assert.ok(off.ok);
+  await residents.launch(created.profile.id, { repoRoot: repo, requestId: "req-with-preview-off" });
+  const disabled = supervisor.starts[1]!.standingInstructions!.delivery.text;
+  assert.doesNotMatch(disabled, /Summarize decisions for the operator/);
 });
 
 test("a resume replays the persona the run pinned, after the profile and the Persona are both edited", async () => {

@@ -54,6 +54,7 @@ function harness(
 ) {
   const published: MissionStatus[] = [];
   const notices: Notice[] = [];
+  const reads: HomeDispatchInbox[] = [];
   const timers: Array<{ ms: number; fn: () => void; cancelled: boolean }> = [];
   const calls = { register: 0, inbox: 0 };
   const deps: PollerDeps = {
@@ -72,6 +73,9 @@ function harness(
     notify: (batch) => {
       notices.push(...batch);
     },
+    read: (read) => {
+      reads.push(read);
+    },
     after: (ms, fn) => {
       const timer = { ms, fn, cancelled: false };
       timers.push(timer);
@@ -89,7 +93,7 @@ function harness(
     live[0]!.cancelled = true;
     live[0]!.fn();
   };
-  return { poller: createPoller(deps), published, notices, calls, pending, fire };
+  return { poller: createPoller(deps), published, notices, reads, calls, pending, fire };
 }
 
 const settle = () => new Promise((resolve) => setImmediate(resolve));
@@ -103,14 +107,15 @@ test("the first fetch registers the session and reads the inbox in the same tick
   assert.equal(h.pending().length, 1);
 });
 
-test("needs you counts only waiting tasks, backlog counts shelved ones, and the kinds and Foreman come with the inbox", async () => {
+test("needs you counts waiting and blocked tasks, backlog counts shelved ones, and the kinds and Foreman come with the inbox", async () => {
   const h = harness({ register: [registration()], inbox: [inbox()] });
   h.poller.setEnabled(true);
   await settle();
   assert.deepEqual(h.published, [{
     health: "healthy",
-    counts: { running: 2, needsYou: 1, backlog: 2 },
+    counts: { running: 2, needsYou: 2, backlog: 2 },
     kinds: { ship: 2, scout: 2, plan: 0, bugfix: 0, document: 0, resident: 2, pipeline: 0, shape: 0 },
+    sessions: null,
     foreman: "running",
     daemonUrl: DAEMON,
   }]);
@@ -227,6 +232,16 @@ test("a toast names what became new between polls, and the first poll announces 
     { kind: "needsYou", titles: ["Old work"] },
     { kind: "backlog", titles: ["Fresh idea"] },
   ]);
+});
+
+test("every inbox the poll reads, the first included, reaches the reader", async () => {
+  const h = harness({ register: [registration()], inbox: [inbox(), withItems(["a", "Asks you", "waiting"])] });
+  h.poller.setEnabled(true);
+  await settle();
+  h.fire();
+  await settle();
+  assert.equal(h.reads.length, 2);
+  assert.equal(h.reads[1]!.items.length, 1);
 });
 
 test("after the daemon goes quiet the next poll starts a new comparison, so nothing is announced late", async () => {

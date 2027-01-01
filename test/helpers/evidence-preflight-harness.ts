@@ -1,4 +1,5 @@
 // The workflow harness and evidence refinement cases shared by the split workflow-evidence-preflight test files.
+import { replaceFixtureAddress } from "./workflow-ownership.ts";
 import { after, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
@@ -28,7 +29,10 @@ import { tempDir } from "../temp-root.mjs";
 
 export const home = tempDir("mission-workflow-evidence-preflight-");
 process.env.MISSION_HOME = home;
-after(() => rmSync(home, { recursive: true, force: true }));
+after(() => {
+  closeDb();
+  rmSync(home, { recursive: true, force: true });
+});
 
 export const { Registry } = await import("../../src/server/registry.ts");
 export const { WorkflowStore } = await import("../../src/server/workflows/store.ts");
@@ -42,11 +46,14 @@ export const { WorkflowContextSnapshotSchema } = await import("../../src/shared/
 export const { setWorkflowPolicy } = await import("../../src/server/workflows/config.ts");
 export const { normalizePersonaName, normalizeWorkflowName, WORKFLOW_TEXT_EVIDENCE_LIMITS } = await import("../../src/shared/workflow.ts");
 export const { workflowCaptureFailure } = await import("../../src/shared/workflow-lifecycle.ts");
-export const { openDb } = await import("../../src/server/db.ts");
+export const { closeDb, openDb } = await import("../../src/server/db.ts");
 export const { ReviewManager } = await import("../../src/server/reviews.ts");
+const { applyFeatureFlagIntent } = await import("../../src/server/feature-flags/index.ts");
+const { PULL_REQUEST_WRITING_FLAG_ID } = await import("../../src/shared/feature-flag-registry.ts");
 
 export const repositoryRoot = process.cwd();
 setWorkflowPolicy({ liveEnabled: true, repoAllowlist: [repositoryRoot] });
+applyFeatureFlagIntent({ kind: "flag", id: PULL_REQUEST_WRITING_FLAG_ID, enabled: false });
 
 export const passingRunner: LlmRunner = {
   id: "claude",
@@ -84,10 +91,15 @@ export function discovered(id: string): DiscoveredSession {
   } as DiscoveredSession;
 }
 
-export async function waitFor(check: () => boolean, message: string): Promise<void> {
+/**
+ * Poll `check` until it holds. The 5 s default fits a single daemon step; a caller waiting on a
+ * longer real pipeline (a git capture plus retried calls) passes a budget that fits it, because a
+ * cap tighter than the work fails whenever the machine is busy.
+ */
+export async function waitFor(check: () => boolean, message: string, timeoutMs = 5_000): Promise<void> {
   const started = Date.now();
   while (!check()) {
-    if (Date.now() - started > 5_000) assert.fail(message);
+    if (Date.now() - started > timeoutMs) assert.fail(message);
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
 }
@@ -211,6 +223,7 @@ export async function harness(
     t.after(() => { LLM_RUNNERS.claude.run = run; });
   }
   const injected: string[] = [];
+  const syntheticHead = () => options.head?.sha ?? "abc";
   const manager = new WorkflowManager(registry, store, {
     inject: (async (
       _session: Session,
@@ -225,6 +238,15 @@ export async function harness(
       return { ok: true, pasted: true, submitVerified: true };
     }) as never,
     recordInjection: (() => {}) as never,
+    // The synthetic capture below always has unpublished edits. A clean CI checkout
+    // at origin/main would otherwise supply a contradictory no-change proof.
+    ...(!options.readContextRaw && options.publicationAction ? {
+      readRepositoryHead: async () => ({
+        repositoryId: repositoryRoot, root: repositoryRoot, branch: "feature",
+        headOid: syntheticHead().padEnd(40, "0"), headCommittedAt: null,
+      }),
+      readUnchangedRepository: async () => null,
+    } : {}),
     readContextRaw: options.readContextRaw ?? (async (_registry, binding) => {
       await beforeReadContext?.();
       const raw = {
@@ -233,7 +255,8 @@ export async function harness(
         priorPersonaFeedback: [],
         session: { agent: "claude" as const, name: id, cwd: repositoryRoot, branch: "feature" },
         evidence: {
-          headSha: options.head?.sha ?? "abc",
+          headSha: syntheticHead(),
+          contentTreeOid: "a".repeat(40),
           diffFingerprint: "diff",
           diff: "patch",
           diffTruncated: false,
@@ -263,7 +286,7 @@ export async function harness(
     captureCheckoutRevision: options.captureCheckoutRevision,
     boundaryChanged: options.boundaryChanged ?? (async () => false),
     readEvidenceProbe: async () => ({
-      headSha: options.head?.sha ?? "abc",
+      headSha: syntheticHead(),
       workingTreeStatus: [" M src/file.ts"], diffFingerprint: "diff",
     }),
     reconcileContext: options.reconcileContext,
@@ -669,17 +692,17 @@ export async function sealsDuringActivity(t: TestContext, activity: RefinementAc
       const current = await stillCurrent(...args);
       assert.equal(current, true, "the original checkout must still match its seal");
       if (activity === "late session checkout switch") h.registry.getSession(id)!.cwd = alternate;
-      else h.store.reattachBinding(h.binding.id, { ...h.binding, sessionId: id, sessionCwd: alternate });
+      else replaceFixtureAddress(h.store, h.binding.id, { ...h.binding, sessionId: id, sessionCwd: alternate });
       return current;
     });
   }
   if (activity === "late ownership change") t.mock.method(service, "stillCurrent", async (...args: Parameters<typeof stillCurrent>) => {
     const current = await stillCurrent(...args);
-    h.store.reattachBinding(h.binding.id, { ...h.binding, sessionId: id, noteKey: "another owner" });
+    replaceFixtureAddress(h.store, h.binding.id, { ...h.binding, sessionId: id, noteKey: "another owner" });
     return current;
   });
   if (activity === "late session reassignment") {
-    reassignSession = () => h.store.reattachBinding(h.binding.id, { ...h.binding, sessionId: "replacement-session" });
+    reassignSession = () => replaceFixtureAddress(h.store, h.binding.id, { ...h.binding, sessionId: "replacement-session" });
   }
   refining = true;
   const refined = await h.manager.retryEvidenceReadiness(run.id, submission.id, id + "-retry");

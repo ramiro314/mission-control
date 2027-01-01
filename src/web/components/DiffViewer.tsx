@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { ArrowUpRight } from "lucide-react";
 import type { FileCommentReview, FileCommentThread, Session, SessionDiff } from "@shared/types.ts";
+import { Icon } from "./Icon.tsx";
 import { sessionWorkspaceRoot } from "@shared/session.ts";
 import { fetchSessionDiff } from "../lib/api.ts";
 import {
@@ -327,7 +329,7 @@ function DiffViewerContent({
               containerRef={bodyRef}
               leadingPaneRef={fileListRef}
               label="Resize changed files list"
-              widthProperty="--diff-file-list-width"
+              sizeProperty="--diff-file-list-width"
             />
             <div className="diff-detail">
               {active && activeTarget && (
@@ -467,8 +469,8 @@ function FileDiff({
             >
               <Keycap action="openDiffFile" />
               Open in Files
-              <span className="diff-open-file-glyph" aria-hidden>
-                ↗
+              <span className="diff-open-file-glyph" aria-hidden="true">
+                <Icon icon={ArrowUpRight} size="xs" />
               </span>
             </button>
           </Tooltip>

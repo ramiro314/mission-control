@@ -4,6 +4,7 @@ import { LlmConfigSchema } from "@shared/protocol.ts";
 import type { LlmConfig, LlmConfigPatch } from "@shared/protocol.ts";
 import { LLM_JOB_IDS, LLM_JOB_SPECS, resolveLlmJobModel } from "@shared/llm-jobs.ts";
 import type { LlmJobId, ResolvedLlmJobModel } from "@shared/llm-jobs.ts";
+import type { ProviderModelCatalogIds } from "@shared/model.ts";
 import {
   CLAUDE_TRANSPORT_ENV,
   CODEX_TRANSPORT_ENV,
@@ -31,6 +32,7 @@ import { APP_CONFIG_ENTRIES } from "@shared/app-config-entries.ts";
 import { GEMINI_INTEGRATION_FLAG_ID } from "@shared/feature-flag-registry.ts";
 import { getAppConfig } from "../db.ts";
 import { featureEnabled } from "../feature-flags/index.ts";
+import { clearGeminiAuthState } from "./gemini-auth-state.ts";
 
 // The LLM config: a schema-validated blob over the `app_config` KV, mirroring
 // `foreman/config.ts` and `inspector/config.ts`, so a new key needs no migration - Zod's
@@ -84,6 +86,9 @@ export function setLlmConfig(patch: LlmConfigPatch): LlmConfig {
   };
   const next = LlmConfigSchema.parse({ ...before, ...patch, ...merged });
   persistConfigPatch(CONFIG_ENTRY, before, next, patch, Object.keys(merged));
+  if (before.runner !== next.runner || before.geminiTransport !== next.geminiTransport) {
+    clearGeminiAuthState();
+  }
   return next;
 }
 
@@ -122,6 +127,7 @@ function pinOutgoingProvider(before: LlmConfig, patch: LlmConfigPatch): Record<s
   if (resolveLlmRunner(patch.runner, env, liveLlmRunnerAvailable).id === outgoing.id) return {};
   const pins: Record<string, string> = {};
   for (const job of LLM_JOB_IDS) {
+    if (LLM_JOB_SPECS[job].originalProviderOnly) continue;
     if (!before.models[job]?.trim()) continue;
     if (before.runners[job]?.trim()) continue;
     pins[job] = outgoing.id;
@@ -221,6 +227,7 @@ export function llmJobModel(
   job: LlmJobId,
   cfg: LlmConfig = getLlmConfig(),
   runnerId: LlmRunnerId = llmJobRunner(job, cfg).id,
+  providerModels?: readonly string[] | ProviderModelCatalogIds,
 ): ResolvedLlmJobModel {
-  return resolveLlmJobModel(job, cfg.models, envVar(LLM_JOB_SPECS[job].envKey), runnerId);
+  return resolveLlmJobModel(job, cfg.models, envVar(LLM_JOB_SPECS[job].envKey), runnerId, providerModels);
 }

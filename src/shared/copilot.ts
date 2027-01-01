@@ -8,11 +8,12 @@ import { residentNextActiveAt } from "./resident-schedule.ts";
 /**
  * The digest's hard cap, in estimated tokens. The generator fails above it.
  *
- * Fork: 46_000, not upstream's 45_000, with the `tasks` and `troubleshooting` budgets in
+ * Fork: 50_000, not upstream's 45_000, with the `tasks` and `troubleshooting` budgets in
  * `copilot/manifest.json` raised to match, because the fork's docs for shape tasks, per-task base
- * branches and Linux troubleshooting sit in those sections (2026-12-12 upstream sync).
+ * branches and Linux troubleshooting sit in those sections (2026-12-12 sync; raised from 46_000
+ * in the 2026-12-29 sync, when upstream's own digest reached 44,983).
  */
-export const COPILOT_DIGEST_TOKEN_CAP = 46_000;
+export const COPILOT_DIGEST_TOKEN_CAP = 50_000;
 /** The generator warns above this, so growth is noticed before it fails a build. */
 export const COPILOT_DIGEST_TOKEN_WARN = 40_000;
 /**
@@ -36,10 +37,11 @@ export function estimateCopilotTokens(text: string): number {
 }
 
 /**
- * The harness built-in tools a system resident keeps: none. Copilot reads Mission Control through
- * its Mission MCP tools alone (`COPILOT_MISSION_MCP_TOOLS`), so shell, file reads and edits, web
- * fetches, subagents and skills are removed from the model at launch and on every resume, not
- * merely denied when called.
+ * The harness built-in tools a system resident keeps for its own work: none. Copilot reads Mission
+ * Control through its Mission MCP tools alone (`COPILOT_MISSION_MCP_TOOLS`), so shell, file reads
+ * and edits, web fetches, subagents and skills are removed from the model at launch and on every
+ * resume, not merely denied when called. The launch adds only the harness's tool search
+ * (`builtinToolAllowlist.toolSearch`), so its connectors' definitions load on demand.
  */
 export const COPILOT_BUILTIN_TOOLS: readonly string[] = [];
 
@@ -160,6 +162,12 @@ export interface CopilotStatus {
   nextAttemptAt: number | null;
   /** Set while a flag-off completion or a restart on new settings waits for Copilot to be idle. */
   waitingForIdle: "complete" | "restart" | null;
+  /**
+   * Why no harness can run Copilot ("Claude Code not installed"), from the check before its last
+   * launch; null when one could, or while the flag is off. While set, nothing is launched and no
+   * failure is counted: Copilot is paused, and checks again every 15 minutes and on a Setup check.
+   */
+  unavailableReason: string | null;
 }
 
 // ---- memory and teaching (Phase 4: `docs/copilot.md#memory`) ----
@@ -335,6 +343,24 @@ export type CopilotTip = z.infer<typeof CopilotTipSchema>;
 export const CopilotFeatureUseRecordSchema = z.looseObject({ firstAt: stamp, lastAt: stamp, count: z.number().int().positive() });
 export type CopilotFeatureUseRecord = z.infer<typeof CopilotFeatureUseRecordSchema>;
 
+/** A connector's name as Copilot's profile lists it (an MCP server name), for its grant. */
+const ConnectorNameSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._ -]{0,79}$/);
+/** How many connector grants the record keeps. */
+export const COPILOT_CONNECTOR_GRANTS_MAX = 50;
+
+/**
+ * The person's answer to Copilot's first use of a connector (R3.6, Phase 5): asked once through
+ * `request_input`, then remembered here. The grant rests on Copilot's Persona, with the same trust
+ * model as Sidekick's notes: it is visible and revocable in What Copilot knows about you.
+ */
+export const CopilotConnectorGrantSchema = z.looseObject({
+  connector: ConnectorNameSchema,
+  grantedAt: z.number().int().nonnegative(),
+  /** What the person allowed, in a few words of Copilot's own ("read my calendar"). */
+  scope: z.string().max(COPILOT_EVIDENCE_CHARS).default(""),
+});
+export type CopilotConnectorGrant = z.infer<typeof CopilotConnectorGrantSchema>;
+
 const PreferenceKeySchema = z.string().regex(/^[a-z0-9][a-z0-9-]{0,39}$/);
 /** How many stated preferences the record keeps, so it stays well under the state reader's size limit. */
 export const COPILOT_PREFERENCES_MAX = 50;
@@ -354,6 +380,8 @@ export const CopilotLearnerSchema = z.looseObject({
     .refine((preferences) => Object.keys(preferences).length <= COPILOT_PREFERENCES_MAX, `at most ${COPILOT_PREFERENCES_MAX} preferences`),
   /** When each preview flag was first seen, 0 for those already shipped when the record began. */
   previewFlagsSeen: z.record(z.string(), stamp).default({}),
+  /** The connectors the person allowed Copilot to use (Phase 5). Optional: no schema version change. */
+  connectorGrants: z.array(CopilotConnectorGrantSchema).max(COPILOT_CONNECTOR_GRANTS_MAX).default([]),
 });
 export type CopilotLearner = z.infer<typeof CopilotLearnerSchema>;
 
@@ -405,6 +433,11 @@ export const CopilotRecordLearningInputSchema = z.discriminatedUnion("kind", [
     state: z.enum(["learned", "dismissed"]),
   }),
   z.strictObject({
+    kind: z.literal("connectorGrant"),
+    connector: ConnectorNameSchema,
+    scope: EvidenceInputSchema.optional(),
+  }),
+  z.strictObject({
     kind: z.literal("pendingTip"),
     ruleId: z.enum(COPILOT_TIP_RULE_IDS),
     text: z.string().trim().min(1).max(COPILOT_TIP_TEXT_CHARS),
@@ -436,7 +469,7 @@ export interface CopilotLearnerView {
 
 /** What the operator's Forget removes: one row of What Copilot knows about you. */
 export const CopilotForgetSchema = z.strictObject({
-  kind: z.enum(["lesson", "tip", "preference"]),
+  kind: z.enum(["lesson", "tip", "preference", "connector"]),
   id: z.string().min(1).max(80),
 });
 

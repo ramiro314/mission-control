@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { ANNOUNCED_TOURS, TOUR_DEMO_LABEL } from "../src/shared/protocol.ts";
 import {
-  activeReferenceName, callSignReservationRefusal, isPracticeAnsweredText, isReservedCallSign, isVoicePracticeTask, VOICE_PRACTICE_CALL_SIGNS,
+  activeReferenceName, answeringCallSign, callSignReservationRefusal, heldPracticeCallSign, isPracticeAnsweredText, isReservedCallSign, isVoicePracticeTask, VOICE_PRACTICE_CALL_SIGNS,
   VOICE_PRACTICE_LABEL, VOICE_PRACTICE_RESERVED_CALL_SIGNS, VOICE_PRACTICE_TITLES,
   voicePracticeIntent, voicePracticeRole, voicePracticeRoleOfIntent, VoicePracticeUtteranceSchema,
 } from "../src/shared/voice-practice.ts";
@@ -73,6 +73,15 @@ test("each practice agent's call sign is reserved, and only a practice agent may
   assert.equal(activeReferenceName(" Echo "), null);
   assert.equal(activeReferenceName(" Scout "), "Scout");
   assert.equal(activeReferenceName("  "), null);
+});
+
+test("the shared task reservation keeps Inbox out of the roster and out of practice-name replacement", () => {
+  const ordinary = mkTask({ callSign: "Inbox" });
+  assert.match(callSignReservationRefusal(ordinary, ordinary.callSign) ?? "", /^Inbox is reserved for the voice command/);
+  assert.match(callSignReservationRefusal(practiceTask("agent", "Echo"), "Inbox") ?? "", /^Inbox is reserved for the voice command/);
+  assert.equal(answeringCallSign(ordinary), null);
+  assert.equal(heldPracticeCallSign(ordinary), null);
+  assert.equal(isReservedCallSign("Inbox"), false);
 });
 
 test("a typed practice line is one trimmed line of at most 500 characters", () => {
@@ -205,6 +214,15 @@ test("cancel needs a spoken cancel and a cancelled message to the agent", () => 
   ])).passed, true);
   const late = checkPracticeStep("cancel", observe([toEcho()]));
   assert.match(!late.passed ? late.waiting ?? "" : "", /sent before the cancel/);
+});
+
+test("when capture is unavailable the cancel and focus prompts ask for typed input", () => {
+  const countdown = checkPracticeStep("cancel", observe([toEcho({ outcome: "pending" })]), "typing");
+  assert.equal(countdown.passed ? null : countdown.waiting, "Now type cancel.");
+  const late = checkPracticeStep("cancel", observe([toEcho()]), "typing");
+  assert.match(late.passed ? "" : late.waiting ?? "", /type cancel/);
+  const draft = checkPracticeStep("focus", observe([], { focusedAt: 60 }), "typing");
+  assert.match(draft.passed ? "" : draft.waiting ?? "", /Type a short draft/);
 });
 
 test("focus passes when the practice box took a voice focus and a draft was sent from it afterwards", () => {
@@ -371,17 +389,12 @@ test("the login picker announces voice practice, and keeps it owed while voice i
   assert.equal(pendingTourAnnouncement(recordTourAnnouncements(recorded, on), on), null);
 });
 
-test("the startup picker waits for the flags only when the one tour owed needs a preview", () => {
+test("the startup picker waits for saved flags while a gated announcement is owed", () => {
   assert.deepEqual(PREVIEW_TOURS, ["voice-practice"]);
-  const offered = availableTourEntries({ voice: false }).map((entry) => entry.id);
-  // Residents is owed and offered whatever the flags say: decide at once, as before.
-  assert.equal(announcementAwaitsFlags([], offered, PREVIEW_TOURS), false);
-  // Only voice practice is owed, and voice may yet turn out to be on: wait for the snapshot.
-  assert.equal(announcementAwaitsFlags(["residents"], offered, PREVIEW_TOURS), true);
-  // Once the catalog offers it, it is simply owed.
-  assert.equal(announcementAwaitsFlags(["residents"], [...offered, "voice-practice"], PREVIEW_TOURS), false);
-  // A fresh profile owes nothing, so nothing waits.
-  assert.equal(announcementAwaitsFlags([...ANNOUNCED_TOURS], offered, PREVIEW_TOURS), false);
+  assert.equal(announcementAwaitsFlags([], PREVIEW_TOURS), true, "Voice can change which of two tours is featured");
+  assert.equal(announcementAwaitsFlags(["residents"], PREVIEW_TOURS), true, "Voice can change whether the picker opens");
+  assert.equal(announcementAwaitsFlags(["voice-practice"], PREVIEW_TOURS), false, "only residents is owed");
+  assert.equal(announcementAwaitsFlags([...ANNOUNCED_TOURS], PREVIEW_TOURS), false, "a fresh profile owes nothing");
 });
 
 test("every practice line says what it is, and a mode names a listening mode, so the page never reads the wording", () => {

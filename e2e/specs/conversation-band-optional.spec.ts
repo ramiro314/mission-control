@@ -5,6 +5,7 @@ import type { Locator, Page } from "@playwright/test";
 
 import { expect, test } from "../fixtures/test.ts";
 import { artifactsDir } from "../fixtures/artifacts.ts";
+import { openDisplaySection } from "../fixtures/display-items.ts";
 import type { DaemonHandle } from "../fixtures/daemon.ts";
 import { expectDaemonHides } from "../fixtures/display-items.ts";
 
@@ -62,8 +63,8 @@ interface LiveSession {
  *
  * The branch is not decoration here - it is the band's second cell, and a spec that hid two
  * preferences while only one cell was ever drawn would prove half of what it claims. A fresh
- * dispatch reports `gitBranch: null` because native branch acquisition is detached, so this
- * models what a working agent does (`git switch -c`) and then sends the same `Stop` hook the
+ * dispatch is on the branch Mission Control started its task on, and a null `branch` leaves it
+ * there. Otherwise this models what a working agent does (`git switch -c`) and sends the same `Stop` hook the
  * agent's own harness sends, which is how the daemon observes a branch without host process
  * scans in the isolated browser fixture. `workflow-pull-request-mismatch.spec.ts` does the
  * same thing for the same reason.
@@ -72,7 +73,7 @@ async function dispatchOnBranch(
   page: Page,
   daemon: DaemonHandle,
   goal: string,
-  branch: string,
+  branch: string | null,
 ): Promise<LiveSession> {
   await page.getByRole("button", { name: "Dispatch" }).click();
   const dialog = page.getByRole("dialog", { name: "Dispatch an agent" });
@@ -98,6 +99,7 @@ async function dispatchOnBranch(
     }, { message: `the dispatch for "${goal}" settled with a checkout` })
     .toBe("idle");
 
+  if (branch === null) return session!;
   execFileSync("git", ["-C", session!.cwd, "switch", "-q", "-c", branch]);
   const token = readFileSync(join(daemon.home, "token"), "utf8").trim();
   const observed = await fetch(`${daemon.baseURL}/hooks/Stop`, {
@@ -178,6 +180,15 @@ function bandBoxes(page: Page): { path: Locator; branch: Locator } {
   };
 }
 
+test("a dispatched task starts on its own named branch and its detail says which", async ({ dashboard, daemon }) => {
+  const session = await dispatchOnBranch(dashboard, daemon, "name the starting branch", null);
+  expect(session.gitBranch).toMatch(/^harness\/name-the-starting-branch-[0-9a-f]{6}$/);
+  expect(execFileSync("git", ["-C", session.cwd, "symbolic-ref", "--short", "HEAD"], { encoding: "utf8" }).trim()).toBe(session.gitBranch);
+  const detail = await openConsoleDetail(dashboard, daemon, /Name the Starting Branch/i);
+  await expect(detail.locator(".detail-sub").getByText(session.gitBranch!)).toBeVisible();
+  await shoot(dashboard, detail, "starting-branch");
+});
+
 test("both band cells ship visible, switch off together, and give the conversation their height", async ({
   dashboard,
   daemon,
@@ -209,22 +220,18 @@ test("both band cells ship visible, switch off together, and give the conversati
   // The checkboxes are in the same panel Phase 1 built, under their own heading - which is
   // what tells them apart from the card's Branch and Worktree items sitting above them.
   await dashboard.goto(`${daemon.baseURL}/#/settings/display`);
-  const panel = dashboard.locator('[data-anchor="display/board-card"]');
+  await openDisplaySection(dashboard, "Conversation");
+  const panel = dashboard.locator('[data-anchor="display/conversation-header"]');
   await expect(panel.getByRole("heading", { name: "Conversation header" })).toBeVisible();
   const { path, branch } = bandBoxes(dashboard);
   await expect(path).toBeChecked();
   await expect(branch).toBeChecked();
-  // Independent switches, not a re-labelling of the card's pair: the card's own Branch stays
-  // checked while the console's goes off, which is the whole reason these are two more ids.
-  const cardBranch = dashboard.getByRole("checkbox", { name: "Branch", exact: true });
-  await expect(cardBranch).toBeChecked();
-  // No picture of the panel here. It is taller than this spec's viewport, and an element
-  // screenshot taken across a scroll is stitched rather than photographed - the seam reads
-  // as a missing row. `board-card-preview.spec.ts` sets a viewport tall enough for the whole
-  // checklist and owns that frame; this spec's subject is the pane, not the panel.
-
   await path.uncheck();
   await branch.uncheck();
+  // Independent switches, not a re-labelling of the card's pair: the card's own Branch stays
+  // checked while the console's goes off, which is the whole reason these are two more ids.
+  await openDisplaySection(dashboard, "Board cards");
+  const cardBranch = dashboard.getByRole("checkbox", { name: "Branch", exact: true });
   await expect(cardBranch).toBeChecked();
   await expectDaemonHides(daemon, ["detailPath", "detailBranch"], true);
 
@@ -253,6 +260,7 @@ test("both band cells ship visible, switch off together, and give the conversati
 
   // A preference, not a one-way trim: checking them back on restores both cells.
   await dashboard.goto(`${daemon.baseURL}/#/settings/display`);
+  await openDisplaySection(dashboard, "Conversation");
   const restored = bandBoxes(dashboard);
   await expect(restored.path).not.toBeChecked();
   await expect(restored.branch).not.toBeChecked();
@@ -284,6 +292,7 @@ test("hiding one cell leaves the band standing for the other", async ({ dashboar
   await expect(before.locator(".detail-sub .kv")).toHaveCount(2);
 
   await dashboard.goto(`${daemon.baseURL}/#/settings/display`);
+  await openDisplaySection(dashboard, "Conversation");
   await bandBoxes(dashboard).path.uncheck();
   await expectDaemonHides(daemon, ["detailPath"], true);
 

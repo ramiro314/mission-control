@@ -1,5 +1,11 @@
+import { unreviewedPushNote } from "@shared/pull-request-writing.ts";
+import { WORKFLOW_CHECK_CONTROLS_FLAG_ID, WORKFLOW_INBOX_CARDS_FLAG_ID, WORKFLOW_STAGE_LEDGER_FLAG_ID } from "@shared/feature-flag-registry.ts";
+import { ArrowLeft, ArrowRight, X } from "lucide-react";
+import { Icon } from "../components/Icon.tsx";
+import { stageExceptionReceipt, workflowCoverageNotice } from "@shared/workflow-stage-exceptions.ts";
+import { isRecordedCodeRabbitError, judgeRepairSkipped, queuedCheckFate } from "@shared/workflow-stage-status.ts";
 import { LocalInspectorReviewSchema } from "@shared/inspector-review.ts";
-import { workflowCommandName } from "@shared/workflow.ts";
+import { wasWorkflowMemberDisabled, workflowCommandName } from "@shared/workflow.ts";
 import {
   EDITABLE_INTENT_FLAG_ID,
   LOCAL_INSPECTOR_FLAG_ID,
@@ -24,6 +30,7 @@ import type {
   WorkflowAffectedTestsPartition,
   WorkflowAffectedTestsReport,
   WorkflowCheckOutcome,
+  WorkflowCheckSlot,
   WorkflowCommandArtifactDescriptor,
   WorkflowCommandOutputPage,
   WorkflowNamedTest,
@@ -45,6 +52,7 @@ import type {
   WorkflowVersion,
 } from "@shared/workflow.ts";
 import {
+  CODERABBIT_UNVERIFIED_LABEL,
   formatCheckCommand,
   isVerdictNode,
   sessionActionCompletionLabel,
@@ -54,7 +62,7 @@ import {
   workflowRunIsOpen,
 } from "@shared/workflow.ts";
 import { WORKFLOW_DECISION_DESKTOP_REQUIRED } from "@shared/session-control-authorization.ts";
-import { blockedPhaseClause } from "@shared/workflow-lifecycle.ts";
+import { blockedPhaseClause, workflowJudgeRepairBlock } from "@shared/workflow-lifecycle.ts";
 import { testingSettingsSourceLabel } from "@shared/testing-config.ts";
 import { WAIT_FOR_CI_LABEL, nodeLabel } from "@shared/workflow-stages.ts";
 import { WaitForCiPanel } from "./WaitForCiPanel.tsx";
@@ -64,6 +72,7 @@ import { authorizeSessionControl, authorizeWorkflowDecision, canAuthorizeWorkflo
 import { RunPipeline } from "./RunPipeline.tsx";
 import { PersonaDirectiveEditor } from "./PersonaDirectiveEditor.tsx";
 import type { PipelineStatus } from "./pipeline-bits.tsx";
+import { inspectorProgressText } from "./run-model.ts";
 import type { SessionActionProgress } from "./run-model.ts";
 import {
   WorkflowConfirmModal,
@@ -105,7 +114,8 @@ import {
   checkHandBackNote,
   checkOutcomeOf,
   checkStatus,
-  checkStatusView,
+  checkAttemptStatus,
+  checkOutcomeSentence,
   completionClaimOutcomeSentences,
   completionClaimStatus,
   continuationSourceAttempt,
@@ -209,8 +219,7 @@ import { createWorkflowLoadCommitBarrier } from "./workflow-load-commit.ts";
 import { moveWorkflowRunSelection } from "./run-navigation.ts";
 import { useTourTargetRef } from "../tour/target-context.tsx";
 
-/** The durable audit sentence recorded by the dashboard's one-click readiness override. */
-const READINESS_OVERRIDE_REASON = "Proceed to review with unresolved evidence readiness gaps.";
+import { READINESS_OVERRIDE_REASON } from "@shared/workflow-recovery-moves.ts";
 
 /**
  * Watching a run.
@@ -367,7 +376,7 @@ function EvidenceList({ evidence }: { evidence: EvidenceRef[] }): React.JSX.Elem
  * entitled to, and the four labels are unchanged.
  */
 const checkChip = (outcome: WorkflowCheckOutcome): PipelineStatus =>
-  checkStatus(outcome.status === "failed" ? "fail" : "pass", outcome.status);
+  checkAttemptStatus(outcome.status === "failed" ? "fail" : "pass", outcome, outcome.slot);
 
 interface RetainedOutputState {
   text: string;
@@ -499,6 +508,14 @@ function CodeRabbitReview({ summary }: { summary: import("@shared/workflow.ts").
     <p className="wf-run-meta">YAML {comparison.yaml.source}: {comparison.yaml.state} · digest {comparison.yaml.digest ?? "unavailable"}</p>
     <p className="wf-run-meta">Head {comparison.head} · base {comparison.baseRef} at {comparison.baseTip} · merge-base {comparison.mergeBase}</p>
     <p>{Object.entries(summary.counts).map(([severity, count]) => `${severity}: ${count}`).join(" · ")}</p>
+    {summary.unverified ? (
+      <div className="wf-run-unverified" role="group" aria-label="Unverified CodeRabbit findings">
+        <p><strong>{summary.unverified} {summary.unverified === 1 ? "finding" : "findings"} {CODERABBIT_UNVERIFIED_LABEL}</strong></p>
+        <p className="wf-run-meta">CodeRabbit could not verify {summary.unverified === 1 ? "it" : "them"}. Never counted toward the gate and lower priority than the verified findings above.</p>
+        {summary.unverifiedTitles && summary.unverifiedTitles.length > 0 && <ul>{summary.unverifiedTitles.map((title) => <li key={title}>{title}</li>)}</ul>}
+        {summary.unverifiedTitles && summary.unverified > summary.unverifiedTitles.length && <p className="wf-run-meta">{summary.unverified - summary.unverifiedTitles.length} more in the retained findings output.</p>}
+      </div>
+    ) : null}
   </div>;
 }
 
@@ -522,7 +539,6 @@ function CheckCard({
   attempt: WorkflowNodeAttempt;
   outcome: WorkflowCheckOutcome;
 }): React.JSX.Element {
-  const view = checkStatusView(outcome.status);
   const chip = checkChip(outcome);
   const parts = [
     outcome.slot === "inspector" ? null : outcome.command ? formatCheckCommand(outcome.command) : outcome.slot === "coderabbit" ? "review not executed" : "no command configured",
@@ -534,10 +550,15 @@ function CheckCard({
   return (
     <article className={`wf-run-card wf-run-check is-${outcome.status}`}>
       <header className="wf-run-card-head">
-        <span className={`workflow-chip workflow-${chip.tone}`}>{chip.label}</span>
+        {/* A pass that carries a warning is drawn amber: the green alone would say more than the review verified. */}
+        {chip.tooltip
+          ? <Tooltip label={chip.tooltip}><span className={`workflow-chip workflow-${chip.warned ? "waiting" : chip.tone}`}>{chip.label}</span></Tooltip>
+          : <span className={`workflow-chip workflow-${chip.warned ? "waiting" : chip.tone}`}>{chip.label}</span>}
         <strong>Command · {workflowCommandName(outcome.slot)}</strong>
       </header>
-      <p className="wf-run-summary" role={outcome.warning ? "status" : undefined}>{outcome.note}</p>
+      <p className="wf-run-summary" role={outcome.warning && !outcome.review?.unverified ? "status" : undefined}>{outcome.note}</p>
+      {/* Unverified findings are for the operator only: the warning lives on the card, never in the note the session and reviewers read. */}
+      {outcome.warning && outcome.review?.unverified ? <p className="wf-run-summary" role="status">Warning: {outcome.warning}</p> : null}
       {outcome.diagnosticError && <p role="alert" className="wf-error">Error: {outcome.diagnosticError}</p>}
       {outcome.handBack && (
         <p className="wf-run-meta" role="status">
@@ -548,7 +569,7 @@ function CheckCard({
       {outcome.review && <CodeRabbitReview summary={outcome.review} />}
       {outcome.localInspector && <LocalInspectorReviewDetails value={outcome.localInspector} />}
 
-      {outcome.slot !== "inspector" && <p className="wf-run-check-sentence">{outcome.slot === "coderabbit" && ["skipped", "budget_spent"].includes(outcome.status) ? "CodeRabbit did not complete a review. See the recorded warning and configuration." : view.sentence}</p>}
+      {outcome.slot !== "inspector" && <p className="wf-run-check-sentence">{outcome.slot === "coderabbit" && ["skipped", "budget_spent"].includes(outcome.status) ? "CodeRabbit did not complete a review. See the recorded warning and configuration." : checkOutcomeSentence(outcome)}</p>}
       {outcome.affected && <AffectedTestsDetails report={outcome.affected} />}
       {outcome.output && (
         <div className="wf-run-card-body">
@@ -889,11 +910,18 @@ function SessionActionCard({
                 ? `No changes to publish. The checkout is clean and its HEAD is already contained in ${state.expectation.baseRef}. No pull request was needed.`
                 : warnings.length > 0
                 ? "The pull request was opened and the workflow continued with a warning."
+                : proven?.openingChanges
+                ? "The pull request includes the reviewed commit and additional changes."
                 : verifiedShipping
-                ? "The pull request was verified open at the captured commit, its content matched the prior review, and the workflow reached End."
+                ? "Mission Control verified that the pull request published the reviewed content. The workflow reached End."
                 : "The turn finished, and the fresh evidence the stages below it review was captured."
               : attemptStateLabel(attempt.state)}
       </p>
+      {proven?.expectedHeadOid && (proven.openingChanges || proven.unreviewedHeadOid) && (
+        <p className="wf-run-notice" role="status">
+          {unreviewedPushNote(proven.expectedHeadOid, proven.unreviewedHeadOid ?? proven.expectedHeadOid, proven.openingChanges)}
+        </p>
+      )}
       {blocked && <ErrorLine raw={blocked.detail} />}
       {warnings.map((warning) => (
         <p
@@ -982,6 +1010,17 @@ function VerdictCard({
     `attempt ${attempt.attempt}`,
     attempt.persona ? `Persona revision ${attempt.persona.sourceRevision}` : null,
   ].filter((part): part is string => part !== null);
+  if (judgeRepairSkipped(attempt)) {
+    return (
+      <article className="wf-run-card wf-run-verdict">
+        <header className="wf-run-card-head">
+          <span className="workflow-chip workflow-stopped">Skipped</span>
+          <strong>{attempt.persona?.name ?? "Missing persona"}</strong>
+        </header>
+        <p className="wf-run-summary">{verdict.summary}</p>
+      </article>
+    );
+  }
   return (
     <article className={`wf-run-card wf-run-verdict is-${verdict.verdict}`}>
       <header className="wf-run-card-head">
@@ -1039,17 +1078,26 @@ function AttemptCard({
   runId,
   attempt,
   name,
+  checkSlot,
 }: {
   runId: string;
   attempt: WorkflowNodeAttempt;
   name: string;
+  checkSlot: WorkflowCheckSlot | null;
 }): React.JSX.Element {
   const access = useFrozenAccessLabel(attempt);
+  const commandError = checkSlot === "coderabbit" && isRecordedCodeRabbitError(attempt)
+    ? checkStatus(attempt.state) : null;
   return (
     <article className="wf-run-card wf-run-attempt">
       <header className="wf-run-card-head">
         <strong>{name}</strong>
-        <span>{attemptStateLabel(attempt.state)} · attempt {attempt.attempt}</span>
+        {commandError ? (
+          <>
+            <span className={`workflow-chip workflow-${commandError.tone}`}>{commandError.label}</span>
+            <span>attempt {attempt.attempt}</span>
+          </>
+        ) : <span>{attemptStateLabel(attempt.state)} · attempt {attempt.attempt}</span>}
       </header>
       <p className="wf-run-meta">
         {[
@@ -1091,9 +1139,10 @@ function AttemptCard({
  */
 export type WorklistItem =
   | { kind: "change"; key: string; row: ChangeWorklistRow }
+  | { kind: "disabled-check"; key: string; attempt: WorkflowNodeAttempt; name: string; reason: string }
   | { kind: "check"; key: string; attempt: WorkflowNodeAttempt; outcome: WorkflowCheckOutcome }
   | { kind: "verdict"; key: string; attempt: WorkflowNodeAttempt; verdict: PersonaVerdict }
-  | { kind: "attempt"; key: string; attempt: WorkflowNodeAttempt; name: string };
+  | { kind: "attempt"; key: string; attempt: WorkflowNodeAttempt; name: string; checkSlot?: WorkflowCheckSlot | null };
 
 export type WorklistSegment = "blocking" | "passed" | "archive";
 
@@ -1309,6 +1358,13 @@ function WorklistRailRow({
           ],
         };
       }
+      case "disabled-check":
+        return {
+          chip: { label: "Skipped", tone: "stopped" },
+          title: item.name,
+          hint: `Show why ${item.name} was skipped`,
+          lines: ["Disabled for this run"],
+        };
       case "check": {
         /*
          * The OUTCOME decides the chip, because the outcome decides the segment.
@@ -1322,7 +1378,7 @@ function WorklistRailRow({
          */
         const status = checkChip(item.outcome);
         return {
-          chip: { label: status.label, tone: status.tone },
+          chip: { label: status.label, tone: status.warned ? "waiting" : status.tone },
           title: `Command · ${item.outcome.slot}`,
           hint: `Show the ${item.outcome.slot} Command's result, output included`,
           lines: [
@@ -1336,18 +1392,20 @@ function WorklistRailRow({
       }
       case "verdict":
         return {
-          chip: {
+          chip: judgeRepairSkipped(item.attempt) ? { label: "Skipped", tone: "stopped" } : {
             label: item.verdict.verdict === "pass" ? "Passed" : "Changes requested",
             tone: item.verdict.verdict === "pass" ? "passed" : "failed",
           },
           title: item.attempt.persona?.name ?? "Missing persona",
-          hint: item.verdict.verdict === "pass"
-            ? "Show this reviewer's approval rationale and the evidence behind it"
-            : "Show this reviewer's whole verdict",
+          hint: judgeRepairSkipped(item.attempt) ? "Show why this reviewer was skipped"
+            : item.verdict.verdict === "pass" ? "Show this reviewer's approval rationale and the evidence behind it"
+              : "Show this reviewer's whole verdict",
           lines: [item.verdict.summary],
         };
       case "attempt": {
-        const status = reviewerStatus(item.attempt.state);
+        const status = item.checkSlot
+          ? checkStatus(item.attempt.state, null, false, item.checkSlot)
+          : reviewerStatus(item.attempt.state);
         return {
           chip: { label: status.label, tone: status.tone },
           title: item.name,
@@ -1483,6 +1541,12 @@ export function runWorklistSegments(
   const unmodelledFailures = verdicts.filter(({ attempt, verdict }) =>
     verdict.verdict === "fail" && !raisedInViewedRound.has(attempt.nodeId));
 
+  const checkSlots = new Map<string, WorkflowCheckSlot>(
+    (detail.version?.graph.nodes ?? [])
+      .filter((node): node is Extract<typeof node, { kind: "check" }> => node.kind === "check")
+      .map((node) => [node.id, node.slot]),
+  );
+
   const blocking: WorklistItem[] = [
     ...checks
       .filter(({ outcome }) => outcome.status === "failed")
@@ -1506,6 +1570,7 @@ export function runWorklistSegments(
         key: attemptKey(attempt),
         attempt,
         name: attempt.persona?.name ?? nameOfNode(attempt.nodeId) ?? "Reviewer",
+        checkSlot: checkSlots.get(attempt.nodeId) ?? null,
       })),
     ...open.map((row): WorklistItem => ({ kind: "change", key: changeKey(row), row })),
     ...unmodelledFailures.map(({ attempt, verdict }): WorklistItem => ({
@@ -1517,13 +1582,15 @@ export function runWorklistSegments(
   ];
   const passed: WorklistItem[] = [
     ...verdicts
-      .filter(({ verdict }) => verdict.verdict === "pass")
-      .map(({ attempt, verdict }): WorklistItem => ({
-        kind: "verdict",
-        key: attemptKey(attempt),
-        attempt,
-        verdict,
-      })),
+      .filter(({ attempt, verdict }) => verdict.verdict === "pass" && !judgeRepairSkipped(attempt))
+      .map(({ attempt, verdict }): WorklistItem => {
+        // A disabled Command has a routing verdict but neither a process outcome nor a Persona.
+        const slot = checkSlots.get(attempt.nodeId);
+        const row = { key: attemptKey(attempt), attempt };
+        return slot && wasWorkflowMemberDisabled(attempt)
+          ? { kind: "disabled-check", ...row, name: `Command · ${workflowCommandName(slot)}`, reason: verdict.summary }
+          : { kind: "verdict", ...row, verdict };
+      }),
     ...checks
       .filter(({ outcome }) => outcome.status !== "failed")
       .map(({ attempt, outcome }): WorklistItem => ({
@@ -1549,9 +1616,13 @@ export function runWorklistSegments(
       key: attemptKey(attempt),
       attempt,
       name: attempt.persona?.name ?? nameOfNode(attempt.nodeId) ?? "Reviewer",
+      checkSlot: checkSlots.get(attempt.nodeId) ?? null,
     }));
-  const archive: WorklistItem[] = archived
-    .map((row): WorklistItem => ({ kind: "change", key: changeKey(row), row }));
+  const archive: WorklistItem[] = [
+    ...archived.map((row): WorklistItem => ({ kind: "change", key: changeKey(row), row })),
+    ...verdicts.filter(({ attempt }) => judgeRepairSkipped(attempt))
+      .map(({ attempt, verdict }): WorklistItem => ({ kind: "verdict", key: attemptKey(attempt), attempt, verdict })),
+  ];
   return { blocking, passed, pending, archive };
 }
 
@@ -1810,6 +1881,15 @@ function RunWorklist({
         {selected !== null && (
           <>
             <div className="wf-run-worklist-detail-body">
+              {selected.kind === "disabled-check" && (
+                <article className="wf-run-card wf-run-check is-skipped">
+                  <header className="wf-run-card-head">
+                    <span className="workflow-chip workflow-stopped">Skipped</span>
+                    <strong>{selected.name}</strong>
+                  </header>
+                  <p className="wf-run-summary">{selected.reason}</p>
+                </article>
+              )}
               {selected.kind === "check" && (
                 <CheckCard
                   runId={detail.run.id}
@@ -1829,6 +1909,7 @@ function RunWorklist({
                   runId={detail.run.id}
                   attempt={selected.attempt}
                   name={selected.name}
+                  checkSlot={selected.checkSlot ?? null}
                 />
               )}
               {selected.kind === "change" && (
@@ -1869,7 +1950,7 @@ function RunWorklist({
                   disabled={selectedIndex <= 0}
                   onClick={() => selectIn(items[selectedIndex - 1]?.key ?? null)}
                 >
-                  ← Previous
+                  <Icon icon={ArrowLeft} size="xs" /> Previous
                 </button>
               </Tooltip>
               <Tooltip label="Show the next item in this segment">
@@ -1880,7 +1961,7 @@ function RunWorklist({
                   disabled={selectedIndex < 0 || selectedIndex >= items.length - 1}
                   onClick={() => selectIn(items[selectedIndex + 1]?.key ?? null)}
                 >
-                  Next →
+                  Next <Icon icon={ArrowRight} size="xs" />
                 </button>
               </Tooltip>
             </div>
@@ -2381,9 +2462,9 @@ function DeliveriesPane({
                   {alarming && (
                     <tr className="wf-run-ledger-alert">
                       <td colSpan={7}>
-                        <p className="wf-run-sentence">{view.sentence}</p>
-                        <ErrorLine raw={delivery.error} />
-                        {delivery.state === "refused" && (
+                        <p className="wf-run-sentence">{delivery.freshReviewCause ?? view.sentence}</p>
+                        {!delivery.freshReviewCause && <ErrorLine raw={delivery.error} />}
+                        {delivery.state === "refused" && !delivery.freshReviewCause && (
                           <Tooltip label={sessionBound
                             ? "Retry this packet after a positive delivery refusal"
                             : "The bound session is gone, so there is nowhere to send this packet"}>
@@ -2676,7 +2757,7 @@ export function FrozenImagePreview({
         <strong className="attach-preview-name">{image.displayName}</strong>
         <Tooltip label="Close the preview (Escape)">
           <button type="button" className="icon-btn" aria-label="Close" autoFocus onClick={onClose}>
-            ✕
+            <Icon icon={X} size="sm" />
           </button>
         </Tooltip>
       </header>
@@ -3716,6 +3797,12 @@ function CompletionPane({
       {gate && (
         <>
           <p className="wf-run-sentence">{inspectorGateSentence(detail)}</p>
+          {gate.state.postReviewRepair && (
+            <p className="wf-run-notice" role="status">
+              {unreviewedPushNote(gate.state.postReviewRepair.initialPushHeadSha, gate.state.postReviewRepair.verifiedHeadSha,
+                gate.state.postReviewRepair.openingChanges)}
+            </p>
+          )}
           {local && (
             <section aria-label="Local Inspector review">
               <h5 className="wf-run-subhead">Local Inspector findings</h5>
@@ -3929,6 +4016,7 @@ export function WorkflowRunView({
   onLoadEvents = async () => {},
   onLoadCalls = async () => {},
   onToggleNodesDisabled,
+  onToggleCheckDefault,
   onSetPersonaDirective,
   onRemovePersonaDirective,
   onApplyIntent,
@@ -4020,6 +4108,7 @@ export function WorkflowRunView({
    * terminal, because a finished run can no longer be affected.
    */
   onToggleNodesDisabled?: (nodeIds: string[], disabled: boolean) => void;
+  onToggleCheckDefault?: (nodeId: string, disabled: boolean) => void;
   onSetPersonaDirective?: (nodeId: string, feedback: string, intentKey: string) => void;
   onRemovePersonaDirective?: (nodeId: string, revision: number) => void;
   /**
@@ -4037,6 +4126,7 @@ export function WorkflowRunView({
   isActionPending?: (id: RunActionId) => boolean;
 }): React.JSX.Element {
   const version = detail.version;
+  const checkControls = useFeatureFlag(WORKFLOW_CHECK_CONTROLS_FLAG_ID);
   const decisionRecordingPreview = useFeatureFlag(WORKFLOW_DECISION_RECORDING_FLAG);
   // Declared before the scrubber rather than beside the timeline, because a continuation
   // entry names the action it came from and a published action node carries its own snapshot
@@ -4228,6 +4318,9 @@ export function WorkflowRunView({
    * posture sentence IS `runParkedSentence`'s, so the banner is where that sentence now lives.
    */
   const posture = runPosture(detail);
+  const inboxCards = useFeatureFlag(WORKFLOW_INBOX_CARDS_FLAG_ID);
+  const stageLedger = useFeatureFlag(WORKFLOW_STAGE_LEDGER_FLAG_ID) && inboxCards;
+  const judgeRepairBlock = workflowJudgeRepairBlock(detail.run);
   const movePending = Boolean((nextMove && isActionPending(nextMove.id)) || (alternativeMove && isActionPending(alternativeMove.id)));
   const refusedSentence = runRefusedSentence(detail);
   const refusedClaimSentence = runRefusedCompletionSentence(detail);
@@ -4354,7 +4447,13 @@ export function WorkflowRunView({
               refuses - and naming where the decision lives is what keeps the header from
               pretending one button settles an Inspector finding or an uncertain delivery. It
               renders only when `runNextMove` found nothing, so it never argues with a primary. */}
-          {noMoveReason && (
+          {detail.run.currentPhase === "reattached_resubmit_required" && <p className="wf-run-why">
+            Reattached. Submit fresh evidence to run checks and judges again. This review will not restart automatically.
+          </p>}
+          {judgeRepairBlock && <p className="wf-run-why">
+            {judgeRepairBlock.persona} reached its limit of {judgeRepairBlock.maxRounds} repair {judgeRepairBlock.maxRounds === 1 ? "round" : "rounds"}.
+          </p>}
+          {!judgeRepairBlock && !detail.summary.recovery?.retryRefusal && noMoveReason && (
             <p className="wf-run-why">
               <b>{noMoveReason.cause}</b> {noMoveReason.consequence}
             </p>
@@ -4374,11 +4473,29 @@ export function WorkflowRunView({
               <ClockText read={(now) => runRefusedCompletionSentence(detail, now) ?? ""} />
             </p>
           )}
+          {detail.inspectorProgress && (
+            <section aria-label="Local Inspector progress" className="wf-inspector-progress" aria-live="polite">
+              <strong>Local Inspector · {detail.inspectorProgress.complete ? "Review complete"
+                : detail.inspectorProgress.stop ? "Merge on hold" : detail.inspectorProgress.retryAt ? "Waiting to retry" : "Reviewing"}</strong>
+              <progress aria-label="Content reviewed" max={detail.inspectorProgress.total} value={detail.inspectorProgress.reviewed} />
+              <span>{inspectorProgressText(detail.inspectorProgress)}</span>
+              {detail.inspectorProgress.stop && <span>{detail.inspectorProgress.stop}</span>}
+            </section>
+          )}
           {detail.externalSource && <ExternalProvenance source={detail.externalSource} />}
           <small>Started {when(detail.run.startedAt)} · updated <RelativeTime at={detail.run.updatedAt} /></small>
         </div>
 
         <div className="wf-run-actions">
+          {judgeRepairBlock && !stageLedger && onToggleNodesDisabled && (
+            <Tooltip label="Leave this judge out for the rest of the run and continue the review">
+              <button type="button" className="btn btn-primary"
+                disabled={isActionPending(`set-nodes-disabled:true:${judgeRepairBlock.nodeId}`)}
+                onClick={() => onToggleNodesDisabled([judgeRepairBlock.nodeId], true)}>
+                Skip judge and continue
+              </button>
+            </Tooltip>
+          )}
           {[nextMove, alternativeMove].map(move => {
             if (!move) return null;
             const override = move === nextMove && posture?.tone === "auto";
@@ -4634,10 +4751,25 @@ export function WorkflowRunView({
         </section>
       )}
 
+      {detail.coverage && (
+        <section aria-label="Review coverage" className="wf-run-notice">
+          {workflowCoverageNotice(detail.coverage, detail.run.status === "completed") && (
+            <p role="status">{workflowCoverageNotice(detail.coverage, detail.run.status === "completed")}</p>
+          )}
+          <p>Round {detail.coverage.round} · {detail.coverage.counts.earned} earned · {detail.coverage.counts.carried} carried
+            {" · "}{detail.coverage.counts.failed} failed · {detail.coverage.counts.skipped} skipped
+            {" · "}{detail.coverage.counts.unrun} unrun</p>
+          {detail.stageExceptions?.map(operation => (
+            <p key={operation.requestId}>{stageExceptionReceipt(operation,
+              detail.submissions.find(submission => submission.id === operation.submissionId)?.status)}</p>
+          ))}
+        </section>
+      )}
       {version ? (
         <RunPipeline
           version={version}
           statuses={statuses}
+          queuedFate={queuedCheckFate(detail, viewed?.id ?? null)}
           session={viewed
             ? submissionStatus(viewed, roundAttempts.some((attempt) => verdictOf(attempt)?.verdict === "fail"))
             : { tone: "waiting", label: "No submission yet" }}
@@ -4659,8 +4791,8 @@ export function WorkflowRunView({
             const attempt = latestAttemptByNode.get(nodeId);
             const previous = inheritedOutcomes.get(nodeId)?.attempt;
             return attempt
-              ? checkOutcomeOf(attempt)?.status ?? null
-              : previous ? checkOutcomeOf(previous)?.status ?? null : null;
+              ? checkOutcomeOf(attempt)
+              : previous ? checkOutcomeOf(previous) : null;
           }}
           inherited={inherited}
           elapsed={elapsedByNode}
@@ -4678,14 +4810,18 @@ export function WorkflowRunView({
           inspectorDetail={isLatest && inspectorGate
             ? inspectorGateSentence(detail)
             : null}
-          repair={detail.summary.maxRepairRounds > 0
-            ? "Any fail returns the submission to Session for repair, then a new round starts."
-            : null}
+          repair={detail.binding.judgeRepairPolicy
+            ? "Findings can start a repair round. At its limit, a judge can be skipped or the run can pause."
+            : detail.summary.maxRepairRounds > 0
+              ? "Any fail returns the submission to Session for repair, then a new round starts."
+              : null}
           disabledNodeIds={detail.run.disabledNodeIds ?? []}
           disabledChipFor={(nodeId) =>
             // Scoped to the VIEWED round via `latestAttemptByNode`: scrubbing to an
             // earlier round shows that round's real outcomes under the red row treatment.
             disabledStatusFor(detail.run.disabledNodeIds, nodeId, latestAttemptByNode.get(nodeId))}
+          defaultDisabledNodeIds={detail.binding.defaultDisabledNodeIds}
+          onToggleCheckDefault={checkControls && detail.binding.state !== "archived" ? onToggleCheckDefault : undefined}
           onToggleNodes={onToggleNodesDisabled
             && !["completed", "cancelled", "failed"].includes(detail.run.status)
             ? onToggleNodesDisabled
@@ -4873,7 +5009,7 @@ export function WorkflowRunView({
                   version?.evidenceReadinessPolicy,
                 )}
                 scopeOptions={evidenceScopeOptions}
-                canRestage={detail.binding.state === "active" && !detail.externalSource}
+                canRestage={detail.binding.state === "active" && (!detail.externalSource || detail.binding.deliveryMode === "live")}
                 overrideReason={(detail.readinessOverrides ?? [])
                   .filter((entry) => entry.submissionId === viewed.id)
                   .at(-1)?.reason ?? null}
@@ -5023,6 +5159,9 @@ export function WorkflowRunView({
                       <time>{when(event.timestamp)}</time>
                       <strong>{line.title}</strong>
                       {line.detail && <span>{line.detail}</span>}
+                      {event.owner && <Tooltip label={event.owner.sessionId}>
+                        <span>Session · {event.owner.name} ({event.owner.sessionId.slice(0, 12)})</span>
+                      </Tooltip>}
                     </li>
                   );
                 })}
@@ -5509,6 +5648,22 @@ export function WorkflowRuns({
     if (!selectedSummary) return;
     refreshInPlace(selectedSummary.id);
   }, [selectedSummary]);
+  /**
+   * The guard above leaves a bump that arrives during the FIRST read to that read, but the
+   * daemon may have answered it before the change: a grant made while the run was opening
+   * committed the pre-grant detail and nothing read it again. Once a detail commits, read once
+   * more if the live summary is newer than the one it carries. Once per summary, so a detail
+   * that somehow stays behind cannot loop.
+   */
+  const caughtUpTo = useRef<number | null>(null);
+  const catchUpSummary = useEffectEvent(() => {
+    if (!detail || selectedSummary?.id !== detail.run.id) return;
+    const live = selectedSummary.updatedAt;
+    if (live <= detail.summary.updatedAt || caughtUpTo.current === live) return;
+    caughtUpTo.current = live;
+    void load();
+  });
+  useEffect(() => { catchUpSummary(); }, [detail]);
   const actionController = useRunActions(selected ?? "", () => load());
 
   const mutate = async (path: string, body: object): Promise<boolean> => {
@@ -5827,7 +5982,7 @@ export function WorkflowRuns({
                       "blocked"`, and `blockedPhaseClause` rather than a second lookup, so
                       this row and the Review drawer's cannot disagree about one field. */}
                   {runIsParked(run) && (
-                    <span className="wf-run-row-why">{blockedPhaseClause(run.phase)}</span>
+                    <span className="wf-run-row-why">{run.recovery?.retryRefusal ?? run.captureRestartRefusal ?? blockedPhaseClause(run.phase)}</span>
                   )}
                   <span className="wf-run-row-session">{run.noteKey}</span>
                   {run.repoRoot && (
@@ -6021,6 +6176,12 @@ export function WorkflowRuns({
                   acknowledgedRisk: true,
                 },
               );
+            }}
+            onToggleCheckDefault={(nodeId, disabled) => {
+              actionController.run(`check-default:${nodeId}:${disabled}`, () =>
+                workflowRequest(`/api/workflow-bindings/${encodeURIComponent(detail.binding.id)}`, {
+                  method: "PATCH", body: JSON.stringify({ checkDefault: { nodeId, disabled } }),
+                }));
             }}
             onToggleNodesDisabled={(nodeIds, disabled) => {
               // One action id per target set AND direction. The action store retains a

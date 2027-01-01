@@ -10,6 +10,7 @@ import { expect, test } from "../fixtures/test.ts";
 import { artifactsDir } from "../fixtures/artifacts.ts";
 import type { DaemonHandle } from "../fixtures/daemon.ts";
 import { withDaemonDb } from "../fixtures/daemon-db.ts";
+import { openFeatureFlagsAdvanced, setFeatureFlag } from "../fixtures/feature-flags-advanced.ts";
 import { expectContentClearsBorder } from "../fixtures/modal-inset.ts";
 import { tempDir } from "../../test/temp-root.mjs";
 
@@ -89,6 +90,13 @@ async function withoutFreeSpaceFloor(page: Page, daemon: DaemonHandle): Promise<
   expect(saved.ok()).toBe(true);
 }
 
+async function setStorageLedger(page: Page, daemon: DaemonHandle, enabled: boolean): Promise<void> {
+  const saved = await page.request.put(`${daemon.baseURL}/api/feature-flags`, {
+    data: { kind: "flag", id: "storage-ledger", enabled },
+  });
+  expect(saved.ok()).toBe(true);
+}
+
 async function openTab(page: Page, name: "Overview" | "Backups" | "Pool caches" | "Cleanup" | "Warnings"): Promise<void> {
   await page.getByRole("tablist", { name: "Storage views" }).getByRole("tab", { name }).click();
 }
@@ -103,6 +111,63 @@ function seedScheduledCopies(daemon: DaemonHandle, count: number): void {
     writeFileSync(join(backupRoot(daemon), `scheduled-${stamp}-${String(hour).padStart(32, "a")}.sqlite3`), "seeded copy");
   }
 }
+
+test("scheduled backup guidance follows Open backups and stays overdue after a manual success", async ({ dashboard, daemon }) => {
+  // Seed the result of a space refusal without filling the host disk or waiting three hours.
+  const now = Date.now();
+  const lastSuccessAt = now - 3 * 3600_000;
+  const stamp = new Date(lastSuccessAt).toISOString().replace(/[-:.]/g, "");
+  const copy = join(backupRoot(daemon), `scheduled-${stamp}-${"b".repeat(32)}.sqlite3`);
+  mkdirSync(backupRoot(daemon), { recursive: true });
+  writeFileSync(copy, "seeded copy");
+  truncateSync(copy, 50 * 1024 ** 2);
+  const message = "Insufficient backup workspace for snapshot: need 104857600 bytes, 67108864 available. Backup folder holds 52428800 bytes.";
+  withDaemonDb(daemon, db => {
+    db.prepare("INSERT OR REPLACE INTO app_config (key, value) VALUES ('backups.status', ?)").run(JSON.stringify({
+      scheduled: {
+        lastSuccessAt, lastAttemptAt: now, failingSince: now, consecutiveFailures: 1,
+        lastFailure: { at: now, kind: "scheduled", message },
+      },
+    }));
+  });
+  await withoutFreeSpaceFloor(dashboard, daemon);
+  await dashboard.goto(`${daemon.baseURL}/#/settings/storage`);
+  const problems = dashboard.getByRole("list", { name: "Storage problems" });
+  const scheduled = dashboard.getByRole("article", { name: "Scheduled backups" });
+  const overdue = "No scheduled backup has succeeded in more than 2 hours.";
+  await expect(problems).toContainText(overdue);
+  await expect(problems).toContainText("Free up disk space");
+  await expect(problems).toContainText("100 MiB");
+  await expect(problems).toContainText("64 MiB");
+  await expect(problems).toContainText("50 MiB");
+  await shoot(dashboard, "scheduled-space-overview");
+  await problems.getByRole("button", { name: "Open backups" }).click();
+  await expect(dashboard.getByText(/one at a time and protects the newest verified copy/)).toBeVisible();
+  await expect(scheduled).toContainText(overdue);
+  await expect(scheduled).toContainText("Free up disk space");
+  await expect(scheduled).toContainText("100 MiB");
+  await scheduled.scrollIntoViewIfNeeded();
+  await shoot(dashboard, "scheduled-space-backups");
+  const failureDetails = scheduled.getByText(/^Last failure:/);
+  await expect(failureDetails).toHaveAccessibleDescription("Show or hide the last scheduled backup error");
+  await failureDetails.click();
+  await expect(scheduled.getByText(message)).toBeVisible();
+  await dashboard.getByRole("button", { name: "Back up now" }).click();
+  await expect(dashboard.getByText("Backup taken.", { exact: false })).toBeVisible();
+  await expect(scheduled).toContainText(overdue);
+  await expect(scheduled).not.toContainText("No failures recorded");
+  await expect(scheduled).not.toContainText("Free up disk space");
+  await shoot(dashboard, "scheduled-overdue");
+  await openTab(dashboard, "Overview");
+  await expect(problems).toContainText(overdue);
+  await expect(problems).toContainText("Check");
+  await problems.getByRole("button", { name: "Open backups" }).click();
+  await dashboard.getByLabel("Backup interval").selectOption("3");
+  await dashboard.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(scheduled).toContainText("No failures recorded");
+  await openTab(dashboard, "Overview");
+  await expect(dashboard.getByText("No storage problems.")).toBeVisible();
+});
 
 test("Storage shows backup config, status and kept copies, saves counts that prune, and Back up now adds a manual copy", async ({
   dashboard,
@@ -353,13 +418,21 @@ test("a slow first read that lands after Back up now's re-read never replaces th
       throw new Error(`The held first read never reached the page: ${request.failure()?.errorText}`);
     }),
   ]);
+  // Every read the page started before the stale answer is let go: the mount read, the re-reads
+  // the stream's opening causes, and Back up now's, whose newer copies are on the page above. The
+  // opening causes one re-read or two (`storageConfigRevision` on open, then the tracking mode the
+  // first message carries), as the browser delivers the two in one render or in two, so this
+  // counts them instead of stating how many there are.
+  const readsBeforeRelease = reads;
+  expect(readsBeforeRelease).toBeGreaterThanOrEqual(3);
   released.resolve();
   await staleLanded;
   await dashboard.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   await expect(manualRows).toHaveCount(1);
   await expect(dashboard.getByText("No copies are kept yet.", { exact: false })).toHaveCount(0);
-  // The mount read, the re-read when the stream opens (`storageConfigRevision`), and Back up now's.
-  expect(reads).toBe(3);
+  // No read started after the stale answer landed, so the page above is what it left: a later read
+  // could otherwise have put the newer copies back and hidden a stale answer that replaced them.
+  expect(reads).toBe(readsBeforeRelease);
 });
 
 function storageBanner(page: Page) {
@@ -438,8 +511,8 @@ test("a worktree fault raises the storage banner, its Problems row opens Worktre
   dashboard,
   daemon,
 }) => {
-  const quarantined = storageProblem(
-    "quarantined-slot", "fixture-slot", 1_000, "Slot fixture-slot is quarantined", { target: "slot", slotId: "fixture-slot" },
+  const stuck = storageProblem(
+    "stuck-return", "fixture-slot", 1_000, "The return of fixture-slot is stuck", { target: "slot", slotId: "fixture-slot" },
   );
   const orphan = storageProblem(
     "orphan-process", "/fixture/tree", "4242:1000", "A process outlived /fixture/tree", { target: "unowned-tree", path: "/fixture/tree" },
@@ -480,19 +553,19 @@ test("a worktree fault raises the storage banner, its Problems row opens Worktre
   await expect(problems).toContainText("Task fixture-task kept a dirty tree");
   await expect(banner).toHaveCount(0);
 
-  await apply(quarantined);
+  await apply(stuck);
   await expect(banner).toContainText("Storage needs attention.");
-  await expect(banner).toContainText("Slot fixture-slot is quarantined");
-  const row = problems.getByRole("listitem").filter({ hasText: "Slot fixture-slot is quarantined" });
+  await expect(banner).toContainText("The return of fixture-slot is stuck");
+  const row = problems.getByRole("listitem").filter({ hasText: "The return of fixture-slot is stuck" });
   await expect(row.getByRole("button", { name: "Open slot" })).toBeVisible();
 
   await banner.getByRole("button", { name: "Dismiss storage warning" }).click();
   await expect(banner).toHaveCount(0);
   // The same occurrence in a later pass stays dismissed.
-  await apply(quarantined);
+  await apply(stuck);
   await expect(banner).toHaveCount(0);
   // A new problem is a new occurrence, and brings the banner back with it.
-  await apply(quarantined, orphan);
+  await apply(stuck, orphan);
   await expect(banner).toContainText("A process outlived /fixture/tree");
 
   // More warnings than the banner remembers at once (20): one Dismiss still hides them all,
@@ -501,18 +574,18 @@ test("a worktree fault raises the storage banner, its Problems row opens Worktre
     "orphan-process", "/fixture/many", `${5000 + index}:1000`, `Leftover process ${5000 + index}`,
     { target: "unowned-tree", path: "/fixture/many" },
   ));
-  await apply(quarantined, ...many);
+  await apply(stuck, ...many);
   await expect(banner).toContainText("Leftover process 5000");
   await expect(banner).toContainText("Leftover process 5024");
   await shoot(dashboard, "09-many-warnings-before-dismiss");
   await banner.getByRole("button", { name: "Dismiss storage warning" }).click();
   await expect(banner).toHaveCount(0);
   await shoot(dashboard, "10-many-warnings-after-dismiss");
-  await apply(quarantined, ...many);
+  await apply(stuck, ...many);
   await expect(banner).toHaveCount(0);
   // Every one of them was saved, so a fresh page keeps all 25 hidden too.
   await dashboard.reload();
-  await apply(quarantined, ...many);
+  await apply(stuck, ...many);
   await expect(banner).toHaveCount(0);
 
   await row.getByRole("button", { name: "Open slot" }).click();
@@ -548,7 +621,7 @@ test("Overview acknowledges Measure now before the daemon answers and keeps the 
     release.resolve();
   }
 
-  await expect(diskUse.getByText(/^Measured .*in \d+s\./)).toBeVisible();
+  await expect(diskUse.getByText(/^Updated .*Last checked against a full walk/)).toBeVisible();
   const again = diskUse.getByRole("button", { name: "Measure again" });
   await expect(again).toBeEnabled();
   await expect(again).toBeInViewport();
@@ -575,7 +648,7 @@ test("Measure now fills Overview by category, and a free-space floor warns on th
   for (const label of ["Native worktree pools", "Database backups", "Live database", "Everything else"]) {
     await expect(categories.getByRole("rowheader", { name: label })).toBeVisible();
   }
-  await expect(dashboard.getByText(/Measured (just now|\d+s ago)/)).toBeVisible();
+  await expect(dashboard.getByText(/Updated (just now|\d+s ago)/)).toBeVisible();
   await expect(dashboard.getByRole("img", { name: /^Volume: Mission Control/ })).toBeVisible();
   await shoot(dashboard, "04-overview");
 
@@ -594,8 +667,13 @@ test("Measure now fills Overview by category, and a free-space floor warns on th
   const problems = dashboard.getByRole("list", { name: "Storage problems" });
   await expect(problems).toContainText("Low free space");
   await expect(problems).toContainText("below your 59 TiB floor");
+  // A window too short for the Cleanup tab's plan: the link still lands on Preview removal.
+  const viewport = dashboard.viewportSize()!;
+  await dashboard.setViewportSize({ width: viewport.width, height: 360 });
   await problems.getByRole("button", { name: "Open cleanup" }).click();
   await expect(dashboard.getByRole("tab", { name: /Cleanup/ })).toHaveAttribute("aria-selected", "true");
+  await expect(dashboard.getByRole("button", { name: "Preview removal" })).toBeInViewport();
+  await dashboard.setViewportSize(viewport);
 
   // The fleet carries the same warning, and Dismiss hides this occurrence.
   await dashboard.goto(`${daemon.baseURL}/#/fleet`);
@@ -737,6 +815,8 @@ test("the idle-cache budget offers the least recently used idle slot, previews i
   daemon,
 }) => {
   await withoutFreeSpaceFloor(dashboard, daemon);
+  // Start in walk-only mode to exercise unmeasured idle slots and toggling the ledger on/off after removal.
+  await setStorageLedger(dashboard, daemon, false);
   const config = await dashboard.request.put(`${daemon.baseURL}/api/worktrees/config`, {
     data: { repositories: { [join(daemon.repo, ".git")]: { preservePaths: ["build-cache"] } } },
   });
@@ -985,9 +1065,6 @@ test("a desktop notification fires once per new warning occurrence, and never wh
 });
 
 test("Settings offers a manual check after a ledger restart with no recoverable walk start", async ({dashboard, daemon}) => {
-  expect((await dashboard.request.put(daemon.baseURL + "/api/feature-flags", {
-    data: {kind: "flag", id: "storage-ledger", enabled: true},
-  })).ok()).toBe(true);
   await dashboard.goto(daemon.baseURL + "/#/settings/storage");
   expect((await dashboard.request.post(daemon.baseURL + "/api/storage/backups")).ok()).toBe(true);
   await expect(dashboard.getByText(/^Running estimate\. Updated /)).toBeVisible();
@@ -1008,6 +1085,7 @@ test("Settings offers a manual check after a ledger restart with no recoverable 
 });
 
 test("a delayed walk-only read cannot undo a live preview activation", async ({dashboard, daemon}) => {
+  await setStorageLedger(dashboard, daemon, false);
   await dashboard.goto(daemon.baseURL + "/#/settings/storage");
   await dashboard.getByRole("button", {name: "Measure now"}).click();
   await expect(dashboard.getByText(/^Measured .*in \d+s\./)).toBeVisible();
@@ -1055,7 +1133,6 @@ test("a delayed Storage read keeps the limit warning with the newer ledger total
   expect((await api.put(url + "/api/storage/limits", {data: {
     limitBytes: 256 * MIB, warnAtPercent: 50, freeFloorBytes: null,
   }})).ok()).toBe(true);
-  expect((await api.put(url + "/api/feature-flags", {data: {kind: "flag", id: "storage-ledger", enabled: true}})).ok()).toBe(true);
   const held = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   const before = await api.get(url + "/api/storage");
@@ -1090,6 +1167,7 @@ test("a delayed Storage read keeps the limit warning with the newer ledger total
 });
 
 test("a restored measurement shows its next check when walk history is unavailable", async ({dashboard, daemon}) => {
+  await setStorageLedger(dashboard, daemon, false);
   withDaemonDb(daemon, db => db.exec(`
     CREATE TRIGGER reject_first_history BEFORE INSERT ON storage_reconciles
       BEGIN SELECT RAISE(ABORT, 'history unavailable'); END`));
@@ -1112,9 +1190,6 @@ test("a restored measurement shows its next check when walk history is unavailab
 });
 
 test("Storage restores the partial walk's age when a kept unit predates a clock rollback", async ({dashboard, daemon}) => {
-  expect((await dashboard.request.put(daemon.baseURL + "/api/feature-flags", {
-    data: {kind: "flag", id: "storage-ledger", enabled: true},
-  })).ok()).toBe(true);
   await daemon.shutdown();
   const adoptedAt = Date.now() - 120_000;
   const warning = "Some files could not be read, so sizes may be low.";
@@ -1140,6 +1215,7 @@ test("Storage restores the partial walk's age when a kept unit predates a clock 
 });
 
 test("storage ledger restores the measured total and check schedule across restart", async ({dashboard, daemon}) => {
+  await setStorageLedger(dashboard, daemon, false);
   await dashboard.goto(daemon.baseURL + "/#/settings/storage");
   await dashboard.getByRole("button", {name: "Measure now"}).click();
   await expect(dashboard.getByText(/^Measured .*in \d+s\./)).toBeVisible();
@@ -1178,9 +1254,13 @@ test("storage ledger restores the measured total and check schedule across resta
   await expect(dashboard.getByText(/^Not measured yet\. The first measurement/)).toBeVisible();
 });
 
-for (const change of ["root-file growth", "growth on a later walk", "shrinkage before du", "replacement of a measured file operand"]) {
+for (const change of ["root-file growth", "growth on a later walk", "shrinkage before du",
+  "shrinkage before du while the daemon writes its database", "replacement of a measured file operand"]) {
   const rootFirst = change === "replacement of a measured file operand";
-  const shrink = change === "shrinkage before du";
+  const shrink = change.startsWith("shrinkage before du");
+  // The daemon writes harness.db in place during every walk (a checkpoint after the walk's own
+  // commit), which changes its ctime but not its size. Do that write deterministically.
+  const databaseWrite = change.endsWith("writes its database");
   const refresh = shrink || change === "growth on a later walk";
   test(`Storage retains its ${refresh ? "newer" : "first"} walked total and age after ${change}`, async ({dashboard, daemon}) => {
     const bin = tempDir("storage-first-walk-growth-");
@@ -1188,6 +1268,7 @@ for (const change of ["root-file growth", "growth on a later walk", "shrinkage b
       "#!/bin/sh", "set -eu", "for root do :; done",
       ...(shrink ? ['if [ -f "${0%/*}/truncate" ]; then : > "$root/growing-file"; fi'] : []),
       '/usr/bin/du "$@"',
+      ...(databaseWrite ? ['if [ -f "${0%/*}/truncate" ]; then touch "$root/harness.db"; fi'] : []),
       ...(rootFirst ? [
         'test "$root" != "$STORAGE_WALK_ROOT"',
         'mv "$STORAGE_WALK_ROOT/operand" "${0%/*}/original"',
@@ -1267,11 +1348,9 @@ for (const operand of ["file", "directory", "plain directory", "directory during
       ...(activateDuring ? ['touch "${0%/*}/walked"', 'while [ -f "${0%/*}/hold" ]; do sleep 0.1; done'] : []),
     ].join("\n"), {mode: 0o755});
     await daemon.restart({PATH: [bin, process.env.PATH].join(":"), STORAGE_WALK_ROOT: daemon.home});
-    const enable = async () => expect((await dashboard.request.put(daemon.baseURL + "/api/feature-flags", {
-      data: {kind: "flag", id: "storage-ledger", enabled: true},
-    })).ok()).toBe(true);
+    const enable = async () => setStorageLedger(dashboard, daemon, true);
+    if (activateDuring || activateAfter) await setStorageLedger(dashboard, daemon, false);
     if (activateDuring) writeFileSync(join(bin, "hold"), "");
-    else if (!activateAfter) await enable();
     const usage = async () => ((await (await dashboard.request.get(daemon.baseURL + "/api/storage")).json()) as StorageView).health.usage;
     await dashboard.goto(daemon.baseURL + "/#/settings/storage");
     try {
@@ -1324,6 +1403,7 @@ test("preview activation after root-file growth restores the displayed walk and 
     expect(response.ok()).toBe(true);
     return ((await response.json()) as StorageView).health.usage;
   };
+  await setStorageLedger(dashboard, daemon, false);
   await dashboard.goto(daemon.baseURL + "/#/settings/storage");
   await dashboard.getByRole("button", {name: "Measure now"}).click();
   await expect(dashboard.getByText(/^Measured .*in \d+s\./)).toBeVisible();
@@ -1355,6 +1435,7 @@ async function removeMeasuredSlot(dashboard: Page, daemon: DaemonHandle, fixture
   const sharedSlot = fixture !== "independent";
   const linkAfterWalk = fixture === "linked later";
   const adopted = fixture === "adopted" || linkAfterWalk;
+  if (!adopted) await setStorageLedger(dashboard, daemon, false);
   const nested = join(daemon.home, adopted ? "archives" : "linked-directory");
   const file = join(adopted ? nested : daemon.home, "linked-allocation");
   mkdirSync(nested, {recursive: true});
@@ -1381,10 +1462,19 @@ async function removeMeasuredSlot(dashboard: Page, daemon: DaemonHandle, fixture
     expect(response.ok()).toBeTruthy();
     return (await response.json()).health.usage;
   };
-  const enable = async () => expect((await dashboard.request.put(daemon.baseURL + "/api/feature-flags", {
-    data: {kind: "flag", id: "storage-ledger", enabled: true},
-  })).ok()).toBeTruthy();
-  if (adopted) await enable();
+  const enable = async () => setStorageLedger(dashboard, daemon, true);
+  // Fork: with the ledger already tracking (the adopted case), the writes and the slot return
+  // above can still be pending in it. On a loaded runner they landed just after Measure now and
+  // moved `updatedAt` past `measuredAt`, which the restart check below compares. Measure once
+  // the ledger has nothing pending and reads the same twice running.
+  let previousUsage = "";
+  await expect.poll(async () => {
+    const current = await usage();
+    const text = JSON.stringify(current);
+    const settled = (current.tracking?.pendingUnits ?? 0) === 0 && !current.measuring && text === previousUsage;
+    previousUsage = text;
+    return settled;
+  }, {timeout: 60_000, intervals: [1_000]}).toBe(true);
   await dashboard.goto(daemon.baseURL + "/#/settings/storage");
   await dashboard.getByRole("button", {name: "Measure now"}).click();
   await expect(dashboard.getByText(adopted ? /^Updated/ : /^Measured .*in \d+s\./)).toBeVisible();
@@ -1644,6 +1734,7 @@ test("disabling the preview during a hard-linked walk keeps the walk-only figure
     })).ok()).toBeTruthy();
   };
   const usage = async () => (await (await dashboard.request.get(daemon.baseURL + "/api/storage")).json()).health.usage;
+  await flag(false);
   await dashboard.goto(daemon.baseURL + "/#/settings/storage");
   await dashboard.getByRole("button", {name: "Measure now"}).click();
   await expect(dashboard.getByText(/^Measured .*in \d+s\./)).toBeVisible();
@@ -1856,13 +1947,13 @@ test("Settings tracks capture and pruning while a backup has two hard-linked nam
   linkSync(join(folder, newest!), join(folder, "another-name"));
   const api = dashboard.request;
   const url = daemon.baseURL;
-  expect((await api.put(url + "/api/feature-flags", {data: {kind: "flag", id: "storage-ledger", enabled: true}})).ok()).toBe(true);
   await dashboard.goto(url + "/#/settings/storage");
+  await dashboard.getByRole("button", {name: /^Measure/}).click();
+  const row = dashboard.getByRole("row").filter({hasText: "Database backups"});
+  await expect(row).toContainText("4.0 MiB");
   const history = async () => (await (await api.get(url + "/api/storage/reconciles")).json()).reconciles.length;
   const checks = await history();
   const backups = async () => (await (await api.get(url + "/api/storage")).json() as StorageView).health.usage.categories.find(c => c.id === "backups")!.bytes;
-  const row = dashboard.getByRole("row").filter({hasText: "Database backups"});
-  await expect(row).toContainText("4.0 MiB");
   const original = await backups();
   await openTab(dashboard, "Backups");
   await dashboard.getByRole("button", {name: "Back up now", exact: true}).click();
@@ -1912,6 +2003,7 @@ for (const retained of [false, true]) {
     const api = dashboard.request;
     const url = daemon.baseURL;
     if (retained) {
+      await setStorageLedger(dashboard, daemon, false);
       const sibling = join(daemon.home, "backups", "archives");
       mkdirSync(sibling, {recursive: true});
       writeFileSync(join(sibling, "copy"), Buffer.alloc(2 * MIB, 1));
@@ -2211,4 +2303,121 @@ test("Storage explains timer-based checkout tracking when the platform watcher i
   const health = async () => ((await (await dashboard.request.get(daemon.baseURL + "/api/storage")).json()) as StorageView).health;
   await expect.poll(async () => (await health()).usage.tracking?.watcher).toBe(process.platform === "darwin" ? "live" : "unavailable");
   await expect(dashboard.getByText(/File-change tracking is unavailable/)).toHaveCount(process.platform === "darwin" ? 0 : 1);
+});
+
+test("worktree evidence cleanup splits Everything else in every open window, and back, without another walk", async ({ dashboard, daemon }) => {
+  await withoutFreeSpaceFloor(dashboard, daemon);
+  // Twelve named entries larger than anything the daemon keeps here, plus what the new rows own.
+  const write = (path: string, kib: number) => {
+    mkdirSync(dirname(join(daemon.home, path)), { recursive: true });
+    writeFileSync(join(daemon.home, path), Buffer.alloc(kib * 1024, 1));
+  };
+  for (let index = 1; index <= 12; index++) write(`seeded-${String(index).padStart(2, "0")}/data.bin`, 20_000 + index * 1_000);
+  write("workflow-repositories/repo/pack.bin", 9_000);
+  write(`worktree-ignored-evidence/demo-old/${Date.now() - 86_400_000}-00000000-0000-0000-0000-000000000001/output.log`, 6_000);
+  const heldAt = Date.now() - 60_000;
+  const heldId = `${heldAt}-a0000001`;
+  write(`worktree-holding/${heldId}/content/notes.bin`, 3_000);
+  writeFileSync(join(daemon.home, "worktree-holding", heldId, "manifest.json"), JSON.stringify({
+    version: 1, id: heldId, kind: "folder", class: "leftover", originalPath: join(daemon.home, "worktrees", "held"), source: join(daemon.home, "worktrees", "held"),
+    repoRoot: null, heldAt, purgeAt: heldAt + 3 * 86_400_000, bytes: 3_000 * 1024, state: "held",
+  }));
+
+  await dashboard.setViewportSize({ width: 1440, height: 1500 });
+  await dashboard.goto(`${daemon.baseURL}/#/settings/storage`);
+  await dashboard.getByRole("button", { name: /Measure (now|again)/ }).click();
+  const table = dashboard.getByRole("table", { name: "What is in the state directory" });
+  await expect(table).toBeVisible();
+  const row = (name: string) => table.getByRole("row").filter({ has: dashboard.getByRole("rowheader", { name }) });
+  await expect(table.getByRole("rowheader")).toHaveCount(9);
+  await expect(row("Removed worktrees")).toHaveCount(0);
+  await expect(row("Workflow evidence and output")).not.toContainText("workflow-repositories");
+  await expect(dashboard.getByRole("button", { name: "Show largest entries" })).toHaveCount(0);
+  const view = async () => (await (await dashboard.request.get(`${daemon.baseURL}/api/storage`)).json() as StorageView).health;
+  // The table can show a running estimate first: compare from the finished walk.
+  await expect.poll(async () => { const { usage } = await view(); return usage.measuredAt !== null && !usage.measuring; }).toBe(true);
+  const before = await view();
+  expect(before.usage).not.toHaveProperty("otherEntries");
+  expect(before).not.toHaveProperty("removedWorktrees");
+
+  // Turned on by hand in a second window, the page already open here changes in place.
+  const settings = await dashboard.context().newPage();
+  await openFeatureFlagsAdvanced(settings, daemon.baseURL);
+  const flag = settings.getByRole("button", { name: /^Worktree evidence cleanup:/ });
+  await expect(flag).toHaveAccessibleName("Worktree evidence cleanup: off");
+  // The page reads the route as the row appears. The daemon can answer that read before it has
+  // read what is held, and the answer can still reach the page after the stream has delivered
+  // the reading. Hold such an answer back until then.
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => { release = resolve; });
+  const storageRead = /\/api\/storage$/;
+  await dashboard.route(storageRead, async (route) => {
+    const response = await route.fetch();
+    const body = await response.json() as StorageView;
+    delete body.health.removedWorktrees;
+    await released;
+    await route.fulfill({ response, json: body });
+  });
+  await flag.click();
+  await expect(flag).toHaveAccessibleName("Worktree evidence cleanup: on");
+  const removed = row("Removed worktrees");
+  await expect(removed).toContainText("worktree-ignored-evidence, worktree-holding");
+  await expect(removed).toContainText("Keep 3 days");
+  const landed = dashboard.waitForResponse(storageRead);
+  release();
+  await (await landed).finished();
+  await dashboard.waitForTimeout(500);
+  await dashboard.unroute(storageRead);
+  await expect(removed).toContainText("Keep 3 days");
+  await expect(removed).toContainText("1 restorable, 1 ignored-file copy");
+  await expect(removed).toContainText(/Next purge in (1d|2d|47h|48h)/);
+  await expect(removed).toContainText(/(8\.[89]|9\.\d) MiB/);
+  await expect(row("Workflow evidence and output")).toContainText("workflow-repositories");
+  const after = await view();
+  expect(after.usage.measuredAt).toBe(before.usage.measuredAt);
+  expect(after.usage.reconcile?.sequence).toBe(before.usage.reconcile?.sequence);
+  expect(after.usage.categories.reduce((sum, { bytes }) => sum + bytes, 0)).toBe(after.usage.totalBytes);
+  await shoot(dashboard, "evidence-01-expanded");
+
+  // The breakdown opens under its row, largest first and ten at most, and closes again.
+  const show = row("Everything else").getByRole("button", { name: "Show largest entries" });
+  await expect(show).toHaveAttribute("aria-expanded", "false");
+  await show.click();
+  const hide = row("Everything else").getByRole("button", { name: "Hide largest entries" });
+  await expect(hide).toHaveAttribute("aria-expanded", "true");
+  const entries = dashboard.getByRole("list", { name: "Largest entries in Everything else" }).getByRole("listitem");
+  await expect(entries).toHaveCount(10);
+  for (let index = 0; index < 10; index++) await expect(entries.nth(index)).toContainText(`seeded-${String(12 - index).padStart(2, "0")}`);
+  await expect(entries.first()).toContainText(/3\d MiB\s*\d+%/);
+  await shoot(dashboard, "evidence-02-largest-entries");
+  expect((await dashboard.request.put(`${daemon.baseURL}/api/ui/config`, { data: { skin: "daylight" } })).ok()).toBe(true);
+  await expect(dashboard.locator("html")).toHaveAttribute("data-skin", "daylight");
+  await shoot(dashboard, "evidence-03-daylight");
+  await hide.click();
+  await expect(entries).toHaveCount(0);
+
+  // A changed holding period reaches the row, and cleanup switched off says so.
+  expect((await dashboard.request.put(`${daemon.baseURL}/api/worktrees/config`, { data: { automaticCleanup: { holdDays: 7 } } })).ok()).toBe(true);
+  await expect(removed).toContainText("Keep 7 days");
+  await setFeatureFlag(daemon.baseURL, "automatic-worktree-cleanup", false);
+  await expect(removed).toContainText("Automatic cleanup off");
+  await expect(removed).toContainText("None scheduled");
+  await setFeatureFlag(daemon.baseURL, "automatic-worktree-cleanup", true);
+  await expect(removed).toContainText("Keep 7 days");
+
+  await removed.getByRole("button", { name: "Open Removed worktrees" }).click();
+  await expect(dashboard).toHaveURL(/#\/settings\/worktrees/);
+  await expect(dashboard.getByRole("region", { name: "Ignored files from removed worktrees" })).toContainText("1 copy kept");
+  await dashboard.goto(`${daemon.baseURL}/#/settings/storage`);
+  await expect(removed).toBeVisible();
+
+  await flag.click();
+  await expect(flag).toHaveAccessibleName("Worktree evidence cleanup: off");
+  await expect(removed).toHaveCount(0);
+  await expect(row("Workflow evidence and output")).not.toContainText("workflow-repositories");
+  await expect(dashboard.getByRole("button", { name: "Show largest entries" })).toHaveCount(0);
+  const off = await view();
+  expect(off.usage.categories).toEqual(before.usage.categories);
+  expect(off).not.toHaveProperty("removedWorktrees");
+  await settings.close();
 });

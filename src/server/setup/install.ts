@@ -120,6 +120,8 @@ const SETUP_SIGN_IN_COMMANDS: readonly SetupSignInCommand[] = [
   { executable: "coderabbit", argv: ["coderabbit", "auth", "login"], daemonHome: true },
   // agy keeps its login under HOME: a different HOME reads as signed out (measured on 1.5.25).
   { executable: "agy", argv: ["agy", "acp", "--login"], daemonHome: true },
+  // `gh auth status` (the `gh-auth` probe) reads the daemon's own HOME, so the sign-in writes there.
+  { executable: "gh", argv: ["gh", "auth", "login", "--web", "--hostname", "github.com"], daemonHome: true },
 ];
 
 /** The sign-in entry this argv names exactly, or null. */
@@ -215,8 +217,9 @@ export async function executeSetupInstall(
   if (!setupDependencyFlagOn(body.id, deps.flagEnabled ?? featureEnabled)) {
     return refused(body.id, info.label, "This setup row is behind a preview feature that is off.", 404);
   }
-  // The same remedy Setup showed this host, so Linux can never be handed a Homebrew command.
-  const remedy = setupRemedy(info, setupPlatform(deps.platform ?? process.platform));
+  // The remedy Setup draws for this host under the live flags, so a flag-gated control runs
+  // what it shows and Linux can never be handed a Homebrew command.
+  const remedy = setupRemedy(info, setupPlatform(deps.platform ?? process.platform), deps.flagEnabled ?? featureEnabled);
 
   let launch: TerminalLaunchSpec;
   switch (remedy.kind) {

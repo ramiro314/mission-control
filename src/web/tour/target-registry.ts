@@ -186,20 +186,23 @@ export interface TourTargetRegistry {
   get(id: TourTargetId): HTMLElement | null;
   register(id: TourTargetId, element: HTMLElement): () => void;
   /**
-   * Hear about every change to which element a target resolves to.
+   * Hear about every change to which element a target resolves to, with the id that changed.
    *
+   * A tour stop waits only so long for its target, and a surface that mounts after that wait
+   * (a run reader still fetching its record) would otherwise leave the stop on its waiting
+   * copy for good, so every registration is announced. Fork: so is the current owner leaving.
    * A target's owner can be replaced while its stop is on screen - a pane that drops to a
    * loading placeholder and comes back is a new element - and the running tour has to learn
    * that, because Driver keeps framing the element it was handed even once it is detached.
    */
-  subscribe(listener: () => void): () => void;
+  subscribe(listener: (id: TourTargetId) => void): () => void;
 }
 
 export function createTourTargetRegistry(): TourTargetRegistry {
   const targets = new Map<TourTargetId, { element: HTMLElement; token: symbol }>();
-  const listeners = new Set<() => void>();
-  const changed = (): void => {
-    for (const listener of Array.from(listeners)) listener();
+  const listeners = new Set<(id: TourTargetId) => void>();
+  const changed = (id: TourTargetId): void => {
+    for (const listener of Array.from(listeners)) listener(id);
   };
 
   return {
@@ -209,11 +212,11 @@ export function createTourTargetRegistry(): TourTargetRegistry {
     register(id, element) {
       const token = Symbol(id);
       targets.set(id, { element, token });
-      changed();
+      changed(id);
       return () => {
         if (targets.get(id)?.token !== token) return;
         targets.delete(id);
-        changed();
+        changed(id);
       };
     },
     subscribe(listener) {

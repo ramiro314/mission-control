@@ -1,7 +1,12 @@
+import { createContext } from "react";
+import type { VoiceFormClient } from "./voice-forms.ts";
 import type { InboxActionId } from "@shared/inbox.ts";
 import { planVoiceTarget, VOICE_INBOX_ACTION_TIMEOUT_MS, type DrawnVoiceCard, type VoiceInboxEvent } from "@shared/voice-answers.ts";
 import { updateReviewDraft } from "./review-drafts.ts";
 import type { VoiceCardClock } from "./voice-card-clock.ts";
+
+export interface InboxFill { client: VoiceFormClient; instance: string }
+export const InboxFormContext = createContext<{ client: VoiceFormClient; close(): void } | null>(null);
 
 const selector = "[data-voice-question], [data-voice-kind]";
 
@@ -49,7 +54,7 @@ export async function receiveInboxEvent(event: VoiceInboxEvent, clock: VoiceCard
   const findCard = () => drawnCards().find(el => el.dataset.voiceId === id &&
     el.dataset.voiceKind === (event.type === "voice_inbox_action" ? event.kind : "plan"));
   const card = findCard();
-  if (!card) return;
+  if (!card || (event.type !== "voice_inbox_action" && card.hasAttribute("data-voice-form"))) return;
   if (event.type !== "voice_inbox_action" && planVoiceTarget(drawnVoiceCards(), event.address)?.id !== id) return;
   if (event.type === "voice_form_submit") {
     card.dispatchEvent(new CustomEvent("voice-form-submit", { detail: event.submitId }));
@@ -63,10 +68,8 @@ export async function receiveInboxEvent(event: VoiceInboxEvent, clock: VoiceCard
           // Preserve the manual edit when the clocks cannot establish which came first.
           if (!edited || !(event.capturedAtMonotonicMs > edited.latest)) continue;
         }
-        // A spoken listed option deselects the single-choice Other radio, as a click on it does.
         decisions[selection.decisionId] = { ...answer, note: answer?.note ?? "",
-          other: answer?.other ?? "", selected: selection.selected, voice: true, chat: false,
-          ...(selection.selected.length > 0 && { otherChosen: false }) };
+          other: answer?.other ?? "", selected: selection.selected, voice: true, chat: false };
       }
       return { ...draft, decisions };
     });

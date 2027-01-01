@@ -160,6 +160,14 @@ if (process.env.NODE_TEST_CONTEXT) {
   // developer's value would let a test reaching the real registry open a real window.
   delete process.env.TERMINAL;
 
+  // No test worker, and no child it spawns, reaches the developer's real launchd: the update helper's real
+  // operations stop and start the background service, and a test that ran them once could stop a live one.
+  // `/usr/bin/false` answers every call with a failure (nothing loaded, nothing bootstrapped). A test that
+  // scripts launchd sets `MISSION_LAUNCHCTL_BIN` to its own fake in its body. Fork: this default is set
+  // after the executable overrides above are cleared, so an inherited value never survives and the
+  // stand-in is always in place.
+  process.env.MISSION_LAUNCHCTL_BIN = "/usr/bin/false";
+
   // A decision-model key alone switches voice routing's provider on (voice Phase 4), so a key
   // the developer has exported for other tools would let a test that routes an ambiguous
   // sentence reach OpenAI or Jev. No test may: a test that needs a key sets one itself.

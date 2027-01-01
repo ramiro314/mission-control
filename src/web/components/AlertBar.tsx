@@ -1,11 +1,13 @@
 import { useEffect, useRef, useState } from "react";
+import { Bell, BellOff, Moon } from "lucide-react";
 import type { AwayConfig } from "@shared/protocol.ts";
 import type { AwayBufferSummary } from "@shared/away-buffer.ts";
 import type { AlertSettings } from "../lib/alertSettings.ts";
 import { playChime, unlockAudio } from "../lib/chime.ts";
 import { elapsed, reachability } from "../lib/reachability.ts";
+import { Icon } from "./Icon.tsx";
 import { Tooltip } from "./Tooltip.tsx";
-import { INBOX_TITLE_BAR_FLAG_ID } from "@shared/feature-flag-registry.ts";
+import { INBOX_TITLE_BAR_FLAG_ID, SYSTEM_NOTIFICATIONS_FLAG_ID } from "@shared/feature-flag-registry.ts";
 import { useFeatureFlag } from "../useFeatureFlag.ts";
 
 const notifyApi = typeof Notification !== "undefined";
@@ -63,7 +65,7 @@ function ChannelRow({
 export type NotifySettings = Pick<AlertSettings, "notify" | "reportsInInbox">;
 
 /**
- * The five "What notifies you" switches, in R20's order. A notify switch only stops
+ * The "What notifies you" switches, in R20's order, then System alerts. A notify switch only stops
  * the notification - the item still reaches the inbox - while the listing switch takes reports out
  * of the inbox list and the to read figure and leaves them in each conversation.
  */
@@ -103,6 +105,12 @@ const NOTIFY_SWITCHES: ReadonlyArray<{
     label: "Stuck sessions notify",
     tip: "Notify when a session looks stuck. Off, it still shows on the board",
   },
+  {
+    key: "systemAlerts",
+    glyph: "◈",
+    label: "System alerts notify",
+    tip: "Notify when Mission Control raises a system alert. Off, the alert still reaches the inbox and the Away digest",
+  },
 ];
 
 /**
@@ -131,6 +139,7 @@ export function AlertPanel({
   preview,
   notifySettings = null,
   inboxCategories = false,
+  systemAlerts = false,
   onEnable,
   onFlipDesktop,
   onFlipSound,
@@ -151,10 +160,12 @@ export function AlertPanel({
   /** The "What notifies you" switches; null hides the group. */
   notifySettings?: NotifySettings | null;
   /**
-   * The `inbox-title-bar` preview: Settings → Inbox's Reports category replaces the "Agent
+   * The `inbox-title-bar` flag: Settings → Inbox's Reports category replaces the "Agent
    * reports are listed in the inbox" switch, so the switch gives way to a link there.
    */
   inboxCategories?: boolean;
+  /** The `system-notifications` flag: whether the System alerts switch is offered. */
+  systemAlerts?: boolean;
   onEnable: () => void;
   onFlipDesktop: (next: boolean) => void;
   onFlipSound: (next: boolean) => void;
@@ -212,7 +223,8 @@ export function AlertPanel({
       {notifySettings && (
         <>
           <span className="alert-sec">What notifies you</span>
-          {NOTIFY_SWITCHES.filter(({ key }) => !(inboxCategories && key === "reportsInInbox")).map(({ key, glyph, label, tip }) => {
+          {NOTIFY_SWITCHES.filter(({ key }) =>
+            !(inboxCategories && key === "reportsInInbox") && (systemAlerts || key !== "systemAlerts")).map(({ key, glyph, label, tip }) => {
             const on = key === "reportsInInbox" ? notifySettings.reportsInInbox : notifySettings.notify[key];
             return (
               <ChannelRow
@@ -347,6 +359,7 @@ export function AlertBar({
   /** Whether the buffered preview is unfolded. Collapses with the popover. */
   const [preview, setPreview] = useState(false);
   const inboxCategories = useFeatureFlag(INBOX_TITLE_BAR_FLAG_ID);
+  const systemAlerts = useFeatureFlag(SYSTEM_NOTIFICATIONS_FLAG_ID);
 
   useEffect(() => {
     function onDoc(e: MouseEvent): void {
@@ -394,7 +407,7 @@ export function AlertBar({
 
   const on = settings.notifications && perm === "granted";
   const isAway = Boolean(away?.away);
-  const icon = isAway ? "🌙" : on ? "🔔" : "🔕";
+  const AlertGlyph = isAway ? Moon : on ? Bell : BellOff;
   // The glyph already distinguishes the three states, so the button carries no
   // text; the state it used to spell out rides along in the label instead.
   const label = `Alerts & away mode - ${isAway ? "away" : on ? "on" : "muted"}`;
@@ -403,7 +416,7 @@ export function AlertBar({
     <div className="alertbar" ref={ref}>
       <Tooltip label={label}>
         <button className="ghost-btn glyph-btn" onClick={() => setOpen((o) => !o)} aria-label={label}>
-          <span aria-hidden>{icon}</span>
+          <Icon icon={AlertGlyph} size="md" />
         </button>
       </Tooltip>
       {open && (
@@ -417,6 +430,7 @@ export function AlertBar({
           preview={preview}
           notifySettings={{ notify: settings.notify, reportsInInbox: settings.reportsInInbox }}
           inboxCategories={inboxCategories}
+          systemAlerts={systemAlerts}
           onFlipNotify={update}
           onEnable={() => void enable()}
           onFlipDesktop={(next) => update({ notifications: next })}

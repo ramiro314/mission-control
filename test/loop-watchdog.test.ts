@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
+import perfHooks from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import workerThreads from "node:worker_threads";
 import { tempDir } from "./temp-root.mjs";
 import {
   CaptureRateLimiter,
@@ -25,6 +29,7 @@ import {
   type StallEvent,
 } from "../src/server/loop-watchdog-policy.ts";
 import {
+  CLOCK_OFFSET_ROUNDS,
   MainThreadSampler,
   measureProfileClockOffsetUs,
   pruneLoopStallReports,
@@ -587,24 +592,45 @@ test("the profile cap holds while the snapshot is still waiting on the main thre
   }
 });
 
-test("a stall that straddles a summary-window reset keeps its delay percentiles", async () => {
+test("a stall that straddles a summary-window reset keeps its delay percentiles", async (t) => {
   const reportDir = join(tempDir("mission-loop-watchdog-summary-reset-"), "loop-stalls");
   const stalls: LoopStallRecord[] = [];
   const lines: string[] = [];
+  // A single long sample can be above p99. Drive the histogram and worker delivery
+  // separately so the test decides which window owns that sample.
+  const histogram = perfHooks.createHistogram();
+  for (let sample = 0; sample < 110; sample++) histogram.record(20_000_000);
+  histogram.record(3_000_000_000);
+  const delayMonitor = t.mock.method(perfHooks, "monitorEventLoopDelay", () =>
+    Object.assign(histogram, { enable: () => true, disable: () => true }));
+  const worker = new class extends EventEmitter {
+    unref() {}
+    async terminate() { return 0; }
+  }();
+  const workerConstructor = t.mock.method(workerThreads, "Worker", function () { return worker; });
+  syncBuiltinESMExports();
+  t.after(() => {
+    delayMonitor.mock.restore();
+    workerConstructor.mock.restore();
+    syncBuiltinESMExports();
+  });
+  t.mock.timers.enable({ apis: ["Date", "setInterval"], now: 1_000 });
   const watchdog = startLoopWatchdog({
     thresholdMs: 1_000, reportDir, onStall: (r) => stalls.push(r), log: (l) => lines.push(l),
-    workerLogsToStdout: false, summaryEveryMs: 1_500,
+    workerLogsToStdout: false, summaryEveryMs: 3_500,
   });
   try {
-    await settle(400);
-    // The summary falls due during the block, so its overdue tick resets the histogram on
-    // recovery, before the worker's stall message is handled.
-    blockTheMainThreadSynchronously(3_000);
-    const stall = await nextStall(stalls, 1);
-    const summaries = lines.filter((l) => l.startsWith("[watchdog] loop "));
-    assert.ok(summaries.length >= 1, "a summary ran, and reset the window, around the stall");
-    assert.ok(stall.maxDelayMs >= 2_500, `max delay ${stall.maxDelayMs}ms`);
-    assert.ok(stall.p99DelayMs >= 2_500, `p99 delay ${stall.p99DelayMs}ms`);
+    const previousMax = Math.round(histogram.max / 1e6);
+    t.mock.timers.tick(4_000);
+    assert.equal(histogram.count, 0, "the summary reset the histogram before the worker reported the stall");
+    histogram.record(10_000_000);
+    const result = { type: "stall", blockedMs: 3_000, capture: "captured", reportPath: null, topFrame: null, error: null };
+    worker.emit("message", { ...result, startedAt: 2_000 });
+    assert.match(lines.find((line) => line.startsWith("[watchdog] loop ")) ?? "", /p99_ms=20/);
+    assert.deepEqual([stalls[0]?.p99DelayMs, stalls[0]?.maxDelayMs], [20, previousMax]);
+
+    worker.emit("message", { ...result, startedAt: Date.now() });
+    assert.deepEqual([stalls[1]?.p99DelayMs, stalls[1]?.maxDelayMs], [10, 10]);
   } finally {
     await watchdog.stop();
   }
@@ -723,16 +749,16 @@ test("on the real main thread, a failed resume after the snapshot releases the t
     workerLogsToStdout: false, inspectorFaultForTest: "resume_fail",
   });
   try {
-    await settle(600);
-    // If disconnecting did not release the paused thread, this call would never return.
-    const started = Date.now();
-    blockTheMainThreadSynchronously(CAPTURE_BLOCK_MS);
-    assert.ok(Date.now() - started < CAPTURE_BLOCK_MS + 1_500, `the block took ${Date.now() - started}ms: the pause was released promptly`);
+    assert.equal(await watchdog.ready, true);
+    // The worker writes the snapshot after disconnecting. Reaching that write from this
+    // synchronous block proves that the snapshot landed and the main thread was released.
+    assert.ok(blockUntil(() => snapshotWritten(reportDir)), "the released snapshot was written during the stall");
     const stall = await nextStall(stalls, 1);
     assert.equal(stall.capture, "captured", "the snapshot's frames were kept");
-    assert.match(stall.topFrame ?? "", /^blockTheMainThreadSynchronously \(/);
     const report = JSON.parse(readFileSync(stall.reportPath!, "utf8")) as LoopStallReport;
-    assert.equal(report.snapshot?.frames[0]?.functionName, "blockTheMainThreadSynchronously");
+    assert.equal(report.snapshot?.stale, false);
+    assert.ok(report.snapshot?.frames.some((frame) => frame.functionName === blockUntil.name));
+    assert.equal(stall.topFrame, formatFrame(report.snapshot!.frames[0]!));
     assert.match(report.error ?? "", /^snapshot: Debugger\.resume failed \(test fault\); disconnected the inspector session to release the main thread/);
     // The released session cannot stop the profile, and says so instead of claiming one.
     assert.match(report.error ?? "", /; profile: Profiler\.stop: the inspector session was released$/);
@@ -744,54 +770,33 @@ test("on the real main thread, a failed resume after the snapshot releases the t
 
 const directoryBytes = (dir: string) => readdirSync(dir).reduce((sum, name) => sum + statSync(join(dir, name)).size, 0);
 
-/**
- * Blocks the main thread for 4.5s. At 1.5s - after detection (about 1s) and before the profile's
- * 1s cap (about 2s) - tops the directory up with an older capture to one byte under `maxBytes`, so
- * the profile write alone takes it over the cap. Measures the directory at the end, while still
- * blocked: after the profile was written, before the stall ends and its own retention pass runs.
- *
- * The blocking is `blockTheMainThreadSynchronously`'s spin, not a polling loop. The inspector's
- * messages reach a busy main thread through an interrupt that V8 checks only on some code paths:
- * a loop optimized around native calls can go seconds without one, and `Profiler.stop` would then
- * wait for the stall to end.
- */
-function blockTopUpAndMeasure(reportDir: string, maxBytes: number, filler: string, before: readonly string[]) {
-  blockTheMainThreadSynchronously(1_500);
-  const atTopUp = readdirSync(reportDir);
-  const reportWritten = atTopUp.some((name) => name.endsWith(".json") && name !== filler && !before.includes(name));
-  const profileWritten = atTopUp.some((name) => name.endsWith(".cpuprofile"));
-  const toppedUp = reportWritten && !profileWritten;
-  if (toppedUp) writeFileSync(join(reportDir, filler), "x".repeat(Math.max(0, maxBytes - directoryBytes(reportDir) - 1)));
-  blockTheMainThreadSynchronously(3_000);
-  const names = readdirSync(reportDir).sort();
-  return { toppedUp, sawProfile: names.some((name) => name.endsWith(".cpuprofile")), names, total: directoryBytes(reportDir) };
-}
-
 test("during a stall that outlasts its profile, writing the profile prunes to the byte cap before the stall ends", async () => {
   const reportDir = join(tempDir("mission-loop-watchdog-mid-stall-retention-"), "loop-stalls");
   mkdirSync(reportDir, { recursive: true });
   const reportsMaxBytes = 1024 * 1024;
-  const old = [0, 1].map((i) => loopStallReportName(Date.UTC(2020, 0, 1, 0, 0, i), 7));
-  for (const name of old) writeFileSync(join(reportDir, name), "x".repeat(100_000));
-  const filler = loopStallReportName(Date.UTC(2020, 0, 1, 0, 0, 5), 7);
+  const old = join(reportDir, loopStallReportName(Date.UTC(2020, 0, 1), 7));
+  // Leave room for the initial report, then let the profile write use up that room.
+  const initialRoom = 1_024;
+  writeFileSync(old, Buffer.alloc(reportsMaxBytes - initialRoom));
   const stalls: LoopStallRecord[] = [];
   const watchdog = startLoopWatchdog({
     thresholdMs: 1_000, reportDir, onStall: (r) => stalls.push(r), log: () => {},
-    workerLogsToStdout: false, maxProfileMs: 1_000, reportsMaxBytes,
+    workerLogsToStdout: false, maxProfileMs: 1_000, reportsMaxBytes, debuggerAttachableForTest: true,
   });
   try {
-    await settle(600);
-    // Detection at ~1s, the top-up at 1.5s, the profile written at its cap at ~2s, and the stall
-    // goes on to 4.5s.
-    const during = blockTopUpAndMeasure(reportDir, reportsMaxBytes, filler, old);
-    assert.equal(during.toppedUp, true, "the report was written and the profile not yet, at the 1.5s top-up");
-    assert.equal(during.sawProfile, true, "the profile was written while the main thread was still blocked");
-    assert.ok(during.total <= reportsMaxBytes, `${during.total} bytes on disk mid-stall, over the ${reportsMaxBytes}-byte cap`);
-    // The current capture is kept whole; older captures, oldest first, made room for it.
-    const current = during.names.filter((name) => !old.includes(name) && name !== filler);
-    assert.equal(current.length, 2, JSON.stringify(during.names));
-    assert.ok(current.some((name) => name.endsWith(".cpuprofile")) && current.some((name) => name.endsWith(".json")));
-    assert.equal(during.names.includes(old[0]!), false, "the oldest capture was pruned");
+    assert.equal(await watchdog.ready, true);
+    // Watch both publication and deletion while the heartbeat is blocked. Seeing a
+    // profile alone can precede pruning, and ending the stall triggers another prune.
+    assert.ok(blockUntil(() => !existsSync(old) && readdirSync(reportDir).some((name) => name.endsWith(".cpuprofile"))),
+      "the profile was published and the older capture pruned during the stall");
+    const names = readdirSync(reportDir).sort();
+    const report = names.find((name) => name.endsWith(".json"));
+    assert.ok(report);
+    assert.deepEqual(names, [loopStallProfileName(report), report].sort());
+    const during = JSON.parse(readFileSync(join(reportDir, report), "utf8")) as LoopStallReport;
+    assert.equal(during.endedAt, null, "the prune did not wait for the heartbeat to recover");
+    const bytes = directoryBytes(reportDir);
+    assert.ok(bytes > initialRoom && bytes <= reportsMaxBytes, `capture size ${bytes} bytes`);
     const stall = await nextStall(stalls, 1);
     assert.equal(stall.capture, "captured");
     assert.ok(existsSync(stall.reportPath!));
@@ -962,6 +967,33 @@ test("the clock offset is measured on this machine, agrees with a profile starte
   assert.equal(measureProfileClockOffsetUs("clock_offset"), null);
 });
 
+/** `process.hrtime` in us, with `shift(call)` added to its `call`th read (counted from 1). */
+function shiftedHrUs(shift: (call: number) => number): () => number {
+  let call = 0;
+  return () => {
+    call += 1;
+    return Number(process.hrtime.bigint() / 1000n) + shift(call);
+  };
+}
+
+test("a round whose thread was preempted inside both calls does not cost the clock offset: a later round settles it", () => {
+  // The two after-reads of the first round come back 60 ms late, as when the thread lost the CPU
+  // inside each call. Either reading alone then spans 60 ms, past what the offset may be uncertain over.
+  const preemptedFirstRound = (call: number) => (call === 2 || call === 4 ? 60_000 : 0);
+  assert.equal(measureProfileClockOffsetUs(null, shiftedHrUs(preemptedFirstRound), 1), null, "one round is not enough");
+  const offset = measureProfileClockOffsetUs(null, shiftedHrUs(preemptedFirstRound));
+  const honest = measureProfileClockOffsetUs();
+  assert.ok(offset !== null && honest !== null, `measured ${offset} and ${honest}`);
+  assert.ok(Math.abs(offset - honest) <= CLOCK_OFFSET_MAX_BRACKET_US, `${offset} against ${honest}`);
+});
+
+test("rounds that contradict each other, as when the machine slept between them, still measure no offset", () => {
+  // From the second round on, hrtime is 1135 s further ahead of the profile clock than in the first.
+  const sleptAfterFirstRound = (call: number) => (call === 2 || call === 4 ? 60_000 : call > 4 ? 1_135_000_000 : 0);
+  assert.equal(measureProfileClockOffsetUs(null, shiftedHrUs(sleptAfterFirstRound)), null);
+  assert.ok(CLOCK_OFFSET_ROUNDS > 1);
+});
+
 test("a clock offset that cannot be measured leaves the profile unbounded, says why, and a profile alone does not capture", async () => {
   const reportDir = join(tempDir("mission-loop-watchdog-clock-offset-fault-"), "loop-stalls");
   const stalls: LoopStallRecord[] = [];
@@ -1008,6 +1040,32 @@ function workAfterTheStallRecoveredOnASleptMac(ms: number): number {
   return spins;
 }
 
+/** The report in `dir` holds a snapshot: the profile started, and the snapshot landed, inside the stall. */
+function snapshotWritten(dir: string): boolean {
+  const name = existsSync(dir) ? readdirSync(dir).find((n) => n.endsWith(".json")) : undefined;
+  if (!name) return false;
+  try {
+    return (JSON.parse(readFileSync(join(dir, name), "utf8")) as LoopStallReport).snapshot !== null;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Keep the heartbeat blocked while the worker reaches the requested capture phase.
+ * Poll every 10ms so the main thread spends most of its time in the spin.
+ */
+function blockUntil(condition: () => boolean): boolean {
+  const deadline = Date.now() + 20_000;
+  let nextCheck = 0;
+  while (Date.now() < deadline) {
+    if (Date.now() < nextCheck) continue;
+    if (condition()) return true;
+    nextCheck = Date.now() + 10;
+  }
+  return false;
+}
+
 /** `process.hrtime` ahead of V8's profile clock by the 1135 s of sleep seen on the reporting Mac. */
 const SLEPT_MAC_HRTIME_AHEAD_US = 1_135_000_000;
 
@@ -1023,12 +1081,16 @@ for (const [label, hrtimeAheadUs, recoveredWork] of [
     const watchdog = startLoopWatchdog({
       thresholdMs: 1_000, reportDir, onStall: (r) => stalls.push(r), log: () => {}, workerLogsToStdout: false,
       hrtimeAheadUsForTest: hrtimeAheadUs,
+      // The stop lands well after the stall, so the profile is certain to hold the recovered work.
+      // Left to the worker's first poll after the stall, it could land before the sampler took one
+      // sample of that work, and the case below would then hold no work to leave out.
+      inspectorFaultForTest: "profile_stop_late",
     });
     try {
       await settle(600);
-      blockTheMainThreadSynchronously(1_500);
+      assert.ok(blockUntil(() => snapshotWritten(reportDir)), "the snapshot landed inside the stall");
       // Scheduled as the block ends, so it is due after the overdue heartbeat and runs right after
-      // it: recovered work, which spins long enough for the profile's stop to land inside it. (A
+      // it: recovered work, which spins long enough for the late stop to land inside it. (A
       // timer that fell due before the heartbeat would run inside the busy period, and count as the
       // stall's: the watchdog's stall ends at the first heartbeat.)
       setTimeout(() => recoveredWork(1_000), 0);
@@ -1081,8 +1143,15 @@ test("a report that retention has to remove fails the capture and points at no f
   });
   try {
     await settle(600);
-    // The snapshot must land inside the stall to grow the report past the budget.
-    blockTheMainThreadSynchronously(CAPTURE_BLOCK_MS);
+    // The snapshot must land inside the stall to grow the report past the budget. On a loaded
+    // machine the inspector can answer later than any fixed block, so block until it has: the
+    // report is there from detection, and only the snapshot makes retention remove it.
+    let reported = false;
+    assert.ok(blockUntil(() => {
+      const present = existsSync(reportDir) && readdirSync(reportDir).some((name) => name.endsWith(".json"));
+      reported ||= present;
+      return reported && !present;
+    }), "retention removed the report inside the stall");
     const stall = await nextStall(stalls, 1);
     assert.equal(stall.capture, "failed", "nothing durable holds the stack");
     assert.equal(stall.reportPath, null);

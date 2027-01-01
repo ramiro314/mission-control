@@ -1,19 +1,27 @@
 import {
+  clampScoutPromptHeight,
+  clampSessionRailWidth,
   CONVERSATION_VIEWS,
   LAYOUT_MODES,
   LINE_DENSITIES,
   RESIDENT_PLACEMENTS,
   BLOCKED_PLACEMENTS,
   seedHiddenDisplayItems,
+  seedLineHiddenDefault,
+  seedWorkflowStallDefault,
   TASK_KIND_CARD_STYLES,
   BACKGROUND_AGENTS_STYLES,
   CALL_SIGN_CARD_STYLES,
   residentCardNameStylesOf,
   TASK_KIND_HEADER_STYLES,
   UI_CONFIG_DEFAULTS,
+  OperatorNameSchema,
+  WorkflowAlertsSchema,
+  WorkflowStallMinutesSchema,
 } from "@shared/protocol.ts";
 import { isSkinId, type SkinId } from "@shared/skins.ts";
 import { VOICE_UI_DEFAULTS, VoiceUiConfigSchema } from "@shared/voice.ts";
+import { isInboxWrittenDetail } from "@shared/inbox/written-detail.ts";
 import { COPILOT_CONSOLE_DEFAULTS, CopilotConsoleConfigSchema } from "@shared/copilot-console.ts";
 import type {
   ConversationView,
@@ -185,6 +193,14 @@ function parseCachedCopilot(raw: unknown): UiConfig["copilot"] {
   return parsed.success ? parsed.data : { ...COPILOT_CONSOLE_DEFAULTS };
 }
 
+/** Only the finite, non-negative entries of a cached reminders record, a fresh object each time. */
+function parseCachedReminders(raw: unknown): UiConfig["shapingSignInReminders"] {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return {};
+  return Object.fromEntries(
+    Object.entries(raw).filter(([, until]) => typeof until === "number" && Number.isFinite(until) && until >= 0),
+  ) as UiConfig["shapingSignInReminders"];
+}
+
 function parseCachedVoice(raw: unknown): UiConfig["voice"] {
   const parsed = VoiceUiConfigSchema.safeParse(raw ?? {});
   return parsed.success ? parsed.data : { ...VOICE_UI_DEFAULTS, indicators: [...VOICE_UI_DEFAULTS.indicators] };
@@ -210,8 +226,20 @@ function coerce(raw: Partial<UiConfig> | null): UiConfig {
     // Only a stored `true` hides the idle row: anything else is the shown default.
     idleBandHidden: raw?.idleBandHidden === true,
     // A cache written by the build that stored Disabled as `lineDensity: "hidden"` (#1399)
-    // still means switched off, exactly as the daemon migrates it.
-    lineHidden: raw?.lineHidden === true || (raw?.lineDensity as string | undefined) === "hidden",
+    // still means switched off, exactly as the daemon migrates it. Otherwise an explicit
+    // boolean wins, and a miss or malformed value falls back to the shipped default (Disabled).
+    lineHidden:
+      (raw?.lineDensity as string | undefined) === "hidden"
+        ? true
+        : typeof raw?.lineHidden === "boolean"
+          ? raw.lineHidden
+          : UI_CONFIG_DEFAULTS.lineHidden,
+    // The one-time upgrade marker rides along so a cache written after the Line defaulted off
+    // is not reset again on the next cold paint if the operator re-enabled it.
+    lineHiddenDefaultApplied:
+      typeof raw?.lineHiddenDefaultApplied === "boolean"
+        ? raw.lineHiddenDefaultApplied
+        : UI_CONFIG_DEFAULTS.lineHiddenDefaultApplied,
     skin: parseSkin(raw?.skin),
     taskKindHeader: parseTaskKindHeader(raw?.taskKindHeader),
     taskKindCard: parseTaskKindCard(raw?.taskKindCard),
@@ -228,12 +256,32 @@ function coerce(raw: Partial<UiConfig> | null): UiConfig {
     },
     // Every category on unless the cache stored an explicit `false`: a cache from before a
     // category existed reads it on, exactly as the daemon's schema does.
-    inbox: { categories: { ...UI_CONFIG_DEFAULTS.inbox.categories, ...booleansOf(raw?.inbox?.categories) } },
+    inbox: {
+      categories: { ...UI_CONFIG_DEFAULTS.inbox.categories, ...booleansOf(raw?.inbox?.categories) },
+      workflowRuns: {
+        alerts: WorkflowAlertsSchema.safeParse(raw?.inbox?.workflowRuns?.alerts).data
+          ?? UI_CONFIG_DEFAULTS.inbox.workflowRuns.alerts,
+        stallMinutes: WorkflowStallMinutesSchema.safeParse(raw?.inbox?.workflowRuns?.stallMinutes).data
+          ?? UI_CONFIG_DEFAULTS.inbox.workflowRuns.stallMinutes,
+      },
+      writtenDetail: isInboxWrittenDetail(raw?.inbox?.writtenDetail)
+        ? raw.inbox.writtenDetail
+        : UI_CONFIG_DEFAULTS.inbox.writtenDetail,
+      automaticSummaries: typeof raw?.inbox?.automaticSummaries === "boolean"
+        ? raw.inbox.automaticSummaries
+        : UI_CONFIG_DEFAULTS.inbox.automaticSummaries,
+    },
     inboxCategoriesSeeded: raw?.inboxCategoriesSeeded === true,
+    workflowStallDefaultApplied:
+      typeof raw?.workflowStallDefaultApplied === "boolean"
+        ? raw.workflowStallDefaultApplied
+        : UI_CONFIG_DEFAULTS.workflowStallDefaultApplied,
     richText: raw?.richText ?? UI_CONFIG_DEFAULTS.richText,
     keybindingHints: raw?.keybindingHints ?? UI_CONFIG_DEFAULTS.keybindingHints,
     guidedDispatch: raw?.guidedDispatch ?? UI_CONFIG_DEFAULTS.guidedDispatch,
     guidedTour: raw?.guidedTour ?? UI_CONFIG_DEFAULTS.guidedTour,
+    operatorName: OperatorNameSchema.safeParse(raw?.operatorName).data ?? UI_CONFIG_DEFAULTS.operatorName,
+    namePromptSeen: raw?.namePromptSeen ?? UI_CONFIG_DEFAULTS.namePromptSeen,
     showToursOnStartup: typeof raw?.showToursOnStartup === "boolean"
       ? raw.showToursOnStartup : UI_CONFIG_DEFAULTS.showToursOnStartup,
     // A fresh array, like `trustStaged` below. A miss reads as every announced tour already
@@ -245,6 +293,7 @@ function coerce(raw: Partial<UiConfig> | null): UiConfig {
     // A fresh array either way: the default is a shared frozen literal, and the cache must
     // hand back something the Trust panel can build its next patch from without mutating it.
     trustStaged: raw?.trustStaged ? [...raw.trustStaged] : [],
+    shapingSignInReminders: parseCachedReminders(raw?.shapingSignInReminders),
     // A fresh array for the same reason `trustStaged` above is one: the Board card panel
     // builds its next patch by adding to or removing from what it reads here, and the
     // default is a shared frozen literal. Unlike `trustStaged` the default is NOT empty
@@ -278,6 +327,16 @@ function coerce(raw: Partial<UiConfig> | null): UiConfig {
     // Only a stored `true` folds, as `residentDrawerPinned` reads: anything else is the open
     // rail every earlier build drew.
     sessionRailFolded: raw?.sessionRailFolded === true,
+    sessionRailWidth:
+      typeof raw?.sessionRailWidth === "number" && Number.isFinite(raw.sessionRailWidth)
+        ? clampSessionRailWidth(raw.sessionRailWidth)
+        : null,
+    // Only a stored `true` opens in reader view: anything else is the header every build drew.
+    scoutHeaderCollapsed: raw?.scoutHeaderCollapsed === true,
+    scoutPromptHeight:
+      typeof raw?.scoutPromptHeight === "number" && Number.isFinite(raw.scoutPromptHeight)
+        ? clampScoutPromptHeight(raw.scoutPromptHeight)
+        : null,
     // Fresh arrays, for the reason above: the Top bar panel builds its next patch from what
     // it reads here, and a miss means the shipped bar - nothing hidden, nothing minimized.
     hiddenTopbarItems: Array.isArray(raw?.hiddenTopbarItems)
@@ -296,10 +355,11 @@ function coerce(raw: Partial<UiConfig> | null): UiConfig {
     // Only a stored `false` turns either off: a miss is the shipped default, which is on.
     achievementsEnabled: raw?.achievementsEnabled !== false,
     achievementsChime: raw?.achievementsChime !== false,
-    // Read through the daemon's own schema, so an unknown placement is the pill and a miss is
-    // the shipped status line, exactly as `UiConfigSchema` reads them. `safeParse`, and the
-    // defaults for this field alone on a failure: a cached value this build cannot read (a newer
-    // build's longer indicator list, say) must not throw away every other cached preference.
+    // Read through the daemon's own schema, so an unknown placement is the default toast and a
+    // miss is the shipped status line and edge light, exactly as `UiConfigSchema` reads them.
+    // `safeParse`, and the defaults for this field alone on a failure: a cached value this build
+    // cannot read (a newer build's longer indicator list, say) must not throw away every other
+    // cached preference.
     voice: parseCachedVoice(raw?.voice),
     copilot: parseCachedCopilot(raw?.copilot),
   };
@@ -341,7 +401,7 @@ export function readLegacySettings(): UiConfig | null {
  */
 export function readCache(): UiConfig {
   const raw = parseJson<Partial<UiConfig>>(read(CACHE_KEY));
-  return coerce(seedHiddenDisplayItems(raw) as Partial<UiConfig> | null);
+  return coerce(seedWorkflowStallDefault(seedLineHiddenDefault(seedHiddenDisplayItems(raw))) as Partial<UiConfig> | null);
 }
 
 /** Mirror the daemon's copy locally, so the next load paints it without waiting. */

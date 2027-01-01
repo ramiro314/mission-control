@@ -25,9 +25,10 @@ const SELECTABLE_WORKFLOWS = {
 } as unknown as import("../src/server/workflows/manager.ts").WorkflowManager;
 const { TaskManager } = await import("../src/server/tasks.ts");
 const { setHarnessesConfig } = await import("../src/server/harnesses.ts");
-const { openDb } = await import("../src/server/db.ts");
+const { closeDb, openDb } = await import("../src/server/db.ts");
 
 after(() => {
+  closeDb();
   rmSync(home, { recursive: true, force: true });
   rmSync(repos, { recursive: true, force: true });
 });

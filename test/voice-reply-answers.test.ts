@@ -12,7 +12,7 @@ import { mkTask } from "./helpers/session-fixture.ts";
 // manager's admission captured (`helpers/voice-reply-filing.ts`), so a Reply is filed as Phase 2
 // files one and its answer is confirmed and filed under the normal rules.
 
-const { setVoiceConfig } = await import("../src/server/voice/config.ts");
+const { getVoiceConfig, setVoiceConfig } = await import("../src/server/voice/config.ts");
 const { ReplyRefusal } = await import("../src/server/voice-replies.ts");
 const { fixture, play, request, state } = await import("./helpers/voice-reply-filing.ts");
 type Fixture = Awaited<ReturnType<typeof fixture>>;
@@ -113,15 +113,19 @@ test("a Reply whose session ended, or whose resident is not running, refuses a r
   f.registry.upsertResidentRun({ id: "watcher-run", profileId: "watcher", taskId: "watcher-run-task" } as never);
   t.after(() => f.registry.removeResidentRun("watcher-run"));
   assert.equal(f.registry.getSession(f.sessionId)?.task?.id, "watcher-run-task", "the run's session carries its task");
-  const result = f.replies.reply("resident-down", "Go", accepting("resident-reply"));
+  // A new run is a new conversation, so Focused Inbox asks the operator to confirm the handoff.
+  assert.throws(() => f.replies.reply("resident-down", "Go", accepting("x")),
+    (error: unknown) => error instanceof ReplyRefusal && error.details?.code === "target-changed");
+  assert.equal(state("resident-down"), "filed");
+  const result = f.replies.reply("resident-down", "Go", accepting("resident-reply"), { confirmTargetSessionId: f.sessionId });
   assert.equal(result.sessionId, f.sessionId);
   assert.equal(state("resident-down"), "handled");
 });
 
 test("scope inheritance: the answer to a typed inbox reply files under the default scope, as its Reply did", async t => {
   const f = await fixture(t);
-  // voice-and-cued (the default). A typed request nothing cued is out of scope on its own (its
-  // queued line assumes its own handoff, so only filing tells)...
+  assert.equal(getVoiceConfig().spokenReplies.replyScope, "voice", "the fixture runs under the default scope");
+  // voice (the default). A typed request is out of scope on its own...
   answer(f, "unrelated-typed");
   assert.equal(state("unrelated-typed"), undefined);
   // ...but the answer to a reply sent from a voice request's Reply inherits its scope.
@@ -129,15 +133,23 @@ test("scope inheritance: the answer to a typed inbox reply files under the defau
   f.replies.reply("spoken-parent", "Ship it.", accepting("spoken-child"));
   assert.equal(answer(f, "spoken-child"), REPLY_IN_INBOX, "the cue names the inbox");
   assert.equal(state("spoken-child"), "filed", "a fresh row");
-  // A typed Reply that was cued passes its scope on the same way.
-  filed(f, "cued-parent", "typed", true);
-  f.replies.reply("cued-parent", "Ship it.", accepting("cued-child"));
-  answer(f, "cued-child");
-  assert.equal(state("cued-child"), "filed");
   // And so on down a chain of replies to Replies.
   f.replies.reply("spoken-child", "And the docs.", accepting("grandchild"));
   answer(f, "grandchild");
   assert.equal(state("grandchild"), "filed");
+});
+
+test("scope inheritance under voice-and-cued: a typed Reply that was cued passes its scope on", async t => {
+  const f = await fixture(t, { replyScope: "voice-and-cued" });
+  // A typed request nothing cued is out of scope on its own (its queued line assumes its own
+  // handoff, so only filing tells)...
+  answer(f, "unrelated-typed-cued-scope");
+  assert.equal(state("unrelated-typed-cued-scope"), undefined);
+  // ...but a typed Reply that was cued passes its scope on, as a spoken one does.
+  filed(f, "cued-parent", "typed", true);
+  f.replies.reply("cued-parent", "Ship it.", accepting("cued-child"));
+  assert.equal(answer(f, "cued-child"), REPLY_IN_INBOX, "the cue names the inbox");
+  assert.equal(state("cued-child"), "filed");
 });
 
 test("scope inheritance under each scope value: voice keeps only a spoken Reply's answers, all keeps every one", async t => {

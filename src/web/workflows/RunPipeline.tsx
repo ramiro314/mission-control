@@ -1,7 +1,8 @@
 import { useCallback, useMemo } from "react";
+import { CircleDot, MoreHorizontal } from "lucide-react";
 import type {
   SessionActionWaitReason,
-  WorkflowCheckStatus,
+  WorkflowCheckOutcome,
   WorkflowVersion,
 } from "@shared/workflow.ts";
 import {
@@ -27,10 +28,12 @@ import {
   type PipelineStatus,
 } from "./pipeline-bits.tsx";
 import { WorkflowCanvas } from "./WorkflowCanvas.tsx";
+import { Icon } from "../components/Icon.tsx";
 import { Tooltip } from "../components/Tooltip.tsx";
 import {
   carriedStageStatus,
   carriedStatus,
+  checkAttemptStatus,
   newestInheritedSource,
   memberPipelineStatus,
   stageElapsed,
@@ -40,6 +43,7 @@ import {
 import { moveWorkflowStageSelection } from "./run-navigation.ts";
 import { useTourTargetRef } from "../tour/target-context.tsx";
 import { useNow } from "../useNow.ts";
+import type { QueuedCheckFate } from "@shared/workflow-stage-status.ts";
 
 /** A reviewer or Command whose current attempt has settled and has worklist data to inspect. */
 function opensReviewWorklist(raw: string | undefined): boolean {
@@ -60,15 +64,19 @@ function PipelineActionsMenu({
   onFeedback = null,
   feedbackActive = false,
   onToggleDisabled = null,
+  onToggleDefault,
+  defaultDisabled,
   disabled = false,
 }: {
   label: string;
   onFeedback?: (() => void) | null;
   feedbackActive?: boolean;
   onToggleDisabled?: (() => void) | null;
+  onToggleDefault?: () => void;
+  defaultDisabled?: boolean;
   disabled?: boolean;
 }): React.JSX.Element | null {
-  if (!onFeedback && !onToggleDisabled) return null;
+  if (!onFeedback && !onToggleDisabled && !onToggleDefault) return null;
   const close = (target: HTMLElement): void => {
     target.closest("details")?.removeAttribute("open");
   };
@@ -79,7 +87,9 @@ function PipelineActionsMenu({
           role="button"
           aria-haspopup="menu"
           aria-label={`Actions for ${label}`}
-        >•••</summary>
+        >
+          <Icon icon={MoreHorizontal} size="sm" />
+        </summary>
       </Tooltip>
       <div className="wf-pipeline-item-menu-pop" role="menu" aria-label={`Actions for ${label}`}>
         {onFeedback && (
@@ -93,6 +103,13 @@ function PipelineActionsMenu({
           <Tooltip label={`${disabled ? "Enable" : "Disable"} ${label} for this workflow run`}>
             <button type="button" role="menuitem" onClick={(event) => { close(event.currentTarget); onToggleDisabled(); }}>
               {disabled ? "Enable for this run" : "Disable for this run"}
+            </button>
+          </Tooltip>
+        )}
+        {onToggleDefault && (
+          <Tooltip label={`Change the default for ${label}. This run keeps its current setting.`}>
+            <button type="button" role="menuitem" onClick={(event) => { close(event.currentTarget); onToggleDefault(); }}>
+              {defaultDisabled ? "Enable" : "Disable"} for new runs on this binding
             </button>
           </Tooltip>
         )}
@@ -130,8 +147,11 @@ export function RunPipeline({
   inspectorStatus = null,
   repair,
   disabledNodeIds,
+  queuedFate = "waiting",
   disabledChipFor,
   onToggleNodes,
+  defaultDisabledNodeIds = [],
+  onToggleCheckDefault,
   directiveFor,
   onOpenPersonaDirective,
   onOpenNode,
@@ -152,7 +172,7 @@ export function RunPipeline({
    * fallback and older callers keep compiling; a caller that omits it simply loses the
    * distinction rather than asserting the wrong half of it.
   */
-  checkOutcomeFor?: (nodeId: string) => WorkflowCheckStatus | null;
+  checkOutcomeFor?: (nodeId: string) => WorkflowCheckOutcome | null;
   /**
    * Node id -> the earlier round's pass this round carries rather than re-earning.
    *
@@ -189,12 +209,19 @@ export function RunPipeline({
    */
   disabledNodeIds?: readonly string[];
   /**
+   * What can become of a Command still queued in the viewed round, so its chip does not say it
+   * is waiting for a slot when it is held with the run or will never start. See `queuedCheckFate`.
+   */
+  queuedFate?: QueuedCheckFate;
+  /**
    * The Disabled chip for one member, or null when the viewed round's real outcome must
    * show (see `disabledStatusFor`). Owned by the caller because deciding it takes the
    * round's attempts, which this component deliberately never holds.
    */
   disabledChipFor?: (nodeId: string) => PipelineStatus | null;
   /** Toggle the per-run auto-pass from a member or stage actions menu. */
+  defaultDisabledNodeIds?: readonly string[];
+  onToggleCheckDefault?: (nodeId: string, disabled: boolean) => void;
   onToggleNodes?: (nodeIds: string[], disabled: boolean) => void;
   /** Active persistent feedback for one Persona node of this run. */
   directiveFor?: (nodeId: string) => boolean;
@@ -377,16 +404,21 @@ export function RunPipeline({
               // LIFECYCLE, never a verdict, so a "Passed" chip on a node that judged nothing
               // cannot appear, and a waiting turn is not flattened into the one word "Waiting".
               : (togglable && member.nodeId ? disabledChipFor?.(member.nodeId) ?? null : null)
-                ?? memberPipelineStatus(
-                  member.kind,
-                  member.nodeId ? statuses[member.nodeId] : undefined,
-                  member.nodeId
-                    ? {
-                        checkOutcome: checkOutcomeFor?.(member.nodeId) ?? null,
-                        actionWait: actionWaitFor?.(member.nodeId) ?? null,
-                      }
-                    : {},
-                ),
+                ?? (member.kind === "check"
+                  ? checkAttemptStatus(
+                      member.nodeId ? statuses[member.nodeId] : undefined,
+                      member.nodeId ? checkOutcomeFor?.(member.nodeId) ?? null : null,
+                      member.slot ?? null,
+                      // The same clock the chip's stopwatch reads, so what the tooltip says
+                      // agrees with the number beside it and advances with it.
+                      span && span.finishedAt === null ? Math.max(0, now - span.startedAt) : null,
+                      queuedFate,
+                    )
+                  : memberPipelineStatus(
+                      member.kind,
+                      member.nodeId ? statuses[member.nodeId] : undefined,
+                      member.nodeId ? { actionWait: actionWaitFor?.(member.nodeId) ?? null } : {},
+                    )),
           };
         });
         // The stage toggle needs every member addressable AND switchable; a projection member
@@ -491,7 +523,11 @@ export function RunPipeline({
                     disabled={member.disabled}
                     hasDirective={member.directiveActive}
                     notice={member.directiveActive
-                      ? <span className="wf-pipeline-directive-mark">● Critical feedback active</span>
+                      ? (
+                          <span className="wf-pipeline-directive-mark">
+                            <Icon icon={CircleDot} size="xs" /> Critical feedback active
+                          </span>
+                        )
                       : null}
                     onOpen={member.openWorklist
                       ?? (member.kind === "persona" && member.nodeId && onOpenPersonaDirective
@@ -509,6 +545,10 @@ export function RunPipeline({
                         : null}
                       feedbackActive={member.directiveActive}
                       disabled={member.disabled}
+                      defaultDisabled={defaultDisabledNodeIds.includes(member.nodeId ?? "")}
+                      onToggleDefault={onToggleCheckDefault && member.kind === "check" && member.nodeId
+                        ? () => onToggleCheckDefault(member.nodeId!, !defaultDisabledNodeIds.includes(member.nodeId!))
+                        : undefined}
                       onToggleDisabled={onToggleNodes && member.togglable && member.nodeId
                         ? () => onToggleNodes([member.nodeId!], !member.disabled)
                         : null}

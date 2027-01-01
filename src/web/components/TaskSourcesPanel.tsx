@@ -1,5 +1,7 @@
-import { TaskSourceSync } from "./TaskSourceSync.tsx";
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { InlineTaskSourceSync, pendingSourceReview, TaskSourceSync, TaskSourceSyncSetting } from "./TaskSourceSync.tsx";
+import { useEffect, useId, useMemo, useRef, useState, type ComponentProps } from "react";
+import { AlertTriangle, X } from "lucide-react";
+import { Icon } from "./Icon.tsx";
 import {
   type AgentType,
   type TaskKind,
@@ -7,7 +9,7 @@ import {
 } from "@shared/types.ts";
 import { AGENT_IDENTITY } from "@shared/agent.ts";
 import { pickableAgentTypes } from "@shared/harness-capabilities.ts";
-import { GEMINI_INTEGRATION_FLAG_ID } from "@shared/feature-flag-registry.ts";
+import { GEMINI_INTEGRATION_FLAG_ID, GITHUB_KIND_MAPPING_EDITOR_FLAG_ID, TASK_SOURCE_SYNC_REVIEW_FLAG_ID } from "@shared/feature-flag-registry.ts";
 import { useFeatureFlag } from "../useFeatureFlag.ts";
 import type { CheckoutRepository } from "@shared/github-repository.mjs";
 import {
@@ -42,6 +44,17 @@ import { ago } from "./InspectorSettingsPanel.tsx";
 import { Overlay, OVERLAY_IDS } from "./Overlay.tsx";
 import { ConsoleState, type ConsoleTone } from "./settings-console.tsx";
 import { Tooltip } from "./Tooltip.tsx";
+import { GithubKindMapping } from "./GithubKindMapping.tsx";
+import {
+  WorkStreamCombobox,
+  type WorkStreamsPickerContext,
+} from "./work-streams/WorkStreamCombobox.tsx";
+
+export interface TaskSourceReassignHighlight {
+  sourceId: string;
+  streamId: string;
+  streamName: string;
+}
 
 // The Task sources settings category: what pulls work INTO the backlog from systems that
 // already hold it.
@@ -257,7 +270,7 @@ function PriorityRow({
       </Tooltip>
       <Tooltip label={`Stop mapping the "${label}" label to a priority`}>
         <button className="foreman-repo-remove" onClick={onRemove} aria-label={`Stop mapping ${label}`}>
-          ✕
+          <Icon icon={X} size="sm" />
         </button>
       </Tooltip>
     </div>
@@ -935,6 +948,9 @@ export function SourceCard({
   state,
   workflows = [],
   kindWorkflowDefaults = null,
+  workStreams,
+  reassignHighlight,
+  syncReviewsInTab = false,
 }: {
   src: TaskSourceInstance;
   kindLabel: string;
@@ -950,9 +966,38 @@ export function SourceCard({
   workflows?: WorkflowSummary[];
   /** Each kind's After work on Settings -> Tasks, or null while it is not known. */
   kindWorkflowDefaults?: KindWorkflowDefaults | null;
+  /** Shared Work streams catalogue when the preview flag is on (View 27). */
+  workStreams?: WorkStreamsPickerContext;
+  /** Reassignment prompt when opened from a Work stream Delete refusal (View 17 -> View 27). */
+  reassignHighlight?: TaskSourceReassignHighlight | null;
+  syncReviewsInTab?: boolean;
 }): React.JSX.Element {
   const { val, edit, commit, draft } = useDraftText();
   const geminiEnabled = useFeatureFlag(GEMINI_INTEGRATION_FLAG_ID);
+  const mappingEditor = useFeatureFlag(GITHUB_KIND_MAPPING_EDITOR_FLAG_ID);
+  const workStreamsEnabled = workStreams?.enabled === true;
+  const savedWorkStreamId = src.defaults.workStreamId ?? null;
+  const savedWorkStream = useMemo(() => {
+    if (!workStreamsEnabled || !savedWorkStreamId) return null;
+    return (
+      workStreams.openStreams.find((s) => s.id === savedWorkStreamId) ??
+      workStreams.streamsById.get(savedWorkStreamId) ??
+      null
+    );
+  }, [workStreamsEnabled, workStreams, savedWorkStreamId]);
+  const retainedArchivedStream =
+    savedWorkStream !== null && savedWorkStream.archivedAt !== null ? savedWorkStream : null;
+  const ensureStreamDetail = workStreams?.ensureStreamDetail;
+  useEffect(() => {
+    if (!workStreamsEnabled || !savedWorkStreamId || savedWorkStream || !ensureStreamDetail) return;
+    void ensureStreamDetail(savedWorkStreamId);
+  }, [workStreamsEnabled, savedWorkStreamId, savedWorkStream, ensureStreamDetail]);
+  const isReassignHighlighted =
+    workStreamsEnabled &&
+    reassignHighlight !== null &&
+    reassignHighlight !== undefined &&
+    reassignHighlight.sourceId === src.id &&
+    savedWorkStreamId === reassignHighlight.streamId;
   const [busy, setBusy] = useState<string | null>(null);
   /**
    * Whether the discard confirm is up.
@@ -997,7 +1042,7 @@ export function SourceCard({
    * splitting the choice would give this panel two lists of kinds to keep in step - which
    * is exactly the parallel source of truth the registry exists to remove.
    */
-  const kindFields: { sweep: React.ReactNode; writeback: React.ReactNode } =
+  const kindFields: { sweep: React.ReactNode; writeback: React.ReactNode; defaults?: React.ReactNode } =
     src.kind === "github-issues"
       ? {
           sweep: (
@@ -1011,6 +1056,12 @@ export function SourceCard({
             <GithubWritebackFields
               cfg={githubConfigOf(src)}
               onChange={(config) => onChange({ ...src, config })}
+            />
+          ),
+          defaults: mappingEditor && (
+            <GithubKindMapping
+              mapping={githubConfigOf(src).kindMapping}
+              onChange={(kindMapping) => onChange({ ...src, config: { ...githubConfigOf(src), kindMapping } })}
             />
           ),
         }
@@ -1033,7 +1084,10 @@ export function SourceCard({
         : { sweep: null, writeback: null };
 
   return (
-    <div className="ts-card ts-editor">
+    <div
+      className={`ts-card ts-editor${isReassignHighlighted ? " is-hl" : ""}`}
+      data-anchor={`task-sources/source:${src.id}`}
+    >
       <div className="ts-head">
         <label className="skill-switch">
           <Tooltip
@@ -1059,6 +1113,8 @@ export function SourceCard({
           onChange={(e) => edit("label", e.target.value)}
           onBlur={() => commit("label", (v) => onChange({ ...src, label: v.trim().slice(0, 80) }))}
         />
+        {!src.enabled && <span className="ws-pill-muted">Disabled</span>}
+        {isReassignHighlighted && <span className="ws-pill-att">Needs reassignment</span>}
         <span className="skill-badge">{kindLabel}</span>
       </div>
 
@@ -1131,7 +1187,9 @@ export function SourceCard({
           write-back block below, which takes its kind's own settings from the SAME branch
           rather than opening a second one. */}
       {kindFields.sweep}
-      <TaskSourceSync src={src} state={state} onChange={onChange} />
+      {syncReviewsInTab ? <TaskSourceSyncSetting src={src} onChange={onChange} tabbed /> : (
+        <InlineTaskSourceSync src={src} state={state} onChange={onChange} />
+      )}
 
       <div className="ts-defaults">
         <p className="settings-group-label">What a swept task looks like</p>
@@ -1245,6 +1303,31 @@ export function SourceCard({
             </Tooltip>
           </label>
 
+          {workStreamsEnabled && workStreams && (
+            <div className="ts-field">
+              <span className="ts-field-label">Default work stream</span>
+              <WorkStreamCombobox
+                ariaLabel="Default work stream"
+                value={savedWorkStreamId}
+                openStreams={workStreams.openStreams}
+                streamsById={workStreams.streamsById}
+                totals={workStreams.totals}
+                hasMoreOpen={workStreams.hasMoreOpen}
+                loadingMoreOpen={workStreams.loadingMoreOpen}
+                openLoadError={workStreams.openLoadError}
+                attention={isReassignHighlighted}
+                focusOnMount={isReassignHighlighted}
+                onLoadMoreOpen={workStreams.onLoadMoreOpen}
+                onChange={(streamId) =>
+                  onChange({
+                    ...src,
+                    defaults: { ...src.defaults, workStreamId: streamId },
+                  })
+                }
+              />
+            </div>
+          )}
+
           <label className="ts-field ts-field-wide">
             <span className="ts-field-label">Labels on every swept task</span>
             <input
@@ -1260,8 +1343,28 @@ export function SourceCard({
             />
           </label>
         </div>
+        {isReassignHighlighted && reassignHighlight && (
+          <p className="settings-hint ts-ws-reassign-note" role="status">
+            {!src.enabled
+              ? "Retained while disabled so re-enabling keeps routing intact. "
+              : ""}
+            Change to Default or another open stream to allow deleting “
+            {reassignHighlight.streamName}”.
+          </p>
+        )}
+        {retainedArchivedStream && (
+          <div className="ws-warn-inline" role="status">
+            <Icon icon={AlertTriangle} size="sm" />
+            <span>
+              <strong>{retainedArchivedStream.name} is archived.</strong> Keeping it will
+              automatically reopen that stream the next time this source imports a task - or choose
+              an open stream or Default now.
+            </span>
+          </div>
+        )}
       </div>
 
+      {kindFields.defaults}
       <WritebackFields
         src={src}
         kindLabel={kindLabel}
@@ -1593,13 +1696,80 @@ function SourceDirectory({
   );
 }
 
+const SOURCE_DETAIL_TABS = ["configuration", "review"] as const;
+type SourceDetailTab = (typeof SOURCE_DETAIL_TABS)[number];
+
+function SourceDetail(props: ComponentProps<typeof SourceCard>) {
+  const { src, kindLabel, state } = props;
+  const enabled = useFeatureFlag(TASK_SOURCE_SYNC_REVIEW_FLAG_ID);
+  const [active, setActive] = useState<SourceDetailTab>("configuration");
+  const id = useId();
+  const buttons = useRef<Partial<Record<SourceDetailTab, HTMLButtonElement | null>>>({});
+  const reviews = (state.view?.sync ?? []).filter((review) => review.sourceId === src.id);
+  const pendingCount = reviews.filter(pendingSourceReview).length;
+  if (!enabled && active === "review") setActive("configuration");
+
+  return (
+    <>
+      {enabled && <div className="settings-tabs ts-detail-tabs" role="tablist" aria-label={nameOf(src, kindLabel)}>
+        {SOURCE_DETAIL_TABS.map((tab) => (
+          <Tooltip key={tab} label={tab === "configuration" ? "Configure this task source" : "Review updates for linked backlog items"}>
+            <button type="button" className={`settings-tab${active === tab ? " is-active" : ""}`}
+              role="tab" id={`${id}-${tab}`} aria-selected={active === tab} aria-controls={`${id}-${tab}-panel`}
+              tabIndex={active === tab ? 0 : -1}
+              ref={(button) => { buttons.current[tab] = button; }}
+              onClick={() => setActive(tab)}
+              onKeyDown={(event) => {
+                let next: SourceDetailTab;
+                switch (event.key) {
+                  case "Home": next = "configuration"; break;
+                  case "End": next = "review"; break;
+                  case "ArrowLeft":
+                  case "ArrowRight": next = tab === "configuration" ? "review" : "configuration"; break;
+                  default: return;
+                }
+                event.preventDefault();
+                setActive(next);
+                buttons.current[next]?.focus();
+              }}>
+              {tab === "configuration" ? "Configuration" : <>Sync review {pendingCount > 0 && <span className="ts-count">{pendingCount}</span>}</>}
+            </button>
+          </Tooltip>
+        ))}
+      </div>}
+      <div id={`${id}-configuration-panel`} role={enabled ? "tabpanel" : undefined}
+        aria-labelledby={enabled ? `${id}-configuration` : undefined} hidden={enabled && active !== "configuration"}>
+        <SourceCard {...props} syncReviewsInTab={enabled} />
+      </div>
+      {enabled && <div id={`${id}-review-panel`} role="tabpanel" aria-labelledby={`${id}-review`}
+        hidden={active !== "review"} tabIndex={0}>
+        <TaskSourceSync src={src} sourceName={nameOf(src, kindLabel)} reviews={reviews}
+          operation={state.syncOperations.get(src.id)} resolveReviews={state.resolveSyncReviews} />
+      </div>}
+    </>
+  );
+}
+
 export function TaskSourcesPanel({
   state,
+  workStreams,
+  jumpAnchor = null,
+  jumpRequestId = null,
+  reassignHighlight = null,
   workflows = [],
   kindWorkflowDefaults = null,
 }: {
   state: TaskSourcesState;
+  /** Shared Work streams catalogue when the preview flag is on (View 27). */
+  workStreams?: WorkStreamsPickerContext;
+  /** Optional anchor jump (e.g. `task-sources/source:<id>` from Work stream Delete refusal). */
+  jumpAnchor?: string | null;
+  jumpRequestId?: number | null;
+  /** Optional reassignment highlight context from Work stream Delete refusal. */
+  reassignHighlight?: TaskSourceReassignHighlight | null;
+  /** The Workflow catalog, for the workflow picker. */
   workflows?: WorkflowSummary[];
+  /** Each kind's After work on Settings -> Tasks, or null while it is not known. */
   kindWorkflowDefaults?: KindWorkflowDefaults | null;
 }): React.JSX.Element {
   const { view, save, error } = state;
@@ -1707,11 +1877,36 @@ export function TaskSourcesPanel({
     }
   }, [selectedId, sources]);
 
+  // Latch incoming deep-link jumps from Work stream Delete refusal (`task-sources/source:<id>`)
+  // so target selection survives SettingsPage consuming the jump request before `sources` loads.
+  const pendingSourceJumpRef = useRef<{ requestId: number | null; targetId: string } | null>(null);
+  useEffect(() => {
+    if (!jumpAnchor || !jumpAnchor.startsWith("task-sources/source:")) return;
+    const targetId = jumpAnchor.slice("task-sources/source:".length);
+    if (!targetId) return;
+    pendingSourceJumpRef.current = { requestId: jumpRequestId ?? null, targetId };
+  }, [jumpAnchor, jumpRequestId]);
+
+  useEffect(() => {
+    const pending = pendingSourceJumpRef.current;
+    if (!pending) return;
+    if (sources.some((s) => s.id === pending.targetId)) {
+      pendingSourceJumpRef.current = null;
+      setDirectoryFilters({ health: "all", query: "", kind: "all" });
+      setSelectedId(pending.targetId);
+    } else if (view) {
+      // Sources loaded and the target no longer exists; release the latch.
+      pendingSourceJumpRef.current = null;
+    }
+  }, [jumpAnchor, jumpRequestId, sources, view]);
+
   // Master-detail always has a detail: with sources configured and nothing selected, show
   // the first one rather than an empty pane beside a full list.
   useEffect(() => {
+    const pending = pendingSourceJumpRef.current;
+    if (pending && sources.some((s) => s.id === pending.targetId)) return;
     const first = sources[0];
-    if (selectedId === null && first) setSelectedId(first.id);
+    if (first) setSelectedId((current) => current ?? first.id);
   }, [selectedId, sources]);
 
   const selected = selectedId ? sources.find((s) => s.id === selectedId) : undefined;
@@ -1834,7 +2029,8 @@ export function TaskSourcesPanel({
 
             <div className="ts-detail-col" data-anchor="task-sources/editor">
               {selected ? (
-                <SourceCard
+                <SourceDetail
+                  key={selected.id}
                   src={selected}
                   kindLabel={kinds.find((k) => k.kind === selected.kind)?.label ?? selected.kind}
                   status={view.status.find((s) => s.sourceId === selected.id)}
@@ -1846,6 +2042,8 @@ export function TaskSourcesPanel({
                   state={state}
                   workflows={workflows}
                   kindWorkflowDefaults={kindWorkflowDefaults}
+                  workStreams={workStreams}
+                  reassignHighlight={reassignHighlight}
                 />
               ) : (
                 <p className="settings-hint ts-empty">

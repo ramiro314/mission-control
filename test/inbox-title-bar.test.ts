@@ -1,5 +1,5 @@
 /**
- * The `inbox-title-bar` preview's title bar: the Orbit ring Inbox mark (its badges, ring, held
+ * The `inbox-title-bar` flag's title bar: the Orbit ring Inbox mark (its badges, ring, held
  * state, accessible name and tooltip), the Needs you header's ask dots, and the `need you` and
  * `working` bubbles counted by the Board's own columns. The browser behaviour (opening, `i`,
  * focus, routing) is `e2e/specs/inbox-title-bar.spec.ts`.
@@ -43,7 +43,7 @@ test("the mark badges the asks in amber and the unread reports in neutral, and n
   const html = mark(figures({ asks: 6, blocking: 4, stillWorking: 2, unreadReports: 2 }));
   assert.equal(amberBadge(html), "6");
   assert.equal(neutralBadge(html), "2");
-  assert.equal(ariaLabel(html), "Inbox, 6 to answer, 4 blocking, 2 still working, 2 unread reports");
+  assert.equal(ariaLabel(html), "Inbox, 6 to answer, 4 blocking, 2 still working, 2 items to read");
   // A real button, wrapped in the one tooltip, whose drawing is hidden from assistive tech.
   assert.match(html, /<button type="button" class="inbox-mark"/);
   assert.match(html, /<svg class="inbox-mark-ring"[^>]*aria-hidden="true"/);
@@ -59,7 +59,7 @@ test("zero asks with unread reports: an all-track ring, no amber badge, and the 
   assert.equal(neutralBadge(html), "2");
   assert.match(html, /class="inbox-mark-track"/);
   assert.doesNotMatch(html, /inbox-mark-arc/);
-  assert.equal(ariaLabel(html), "Inbox, 0 to answer, 2 unread reports");
+  assert.equal(ariaLabel(html), "Inbox, 0 to answer, 2 items to read");
 });
 
 test("zero asks and no unread reports: no badges at all, and the mark is still drawn", () => {
@@ -94,7 +94,7 @@ test("held: a dashed track in place of the arcs, a held name, and each badge fro
   assert.match(reports, /class="inbox-mark-held"/);
   assert.equal(amberBadge(reports), null);
   assert.equal(neutralBadge(reports), "2");
-  assert.equal(ariaLabel(reports), `${held}, 0 to answer, 2 unread reports`);
+  assert.equal(ariaLabel(reports), `${held}, 0 to answer, 2 items to read`);
   // Neither.
   const neither = mark(figures(), true);
   assert.match(neither, /class="inbox-mark-held"/);
@@ -237,24 +237,36 @@ test("the title bar under the preview: the mark is the last control, and the thr
   assert.doesNotMatch(off, /class="inbox-mark/);
   for (const word of [">to answer<", ">snoozed<", ">to read<"]) assert.doesNotMatch(on, new RegExp(word), word);
   assert.match(on, /need you/);
-  assert.match(on, /aria-label="Inbox, 3 to answer, 3 blocking, 0 still working, 2 unread reports, 1 snoozed"/);
+  // `need you` is an interactive button in both modes, while `sessions` and `working` stay plain readouts.
+  for (const [mode, html] of [["on", on], ["off", off]] as const) {
+    const buttons = [...html.matchAll(/<button\b([^>]*)>([\s\S]*?)<\/button>/g)];
+    const needYou = buttons.find(([, , inner]) => inner!.includes("need you"));
+    assert.ok(needYou, `need you renders as a button with the preview ${mode}`);
+    assert.match(needYou[1]!, /\btype="button"/);
+    assert.match(needYou[1]!, /\baria-describedby="[^"]+"/);
+    assert.match(needYou[2]!, /\b2\b/);
+    assert.equal(buttons.some(([, , inner]) => inner!.includes("sessions")), false, `sessions is not a button (${mode})`);
+    assert.equal(buttons.some(([, , inner]) => inner!.includes("working")), false, `working is not a button (${mode})`);
+  }
+  assert.match(off, /2 sessions are waiting on you\. Open the inbox/, "fallback need you tooltip states that it opens the inbox");
+  assert.match(on, /aria-label="Inbox, 3 to answer, 3 blocking, 0 still working, 2 items to read, 1 snoozed"/);
   // The last control in the action cluster, after the tools group.
   const actions = on.slice(on.indexOf('class="topbar-actions"'));
   assert.ok(actions.indexOf("tb-tools") < actions.indexOf('class="inbox-mark'), "the mark follows the tools group");
 });
 
-test("the Inbox key's settings entry is offered only with the preview on", () => {
+test("the Inbox key's settings entry is offered unless the flag is switched off", () => {
   const ids = (flags: Parameters<typeof settingsControls>[0]) => settingsControls(flags).map((control) => control.id);
-  // Off with no choice and Enable all off, and off under a stored off even with Enable all on.
-  assert.equal(ids({ enableAll: false, overrides: {} }).includes("keyboard-inbox"), false);
+  // Default-on: offered with no choice stored, with or without Enable all.
+  assert.equal(ids({ enableAll: false, overrides: {} }).includes("keyboard-inbox"), true);
+  assert.equal(ids({ enableAll: true, overrides: {} }).includes("keyboard-inbox"), true);
+  // A stored off hides it, even with Enable all on.
   assert.equal(ids({ enableAll: false, overrides: { "inbox-title-bar": false } }).includes("keyboard-inbox"), false);
   assert.equal(ids({ enableAll: true, overrides: { "inbox-title-bar": false } }).includes("keyboard-inbox"), false);
-  // An ordinary preview: Enable all (as Alpha updates sets it) offers the entry with no choice stored.
-  assert.equal(ids({ enableAll: true, overrides: {} }).includes("keyboard-inbox"), true);
   // On: the entry is searchable beside every other shortcut, none of which the flag hides.
   const keyboard = (all: string[]) => all.filter((id) => id.startsWith("keyboard-"));
-  const on = keyboard(ids({ enableAll: false, overrides: { "inbox-title-bar": true } }));
+  const on = keyboard(ids({ enableAll: false, overrides: {} }));
   assert.equal(on.includes("keyboard-inbox"), true);
-  const off = keyboard(ids({ enableAll: false, overrides: {} }));
+  const off = keyboard(ids({ enableAll: false, overrides: { "inbox-title-bar": false } }));
   assert.deepEqual(on.filter((id) => id !== "keyboard-inbox"), off);
 });

@@ -36,19 +36,25 @@ app.whenReady().then(async () => {
     const card = '<section class="wf-pipeline-stage" style="flex:none;width:200px">'
       + '<header class="wf-pipeline-stage-head"><span class="wf-pipeline-stage-name">S</span>'
       + "</header></section>";
-    const html = `<!doctype html><style>${appCss}
+    const probeCss = `
       html, body { margin: 0; }
       .probe { width: 600px; }
       .swatch { width: 120px; height: 20px; }
-      #paint-marker { position: absolute; top: 0; left: 0; width: 1px; height: 1px; background: black; }
-      </style>
+      #paint-marker { position: absolute; top: 0; left: 0; width: 1px; height: 1px; background: black; }`;
+    const html = `<!doctype html><style>${probeCss}</style>
       <div class="wf-pipeline-strip probe" id="strip">${card.repeat(6)}</div>
       <div class="swatch" id="swatch-rest"></div>
       <div class="swatch" id="swatch-hover"></div><div id="paint-marker"></div>`;
-    // The stylesheet is over 1.4 MB, and URL-encoded it passes Chromium's 2 MiB URL limit
-    // (ERR_INVALID_URL), so the page is written into an empty document instead.
-    await window.loadURL("data:text/html;charset=utf-8,");
-    await window.webContents.executeJavaScript(`document.open(); document.write(${JSON.stringify(html)}); document.close();`);
+    // The app stylesheet is added by script, never inlined into the data: URL: it alone encodes to
+    // within a few KB of Chromium's 2 MB URL limit, past which the page does not load at all. A
+    // <style> element prepended to the head, so it is a document sheet as before and the probe's
+    // own <style> still cascades after it.
+    await window.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
+    await window.webContents.executeJavaScript(`(() => {
+      const sheet = document.createElement("style");
+      sheet.textContent = ${JSON.stringify(appCss)};
+      document.head.prepend(sheet);
+    })()`);
 
     // Resolve each rule's own declared value through the engine, and paint the two swatches
     // with it so a captured frame can be compared against them.

@@ -1,8 +1,9 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { refreshLoginShellPath } from "./path-env.ts";
 import { executableLocator } from "../executables/locator.ts";
+import { processLifetime } from "../platform/process-lifetime.ts";
 
 /** Refresh the daemon's process PATH through the shared, cooldown-bounded shell probe. */
 export async function refreshProcessPathFromLoginShell(
@@ -108,6 +109,15 @@ export interface RunResult {
 }
 
 /**
+ * A call that never answered: killed, overflowed, no exit code, or no process at all, which is
+ * how `run` reports a binary failing to start (not found, or refused by the kernel) alongside a
+ * `code` of 1. Nothing it printed says anything about the question it was asked.
+ */
+export function runUnanswered(r: RunResult): boolean {
+  return r.outcomeUnknown || r.overflowed || r.code === null || r.childPid === null;
+}
+
+/**
  * How a child that never reported its own exit ended: "timed out after 15 s" or "was killed
  * by SIGKILL". Null for a child that exited by itself, and for an overflow, which is a fact
  * about the output rather than about the child.
@@ -160,6 +170,12 @@ export function stubRun(partial: Pick<RunResult, "stdout" | "stderr" | "code">):
 }
 
 interface RunOptions {
+  /**
+   * Aborting sends the child SIGTERM and settles the call when that is delivered, which can be
+   * before the child has exited. A caller that needs the child gone takes its handle from
+   * `onSpawn`, as the pending repo-setup read does (`src/server/repo-setup/pending-view.ts`), so a
+   * change to how `run` aborts must keep that caller in view.
+   */
   signal?: AbortSignal;
   killSignal?: NodeJS.Signals;
   timeoutMs?: number;
@@ -187,9 +203,12 @@ interface RunOptions {
   /**
    * Called with the child's PID as soon as it exists, while it is still running. Lets a
    * caller account for its own children - the worktree occupancy scan must not mistake
-   * this daemon's `git -C <slot>` for somebody working in that slot.
+   * this daemon's `git -C <slot>` for somebody working in that slot. The child's own handle
+   * comes with it, for a caller that must end or await exactly that process rather than a pid.
    */
-  onSpawn?: (pid: number) => void;
+  onSpawn?: (pid: number, child: ChildProcess) => void;
+  /** After executable lookup, immediately before starting the child. May refuse by throwing. */
+  beforeSpawn?: () => void;
 }
 
 /**
@@ -217,13 +236,14 @@ export async function run(bin: string, args: string[], opts: RunOptions = {}): P
 /** The returned operation starts the child synchronously on invocation and resolves when
  * it exits. All asynchronous lookup happens here, before the caller's final checks. */
 export async function prepareRun(bin: string, args: string[], opts: RunOptions = {}): Promise<
-  ((onSpawn?: (pid: number) => void) => Promise<RunResult>) | null
+  ((onSpawn?: (pid: number, child: ChildProcess) => void) => Promise<RunResult>) | null
 > {
   const executable = await executableLocator.resolveCommand(bin, { env: opts.env, cwd: opts.cwd });
   if (!executable) return null;
   const resolved = executable.path;
   const timeoutMs = opts.timeoutMs ?? 4000;
   return (onSpawn = opts.onSpawn) => new Promise((resolve) => {
+    opts.beforeSpawn?.();
     let child: ReturnType<typeof execFile>;
     let childPid: number | null = null;
     try {
@@ -302,7 +322,7 @@ export async function prepareRun(bin: string, args: string[], opts: RunOptions =
         },
       );
       childPid = child.pid ?? null;
-      if (childPid !== null) onSpawn?.(childPid);
+      if (childPid !== null) onSpawn?.(childPid, child);
     } catch (err) {
       // `execFile` reports a non-existent binary through the CALLBACK, but an argv the
       // kernel will not take is thrown SYNCHRONOUSLY out of `spawn` - and a throw inside
@@ -339,5 +359,129 @@ export async function prepareRun(bin: string, args: string[], opts: RunOptions =
       child.stdin?.on("error", () => {});
       child.stdin?.end(opts.input);
     }
+  });
+}
+
+export interface StreamingSpawnOptions {
+  cwd?: string;
+  /** Overlaid on the executable locator's environment; an `undefined` value removes the name. */
+  env?: Record<string, string | undefined>;
+  signal?: AbortSignal;
+  /** The whole run's budget; the process group is stopped when it passes. */
+  timeoutMs: number;
+  /** Called for every complete line, split on `\r` as well as `\n`: git redraws progress with `\r`. */
+  onLine?: (line: string, stream: "stdout" | "stderr") => void;
+  /** Bytes of stdout kept in the result (the rest is dropped, never the child). Default 4 MiB. */
+  maxStdoutBytes?: number;
+}
+
+export interface StreamingSpawnResult {
+  code: number | null;
+  signal: NodeJS.Signals | null;
+  stdout: string;
+  /** The last 64 KiB of stderr: enough to classify a failure, never the whole of a clone's progress. */
+  stderr: string;
+  timedOut: boolean;
+  aborted: boolean;
+  /** The executable could not be found or started; `stderr` says why. */
+  notStarted: boolean;
+}
+
+const STDERR_TAIL_BYTES = 64 * 1024;
+const GROUP_KILL_GRACE_MS = 3000;
+
+/**
+ * Run a command whose output matters while it runs: `run()` buffers everything until exit, which
+ * cannot show a clone's progress or stop its children. Resolved through the same executable
+ * locator and environment as `run()`. The child leads its own process group, and an abort or the
+ * timeout stops the whole group - `gh repo clone` runs `git` as a child, and stopping only `gh`
+ * would leave git writing into a folder the caller is about to remove. The group is also swept
+ * after a normal exit, so nothing outlives the promise. Never rejects.
+ */
+export async function spawnStreaming(
+  bin: string,
+  args: string[],
+  opts: StreamingSpawnOptions,
+): Promise<StreamingSpawnResult> {
+  const result = (partial: Partial<StreamingSpawnResult>): StreamingSpawnResult => ({
+    code: null, signal: null, stdout: "", stderr: "", timedOut: false, aborted: false, notStarted: false, ...partial,
+  });
+  if (opts.signal?.aborted) return result({ aborted: true });
+  const executable = await executableLocator.resolveCommand(bin, { cwd: opts.cwd });
+  if (!executable) {
+    return result({ notStarted: true, stderr: `executable "${bin}" was not found in the executable environment` });
+  }
+  if (opts.signal?.aborted) return result({ aborted: true });
+  const env: NodeJS.ProcessEnv = { ...executable.env, ...opts.env };
+  for (const [name, value] of Object.entries(env)) if (value === undefined) delete env[name];
+
+  return new Promise<StreamingSpawnResult>((resolve) => {
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(executable.path, args, {
+        ...processLifetime.treeRootOptions, cwd: opts.cwd, env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
+      });
+    } catch (error) {
+      resolve(result({ notStarted: true, stderr: error instanceof Error ? error.message : String(error) }));
+      return;
+    }
+    const pid = child.pid;
+    let timedOut = false;
+    let aborted = false;
+    let settled = false;
+    let stdout = "";
+    let stderr = "";
+    const partial = { stdout: "", stderr: "" };
+    const maxStdout = opts.maxStdoutBytes ?? 4 * 1024 * 1024;
+
+    // SIGTERM first, so git can clean up after itself; the whole tree gets SIGKILL after a grace
+    // period and again once the leader is gone, whatever it left behind.
+    const terminateTree = () => {
+      try {
+        if (pid !== undefined) processLifetime.signalTree(pid, "SIGTERM");
+        else child.kill("SIGTERM");
+      } catch {
+        try { child.kill("SIGTERM"); } catch { /* already gone */ }
+      }
+    };
+    let escalate: NodeJS.Timeout | null = null;
+    const stop = () => {
+      terminateTree();
+      escalate ??= setTimeout(() => processLifetime.killTree(child), GROUP_KILL_GRACE_MS);
+    };
+    const timer = setTimeout(() => { timedOut = true; stop(); }, opts.timeoutMs);
+    const onAbort = () => { aborted = true; stop(); };
+    opts.signal?.addEventListener("abort", onAbort, { once: true });
+
+    const feed = (stream: "stdout" | "stderr", chunk: string) => {
+      if (stream === "stdout") {
+        if (stdout.length < maxStdout) stdout += chunk;
+      } else {
+        stderr = (stderr + chunk).slice(-STDERR_TAIL_BYTES);
+      }
+      if (!opts.onLine) return;
+      const lines = (partial[stream] + chunk).split(/[\r\n]/);
+      partial[stream] = lines.pop() ?? "";
+      for (const line of lines) if (line) opts.onLine(line, stream);
+    };
+    child.stdout?.setEncoding("utf8").on("data", (chunk: string) => feed("stdout", chunk));
+    child.stderr?.setEncoding("utf8").on("data", (chunk: string) => feed("stderr", chunk));
+
+    const finish = (partialResult: Partial<StreamingSpawnResult>) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (escalate) clearTimeout(escalate);
+      opts.signal?.removeEventListener("abort", onAbort);
+      // Whatever still holds the group after the leader is gone is swept before anyone removes
+      // the folder it was writing to.
+      processLifetime.killTree(child);
+      for (const stream of ["stdout", "stderr"] as const) {
+        if (opts.onLine && partial[stream]) opts.onLine(partial[stream], stream);
+      }
+      resolve(result({ stdout, stderr, timedOut, aborted, ...partialResult }));
+    };
+    child.on("error", (error) => finish({ notStarted: pid === undefined, stderr: stderr || error.message }));
+    child.on("close", (code, signal) => finish({ code, signal }));
   });
 }

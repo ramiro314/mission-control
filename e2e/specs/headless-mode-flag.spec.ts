@@ -22,9 +22,13 @@ test("headless mode: its Settings row toggles a second window and gates the daem
 
   // Present, described, and off until the person switches it on.
   await expect(row(page)).toHaveAttribute("aria-pressed", "false");
-  await expect(page.getByText("Dispatch work to Mission Control from a Claude Code terminal session.")).toBeVisible();
+  await expect(page.getByText("Dispatch from a terminal and optionally install the background service. Turning this off removes both login jobs.")).toBeVisible();
+  await expect(page.getByRole("button", { name: /^Background service:/ })).toHaveCount(0);
   await expect(row(peer)).toBeEnabled();
   await expect(row(peer)).toHaveAttribute("aria-pressed", "false");
+  // Headless mode is the one flag for the launcher and the keyboard shortcuts too: neither has a row.
+  await expect(page.getByRole("button", { name: /^Claude Code launcher:/ })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: /^Claude Code keyboard shortcuts:/ })).toHaveCount(0);
   expect(await capabilities()).not.toContain("home-dispatch-v1");
   const off = await inbox();
   expect(off.status).toBe(404);

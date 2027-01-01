@@ -90,7 +90,7 @@ test("a healthy daemon: the dashboard's counts, the daemon's address as a link, 
       expect(await ui.find({ type: "Text", text: /Open app/ })).toBeDefined();
     }
     expect(await ui.find({ type: "Text", text: /^Foreman$/ })).toBeDefined();
-    expect(await ui.find({ type: "Text", text: /1 needs you/ })).toBeDefined();
+    expect(await ui.find({ type: "Text", text: /2 needs you/ })).toBeDefined();
     expect(await ui.find({ type: "Text", text: /backlog 2/ })).toBeDefined();
     expect(await ui.find({ type: "Text", text: /all clear/ })).toBeUndefined();
     expect(await ui.find({ type: "Text", text: /ship 2/ })).toBeDefined();
@@ -98,6 +98,29 @@ test("a healthy daemon: the dashboard's counts, the daemon's address as a link, 
     expect(await ui.find({ type: "Text", text: /document/ })).toBeUndefined();
     expect(await ui.find({ type: "Text", text: /◆ residents 2/ })).toBeDefined();
     expect(await ui.find({ type: "Text", text: /pipeline/ })).toBeUndefined();
+    await ui.unmount();
+  }
+});
+
+test("a daemon that sends session figures: sessions first, the kinds adding up to it, the backlog after a rule", async ($, on) => {
+  const sessions = { total: 7, kinds: { ship: 1, scout: 1, plan: 1, pipeline: 0, chat: 0, bugfix: 1, document: 0, resident: 1, copilot: 1, other: 1 } };
+  const clock = world(on, (url) =>
+    url.includes("/dispatch/sessions")
+      ? { status: 200, text: JSON.stringify(REGISTRATION) }
+      : { status: 200, text: JSON.stringify({ ...INBOX, sessions }) });
+  await $.session.start({ cwd: "/repo", surface: "terminal", isInteractive: true });
+  await clock.settle();
+
+  for (const surface of ["terminal", "desktop"] as const) {
+    const ui = await $.ui.mount(banner(surface));
+    expect(await ui.find({ type: "Text", text: /^7$/ })).toBeDefined();
+    expect(await ui.find({ type: "Text", text: / sessions$/ })).toBeDefined();
+    expect(await ui.find({ type: "Text", text: / running$/ })).toBeUndefined();
+    expect(await ui.find({ type: "Text", text: /copilot/ })).toBeDefined();
+    expect(await ui.find({ type: "Text", text: /other/ })).toBeDefined();
+    expect(await ui.find({ type: "Text", text: /chat/ })).toBeUndefined();
+    expect(await ui.find({ type: "Text", text: /│ / })).toBeDefined();
+    expect(await ui.find({ type: "Text", text: /backlog 2/ })).toBeDefined();
     await ui.unmount();
   }
 });
@@ -143,7 +166,7 @@ test("a daemon that needs a newer mod says so, names the rebuild, and is not pol
 
   const ui = await $.ui.mount(banner("terminal"));
   expect(await ui.find({ type: "Text", text: /needs a newer mod · run npm run build:modv2/ })).toBeDefined();
-  expect(await ui.find({ type: "Text", text: /1 needs you/ })).toBeUndefined();
+  expect(await ui.find({ type: "Text", text: /2 needs you/ })).toBeUndefined();
   await ui.unmount();
   expect(toasts.filter((text) => /needs a newer mod/.test(text)).length).toBe(1);
   expect(inboxFetches).toBe(0);
@@ -226,7 +249,7 @@ test("/clear does not stop the banner's polling", async ($, on) => {
 
   expect(inboxFetches).toBeGreaterThan(before);
   const ui = await $.ui.mount(banner("terminal"));
-  expect(await ui.find({ type: "Text", text: /1 needs you/ })).toBeDefined();
+  expect(await ui.find({ type: "Text", text: /2 needs you/ })).toBeDefined();
   await ui.unmount();
 });
 

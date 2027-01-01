@@ -1,8 +1,11 @@
 import { useEffect, useRef, useState } from "react";
-import type { FleetCost, RateLimitWindow } from "@shared/types.ts";
-import { FIVE_HOUR_MS, SEVEN_DAY_MS, costPerPrToday, projectRunway } from "@shared/cost.ts";
+import { ArrowRight, ChevronDown } from "lucide-react";
+import type { FleetCost, AccountRateLimitWindow, Session } from "@shared/types.ts";
+import { FIVE_HOUR_MS, PER_MERGED_PR_TIP, SEVEN_DAY_MS, perPrFigure, projectRunway } from "@shared/cost.ts";
 import { AGENT_IDENTITY } from "@shared/agent.ts";
-import { spendRoleLabel } from "@shared/llm-spend.ts";
+import { isBackgroundSpendRole, spendRoleLabel, type AutomationRoleCost } from "@shared/llm-spend.ts";
+import { costChipText } from "../lib/session-text.ts";
+import { Icon } from "./Icon.tsx";
 import { Tooltip } from "./Tooltip.tsx";
 import { useClockValue, useNow } from "../useNow.ts";
 import {
@@ -74,9 +77,17 @@ export function fleetCostHasContent(fleet: FleetCost | null): boolean {
     // chip must not be missing. Without this clause the one figure that had moved would
     // be the one nobody could see.
     automationHasContent(fleet) ||
+    // The week's figure is there on a morning that has spent nothing yet.
+    mergedPrText(fleet) !== null ||
     !!limits?.fiveHour || !!limits?.sevenDay ||
     !!fleet.lastKnownRateLimits?.fiveHour || !!fleet.lastKnownRateLimits?.sevenDay ||
     !!fleet.rateLimitSources?.some((s) => s.windows.length);
+}
+
+/** The cost dashboard's figure as it is written, or null while it is off or has none. */
+function mergedPrText(fleet: FleetCost): string | null {
+  const { basis, text } = perPrFigure(fleet);
+  return basis === "merged" ? text : null;
 }
 
 /** Whether the loops have anything to report today. One predicate, three readers. */
@@ -164,11 +175,11 @@ export function spendChipTone(fleet: FleetCost): ContextTone {
 function worstWindow(
   fleet: FleetCost,
   now = Date.now(),
-): { label: string; window: RateLimitWindow; tone: ContextTone } | null {
+): { label: string; window: AccountRateLimitWindow; tone: ContextTone } | null {
   const ranked = { ok: 0, warn: 1, high: 2 } as const;
-  let worst: { label: string; window: RateLimitWindow; tone: ContextTone } | null = null;
+  let worst: { label: string; window: AccountRateLimitWindow; tone: ContextTone } | null = null;
   for (const { label, window, windowMs } of rateLimitWindows(fleet)) {
-    if (window.resetsAt * 1000 <= now) continue;
+    if (window.resetsAt !== null && window.resetsAt * 1000 <= now) continue;
     const tone = runwayTone(window, windowMs, now);
     if (!worst || ranked[tone] > ranked[worst.tone]) worst = { label, window, tone };
   }
@@ -176,8 +187,8 @@ function worstWindow(
 }
 
 /** One meter's tone. A window the current pace does not exhaust is calm at any percentage. */
-function runwayTone(window: RateLimitWindow, windowMs: number, now = Date.now()): ContextTone {
-  if (window.resetsAt * 1000 <= now) return "ok";
+function runwayTone(window: AccountRateLimitWindow, windowMs: number, now = Date.now()): ContextTone {
+  if (window.resetsAt !== null && window.resetsAt * 1000 <= now) return "ok";
   const runway = projectRunway(window, windowMs, now);
   // `contextTone` rather than a private set of rate-limit thresholds: the amber/red
   // escalation is already defined for the card's context meter, and a second copy of
@@ -192,8 +203,8 @@ function runwayTone(window: RateLimitWindow, windowMs: number, now = Date.now())
  */
 function rateLimitWindows(
   fleet: FleetCost,
-): { key: string; label: string; window: RateLimitWindow; windowMs: number }[] {
-  const out: { key: string; label: string; window: RateLimitWindow; windowMs: number }[] = [];
+): { key: string; label: string; window: AccountRateLimitWindow; windowMs: number }[] {
+  const out: { key: string; label: string; window: AccountRateLimitWindow; windowMs: number }[] = [];
   const limits = {
     fiveHour: fleet.rateLimits?.fiveHour ?? fleet.lastKnownRateLimits?.fiveHour,
     sevenDay: fleet.rateLimits?.sevenDay ?? fleet.lastKnownRateLimits?.sevenDay,
@@ -228,12 +239,17 @@ function rateLimitWindows(
  */
 export function SpendChip({
   fleet,
+  selectedUsage,
   view,
   onOpenCostSettings,
+  onOpenCostDashboard,
 }: {
   fleet: FleetCost | null;
+  selectedUsage?: Pick<Session, "agent" | "cost"> | null;
   view: "usd" | "plan";
   onOpenCostSettings: () => void;
+  /** Absent while the cost dashboard is off. */
+  onOpenCostDashboard?: () => void;
 }): React.JSX.Element | null {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
@@ -296,16 +312,18 @@ export function SpendChip({
           {alert
             ? <span className="spend-chip-alert">· {alert}</span>
             : rate && <span className="spend-chip-rate">· {rate}</span>}
-          <span className="spend-chip-caret" aria-hidden>
-            ▾
+          <span className="spend-chip-caret" aria-hidden="true">
+            <Icon icon={ChevronDown} size="xs" />
           </span>
         </button>
       </Tooltip>
       {open && (
         <SpendPanel
           fleet={fleet}
+          selectedUsage={selectedUsage}
           view={view}
           onOpenCostSettings={onOpenCostSettings}
+          onOpenCostDashboard={onOpenCostDashboard}
           onDismiss={() => setOpen(false)}
         />
       )}
@@ -325,13 +343,17 @@ export function SpendChip({
  */
 export function SpendPanel({
   fleet,
+  selectedUsage,
   view,
   onOpenCostSettings,
+  onOpenCostDashboard,
   onDismiss,
 }: {
   fleet: FleetCost | null;
+  selectedUsage?: Pick<Session, "agent" | "cost"> | null;
   view: "usd" | "plan";
   onOpenCostSettings: () => void;
+  onOpenCostDashboard?: () => void;
   /** Close the popover. Optional so the panel can be rendered on its own in a test. */
   onDismiss?: () => void;
 }): React.JSX.Element | null {
@@ -348,13 +370,28 @@ export function SpendPanel({
     <div className="spend-pop" role="dialog" aria-label="Spend today">
       <h2 className="spend-pop-head">Spend · today</h2>
       {view === "plan" ? [windows, stats] : [stats, windows]}
+      {selectedUsage?.cost?.basis === "quota-only" && (
+        <div className="spend-rows">
+          <span className="spend-sec">Selected session</span>
+          <SpendRow k={AGENT_IDENTITY[selectedUsage.agent].label}
+            v={costChipText(selectedUsage.cost) ?? "Quota only"}
+            tip="Selected session across all turns. Plan quota has no dollar estimate." />
+        </div>
+      )}
       <div className="spend-foot">
         {/* The disclaimer the strip kept in five separate tooltips. It is one sentence
             and it applies to every figure above, so it is said once, in the open. */}
         <span>API-equivalent estimates, not an invoice</span>
+        {onOpenCostDashboard && (
+          <Tooltip label="Settings · Cost - see what a merged pull request costs, and break it down">
+            <button type="button" className="spend-config-link" onClick={() => { onDismiss?.(); onOpenCostDashboard(); }}>
+              Open cost dashboard <Icon icon={ArrowRight} size="xs" />
+            </button>
+          </Tooltip>
+        )}
         <Tooltip label="Settings · Cost - switch Claude's telemetry on or off, and choose whether this popover leads with the dollars or the plan windows">
           <button type="button" className="spend-config-link" onClick={onOpenSettings}>
-            Cost settings →
+            Cost settings <Icon icon={ArrowRight} size="xs" />
           </button>
         </Tooltip>
       </div>
@@ -375,10 +412,10 @@ function SpendStats({ fleet }: { fleet: FleetCost }): React.JSX.Element | null {
     fleet.estimatedCostToday !== null && fleet.estimatedCostToday <= 0 &&
     fleet.estimatedBurnPerHour !== null && fleet.estimatedBurnPerHour <= 0 &&
     fleet.tokensToday <= 0 &&
-    !automationHasContent(fleet)
+    !automationHasContent(fleet) && mergedPrText(fleet) === null
   ) return null;
   const estimated = fleet.estimatedCostToday;
-  const perPr = costPerPrToday(fleet);
+  const perPr = perPrFigure(fleet);
   return (
     <div className="spend-rows">
       {estimated !== null && estimated > 0 && (
@@ -393,7 +430,7 @@ function SpendStats({ fleet }: { fleet: FleetCost }): React.JSX.Element | null {
         <SpendRow
           k="Fleet today"
           v="partial"
-          tip="At least one usage row has no verified model price, so Mission Control will not present the known subtotal as a complete fleet estimate. Tokens remain complete."
+          tip="At least one usage row has no dollar estimate, so Mission Control will not present the known subtotal as a complete fleet estimate. Tokens remain complete."
         />
       )}
       {/* `> 0`, matching the daily estimate above rather than merely being non-null. The
@@ -411,7 +448,7 @@ function SpendStats({ fleet }: { fleet: FleetCost }): React.JSX.Element | null {
         <SpendRow
           k="Rate now"
           v="partial"
-          tip="At least one usage row in the last hour has no verified model price, so Mission Control will not present the known subtotal as a complete recent rate."
+          tip="At least one usage row in the last hour has no dollar estimate, so Mission Control will not present the known subtotal as a complete recent rate."
         />
       )}
       {fleet.tokensToday > 0 && (
@@ -421,14 +458,17 @@ function SpendStats({ fleet }: { fleet: FleetCost }): React.JSX.Element | null {
           tip={`${fleet.tokensToday.toLocaleString("en-US")} tokens since midnight - input, output and cache, every tier summed.`}
         />
       )}
-      {/* Divided by `costPerPrToday` rather than here, because the Ship log's KPI prints
+      {/* Chosen by `perPrFigure` rather than here, because the Ship log's KPI prints
           the same figure and the two must not disagree about when it can be printed at
           all - the refusals (unpriced usage, a day with no adoptions) are the interesting
           half of that fold. */}
-      {perPr !== null && (
+      {perPr.basis === "merged" && perPr.text !== null && (
+        <SpendRow k="Per merged PR, 7 days" v={perPr.text} sub={`· ${perPr.prs} merged`} cost tip={PER_MERGED_PR_TIP} />
+      )}
+      {perPr.basis === "today" && perPr.text !== null && (
         <SpendRow
           k="Per shipped PR"
-          v={`≈${fmtUsd(perPr)}`}
+          v={perPr.text}
           sub={`· ${fleet.prsToday} today`}
           cost
           tip={
@@ -464,8 +504,9 @@ function AutomationRow({ fleet }: { fleet: FleetCost }): React.JSX.Element | nul
   const auto = fleet.automation;
   if (!auto || (auto.tokensToday <= 0 && !auto.roles.length)) return null;
   const cost = auto.estimatedCostToday;
-  const roles = auto.roles
-    .map((r) => `${spendRoleLabel(r.role)} ${r.costUsd === null ? "unpriced" : fmtUsd(r.costUsd)}`)
+  const entries = automationEntries(auto.roles);
+  const roles = entries
+    .map((r) => `${r.label} ${r.costUsd === null ? "unpriced" : fmtUsd(r.costUsd)}`)
     .join(" · ");
   return (
     <>
@@ -475,12 +516,12 @@ function AutomationRow({ fleet }: { fleet: FleetCost }): React.JSX.Element | nul
         automation
         cost={cost !== null}
         tip={
-          `Model calls nobody sat and watched, since midnight - the Foreman's and the GitHub Inspector's own, plus what an external engine spent driving a pipeline for you.\n` +
+          `Model calls nobody sat and watched, since midnight - the Foreman's, the reviewers' and the app's own background jobs, plus what an external engine spent driving a pipeline for you.\n` +
           `Counted separately from the figures beside it: none of it is a session you are looking at, and most of it spends while nothing else is happening.\n\n` +
-          auto.roles
+          entries
             .map((r) => {
               const money = r.costUsd === null ? "unpriced" : fmtUsd(r.costUsd);
-              return `${spendRoleLabel(r.role)}: ${money} · ${compactTokens(r.tokens)} tok · ${r.runs} run${r.runs === 1 ? "" : "s"}`;
+              return `${r.label}: ${money} · ${compactTokens(r.tokens)} tok · ${r.runs} run${r.runs === 1 ? "" : "s"}`;
             })
             .join("\n") || "No headless runs recorded today."
         }
@@ -488,6 +529,36 @@ function AutomationRow({ fleet }: { fleet: FleetCost }): React.JSX.Element | nul
       {roles && <p className="spend-sub">{roles}</p>}
     </>
   );
+}
+
+interface AutomationEntry extends Omit<AutomationRoleCost, "role"> {
+  label: string;
+}
+
+/**
+ * The roles as the popover lists them, with the daemon's own small jobs folded into one entry.
+ *
+ * Titles, goals and summaries are each cheap and there are many of them, so listed one by one
+ * they would bury the reviews that cost real money. The entry sits where its combined cost
+ * puts it, and is unpriced if any part is: a subtotal shown as the total would be wrong.
+ */
+export function automationEntries(roles: readonly AutomationRoleCost[]): AutomationEntry[] {
+  const background = roles.filter((r) => isBackgroundSpendRole(r.role));
+  const entries: AutomationEntry[] = roles
+    .filter((r) => !isBackgroundSpendRole(r.role))
+    .map(({ role, ...figures }) => ({ label: spendRoleLabel(role), ...figures }));
+  if (background.length === 0) return entries;
+  const costUsd = background.some((r) => r.costUsd === null)
+    ? null
+    : background.reduce((sum, r) => sum + (r.costUsd ?? 0), 0);
+  const cheaper = entries.findIndex((entry) => (entry.costUsd ?? 0) < (costUsd ?? 0));
+  entries.splice(cheaper < 0 ? entries.length : cheaper, 0, {
+    label: "Background calls",
+    costUsd,
+    tokens: background.reduce((sum, r) => sum + r.tokens, 0),
+    runs: background.reduce((sum, r) => sum + r.runs, 0),
+  });
+  return entries;
 }
 
 /** The rate-limit half: one runway per window we have been told about. */
@@ -529,13 +600,13 @@ function Runway({
   windowMs,
   label,
 }: {
-  window: RateLimitWindow;
+  window: AccountRateLimitWindow;
   windowMs: number;
   label: string;
 }): React.JSX.Element {
   const pct = Math.min(100, Math.max(0, window.usedPercentage));
   const now = useNow(true);
-  const expired = window.resetsAt * 1000 <= now;
+  const expired = window.resetsAt !== null && window.resetsAt * 1000 <= now;
   const runway = projectRunway(window, windowMs, now);
   const headline = expired
     ? `${Math.round(pct)}% last reported`
@@ -543,6 +614,7 @@ function Runway({
   const recorded = window.recordedAt === undefined ? null : new Date(window.recordedAt).toLocaleString();
   const tip = expired
     ? "This saved reading is from a window whose reset time has passed. Current utilization is unknown until Claude reports again."
+    : window.resetsAt === null ? `${Math.round(pct)}% used. No reset time reported.`
     : `${Math.round(window.usedPercentage)}% used, resets ${untilReset(window.resetsAt, now)}.\n` +
     (!runway
       ? `Not enough of the window has been spent to project a runway.`
@@ -565,7 +637,7 @@ function Runway({
             style={{ width: `${pct}%`, ["--pct" as string]: Math.max(1, pct) }}
           />
         </div>
-        {(recorded || expired) && (
+        {window.resetsAt !== null && (recorded || expired) && (
           <div className="runway-note">
             {expired ? "Reset passed · awaiting update" : `Resets ${untilReset(window.resetsAt, now)}`}
             {recorded && <span>Recorded {recorded}</span>}

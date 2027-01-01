@@ -13,7 +13,8 @@ import {
 } from "../src/shared/voice-decide.ts";
 import type { SpokenName } from "../src/shared/voice-names.ts";
 import { VoiceUtteranceSchema, type VoiceCard } from "../src/shared/voice-routing.ts";
-import { createVoiceDecider, voiceRoutingRunner, VOICE_ROUTING_JOB_RUNGS, type VoiceDecider } from "../src/server/voice/decide.ts";
+import { VoiceChoiceProviders } from "../src/server/voice/choice-providers.ts";
+import { decideRecipient, createVoiceDecider, voiceRoutingRunner, VOICE_ROUTING_JOB_RUNGS, type VoiceDecider } from "../src/server/voice/decide.ts";
 import { DECISION_PROVIDERS, JEV_MODEL, OPENAI_DECISIONS_MODEL } from "../src/server/voice/decision-providers.ts";
 import { VoiceRouter } from "../src/server/voice/router.ts";
 import { ensureNativeStateLockAddon } from "./helpers/native-state-lock.ts";
@@ -43,6 +44,7 @@ function json(body: unknown, status = 200): Response {
 }
 
 function rig(options: {
+  routingAllowed?: () => boolean;
   decisionProvider?: VoiceDecisionProvider | null;
   saved?: Partial<Record<VoiceKeyProvider, string>>;
   env?: NodeJS.ProcessEnv;
@@ -57,6 +59,7 @@ function rig(options: {
   const calls: Call[] = [];
   const jobs: { runner: LlmRunnerId; timeoutMs: number }[] = [];
   const decider = createVoiceDecider({
+    routingAllowed: options.routingAllowed ?? (() => true),
     config: () => ({ decisionProvider: options.decisionProvider ?? null }),
     savedKeys: () => options.saved ?? {},
     env: () => options.env ?? {},
@@ -99,6 +102,35 @@ test("automatic follows one order: saved OpenAI, saved Jev, OPENAI_API_KEY, TYPE
   assert.equal(effectiveDecisionProvider({ decisionProvider: "jev" }, keys(["openai", "jev"], [])), "jev");
   assert.equal(effectiveDecisionProvider({ decisionProvider: "jev" }, keys([], ["openai"])), null);
   assert.equal(effectiveDecisionProvider({ decisionProvider: "off" }, keys(["openai"], ["openai", "jev"])), null);
+});
+
+test("without explicit opt-in, ambiguous speech stays local with either environment key, a saved key or just Codex", async () => {
+  for (const setup of [
+    { env: { OPENAI_API_KEY: OPENAI_ENV } },
+    { env: { TYPESAFE_API_KEY: JEV_ENV } },
+    { saved: { openai: OPENAI_ENV } },
+    {},
+  ]) {
+    const { ask, calls, jobs } = rig({ ...setup, routingAllowed: () => false });
+    const result = await ask(["codex"], [SPLIT, SPLIT]);
+    assert.equal(result.rung, "none");
+    assert.equal(result.failed, undefined);
+    assert.deepEqual(result.answers, [{ choice: null, confidence: 0 }, { choice: null, confidence: 0 }]);
+    assert.deepEqual(calls, []);
+    assert.deepEqual(jobs, []);
+  }
+});
+
+test("a failed key request cannot start a Codex job after consent is withdrawn", async () => {
+  let allowed = true;
+  const { ask, calls, jobs } = rig({
+    routingAllowed: () => allowed,
+    env: { OPENAI_API_KEY: OPENAI_ENV },
+    reply: () => { allowed = false; return json({}, 503); },
+  });
+  assert.equal((await ask(["codex"])).rung, "none");
+  assert.equal(calls.length, 1);
+  assert.deepEqual(jobs, []);
 });
 
 test("no key: the job answers and no HTTPS request is made", async () => {
@@ -1734,4 +1766,61 @@ test("a manual split preserves a detached closing quote from the first command",
     assert.ok(await router.sendNow(id));
     assert.deepEqual(delivered.slice(-2), [["Steve", first, id], ["Alice", "review the PR", id + "#2"]]);
   }
+});
+
+test("recipient speech reaches the provider at 599 and 600 characters, never at 601", async () => {
+  const requests: string[] = [];
+  const providers = new VoiceChoiceProviders({
+    decisionSettings: () => ({ preference: null, saved: { openai: OPENAI_ENV }, env: {} }),
+    fetch: async (_, init) => {
+      requests.push(String(init?.body));
+      return json({ answers: [{ type: "choice", name: "q1", choice: "r1", confidence: 1 }] });
+    },
+    model: () => assert.fail("unexpected runner fallback"),
+  });
+  const ask = (text: string) => decideRecipient(text, 1, new AbortController().signal, providers, () => true);
+  for (const length of [599, 600]) {
+    const speech = "Use ".padEnd(length, "x");
+    assert.deepEqual(await ask(speech), { index: 1, automatic: false });
+    assert.ok(requests.at(-1)!.includes(speech));
+  }
+  assert.equal(requests.length, 2);
+  assert.equal(await ask("Use ".padEnd(601, "x")), null);
+  assert.equal(requests.length, 2);
+});
+
+test("recipient bodies contain only speech and anonymous choices, uncertainty is terminal and no provider is qualified", async () => {
+  const requests: string[] = [];
+  let choice = "not sure";
+  let confidence = 1;
+  let runners = 0;
+  const providers = new VoiceChoiceProviders({
+    decisionSettings: () => ({ preference: null, saved: { openai: OPENAI_ENV, jev: JEV_ENV }, env: {} }),
+    fetch: async (_, init) => {
+      requests.push(String(init?.body));
+      return json({ answers: [{ type: "choice", name: "q1", choice, confidence }] });
+    },
+    model: id => { assert.equal(id, "codex"); runners++; return null; },
+  });
+  const ask = (allowed = true) => decideRecipient("What does he need?", 2, new AbortController().signal, providers, () => allowed);
+  assert.equal(await ask(false), null);
+  assert.equal(requests.length, 0);
+  assert.equal(await ask(), null);
+  assert.equal(requests.length, 1);
+  assert.match(requests[0]!, /What does he need/);
+  const { input, questions } = JSON.parse(requests[0]!);
+  assert.doesNotMatch(JSON.stringify({ input, questions }), /Finch|Steve|Luna|database|Postgres|episode-|task:|transcript|private role/i);
+  assert.deepEqual(questions[0].choices.map((o: { value: string }) => o.value), ["r0", "r1", "r2", "not sure"]);
+  choice = "r2";
+  confidence = 0.97;
+  assert.equal(await ask(), null);
+  assert.equal(requests.length, 2);
+  confidence = 1;
+  assert.deepEqual(await ask(), { index: 2, automatic: false });
+  choice = "r0";
+  assert.deepEqual(await ask(), { index: 0, automatic: false });
+  assert.equal(runners, 0);
+  choice = "r3";
+  assert.equal(await ask(), null);
+  assert.equal(runners, 1);
 });

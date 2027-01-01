@@ -4,12 +4,16 @@ import { DatabaseSync } from "node:sqlite";
 import { readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tempDir } from "./temp-root.mjs";
+import { withoutCostSummary } from "./helpers/without-cost-summary.ts";
 
 // Phase 1 run rows open safely with the new loop columns and delivery tables.
 
 const home = tempDir("mission-residents-upgrade-");
 process.env.MISSION_HOME = home;
-after(() => rmSync(home, { recursive: true, force: true }));
+after(() => {
+  closeDb();
+  rmSync(home, { recursive: true, force: true });
+});
 
 // A pre-loop database with live, pending, failed and ended Phase 1 runs.
 const raw = new DatabaseSync(join(home, "harness.db"));
@@ -29,7 +33,7 @@ for (const [id, state, ended] of [["live", "launched", null], ["pending", "pendi
 }
 raw.close();
 
-const { openDb } = await import("../src/server/db.ts");
+const { closeDb, openDb } = await import("../src/server/db.ts");
 const store = await import("../src/server/residents/store.ts");
 
 test("an upgraded database preserves Phase 1 runs and gains loop tables with the idempotency key enforced", () => {
@@ -62,7 +66,8 @@ test("Phase 1 run rows receive defaults and only a launched live run is adopted 
   const { ResidentProfileRevisionSchema } = await import("../src/shared/residents.ts");
   store.createResidentProfile({ id: "old-profile", at: 1, settings: ResidentProfileRevisionSchema.parse({ identity: { name: "Old profile" }, persona: { personaId: "p" } }) });
   for (const id of ["live", "pending", "failed", "ended"]) {
-    const run = store.getResidentRun(id)!.run;
+    const { run, sharedInstructions } = store.getResidentRun(id)!;
+    assert.equal(sharedInstructions, "", "an older run never gains instructions it did not launch with");
     assert.equal(run.iteration, 0); assert.equal(run.lastSeq, 0); assert.equal(run.nextWakeAt, null);
     assert.equal(run.settings.loop.delaySeconds, 300);
     store.adoptResidentLaunch(id, 100); store.adoptResidentLaunch(id, 200);
@@ -87,6 +92,7 @@ test("Phase 1 rows upgrade with null workspace markers and keep their pinned rev
   closeDb();
   // Exact Phase 1 table shapes, with real existing rows rather than an empty upgrade.
   const phase1 = new DatabaseSync(join(home, "harness.db"));
+  withoutCostSummary(phase1);
   phase1.exec("ALTER TABLE tasks DROP COLUMN workspace_kind; ALTER TABLE resident_runs DROP COLUMN workspace_dir; PRAGMA user_version = 9;");
   phase1.close();
   const backupRoot = join(home, "backups", "database");
@@ -106,6 +112,9 @@ test("Phase 1 rows upgrade with null workspace markers and keep their pinned rev
   assert.equal(task.workspaceKind, null);
   assert.equal(task.repoRoot, "/existing/repo");
   assert.equal(taskHasRepository(task), true);
+  assert.equal(db.prepare("SELECT retained_messages FROM resident_runs WHERE id = 'phase1-run'").get()!.retained_messages, null);
+  assert.equal(db.prepare("SELECT mcp_return_count FROM resident_runs WHERE id = 'phase1-run'").get()!.mcp_return_count, null);
+  assert.ok(db.prepare("SELECT 1 FROM pragma_table_info('pending_turns') WHERE name = 'resident_exhaustion'").get());
   const run = store.getResidentRun("phase1-run")!;
   assert.equal(run.run.workspaceDir, null);
   assert.equal(run.run.launchState, "launched");

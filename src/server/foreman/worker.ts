@@ -1,3 +1,5 @@
+import { sessionSpendContext, type LlmSpendContext } from "@shared/llm-spend.ts";
+import "../service-bundle-watch.ts";
 import { isActiveTask } from "@shared/task-status.ts";
 import { isLocalPlanningTask } from "@shared/task.ts";
 import {
@@ -14,14 +16,13 @@ import type {
   PromptedRecoveryClaim,
 } from "@shared/protocol.ts";
 import {
-  INTENT_MAX,
   PROMPTED_DECISION_GAPS_MAX,
   PROMPTED_DECISION_GAP_DETAIL_MAX,
   PROMPTED_DECISION_GAP_ID_MAX,
   PROMPTED_DECISION_GAP_PATH_MAX,
   PROMPTED_DECISION_SUMMARY_MAX,
 } from "@shared/protocol.ts";
-import { taskCompletionContract } from "@shared/task-completion.ts";
+import { taskCompletionContract, workflowEvidenceRegistrationRequired } from "@shared/task-completion.ts";
 import { planPublicationStillCurrent, promptedWrapupPlanPublication, withPlanPublicationGuard } from "./plan-publication.ts";
 import { recordCompletionDecision } from "./decision-log.ts";
 import type {
@@ -37,18 +38,20 @@ import type {
   TranscriptMessage,
   WorkItem,
 } from "@shared/types.ts";
-import { noteAwaitsYou } from "@shared/foreman.ts";
 import { shipRecoveryMarker } from "@shared/ship-recovery.ts";
+import type { ProviderModelCatalogIds } from "@shared/model.ts";
 import { activePaneDialog, reportBucket, settledIdle } from "@shared/session.ts";
 import {
   ForemanClient,
   WrapupAnswerError,
+  describeWrapupWriteFailure,
   foremanClaudeTransportFallback,
   foremanCodexTransportFallback,
   foremanGeminiTransportFallback,
   flushPendingSpend,
   loadSpendOutbox,
   sweepSpendOutbox,
+  withForemanLiveSettlement,
 } from "./client.ts";
 import { setLlmSpendSink } from "../llm/spend.ts";
 import { ForemanHealthTracker, ForemanHealthPublisher } from "./health.ts";
@@ -85,6 +88,7 @@ import {
   hasPane,
   inFlightItem,
   planFromVerify,
+  queueDrained,
   reconcileGaps,
   tickTargets,
 } from "./queue-machine.ts";
@@ -112,7 +116,6 @@ import {
   advanceFollowupMark,
   decideReviewFollowup,
   foremanSettleMs,
-  followupPrs,
   heldFindingsCount,
   heldSkipReason,
   reviewFollowupPrs,
@@ -129,7 +132,8 @@ import { BacklogPlannerCircuit } from "./planner-circuit.ts";
 import { verifyItem } from "./queue-verify.ts";
 import type { RegisteredEvidenceInput, RegisteredEvidenceItem } from "./queue-prompt.ts";
 import type { StandardsBundle } from "../standards.ts";
-import { DEFAULT_LLM_RUNNER_ID, llmRunner } from "../llm/index.ts";
+import { configureLlmAdmission, DEFAULT_LLM_RUNNER_ID, llmRunner } from "../llm/index.ts";
+import { LiveRunDraining } from "../live-run.ts";
 import { configureClaudeRunnerTransport } from "../llm/claude.ts";
 import { configureCodexRunnerTransport } from "../llm/codex.ts";
 import { configureGeminiRunnerTransport } from "../llm/gemini.ts";
@@ -149,20 +153,28 @@ import {
   tryWorkflowCompletionClaim,
 } from "./workflow-claim.ts";
 import { operatorAnswersDigest } from "../workflows/operator-answers.ts";
-import { automaticWrapupBlock, diffChangedPaths as changedPaths, diffReviewPaths } from "./wrapup-eligibility.ts";
+import {
+  automaticWrapupBlock,
+  diffChangedPaths as changedPaths,
+  diffReviewPaths,
+  kindRequiresExplicitWorkflow,
+} from "./wrapup-eligibility.ts";
 import type { AutomaticWrapupBlock } from "./wrapup-eligibility.ts";
 import { runPipelineTriage } from "./pipeline-triage.ts";
 import { reviewShipRecovery } from "./ship-recovery-review.ts";
-import { draftProposedIntent } from "./intent-draft.ts";
-import { EDITABLE_INTENT_FLAG_ID } from "@shared/feature-flag-registry.ts";
+import { draftProposedIntent, intentDraftFallback } from "./intent-draft.ts";
+import { EDITABLE_INTENT_FLAG_ID, WORKFLOW_AUTO_SUBMIT_FLAG_ID } from "@shared/feature-flag-registry.ts";
+import { unstartedAdmitsChat, type WorkflowUnstartedView } from "@shared/workflow-unstarted.ts";
 import { resolveFeatureFlag } from "@shared/feature-flags.ts";
 import type { IntentMismatchTrigger } from "@shared/intent.ts";
 import {
   decideImmediateHeldGapDelivery,
+  recoveryPr,
   decideShipShepherd,
   intentMismatchGate,
   shipRecoveryBrief,
   takesShipRecovery,
+  shipRecoveryHumanOwnsSession,
 } from "./ship-shepherd.ts";
 import type {
   ShipRecoveryDeliveryOutcome,
@@ -276,7 +288,7 @@ function observeModel<T>(
 ): Promise<T> {
   const runner = roleRunnerIds[role];
   return workerHealth.observe({
-    operation, runner, model: resolveForemanModel(role, cfg, process.env, runner, codexModelIds).id, session,
+    operation, runner, model: resolveForemanModel(role, cfg, process.env, runner, providerModelIds).id, session,
   }, run);
 }
 /** Per-session cooldown so a flapping marker can't trigger back-to-back reviews. */
@@ -394,6 +406,7 @@ function noteDecisionLogWrite(error: string | null): void {
 const WORKER_ID = `${process.pid}-${randomUUID().slice(0, 8)}`;
 /** Whether we currently hold the worker lease. Owned by the renewal timer. */
 let isLeader = false;
+let foremanDraining = false;
 
 /**
  * Renew the lease on a BACKGROUND TIMER, not from the loop. This is the
@@ -415,6 +428,7 @@ function startLeaseRenewal(client: ForemanClient): void {
     // A daemon we cannot reach means we CANNOT claim leadership: assuming it
     // because the ask failed is exactly how two workers end up draining the queue.
     isLeader = r?.leader ?? false;
+    if (r) foremanDraining = r.liveRun === "draining";
     if (was && !isLeader) log("lost the lease - standing by");
     if (!was && isLeader) log("acquired the lease - this worker is the leader");
     // A heartbeat republishes even unchanged diagnostics after a daemon restart.
@@ -424,11 +438,21 @@ function startLeaseRenewal(client: ForemanClient): void {
   setInterval(() => void beat(), LEASE_RENEW_MS).unref?.();
 }
 
+async function runAdmittedForemanWork<T>(client: ForemanClient, run: (signal?: AbortSignal) => Promise<T>): Promise<T> {
+  try {
+    return await client.runWithLiveAdmission(WORKER_ID, run);
+  } catch (error) {
+    if (error instanceof LiveRunDraining) foremanDraining = true;
+    throw error;
+  }
+}
+
 async function main(): Promise<void> {
   // A standalone Foreman has no Electron parent to enrich its environment. Initialize the
   // same contract before any model runner can resolve or launch an agent CLI.
   await initializeExecutableEnvironment();
   const client = new ForemanClient();
+  configureLlmAdmission((run) => runAdmittedForemanWork(client, run));
   healthPublisher = new ForemanHealthPublisher(workerHealth, async (snapshot) => {
     if (!isLeader) throw new Error("not the Foreman leader");
     await client.reportHealth(WORKER_ID, snapshot);
@@ -504,7 +528,7 @@ async function main(): Promise<void> {
     // Before the role resolution below, which walks past any provider missing from it.
     if (llmSelection) {
       availableRunners = llmSelection.availableRunners;
-      codexModelIds = llmSelection.codexModelIds;
+      providerModelIds = llmSelection.providerModelIds;
     }
     // PER ROLE. The app-wide rung is whatever the daemon last told us; the two above it -
     // the role's own provider and Foreman's group-level one - are read straight off the
@@ -523,7 +547,7 @@ async function main(): Promise<void> {
     ) as Record<ForemanModelRole, LlmRunnerId>;
     for (const role of FOREMAN_MODEL_ROLES) {
       const runner = roleRunnerIds[role];
-      const model = resolveForemanModel(role, cfg, process.env, runner, codexModelIds).id;
+      const model = resolveForemanModel(role, cfg, process.env, runner, providerModelIds).id;
       workerHealth.useModel(role, runner, model);
       if (role === "review") workerHealth.useModel("ship-recovery", runner, model);
     }
@@ -549,17 +573,17 @@ async function main(): Promise<void> {
     // workers double-answering a needs-you prompt is a real harm too, and
     // pendingStillLive narrows that window without closing it (both can pass the
     // re-check and then both send).
-    if (!isLeader) {
+    if (!isLeader || foremanDraining) {
       await sleep(IDLE_MS);
       continue;
     }
 
     // Once per pass, over HTTP like every other read: the worker never opens SQLite. An unread
     // flag is off, which is today's behaviour.
+    const flags = await client.featureFlags().catch(() => null);
     const previews: PassPreviews = {
-      editableIntent: await client.featureFlags()
-        .then((flags) => flags !== null && resolveFeatureFlag(EDITABLE_INTENT_FLAG_ID, flags))
-        .catch(() => false),
+      editableIntent: flags !== null && resolveFeatureFlag(EDITABLE_INTENT_FLAG_ID, flags),
+      workflowAutoSubmit: flags !== null && resolveFeatureFlag(WORKFLOW_AUTO_SUBMIT_FLAG_ID, flags),
     };
 
     let targets: Session[] = [];
@@ -596,12 +620,14 @@ async function main(): Promise<void> {
     // exactly backwards: the pass where the whole fleet is quiet is the pass most likely
     // to have capacity to launch into.
     try {
-      if (await workerHealth.observe({ operation: "autopilot" }, () => runBacklogAutopilot(client, cfg))) advanced = true;
+      if (await workerHealth.observe({ operation: "autopilot" }, () =>
+        withForemanLiveSettlement(() => runBacklogAutopilot(client, cfg)))) advanced = true;
     } catch (err) {
-      log(`backlog autopilot failed (${String(err)})`);
+      if (!(err instanceof LiveRunDraining)) log(`backlog autopilot failed (${String(err)})`);
     } finally {
       await publishBacklogPlannerHealth(client);
     }
+    if (foremanDraining) continue;
 
     // A fleet-level loop over external engine halts. The Conductor switch is independent of
     // backlog autopilot, but the worker lease and Foreman's own master switch still gate it.
@@ -636,11 +662,23 @@ async function main(): Promise<void> {
     // ownership/current-state check immediately before delivery and remains unknown on a
     // lost response, so a worker restart cannot turn uncertainty into a double-send.
     try {
-      const recovered = await workerHealth.observe({ operation: "ship-recovery" }, () => runShipShepherd(client, cfg, nudgedThisPass, previews));
+      const recovered = await workerHealth.observe({ operation: "ship-recovery" }, () =>
+        withForemanLiveSettlement(() => runShipShepherd(client, cfg, nudgedThisPass, previews)));
       for (const id of recovered) nudgedThisPass.add(id);
       if (recovered.size > 0) advanced = true;
     } catch (err) {
-      log(`pre-PR ship recovery failed (${String(err)})`);
+      if (!(err instanceof LiveRunDraining)) log(`pre-PR ship recovery failed (${String(err)})`);
+    }
+
+    // Beside the shepherd, the unstarted-workflow net's due-time pass: a bound workflow whose
+    // countdown ran out is submitted through the daemon's claim route, which re-checks everything
+    // and wins only the record the shepherd's send armed. It never types into a pane.
+    try {
+      const submitted = await workerHealth.observe({ operation: "ship-recovery" }, () => runUnstartedAutoSubmit(client, cfg, previews, nudgedThisPass));
+      for (const id of submitted) nudgedThisPass.add(id);
+      if (submitted.size > 0) advanced = true;
+    } catch (err) {
+      log(`unstarted-workflow auto-submit failed (${String(err)})`);
     }
 
     if (targets.length === 0) {
@@ -659,11 +697,13 @@ async function main(): Promise<void> {
       } catch {
         break;
       }
-      if (!cfg.enabled || !isLeader) break;
+      if (!cfg.enabled || !isLeader || foremanDraining) break;
 
       try {
-        if (await workerHealth.observe({ operation: "session", session }, () => processTarget(client, cfg, session, reviews, nudgedThisPass, previews))) advanced = true;
+        if (await workerHealth.observe({ operation: "session", session }, () =>
+          withForemanLiveSettlement(() => processTarget(client, cfg, session, reviews, nudgedThisPass, previews)))) advanced = true;
       } catch (err) {
+        if (err instanceof LiveRunDraining) break;
         log(`error processing ${session.name} (${session.id}): ${String(err)}`);
       }
       await sleep(BETWEEN_MS);
@@ -756,7 +796,7 @@ async function syncBacklogPlanner(
   cfg: ForemanConfig,
   runner: LlmRunnerId,
 ): Promise<void> {
-  const identity = { runner, model: backlogModel(cfg, runner, codexModelIds) };
+  const identity = { runner, model: backlogModel(cfg, runner, providerModelIds) };
   const changed = backlogPlanner.setIdentity(identity);
   if (changed === "changed") {
     lastBacklogNote = "";
@@ -1015,7 +1055,7 @@ async function runBacklogAutopilot(client: ForemanClient, cfg: ForemanConfig): P
   recentlyActed.set(action.task.id, now);
   const r = await client.dispatchTask(
     action.task.id,
-    cfg.backlogDefaultModel[action.task.agent],
+    cfg.backlogDefaultModel[action.task.agent] ?? null,
   );
   if (!r.ok) {
     if (taskRefused(r.status)) recentlyActed.delete(action.task.id);
@@ -1480,10 +1520,87 @@ function recordConflictEscalation(
  */
 export interface PassPreviews {
   editableIntent: boolean;
+  /**
+   * The `foreman-workflow-auto-submit` preview: the unstarted-workflow net's continuation and its
+   * due-time submit. Absent is off.
+   */
+  workflowAutoSubmit?: boolean;
 }
 
 /** Every preview off: today's behaviour, for a caller that read no flags. */
-export const PREVIEWS_OFF: PassPreviews = Object.freeze({ editableIntent: false });
+export const PREVIEWS_OFF: PassPreviews = Object.freeze({ editableIntent: false, workflowAutoSubmit: false });
+
+/** The unstarted-workflow views by session, for one pass. */
+export type UnstartedViews = ReadonlyMap<string, WorkflowUnstartedView>;
+
+const NO_UNSTARTED_VIEWS: UnstartedViews = new Map();
+
+/**
+ * Read the daemon's unstarted-workflow views once, when the net can act at all: the preview on and
+ * the setting on. Any failed read is no views, which sends no continuation and claims nothing.
+ */
+async function readUnstartedViews(
+  client: ForemanClient,
+  cfg: Pick<ForemanConfig, "autoSubmitUnstartedWorkflows">,
+  previews: PassPreviews,
+): Promise<UnstartedViews> {
+  if (!previews.workflowAutoSubmit || cfg.autoSubmitUnstartedWorkflows === false) return NO_UNSTARTED_VIEWS;
+  const views = await client.workflowUnstartedViews().catch(() => null);
+  if (!views || views === "disabled") return NO_UNSTARTED_VIEWS;
+  return new Map(views.map((view) => [view.sessionId, view]));
+}
+
+/**
+ * Submit every bound workflow whose countdown ran out, once, through the daemon's claim route.
+ *
+ * The view is advisory: it picks which sessions to ask about. The daemon recomputes the
+ * classification, re-reads Foreman's authority, the flag, the setting and the Hold, requires the
+ * session settled idle, and wins only an `armed` record, so a replay after a lost response
+ * answers with the run it already started. A refusal is logged once per session, episode,
+ * generation and code, because the next pass asks again.
+ */
+async function runUnstartedAutoSubmit(
+  client: ForemanClient,
+  cfg: ForemanConfig,
+  previews: PassPreviews,
+  alreadyTouched: ReadonlySet<string>,
+): Promise<Set<string>> {
+  const submitted = new Set<string>();
+  if (cfg.mode !== "live") return submitted;
+  const views = await readUnstartedViews(client, cfg, previews);
+  const now = Date.now();
+  for (const view of views.values()) {
+    const result = view.result;
+    if (!result || alreadyTouched.has(view.sessionId)) continue;
+    if (result.mode !== "auto" || !result.armed || result.heldAt !== null || result.dueAt === null || result.dueAt > now) continue;
+    const expected = {
+      bindingId: result.bindingId,
+      workflowVersionId: result.workflowVersionId,
+      episodeKey: result.episodeKey,
+      generation: result.generation,
+    };
+    const claimed = await client.claimUnstartedWorkflow(view.sessionId, expected);
+    const key = `${view.sessionId}:${result.episodeKey}:${result.generation}`;
+    if (claimed.ok) {
+      unstartedRefusalsLogged.delete(key);
+      submitted.add(view.sessionId);
+      log(`${view.sessionId}: auto-submitted ${result.workflowName} v${result.workflowVersion} (${result.cause}), run ${claimed.runId}${claimed.idempotent ? " (already started)" : ""}`);
+      continue;
+    }
+    const code = claimed.code ?? `http_${claimed.status}`;
+    if (unstartedRefusalsLogged.get(key) !== code) {
+      unstartedRefusalsLogged.set(key, code);
+      log(`${view.sessionId}: unstarted-workflow auto-submit refused (${code}: ${claimed.error})`);
+    }
+  }
+  for (const key of unstartedRefusalsLogged.keys()) {
+    if (!views.has(key.slice(0, key.indexOf(":")))) unstartedRefusalsLogged.delete(key);
+  }
+  return submitted;
+}
+
+/** The last refusal code logged per session, episode and generation, so a repeated refusal logs once. */
+const unstartedRefusalsLogged = new Map<string, string>();
 
 /** One gap as a card line: its path, when it names one, and what is missing. */
 function intentGapLine(gap: { path?: string | null; detail: string }): string {
@@ -1492,7 +1609,9 @@ function intentGapLine(gap: { path?: string | null; detail: string }): string {
 
 /**
  * Draft a replacement intent and file Foreman's mismatch card for the episode `intent` names. A
- * failed draft files the card with the current intent in the box rather than losing the question.
+ * draft that leaves the intent's wording as it is, and a failed draft (which falls back to the
+ * current intent), have nothing to offer: the daemon refuses to file that card, so the operator is
+ * not asked and the next verification that finds the intent stale drafts again.
  * `asked` when the operator now has a card for the conversation: this one, or one the daemon says is
  * already open. `unknown` when the daemon never answered, so the card may have been stored: the
  * caller holds, and a later pass reads the state. Any other refusal changes nothing and returns
@@ -1513,9 +1632,15 @@ async function fileIntentMismatchCard(
     reason,
     gaps,
     transcript,
-  }, ...roleModelOptions(cfg, "review")));
+  }, ...roleModelOptions(cfg, "review", session)));
   if (drafted.kind === "failed") {
-    log(`${session.name}: could not draft a replacement intent (${drafted.reason}); the card offers the current intent`);
+    log(`${session.name}: could not draft a replacement intent (${drafted.reason}); with no new wording to offer, the daemon files no card`);
+  }
+  // The fallback for a failed draft is the current intent, for which the daemon files no card.
+  const proposedIntent = drafted.kind === "draft" ? drafted.proposedIntent : intentDraftFallback(intent.objective);
+  if (proposedIntent === null) {
+    log(`${session.name}: intent mismatch card not filed (the current intent cut to fit would lift the operator's handoff hold)`);
+    return "not-asked";
   }
   const filing = await client.fileIntentMismatch(session.id, {
     expectedIntent: intent,
@@ -1523,8 +1648,7 @@ async function fileIntentMismatchCard(
     // The filing refuses a blank reason or gap line, so a verdict that left one blank still files.
     reason: oneLine(reason, 2_000) || "Foreman's verifier found the work and the intent apart.",
     gaps: gaps.filter((line) => line.trim() !== "").slice(0, 10),
-    // The fallback is the current intent, cut to what the card's box and Accept can hold.
-    proposedIntent: drafted.kind === "draft" ? drafted.proposedIntent : intent.objective.trim().slice(0, INTENT_MAX),
+    proposedIntent,
   });
   if (filing.kind === "filed") {
     log(`${session.name}: asked the operator whether the intent is out of date (${trigger}, review ${filing.reviewId})`);
@@ -1570,7 +1694,7 @@ async function heldGapDeliveryProceeds(
 }
 
 /**
- * Keep eligible invited ship sessions moving only until their first task-owned PR.
+ * Pre-PR shepherd and immediate held-gap delivery on either side of publication.
  *
  * The pure policy decides from one observation. The daemon then repeats that decision and
  * compare-and-sets the exact attempt before this process types, so this worker is only the
@@ -1587,6 +1711,7 @@ interface ShipRecoveryCandidate {
   diff: SessionDiff;
   decision: Exclude<ShipShepherdDecision, { kind: "skip" }>;
   workflowEvidenceEligible: boolean;
+  artifactAggregateBlocked?: boolean;
 }
 
 /** Resolve the worker's advisory recovery snapshot through one shared set of reads. */
@@ -1596,9 +1721,16 @@ async function resolveShipRecoveryCandidate(
   session: Session,
   sessions: Session[],
   deliveryRoute: ShipRecoveryDeliveryRoute,
+  /** The pass's unstarted-workflow views; empty when the net is off. */
+  views: UnstartedViews = NO_UNSTARTED_VIEWS,
+  onSkip?: (why: string) => void,
 ): Promise<ShipRecoveryCandidate | null> {
+  const skip = (why: string): null => {
+    onSkip?.(why);
+    return null;
+  };
   const task = session.task;
-  if (!task) return null;
+  if (!task) return skip("task no longer bound");
   // A plan qualifies only while its `foreman_complete` workflow is still waiting on Foreman's
   // claim. The ownership read is live, and a failed read holds: it never becomes permission.
   let planStartsWorkflow = false;
@@ -1606,7 +1738,10 @@ async function resolveShipRecoveryCandidate(
     const publication = await client.planPublicationContext(session.id).catch(() => null);
     planStartsWorkflow = planStartsWorkflowOnCompletion(task, publication);
   }
-  if (!takesShipRecovery(task.kind, planStartsWorkflow)) return null;
+  const unstarted = views.get(session.id) ?? null;
+  if (!takesShipRecovery(task.kind, planStartsWorkflow) && !unstartedAdmitsChat(task.kind, unstarted?.autoBound ?? false)) {
+    return skip("task is no longer eligible");
+  }
 
   // Queue and Workflow are durable owners outside the card snapshot. Failure to read
   // either holds this candidate: missing evidence can never become permission to type.
@@ -1616,13 +1751,13 @@ async function resolveShipRecoveryCandidate(
     client.goal(session.id).catch(() => null),
     client.workflowEvidence(session.id).catch(() => null),
   ]);
-  if (queue === undefined || queue === null || workflowRuns === undefined || !evidence) return null;
+  if (!queue || !workflowRuns || !evidence) return skip("queue, workflow ownership or evidence unavailable");
 
   // Diff errors also hold. Treating "could not inspect" as empty would route a dirty,
   // ambiguous checkout into the structural empty instruction and erase the only branch
   // that requires judgment.
   const diff = await client.diff(session.id).catch(() => null);
-  if (!diff?.ok) return null;
+  if (!diff?.ok) return skip("checkout diff unavailable");
 
   const previous = continuationSource(goal);
   const input = {
@@ -1630,25 +1765,25 @@ async function resolveShipRecoveryCandidate(
     session,
     queue,
     episodeKey: resolvedSessionIntent(goal)?.episodeKey ?? null,
-    humanOwnsSession:
-      reportBucket(session, sessions) === "needs-you"
-      || Boolean(session.note && noteAwaitsYou(session.note.disposition)),
+    humanOwnsSession: shipRecoveryHumanOwnsSession(session, sessions),
     workflowOwnsSession: activeWorkflowOwnsSession(workflowRuns),
     workflowEvidenceEligible: evidence.registrationEligible,
-    hasTaskOwnedOpenPr: followupPrs(session).length > 0,
+    artifactAggregateBlocked: evidence.artifactAggregateBlocked,
     planStartsWorkflowOnCompletion: planStartsWorkflow,
     diffHasChanges: diff.filesChanged > 0 || diff.insertions > 0 || diff.deletions > 0,
     featureEnabled: cfg.keepShipTasksMoving,
     mayActLive: foremanMayActLive(cfg, session.cwd, session.repoRoot),
     recoveryMinutes: cfg.shipRecoveryMinutes,
+    unstarted,
     now: Date.now(),
   };
   const decision = deliveryRoute === "immediate-held"
     ? decideImmediateHeldGapDelivery(input)
     : decideShipShepherd(input);
-  return decision.kind === "skip" ? null : {
+  return decision.kind === "skip" ? skip(decision.why) : {
     session, task, queue, diff, decision,
     workflowEvidenceEligible: evidence.registrationEligible,
+    artifactAggregateBlocked: evidence.artifactAggregateBlocked,
   };
 }
 
@@ -1661,6 +1796,7 @@ async function runShipShepherd(
   const touched = new Set<string>();
   const sessions = await client.sessions().catch(() => null);
   if (!sessions) return touched;
+  const views = await readUnstartedViews(client, cfg, previews);
   const liveNoteKeys = new Set(sessions.map(noteKeyOf));
   for (const [key, failure] of shipRecoveryReviewFailures) {
     if (!liveNoteKeys.has(failure.noteKey)) shipRecoveryReviewFailures.delete(key);
@@ -1677,6 +1813,7 @@ async function runShipShepherd(
       session,
       sessions,
       "shepherd",
+      views,
     );
     if (!candidate) continue;
     const { task, queue, diff } = candidate;
@@ -1717,9 +1854,10 @@ async function runShipShepherd(
               standardsTruncated: standards.truncated,
               completionContract: taskCompletionContract(task.kind, task.planPolicy?.storage)!,
               workflowEvidenceEligible: candidate.workflowEvidenceEligible,
+              artifactAggregateBlocked: candidate.artifactAggregateBlocked,
               idleMinutes: (Date.now() - (session.lastActivity ?? session.firstSeen)) / 60_000,
               priorRecoverySummary: queue?.promptedRecovery?.payloadSummary ?? null,
-            }, ...roleModelOptions(cfg, "review")), "ship-recovery");
+            }, ...roleModelOptions(cfg, "review", session)), "ship-recovery");
             if (reviewed.kind === "failed") {
               reviewFailure = reviewed.reason;
             } else if (reviewed.verdict.action === "escalate") {
@@ -1804,8 +1942,10 @@ async function deliverShipRecovery(
     600,
   );
   const claim = recoveryClaim(task.id, queue.noteKey, decision, summary, deliveryRoute);
+  const postPr = claim.postPr;
+  const label = postPr ? `post-PR hold generation=${claim.generation}` : "pre-PR recovery";
   const claimedQueue = await client.claimShipRecovery(session.id, claim).catch((err) => {
-    log(`${session.name}: pre-PR recovery claim refused (${String(err)})`);
+    log(`${session.name}: ${label} ${postPr ? "skipped: " : ""}claim refused (${String(err)})`);
     return null;
   });
   if (!claimedQueue) return touched;
@@ -1825,7 +1965,7 @@ async function deliverShipRecovery(
   // injection. Embedded sessions have no pane token: their supervisor handle is the
   // reachable channel, so pane identity is conditional just as it is for queue delivery.
   // Since the claim is already unknown, aborting here must positively release it. A
-  // later pass retries the same identity rather than spending an attempt that sent none.
+  // later pre-PR pass can retry the same identity. A post-PR hold gets no second try.
   const [freshCfg, freshSessions] = await Promise.all([
     client.getConfig().catch(() => null),
     client.sessions().catch(() => null),
@@ -1836,6 +1976,7 @@ async function deliverShipRecovery(
     : null;
   const freshQueue = fresh ? await client.queue(fresh.id).catch(() => null) : null;
   const freshEvidence = fresh ? await client.workflowEvidence(fresh.id).catch(() => null) : null;
+  const freshPr = fresh ? recoveryPr(fresh) : null;
   const settleMs = deliveryRoute === "immediate-held"
     ? 0
     : (freshCfg?.shipRecoveryMinutes ?? 0) * 60_000;
@@ -1847,6 +1988,7 @@ async function deliverShipRecovery(
     || !freshQueue
     || !freshEvidence
     || freshEvidence.registrationEligible !== candidate.workflowEvidenceEligible
+    || freshEvidence.artifactAggregateBlocked !== candidate.artifactAggregateBlocked
     || !isLeader
     || !freshCfg.enabled
     || !freshCfg.keepShipTasksMoving
@@ -1856,10 +1998,10 @@ async function deliverShipRecovery(
     || !fresh.hooksSeen
     || !hasPane(fresh)
     || (paneKeyOf(session) !== null && paneKeyOf(fresh) !== paneKeyOf(session))
-    || reportBucket(fresh, freshSessions) === "needs-you"
-    || Boolean(fresh.note && noteAwaitsYou(fresh.note.disposition))
+    || shipRecoveryHumanOwnsSession(fresh, freshSessions)
     || activeWorkflowOwnsSession(freshRuns)
-    || followupPrs(fresh).length > 0
+    || freshPr?.refusal
+    || freshPr?.url !== postPr?.url
     || fresh.pendingTurns.length > 0
     || freshQueue.items.length > 0
     || freshQueue.promptedRecovery?.marker !== claim.marker
@@ -1871,6 +2013,14 @@ async function deliverShipRecovery(
     || !settledIdle(fresh, Date.now(), settleMs)
     || !foremanMayActLive(freshCfg, fresh.cwd, fresh.repoRoot)
   ) {
+    if (postPr) {
+      const why = freshPr?.refusal ?? (freshPr?.url !== postPr.url ? "pull request changed"
+        : !freshRuns ? "workflow ownership unavailable"
+        : activeWorkflowOwnsSession(freshRuns) ? "an active workflow owns the session"
+        : fresh?.state !== "idle" || fresh.workCycle?.active ? "session busy"
+        : "delivery eligibility changed after claim");
+      log(`${session.name}: ${label} skipped: ${why}`);
+    }
     await releaseShipRecovery(client, session.id, claim);
     await recordShipRecovery(client, session, decision, {
       delivery: "confirmed undelivered",
@@ -1881,7 +2031,7 @@ async function deliverShipRecovery(
   }
 
   try {
-    await client.inject(fresh.id, payload!);
+    await client.inject(fresh.id, payload!, undefined, undefined, postPr ? claim.marker : undefined);
   } catch (err) {
     const confirmedUndelivered = err instanceof InjectError && !err.mayHaveLanded;
     if (confirmedUndelivered) {
@@ -1895,7 +2045,8 @@ async function deliverShipRecovery(
       detail: payload!,
       sentText: null,
     });
-    log(`${fresh.name}: pre-PR recovery delivery failed (${String(err)})`);
+    const outcome = postPr ? (confirmedUndelivered ? "skipped" : "delivery unknown") : "delivery failed";
+    log(`${fresh.name}: ${label} ${outcome} (${String(err)})`);
     return touched;
   }
 
@@ -1912,7 +2063,8 @@ async function deliverShipRecovery(
     detail: payload!,
     sentText: payload!,
   });
-  log(`${fresh.name}: sent pre-PR recovery attempt ${decision.attempt}/3 (${reasonLabel(decision.reason)})`);
+  log(postPr ? `${fresh.name}: ${label} sent (${postPr.fingerprint})`
+    : `${fresh.name}: sent pre-PR recovery attempt ${decision.attempt}/3 (${reasonLabel(decision.reason)})`);
   return touched;
 }
 
@@ -2018,6 +2170,7 @@ function recoveryClaim(
     reason: decision.reason,
     attempt: decision.attempt,
     marker: decision.marker,
+    ...(decision.kind === "recover" && decision.postPr ? { postPr: decision.postPr } : {}),
     payloadSummary,
     deliveryRoute,
   };
@@ -2045,13 +2198,15 @@ async function recordShipRecovery(
   },
   options: { requireDurableNote?: boolean } = {},
 ): Promise<void> {
-  const attempt = decision.kind === "escalate" ? "escalation" : `attempt ${decision.attempt}/3`;
+  const postPr = decision.kind === "recover" && decision.postPr;
+  const attempt = postPr ? "one-shot relay" : decision.kind === "escalate" ? "escalation" : `attempt ${decision.attempt}/3`;
+  const label = postPr ? "Post-PR hold" : "Pre-PR recovery";
   const quietMinutes = Math.max(
     0,
     Math.floor((Date.now() - (session.lastActivity ?? session.firstSeen)) / 60_000),
   );
-  const next = recoveryNextLabel(decision, result.delivery);
-  const purpose = `Pre-PR ship recovery: ${reasonLabel(decision.reason)}, ${attempt}, ${result.delivery}, ${next}.`;
+  const next = postPr ? "no retry" : recoveryNextLabel(decision, result.delivery);
+  const purpose = `${postPr ? label : "Pre-PR ship recovery"}: ${reasonLabel(decision.reason)}, ${attempt}, ${result.delivery}, ${next}.`;
   // Keep this presentation rule in the shepherd's pure helper, independently testable
   // from worker orchestration: it decides whether an already-delivered instruction is
   // printed to the operator a second time.
@@ -2076,7 +2231,7 @@ async function recordShipRecovery(
       disposition,
       lastAction: result.delivery === "delivered"
         ? `Sent bounded ${reasonLabel(decision.reason)} recovery ${attempt}`
-        : `Pre-PR recovery ${result.delivery}`,
+        : `${label} ${result.delivery}`,
       handledMarker: decision.marker,
     });
   } catch (err) {
@@ -2087,7 +2242,8 @@ async function recordShipRecovery(
     marker: decision.marker,
     situation: "ship-recovery",
     surface: "terminal",
-    question: `Keep managed task moving before its first pull request: ${reasonLabel(decision.reason)}.`,
+    question: postPr ? "Relay held completion gaps on an open pull request."
+      : `Keep managed task moving before its first pull request: ${reasonLabel(decision.reason)}.`,
     pane: null,
     purpose,
     brief,
@@ -2098,7 +2254,7 @@ async function recordShipRecovery(
     triageReason: null,
     skipReason: null,
     disposition,
-    lastAction: `Pre-PR recovery ${result.delivery}`,
+    lastAction: `${label} ${result.delivery}`,
     sentText: result.sentText,
     sentOption: null,
     sentBy: result.delivery === "delivered" ? "foreman" : null,
@@ -2123,6 +2279,7 @@ function reasonLabel(reason: Exclude<ShipShepherdDecision, { kind: "skip" }>["re
     case "idle_ambiguous": return "ambiguous idle checkout";
     case "direct_handoff_missing_pr": return "missing direct-handoff PR";
     case "verification_failed": return "verification failure";
+    case "workflow_unstarted": return "unstarted bound workflow";
   }
 }
 
@@ -2159,6 +2316,96 @@ async function sweepOrphanedQueues(client: ForemanClient): Promise<void> {
 }
 
 /**
+ * Whether an active Foreman Complete binding stands in for this session's explicit Workflow
+ * (`AutomaticWrapupInput.automaticBinding`).
+ *
+ * The console bind chip attaches a binding in the workflow store and never writes
+ * `task.workflowId`, so a chip-bound chat or resident task reads as "no explicit Workflow"
+ * from the task row alone and was retired as human-ended before its Workflow could start.
+ * The daemon's publication-ownership answer is the one place that sees the binding, and it
+ * is the same read the plan path already makes.
+ *
+ * Answers `bound: false` without a read for every kind that does not need one, and for a task
+ * that already selected a Workflow, so only an unselected chat or resident pays for the request.
+ * Answers `unreadable` with its reason when ownership cannot be read: the daemon's own reason for
+ * a paused, orphaned or unreadable binding, or the failed request's error. Those need different
+ * fixes, so the reason is kept for the log. A `human_ended` block CONSUMES the completion, so
+ * every caller holds on `unreadable` and asks again next tick rather than retiring a completion
+ * whose binding might still own it.
+ */
+export type AutomaticBindingAnswer = { bound: boolean } | { unreadable: string };
+
+export async function automaticBindingFor(
+  client: Pick<ForemanClient, "planPublicationContext">,
+  session: Pick<Session, "id" | "task">,
+): Promise<AutomaticBindingAnswer> {
+  const task = session.task;
+  if (!task || !kindRequiresExplicitWorkflow(task.kind) || task.workflowId !== null) return { bound: false };
+  const read = await client.planPublicationContext(session.id).then(
+    (context) => ({ context }),
+    (error: unknown) => ({ error: error instanceof Error ? error.message : String(error) }),
+  );
+  if ("error" in read) return { unreadable: `the ownership read failed (${read.error})` };
+  if (read.context.owner === "unavailable") return { unreadable: read.context.reason };
+  return { bound: read.context.owner === "workflow" && read.context.triggerMode === "foreman_complete" };
+}
+
+/**
+ * Whether this session's active binding is a Foreman Complete one that a review-artifact retire
+ * would leave waiting (`PromptedCompletionDecision.bindingPending`), for any task kind. Null when
+ * the ownership read failed. A paused or orphaned binding answers false: it starts nothing either
+ * way, and its own ownership notice is how the operator learns about it.
+ */
+export async function bindingPendingFor(
+  client: Pick<ForemanClient, "planPublicationContext">,
+  session: Pick<Session, "id">,
+): Promise<boolean | null> {
+  const context = await client.planPublicationContext(session.id).catch(() => null);
+  if (!context) return null;
+  return context.owner === "workflow" && context.triggerMode === "foreman_complete";
+}
+
+/** True only for an answer that names an active Foreman Complete binding. */
+function boundAnswer(answer: AutomaticBindingAnswer): boolean {
+  return "bound" in answer && answer.bound;
+}
+
+/** The reason a binding answer could not be read, or null when it was. */
+function unreadableReason(answer: AutomaticBindingAnswer): string | null {
+  return "unreadable" in answer ? answer.unreadable : null;
+}
+
+/**
+ * Whether a direct-ship latch must prove, in the daemon's own write, that no binding owns the
+ * session.
+ *
+ * A chat or resident can reach direct shipping only through an explicit Workflow, and a chip
+ * binding is one. The worker's reads of that binding are observations, not locks: a binding
+ * attached after the last read would otherwise get the direct-ship instruction typed beside
+ * it. Sending `owner: "skill"` makes the consume statement refuse the latch whenever any
+ * non-archived binding exists for the note (`consumePromptedGeneration` in `db.ts`), so a
+ * refused write types nothing. Only the direct-ship write carries it: a held consume records
+ * no handoff and must not be refused for a binding.
+ */
+function directShipNeedsUnboundOwner(session: Pick<Session, "task">, plan: "auto-wrapup" | "hold"): boolean {
+  return plan === "auto-wrapup" && kindRequiresExplicitWorkflow(session.task?.kind);
+}
+
+/** Logs a held binding read once per completed generation rather than once per tick. */
+const bindingHolds = new PromptedHoldLog();
+
+function noteBindingHold(session: Session, live: readonly Session[], reason: string | null): void {
+  bindingHolds.retainOnly(new Set(live.map((s) => s.agentSessionId ?? s.id)));
+  const key = session.agentSessionId ?? session.id;
+  if (reason === null) {
+    bindingHolds.forget(key);
+    return;
+  }
+  if (!bindingHolds.shouldLog(key, session.workCycle?.generation ?? 0)) return;
+  log(`${session.name}: automatic wrap-up held - the workflow binding's ownership could not be read: ${reason}`);
+}
+
+/**
  * The evidence read a drained queue's completion takes before any card or Workflow claim.
  *
  * The pure machines catch durable task kind and explicit output contracts before reaching
@@ -2174,6 +2421,7 @@ export async function drainCompletionEvidence(
   cfg: Pick<ForemanConfig, "skipScoutWrapup" | "skipReviewArtifactWrapup">,
   session: Pick<Session, "id" | "task">,
   objective: string | null,
+  automaticBinding: boolean,
 ): Promise<{ diff: SessionDiff | null; transcriptAnchor: number | null; block: AutomaticWrapupBlock | null }> {
   const [diff, transcriptAnchor] = await Promise.all([
     client.diff(session.id).catch(() => null),
@@ -2182,6 +2430,7 @@ export async function drainCompletionEvidence(
   const block = automaticWrapupBlock({
     taskKind: session.task?.kind ?? null,
     workflowId: session.task?.workflowId ?? null,
+    automaticBinding,
     objective,
     // A truncated patch is not a complete file list. Treating its visible prefix as
     // exhaustive could hide a later source file and incorrectly classify a mixed change.
@@ -2277,6 +2526,11 @@ async function processTarget(
   const goalRead = await client.goal(fresh.id).then((goal) => ({ goal }), () => null);
   const intent = goalRead?.goal ?? null;
   const actions = queueActions(client, cfg, resolvedSessionIntent(intent));
+  // Only the drained-queue wrap-up reads the binding, so only a drained queue pays for it.
+  const bindingAnswer: AutomaticBindingAnswer = queueDrained(queue.items) && queue.wrapupAskedAt === null
+    ? await automaticBindingFor(client, fresh)
+    : { bound: false };
+  const automaticBinding = boundAnswer(bindingAnswer);
 
   const action = decideQueueTick({
     session: fresh,
@@ -2286,6 +2540,7 @@ async function processTarget(
     cfg: qcfg,
     mayActLive: foremanMayActLive(cfg, fresh.cwd, fresh.repoRoot),
     now: Date.now(),
+    automaticBinding,
   });
 
   if (action.kind === "triage") {
@@ -2305,6 +2560,12 @@ async function processTarget(
   if (!goalRead && (action.kind === "ask-wrapup" || action.kind === "skip-wrapup" || action.kind === "auto-wrapup")) {
     return false;
   }
+  // An unreadable binding decides no wrap-up: a skip would consume the drain on a completion
+  // the binding may still own, and an ask or a direct instruction could race it.
+  const wrapupAction = action.kind === "ask-wrapup" || action.kind === "skip-wrapup" || action.kind === "auto-wrapup";
+  const bindingHold = wrapupAction ? unreadableReason(bindingAnswer) : null;
+  noteBindingHold(fresh, live, bindingHold);
+  if (bindingHold !== null) return false;
   if (action.kind === "ask-wrapup" || action.kind === "auto-wrapup") {
     const completionIntent = action.kind === "auto-wrapup"
       ? action.intentGuard
@@ -2314,6 +2575,7 @@ async function processTarget(
       cfg,
       fresh,
       completionIntent?.objective ?? null,
+      automaticBinding,
     );
     if (block) {
       // The same settled-idle evidence the queue machine's own retirement waits for: an
@@ -2349,6 +2611,13 @@ async function processTarget(
         log(`${fresh.name}: workflow claimed queue completion for run ${claim.result.runId}`);
         return true;
       }
+      // The binding was this chat's only explicit Workflow. Removed between the read and the
+      // claim, it leaves a human-ended task: hold, and the next tick's read retires it rather
+      // than typing a shipping instruction the operator never chose.
+      if (automaticBinding && claim.result.reason === "no_binding") {
+        log(`${fresh.name}: automatic wrap-up held - the workflow binding was removed before its claim`);
+        return false;
+      }
       if (claim.result.reason === "manual_trigger") {
         // A Manual binding is an existing operator choice. It may own PR creation itself,
         // so direct shipping must not race it on the same branch. Degrade to the Ship it?
@@ -2371,13 +2640,11 @@ async function processTarget(
     !sessionIntentMatches(await client.goal(fresh.id).catch(() => null), action.intentGuard)
   ) return false;
 
-  const outcome = await applyQueueAction(
-    actions,
-    fresh,
-    action,
-    qcfg,
-    Date.now(),
-  );
+  const apply = () => applyQueueAction(actions, fresh, action, qcfg, Date.now());
+  // Keep the grant through a delivery's receipt or the refund of a refused send.
+  const outcome = action.kind === "send" || action.kind === "resend" || action.kind === "auto-wrapup"
+    ? await runAdmittedForemanWork(client, apply)
+    : await apply();
   if (outcome.kind === "sent") log(`${fresh.name}: sent item "${oneLine(outcome.item.intent)}"`);
   else if (outcome.kind === "proposed")
     log(`${fresh.name}: drafted item "${oneLine(outcome.item.intent)}" (awaiting Approve)`);
@@ -2427,7 +2694,7 @@ function promptedEvidenceSnapshot(evidence: WorkflowSessionEvidenceList, episode
     .sort((a, b) => a.id.localeCompare(b.id))
     .map(({ updatedAt: _updatedAt, ...item }) => item);
   const excludedCount = items.length === 0 ? evidence.images.length + evidence.artifacts.length : 0;
-  return JSON.stringify([evidence.continuation, excludedCount, items]);
+  return JSON.stringify([evidence.continuation, evidence.artifactAggregateBlocked, excludedCount, items]);
 }
 
 /**
@@ -2483,6 +2750,7 @@ function promptedRegisteredEvidence(
   ].sort((a, b) => a.item.metadata.createdAt - b.item.metadata.createdAt || a.id.localeCompare(b.id));
   return {
     registrationEligible: staged.registrationEligible,
+    artifactAggregateBlocked: staged.artifactAggregateBlocked === true,
     excludedCount: staged.images.length + staged.artifacts.length - items.length,
     continuationStatus: staged.continuation?.episodeKey === episodeKey ? staged.continuation.status : undefined,
     items: items.map(({ item }) => item), totalCount: items.length, truncated: false,
@@ -2496,6 +2764,48 @@ function promptedRegisteredEvidence(
  * settled-idle, logical-key, generation, and intent policy in one place. A changed result is
  * discarded without consuming either the observed or newest generation.
  */
+/**
+ * Whether a non-chat task's active workflow has already completed and produced an associated
+ * pull request, so post-PR commits or repairs skip verification instead of starting another
+ * automatic workflow run.
+ *
+ * Single-repo tasks check the primary PR directly; multi-repo tasks skip only when every repo
+ * entry on `task.repoPrs` already has an open or merged PR and a completed run, leaving
+ * partially published multi-repo tasks to the daemon's per-binding claim latch.
+ */
+function prKeyFromUrl(url: string | null | undefined): string | null {
+  if (!url) return null;
+  const match = /^https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/(\d+)/.exec(url);
+  return match ? `${match[1]}/${match[2]}#${match[3]}`.toLowerCase() : null;
+}
+
+export async function completedWorkflowPrFor(
+  client: Pick<ForemanClient, "workflowRuns">,
+  session: Session,
+): Promise<boolean> {
+  if (!session.task || session.task.kind === "chat") return false;
+  const repoPrs = session.task.repoPrs ?? [];
+  const hasPrimaryPr = Boolean(session.prUrl && (session.prState === "open" || session.prState === "merged"));
+  if (repoPrs.length === 0 && !hasPrimaryPr) return false;
+  if (repoPrs.some((entry) => !entry.prUrl || (entry.prState !== "open" && entry.prState !== "merged"))) {
+    return false;
+  }
+  if (typeof client.workflowRuns !== "function") return false;
+  const runs = await client.workflowRuns(noteKeyOf(session)).catch(() => null);
+  if (!runs || activeWorkflowOwnsSession(runs)) return false;
+  const completed = runs.filter((run) => run.status === "completed" && run.bindingState === "active" && Boolean(run.publishedPrKey));
+  if (completed.length === 0) return false;
+  const matchesPr = (run: (typeof completed)[number], prUrl: string | null | undefined): boolean => {
+    const expectedKey = prKeyFromUrl(prUrl);
+    return Boolean(expectedKey && run.publishedPrKey?.toLowerCase() === expectedKey);
+  };
+  if (repoPrs.length === 0) {
+    return completed.some((run) => (!run.repoRoot || run.repoRoot === session.repoRoot) && matchesPr(run, session.prUrl));
+  }
+  return repoPrs.every((entry) => completed.some((run) =>
+    (run.repoRoot ?? session.repoRoot) === entry.repoRoot && matchesPr(run, entry.prUrl)));
+}
+
 async function refreshPromptedCandidate(
   client: ForemanClient,
   pcfg: PromptedConfig,
@@ -2513,6 +2823,13 @@ async function refreshPromptedCandidate(
     client.goal(session.id).catch(() => null),
   ]);
   if (!queueRead) return null;
+  // Re-read, not carried: a binding detached while the verifier ran must turn a chip-bound
+  // chat back into a human-ended one here, or the no-binding claim below would fall through
+  // to direct shipping on a task the operator never sent to automatic shipping.
+  const bindingAnswer = await automaticBindingFor(client, session);
+  if (unreadableReason(bindingAnswer) !== null) return null;
+  const automaticBinding = boundAnswer(bindingAnswer);
+  const completedWorkflowPr = await completedWorkflowPrFor(client, session);
   const current = decidePromptedWrapup({
     session,
     bucket: reportBucket(session, sessions),
@@ -2520,6 +2837,8 @@ async function refreshPromptedCandidate(
     intent,
     cfg: pcfg,
     now: Date.now(),
+    automaticBinding,
+    completedWorkflowPr,
   });
   if (
     current.kind !== expected.kind ||
@@ -2575,6 +2894,16 @@ export async function processPromptedWrapup(
   // A failed read is not evidence of anything: decide nothing and retry next tick.
   const goal = await client.goal(session.id).catch(() => null);
 
+  // A chip-bound chat or resident task has no `workflowId`; its binding is its explicit
+  // Workflow. Resolved once here and handed to both eligibility asks below. An unreadable
+  // answer holds rather than letting the decision retire the completion as human-ended.
+  const bindingAnswer = await automaticBindingFor(client, session);
+  const bindingHold = unreadableReason(bindingAnswer);
+  noteBindingHold(session, live, bindingHold);
+  if (bindingHold !== null) return false;
+  const automaticBinding = boundAnswer(bindingAnswer);
+  const completedWorkflowPr = await completedWorkflowPrFor(client, session);
+
   const candidate = decidePromptedWrapup({
     session,
     bucket: reportBucket(session, live),
@@ -2582,6 +2911,8 @@ export async function processPromptedWrapup(
     intent: goal,
     cfg: pcfg,
     now: Date.now(),
+    automaticBinding,
+    completedWorkflowPr,
   });
   notePromptedHold(session, live, candidate);
   if (candidate.kind === "skip") return false;
@@ -2701,9 +3032,19 @@ export async function processPromptedWrapup(
     session,
     candidate.objective,
     cfg,
+    automaticBinding,
     diff.truncated ? null : diffReviewPaths(diff.patch),
   );
   if (block) {
+    // R2: a review-artifact retire on a session whose Foreman Complete binding is still waiting
+    // says so on the decision, which is what makes it visible as an unstarted workflow rather
+    // than a silent retire. Read for any task kind; a failed read holds and retries next tick,
+    // because the decision is written once and a missing mark would hide the workflow for good.
+    const pending = block.kind === "review_artifact" ? await bindingPendingFor(client, session) : false;
+    if (pending === null) {
+      log(`${session.name}: prompted wrap-up held - the workflow binding's ownership could not be read`);
+      return false;
+    }
     const current = await refreshPromptedCandidate(client, pcfg, candidate);
     if (
       !current ||
@@ -2711,11 +3052,12 @@ export async function processPromptedWrapup(
         outcome: "retired",
         summary: block.reason,
         gaps: [],
+        ...(pending ? { bindingPending: true as const } : {}),
       }))
     ) {
       return false;
     }
-    log(`${session.name}: prompted automatic wrap-up skipped - ${block.reason}`);
+    log(`${session.name}: prompted automatic wrap-up skipped - ${block.reason}${pending ? " (its bound workflow has not started)" : ""}`);
     return true;
   }
 
@@ -2777,7 +3119,7 @@ export async function processPromptedWrapup(
     // out of date, and told when the operator confirmed this version. With it off, neither key is
     // passed and the prompt is exactly today's.
     ...(intentReview ? { intentReview: true, ...(operatorConfirmed ? { operatorConfirmed } : {}) } : {}),
-  }, ...roleModelOptions(cfg, "verify"))), () => client.planPublicationContext(session.id));
+  }, ...roleModelOptions(cfg, "verify", session))), () => client.planPublicationContext(session.id));
   if (!result) {
     log(`${session.name}: prompted wrap-up held - plan publication ownership changed during verification`);
     return false;
@@ -2844,8 +3186,11 @@ export async function processPromptedWrapup(
     return false;
   }
 
+  const registrationRequired = registeredEvidence && workflowEvidenceRegistrationRequired(
+    registeredEvidence.registrationEligible, registeredEvidence.artifactAggregateBlocked,
+  );
   // A clean model answer cannot turn excluded registrations into completion proof.
-  if (registeredEvidence?.registrationEligible && registeredEvidence.excludedCount &&
+  if (registrationRequired && registeredEvidence.excludedCount &&
       registeredEvidence.totalCount === 0 && !result.verdict.gaps.some(gap => gap.severity === "blocking")) {
     result.verdict.complete = false;
     result.verdict.summary = "Earlier registrations require verified evidence for the current completion contract.";
@@ -2863,9 +3208,9 @@ export async function processPromptedWrapup(
     result.verdict.complete
     && registeredEvidence
     && registeredEvidence.registrationEligible
-    && registeredEvidence.totalCount > 0
-    // A revalidated prior packet can support an ordinary clean verdict. Only registration
-    // in this episode authorizes the separate fallback for still-unverified work.
+    && (registeredEvidence.totalCount > 0 || !registrationRequired)
+    // A revalidated prior packet can support an ordinary clean verdict. The fallback
+    // needs a registration or a daemon-recorded capacity refusal in this episode.
     && registeredEvidence.continuationStatus !== "revalidated"
     && blockingGaps.length > 0
     && blockingGaps.every((gap) => gap.kind === "unverified"),
@@ -2912,6 +3257,10 @@ export async function processPromptedWrapup(
       }));
       log(`${session.name}: workflow claimed prompted completion for run ${claim.result.runId}`);
       return true;
+    }
+    if (registeredEvidence?.artifactAggregateBlocked && claim.result.reason === "no_binding") {
+      log(`${session.name}: prompted wrap-up held - the workflow owning the text refusal could not claim it`);
+      return false;
     }
     if (registeredEvidence?.continuationStatus === "revalidated" && claim.result.reason === "no_binding") {
       log(`${session.name}: prompted wrap-up held - the workflow owning the revalidated evidence could not claim it`);
@@ -3011,12 +3360,20 @@ export async function processPromptedWrapup(
         : { outcome: "held", summary: plan.why, gaps: blockingDecisionGaps(trackedDecisionGaps) },
       {
         ...(plan.kind === "auto-wrapup" ? { directHandoff: "direct-ship" as const } : {}),
-        ...(planPublication ? { expectedPlanPublication: planPublication } : {}),
+        ...(planPublication
+          ? { expectedPlanPublication: planPublication }
+          : directShipNeedsUnboundOwner(current.session, plan.kind)
+            ? { expectedPlanPublication: { owner: "skill" as const } }
+            : {}),
       },
     ))
   ) return false;
 
   if (plan.kind === "hold") {
+    const pr = recoveryPr(current.session);
+    const skipRelay = (why: string) => {
+      if (pr.url || pr.refusal) log(`${session.name}: post-PR hold generation=${current.candidate.generation} skipped: ${why}`);
+    };
     // The verifier judged the intent itself out of date (plan section 4c). The cycle is consumed as
     // held, as for any hold; then, once per episode, the operator is asked instead of the gaps going
     // to recovery. An episode the operator already answered is an ordinary hold, and so is a card the
@@ -3027,32 +3384,49 @@ export async function processPromptedWrapup(
         && (read.state === "open" || (read.state === "none" && await fileIntentMismatchCard(client, cfg, current.session,
           intentGuard, "stale", result.verdict.intentStale.reason, blockingDecisionGaps(trackedDecisionGaps).map(intentGapLine),
           window.messages) !== "not-asked"))) {
+        skipRelay("intent review needs the operator");
         log(`${session.name}: prompted wrap-up held - the intent looks out of date; ${read.state === "none" ? "asked" : "waiting for"} the operator`);
         return true;
       }
     }
+    // A bound chat session reaches its held-gap relay through the unstarted-workflow net, whose
+    // views are read only for it: the ordinary kinds never need them here.
+    const heldTask = current.session.task;
+    const ordinaryHeld = Boolean(heldTask) && takesShipRecovery(
+      heldTask!.kind,
+      planStartsWorkflowOnCompletion(heldTask!, planPublication),
+    );
+    const heldViews = cfg.keepShipTasksMoving && heldTask?.kind === "chat"
+      ? await readUnstartedViews(client, cfg, previews)
+      : NO_UNSTARTED_VIEWS;
     if (
       cfg.keepShipTasksMoving
-      && current.session.task
-      && takesShipRecovery(
-        current.session.task.kind,
-        planStartsWorkflowOnCompletion(current.session.task, planPublication),
-      )
-      && isActiveTask(current.session.task.status)
+      && heldTask
+      && (ordinaryHeld || unstartedAdmitsChat(heldTask.kind, heldViews.get(current.session.id)?.autoBound ?? false))
+      && isActiveTask(heldTask.status)
     ) {
       const latestSessions = await client.sessions().catch(() => null);
       const latest = latestSessions
         ? resolveLiveSession(latestSessions, current.candidate.logicalKey)
         : null;
-      if (latest && latestSessions) {
+      if (!latest || !latestSessions) {
+        skipRelay("live session unavailable");
+      } else if (pr.refusal || pr.url !== recoveryPr(latest).url || latest.task?.id !== heldTask.id
+        || latest.workCycle?.generation !== current.candidate.generation) {
+        skipRelay(pr.refusal ?? recoveryPr(latest).refusal ?? "task, PR or generation changed");
+      } else {
         const recovery = await resolveShipRecoveryCandidate(
           client,
           cfg,
           latest,
           latestSessions,
           "immediate-held",
+          heldViews,
+          skipRelay,
         );
-        if (recovery && await heldGapDeliveryProceeds(client, cfg, recovery, previews)) {
+        if (recovery && !await heldGapDeliveryProceeds(client, cfg, recovery, previews)) {
+          skipRelay("intent mismatch");
+        } else if (recovery) {
           const payload = recovery.decision.kind === "recover" ? recovery.decision.payload : null;
           const delivered = await deliverShipRecovery(
             client,
@@ -3063,6 +3437,8 @@ export async function processPromptedWrapup(
           for (const id of delivered) touchedThisPass.add(id);
         }
       }
+    } else {
+      skipRelay(cfg.keepShipTasksMoving ? "no eligible managed task" : "recovery disabled");
     }
     log(`${session.name}: prompted wrap-up held - ${oneLine(plan.why)}`);
     return true;
@@ -3083,12 +3459,17 @@ export async function processPromptedWrapup(
     // above is the recovery, and this must not throw over the top of an injection failure
     // the caller is already reporting.
     log(`${session.name}: could not send the prompted wrap-up (${String(err)}) - asking instead`);
-    await client.markWrapupAsked(current.session.id, { clearAnswer: true }).catch(() => {});
+    // A lost response can hide a committed ask. Replaying it could clear a newer answer.
+    await client.markWrapupAsked(current.session.id, { clearAnswer: true }).catch((error: unknown) => {
+      log(`direct handoff recovery ask failed (${describeWrapupWriteFailure(error)})`);
+    });
     await client.markPromptedHandoffUndelivered(
       current.session.id,
       current.candidate.logicalKey,
       current.candidate.generation,
-    );
+    ).catch((error: unknown) => {
+      log(`direct handoff correction failed (${describeWrapupWriteFailure(error)})`);
+    });
     return true;
   }
 
@@ -3147,6 +3528,7 @@ function boundedDecision(decision: PromptedCompletionDisposition): PromptedCompl
       detail: clamp(gap.detail, PROMPTED_DECISION_GAP_DETAIL_MAX),
       strikes: gap.strikes,
     })),
+    ...(decision.bindingPending ? { bindingPending: true as const } : {}),
   };
 }
 
@@ -3309,7 +3691,7 @@ async function runVerify(
     standardsTruncated: standards.truncated,
     instructions,
     priorGaps: item.gaps,
-  }, ...roleModelOptions(cfg, "verify")));
+  }, ...roleModelOptions(cfg, "verify", session)));
 
   if (result.kind === "failed") {
     return void (await failVerify(client, session, item, qcfg, result.reason));
@@ -3816,7 +4198,7 @@ async function fullReview(
   };
 
   const result = await observeModel("review", cfg, session,
-    async () => reviewSession(input, ...roleModelOptions(cfg, "review")));
+    async () => reviewSession(input, ...roleModelOptions(cfg, "review", session)));
   if (result.kind === "failed") {
     // A transient reviewer failure (spawn/timeout/parse-miss) must NOT stamp the
     // marker, or the idempotency check would abandon this prompt forever after a
@@ -3894,10 +4276,13 @@ function roleEffort(
   return resolveLlmEffort(runner, model, cfg.efforts?.[role]).level ?? undefined;
 }
 
-function roleModelOptions(cfg: ForemanConfig, role: ForemanModelRole): [string, LlmRunnerId, ThinkingLevel?] {
+/** How a role's call runs, and the session its spend is recorded against. */
+function roleModelOptions(
+  cfg: ForemanConfig, role: ForemanModelRole, session: Session,
+): [string, LlmRunnerId, ThinkingLevel | undefined, LlmSpendContext] {
   const runner = roleRunnerIds[role];
-  const model = resolveForemanModel(role, cfg, process.env, runner, codexModelIds).id;
-  return [model, runner, roleEffort(cfg, role, runner, model)];
+  const model = resolveForemanModel(role, cfg, process.env, runner, providerModelIds).id;
+  return [model, runner, roleEffort(cfg, role, runner, model), sessionSpendContext(session)];
 }
 
 /**
@@ -3927,7 +4312,7 @@ let geminiTransport: GeminiTransport = foremanGeminiTransportFallback();
  * the daemon has answered, a preview provider is not assumed to be on.
  */
 let availableRunners: LlmRunnerId[] = visibleLlmRunners(false);
-let codexModelIds: readonly string[] | undefined;
+let providerModelIds: ProviderModelCatalogIds | undefined;
 
 /**
  * Adapt the daemon client to the cheap tier's read-only dependency surface.
@@ -3939,7 +4324,7 @@ let codexModelIds: readonly string[] | undefined;
 function triageDeps(client: ForemanClient, cfg: ForemanConfig, session: Session): TriageDeps {
   const runner = roleRunnerIds.triage;
   const context = { operation: "triage" as const, runner,
-    model: resolveForemanModel("triage", cfg, process.env, runner).id, session };
+    model: resolveForemanModel("triage", cfg, process.env, runner, providerModelIds).id, session };
   return {
     onModelResult: (error) => {
       if (error) workerHealth.failure(context, error);
@@ -3947,12 +4332,14 @@ function triageDeps(client: ForemanClient, cfg: ForemanConfig, session: Session)
     },
     transcript: (id, turns) => client.transcript(id, turns),
     runner,
+    providerModels: providerModelIds,
     runModel: async (prompt, model, schema) =>
       llmRunner(runner).run(prompt, {
         model,
         effort: roleEffort(cfg, "triage", runner, model),
         timeoutMs: TRIAGE_TIMEOUT_MS,
         role: "foreman:triage",
+        spendContext: sessionSpendContext(session),
         schema,
       }),
   };

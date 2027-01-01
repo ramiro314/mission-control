@@ -11,7 +11,7 @@ import { tempDir } from "./temp-root.mjs";
 const home = tempDir("mission-workflows-http-");
 process.env.HARNESS_HOME = join(home, "state");
 
-const { openDb } = await import("../src/server/db.ts");
+const { closeDb, openDb } = await import("../src/server/db.ts");
 const { Registry, noteKeyFor } = await import("../src/server/registry.ts");
 const { WorkflowStore, clearWorkflowTables } = await import("../src/server/workflows/store.ts");
 const { PersonaManager } = await import("../src/server/workflows/personas.ts");
@@ -22,7 +22,10 @@ const { getTaskSourcesConfig, setTaskSourcesConfig } = await import("../src/serv
 const { TaskSourcesConfigSchema } = await import("../src/shared/task-source.ts");
 
 const db = openDb();
-after(() => rmSync(home, { recursive: true, force: true }));
+after(() => {
+  closeDb();
+  rmSync(home, { recursive: true, force: true });
+});
 
 function fixture() {
   clearWorkflowTables(db);

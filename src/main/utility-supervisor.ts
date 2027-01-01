@@ -24,6 +24,8 @@ export interface UtilityProcessOptions {
   env: NodeJS.ProcessEnv;
   cwd?: string;
   onSpawn?: (child: UtilityProcess) => void;
+  /** These exit codes leave the utility stopped and notify its owner unless stop() was requested. */
+  stopOnExit?: readonly { code: number; onExit: () => void }[];
   captureChildOutput?: boolean;
   includeFailureDetails?: boolean;
   /**
@@ -81,23 +83,26 @@ export function superviseUtilityProcess(opts: UtilityProcessOptions): UtilityPro
           attachUtilityProcessOutput(spawned, log, opts.captureChildOutput);
           spawned.once("exit", (code) => {
             child = null;
-            const restart = (): void => {
+            const completed = opts.stopOnExit?.find((exit) => exit.code === code);
+            const settle = (): void => {
+              const restart = !stopped && !completed;
               endUtilityProcessLog(
                 spawned,
                 log,
-                stopped
-                  ? `[mission-control] ${opts.serviceName} stopped\n`
-                  : `[mission-control] ${opts.serviceName} exited with code ${code}; restarting\n`,
+                restart
+                  ? `[mission-control] ${opts.serviceName} exited with code ${code}; restarting\n`
+                  : `[mission-control] ${opts.serviceName} stopped\n`,
               );
-              scheduleRestart();
+              if (restart) scheduleRestart();
+              else if (!stopped) completed?.onExit();
             };
-            if (stopped || !opts.afterExit) {
-              restart();
+            if (stopped || completed || !opts.afterExit) {
+              settle();
               return;
             }
             void opts.afterExit(code).catch(() => null).then((release) => {
               if (release === null || stopped) {
-                restart();
+                settle();
                 return;
               }
               stopped = true;

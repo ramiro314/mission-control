@@ -1,3 +1,4 @@
+import { serveServiceVerifier } from "./service-verifier.ts";
 import { createServer } from "node:https";
 import { once } from "node:events";
 import { randomUUID, X509Certificate } from "node:crypto";
@@ -6,9 +7,10 @@ import type { RequestListener } from "node:http";
 import { checkToken } from "../auth.ts";
 import { HOST } from "../../shared/harness-runtime.mjs";
 
-const routes = new Set(["/events", "/api/voice/mute", "/api/voice/speech/stop", "/voice/listener/supervised", "/voice/shell-report",
+const routes = new Set(["/events", "/api/voice/mute", "/api/voice/speech/stop", "/voice/listener/supervised", "/voice/shell-report", "/voice/shell-holders",
   "/voice/listener/onset-check", "/voice/listener/hello", "/voice/listener/speech", "/voice/listener/transcript", "/voice/listener/directive",
-  "/voice/listener/dictation", "/voice/listener/dropped", "/voice/utterances"]);
+  "/voice/listener/dictation", "/voice/listener/dropped", "/voice/listener/inbox-rewrite", "/voice/listener/form-activity",
+  "/voice/listener/form-coverage", "/voice/utterances"]);
 
 export const DESKTOP_VOICE_DAEMON_STOPPING = Symbol("desktop voice daemon stopping");
 
@@ -40,6 +42,7 @@ export async function serveDesktopVoice(
     handle(req, res);
   });
   const temp = file + "." + randomUUID();
+  let verifier: Awaited<ReturnType<typeof serveServiceVerifier>> | undefined;
   let published = false;
   function publish(value: object) {
     try {
@@ -48,6 +51,7 @@ export async function serveDesktopVoice(
     } finally { rmSync(temp, { force: true }); }
   }
   function close() {
+    verifier?.close();
     server.close();
     server.closeAllConnections();
     if (!published) return;
@@ -65,7 +69,11 @@ export async function serveDesktopVoice(
     const address = server.address();
     if (!address || typeof address === "string") throw new Error("Missing desktop voice port");
     const certificate = new X509Certificate(identity.cert).raw.toString("base64");
-    publish({ port: address.port, certificate });
+    if (process.platform === "darwin" && process.env.MISSION_BACKGROUND_SERVICE === "1") {
+      verifier = await serveServiceVerifier();
+      if (signal.aborted) { close(); return; }
+    }
+    publish({ port: address.port, certificate, verifier: verifier?.path });
     published = true;
     signal.addEventListener("abort", close, { once: true });
     return server;

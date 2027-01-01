@@ -13,6 +13,7 @@
  * frozen, that nothing later moves it, and that the criteria distilled from it are compacted
  * exactly once - plus the compatibility path a run created before the freeze existed keeps.
  */
+import { shareWorkflowUnit } from "./helpers/workflow-ownership.ts";
 import { after, test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { rmSync, writeFileSync } from "node:fs";
@@ -27,7 +28,7 @@ import type { DiscoveredSession } from "../src/server/discovery/correlate.ts";
 import type { LlmRunner } from "../src/shared/llm.ts";
 import type { Session } from "../src/shared/types.ts";
 import type { InjectDeps, PromptWriteGuard } from "../src/server/actions.ts";
-import type { WorkflowBinding, WorkflowOperatorAnswer } from "../src/shared/workflow.ts";
+import type { WorkflowBinding, WorkflowJudgeRepairPolicy, WorkflowOperatorAnswer } from "../src/shared/workflow.ts";
 import { emptyWorkflowCommandView, WORKFLOW_LIMITS, WORKFLOW_OPERATOR_ANSWERS_BYTES } from "../src/shared/workflow.ts";
 import { WORKFLOW_OPERATOR_DECISION_REFRESH_PHASE } from "../src/shared/workflow-lifecycle.ts";
 import { EDITABLE_INTENT_FLAG_ID, WORKFLOW_DECISION_RECORDING_FLAG } from "../src/shared/feature-flag-registry.ts";
@@ -38,7 +39,10 @@ import { seedGoal } from "./helpers/goal-seed.ts";
 
 const home = tempDir("mission-workflow-run-intent-");
 process.env.MISSION_HOME = home;
-after(() => rmSync(home, { recursive: true, force: true }));
+after(() => {
+  closeDb();
+  rmSync(home, { recursive: true, force: true });
+});
 
 const { Registry, noteKeyFor } = await import("../src/server/registry.ts");
 const { WorkflowStore } = await import("../src/server/workflows/store.ts");
@@ -56,7 +60,7 @@ const { freezeWorkflowRunIntent, workflowRunIntentFingerprint } =
 const { WorkflowContextSnapshotSchema, WorkflowOperatorAnswersSchema, WorkflowRunIntentSnapshotSchema } =
   await import("../src/shared/protocol.ts");
 const { getWorkflowPolicy, setWorkflowPolicy } = await import("../src/server/workflows/config.ts");
-const { insertReview, loadReview, openDb, updateReviewStatus } = await import("../src/server/db.ts");
+const { closeDb, insertReview, loadReview, openDb, updateReviewStatus } = await import("../src/server/db.ts");
 const { ensureToken } = await import("../src/server/auth.ts");
 const { buildApp } = await import("../src/server/routes.ts");
 const { ReviewManager } = await import("../src/server/reviews.ts");
@@ -112,6 +116,11 @@ function bindingFor(registry: InstanceType<typeof Registry>, id: string): {
     } as WorkflowBinding,
   };
 }
+
+const { editIntent } = await import("../src/server/intent/edit.ts");
+const { readSessionIntent } = await import("../src/server/intent/read.ts");
+const { inSessionGoalTransaction, loadSessionIntentChanges } = await import("../src/server/db.ts");
+const { INTENT_ADOPT_ERRORS } = await import("../src/shared/intent.ts");
 
 test("a run reviews the ask it froze, and no later prompt can reach it", async () => {
   const transcriptPath = join(home, "frozen-intent.jsonl");
@@ -244,6 +253,7 @@ async function repairHarness(
   beforeReadContext?: () => Promise<void>,
   evaluation?: {
     check?: "upstream" | "parallel"; autoResume?: boolean; dirtySnapshot?: boolean; liveFeedback?: boolean;
+    judgeRepairPolicy?: WorkflowJudgeRepairPolicy;
     engine: WorkflowEngineOptions;
   },
 ) {
@@ -302,7 +312,8 @@ async function repairHarness(
     completionPolicy: { kind: "none" },
     resumptionPolicy: evaluation?.autoResume ? "auto" : "manual",
     evidenceReadinessPolicy: "off",
-    bindingDefaults: { triggerMode: "manual", deliveryMode: evaluation?.liveFeedback ? "live" : "preview", maxRepairRounds: 5 },
+    bindingDefaults: { triggerMode: "manual", deliveryMode: evaluation?.liveFeedback ? "live" : "preview", maxRepairRounds: 5,
+      judgeRepairPolicy: evaluation?.judgeRepairPolicy },
     createdAt: 1,
     updatedAt: 1,
   });
@@ -359,7 +370,7 @@ async function repairHarness(
       diffFingerprint: `diff-${rounds.n}`,
       workingTreeStatus: [],
     }),
-    readContextRaw: async (_registry, binding, _feedback, _anchors, frozenIntent) => {
+    readContextRaw: async (_registry, binding, feedback, _anchors, frozenIntent) => {
       await beforeReadContext?.();
       const raw = {
         // What capture does on the real path: the frozen ask where there is one, the live
@@ -371,7 +382,7 @@ async function repairHarness(
           ...(frozenIntent?.intentSource ? { intentSource: frozenIntent.intentSource } : {}),
         },
         humanDecisions: [],
-        priorPersonaFeedback: [],
+        priorPersonaFeedback: feedback ?? [],
         session: { agent: "claude" as const, name: id, cwd: repositoryRoot, branch: "feature" },
         evidence: {
           headSha: `head-${rounds.n}`,
@@ -486,7 +497,7 @@ for (const [producer, provenance] of [
     });
     const unverified = await standalone.request(`/api/reviews/${unverifiedReview.id}/resolve`, {
       method: "POST",
-      headers: { host: "127.0.0.1:7317", "content-type": "application/json" },
+      headers: { host: "127.0.0.1:7317", "content-type": "application/json", "sec-fetch-site": "same-origin" },
       body: JSON.stringify({
         action: "answer", by: "human", response: "Yes, disable it everywhere.", workflowDecisionRequestId: requestId,
       }),
@@ -496,20 +507,20 @@ for (const [producer, provenance] of [
     assert.equal(loadReview(unverifiedReview.id)?.status, "pending");
     const ordinary = await standalone.request(`/api/reviews/${unverifiedReview.id}/resolve`, {
       method: "POST",
-      headers: { host: "127.0.0.1:7317", "content-type": "application/json" },
+      headers: { host: "127.0.0.1:7317", "content-type": "application/json", "sec-fetch-site": "same-origin" },
       body: JSON.stringify({ action: "answer", response: "Yes, disable it everywhere." }),
     });
     assert.equal(ordinary.status, 200);
     const tampered = await app.request(`/api/reviews/${reviewId}/resolve`, {
       method: "POST",
-      headers: { host: "127.0.0.1:7317", "content-type": "application/json" },
+      headers: { host: "127.0.0.1:7317", "content-type": "application/json", "sec-fetch-site": "same-origin" },
       body: JSON.stringify({ action: "answer", response: "Disable all recovery.", workflowDecisionRequestId: requestId }),
     });
     assert.equal(tampered.status, 403);
     assert.equal(loadReview(reviewId)?.status, "pending");
     const resolved = await app.request(`/api/reviews/${reviewId}/resolve`, {
       method: "POST",
-      headers: { host: "127.0.0.1:7317", "content-type": "application/json" },
+      headers: { host: "127.0.0.1:7317", "content-type": "application/json", "sec-fetch-site": "same-origin" },
       body: JSON.stringify({ action: "answer", by: "human", response, workflowDecisionRequestId: requestId }),
     });
     assert.equal(resolved.status, 200);
@@ -612,7 +623,7 @@ for (const boundary of ["upstream check", "queued Persona", "running Persona", "
       : checkRuns === 1 || personaQueued || prompts.length === 1, `${boundary} did not start`);
 
     const answer = "Allow manual recovery only for pre-upgrade non-empty remnants. Keep automatic recovery for new leases.";
-    const headers = { host: "127.0.0.1:7317", "content-type": "application/json" };
+    const headers = { host: "127.0.0.1:7317", "content-type": "application/json", "sec-fetch-site": "same-origin" };
     if (upstreamCheck) {
       const review = reviews.create(sessionId, "input", "Which hand-back recovery policy applies?", "", null,
         { workflowDecisionEligible: true });
@@ -738,9 +749,67 @@ test("queued Persona feedback is retired after a late decision and Check feedbac
   assert.equal(h.store.submissionRequiresOperatorDecisionRefresh(run.id, initial.value.submission.id), true);
 });
 
+for (const exhaustion of ["pause", "skip"] as const) {
+  test(`manager capture preserves the judge repair limit across changed checkouts (${exhaustion})`, async t => {
+    let checks = 0;
+    const h = await repairHarness(t, `judge-limit-${exhaustion}`, async raw => fallbackWorkflowContext(raw, null),
+      undefined, {
+        dirtySnapshot: true,
+        judgeRepairPolicy: { maxRounds: 1, exhaustion },
+        // A separate failing check keeps requesting repairs after the judge is skipped.
+        check: exhaustion === "skip" ? "parallel" : undefined,
+        engine: {
+          workflowPolicy: () => ({ ...getWorkflowPolicy(), checksEnabled: true }),
+          workflowCommand: slot => ({ ...emptyWorkflowCommandView(slot), defaultCommand: ["node", "--version"], maxRuns: 1 }),
+          checkDeps: () => ({
+            execute: async () => {
+              checks++;
+              return { kind: "exited", exitCode: 1, output: "Still failing", truncatedBytes: 0 };
+            },
+          }),
+        },
+      });
+    const initial = await h.manager.submit(h.binding.id, { requestId: "initial" });
+    assert.ok(initial.ok);
+    const runId = initial.value.run.id;
+    await waitFor(() => h.store.getRun(runId)?.status === "waiting_for_session", "initial failure did not request a repair");
+    const repair = async (round: number) => {
+      h.rounds.n = round;
+      const result = await h.manager.resubmit(runId, { requestId: `repair-${round}` });
+      assert.ok(result.ok);
+      await waitFor(() => h.store.getRun(runId)?.status !== "running", "repair did not settle");
+      assert.equal(h.store.reviewStartRound(runId), round);
+      assert.deepEqual(WorkflowContextSnapshotSchema.parse(result.value.submission.context).priorPersonaFeedback, [],
+        "a new checkout must not show prior review feedback to the Persona");
+      return h.store.latestAttemptForNode(result.value.submission.id, "persona")!;
+    };
+
+    const second = await repair(2);
+    assert.equal(second.runner, "claude");
+    if (exhaustion === "pause") {
+      assert.equal(h.store.getRun(runId)?.currentPhase, "judge_repair_limit");
+      assert.partialDeepStrictEqual(second.output, { judgeRepairPause: 1 });
+      return;
+    }
+    assert.partialDeepStrictEqual(second.output, { judgeRepairSkip: 1, originalVerdict: { verdict: "fail" } });
+    const third = await repair(3);
+    assert.equal(third.runner, null, "the exhausted judge should stay skipped on the next fix");
+    assert.partialDeepStrictEqual(third.output, { judgeRepairSkip: 1 });
+    assert.equal(checks, 3, "each changed checkout must still get a fresh check");
+
+    // Recovery must run the judge again, even when the previous attachment exhausted it.
+    assert.ok(h.manager.reattach(h.binding.id, h.binding.sessionId!).ok);
+    const fresh = await repair(4);
+    assert.equal(fresh.runner, "claude");
+    assert.partialDeepStrictEqual(fresh.verdict, { verdict: "fail" });
+    assert.equal(h.store.failedJudgeRoundsBefore(runId, "persona", 4), 0);
+    assert.equal(h.store.skippedJudgeRepairLimit(runId, "persona"), null);
+  });
+}
+
 for (const returnToEarlierCheckout of [false, true]) {
   test(returnToEarlierCheckout
-    ? "a decision preserves an earlier checkout's Check failure after a different checkout spent the last execution"
+    ? "returning to a previous tree starts fresh checks and preserves the operator decision"
     : "a decision after ordinary Check feedback preserves the same-checkout failure at an exhausted allowance", async (t) => {
     const maxRuns = returnToEarlierCheckout ? 2 : 1;
     let executions = 0;
@@ -816,13 +885,20 @@ for (const returnToEarlierCheckout of [false, true]) {
     assert.notEqual(after.evidence.reviewCommit, before.evidence.reviewCommit);
 
     await waitFor(() => h.store.getRun(run.id)?.status !== "running", "the refreshed evaluation did not settle");
-    assert.equal(h.store.getRun(run.id)?.currentPhase, "command_action_required");
     const freshId = repaired.value.submission.id;
-    assert.match(h.store.latestAttemptForNode(freshId, "check")?.error ?? "", /failed on this checkout in round 1/);
+    if (returnToEarlierCheckout) {
+      assert.equal(h.store.getRun(run.id)?.currentPhase, "persona_feedback");
+      assert.partialDeepStrictEqual(h.store.latestAttemptForNode(freshId, "check")?.output, { status: "failed", exitCode: 1 });
+      assert.equal(h.store.reviewStartRound(run.id), 3);
+      assert.equal(executions, 3);
+    } else {
+      assert.equal(h.store.getRun(run.id)?.currentPhase, "command_action_required");
+      assert.match(h.store.latestAttemptForNode(freshId, "check")?.error ?? "", /failed on this checkout in round 1/);
+      assert.equal(executions, 1);
+    }
     assert.equal(h.store.latestAttemptForNode(freshId, "end"), null);
     assert.deepEqual(h.store.latestAttemptForNode(submission.id, "check"), originalCheck);
-    assert.equal(executions, maxRuns);
-    assert.equal(h.store.checkRunsSpent(run.id, "test", null), maxRuns);
+    assert.equal(h.store.checkRunsSpent(run.id, "test", null), 1);
   });
 }
 
@@ -1022,7 +1098,7 @@ test("a repair and Foreman read the same late operator answers without rewriting
   assert.equal(loadReview(reminderOnlyId)?.workflowDecisionEligible, false);
   const reminderAnswer = await app.request(`/api/reviews/${reminderOnlyId}/resolve`, {
     method: "POST",
-    headers: { host: "127.0.0.1:7317", "content-type": "application/json" },
+    headers: { host: "127.0.0.1:7317", "content-type": "application/json", "sec-fetch-site": "same-origin" },
     body: JSON.stringify({ action: "answer", by: "human", response: "Yes." }),
   });
   assert.equal(reminderAnswer.status, 200);
@@ -1264,6 +1340,7 @@ for (const orphanFirst of [false, true]) {
       queues: new QueueManager(h.registry), workflows: h.manager,
     });
     const headers = { host: "127.0.0.1:7317" };
+    shareWorkflowUnit(h.store, h.binding.id, replacementId, h.binding.noteKey);
     const reattached = await app.request(`/api/workflow-bindings/${h.binding.id}/reattach`, {
       method: "POST", headers: { ...headers, "content-type": "application/json" },
       body: JSON.stringify({ sessionId: replacementId }),
@@ -2752,10 +2829,6 @@ test("steering is bounded by count, UTF-8 bytes and the snapshot's remaining ser
 // Editable intent, phase 3 (docs/plans/editable-intent/phase-3-run-adoption.md): a run in progress
 // reviews the intent the operator approved. A clicked change is applied to the run with the Goal
 // and its log row; any other change leaves the run behind until the operator applies it.
-const { editIntent } = await import("../src/server/intent/edit.ts");
-const { readSessionIntent } = await import("../src/server/intent/read.ts");
-const { inSessionGoalTransaction, loadSessionIntentChanges } = await import("../src/server/db.ts");
-const { INTENT_ADOPT_ERRORS } = await import("../src/shared/intent.ts");
 
 const ASK_V1 = "Make the diff link settle once the diff loads";
 const ASK_V2 = "Make the diff link settle and keep the keyboard shortcut working";
@@ -3146,3 +3219,64 @@ test("a round is judged against the intent it began with, and an adoption applie
   const round3 = await h.repair(3);
   assert.equal(round3.primaryGoal.rawPrompt, ASK_V3);
 });
+
+for (const { label, note, edited, eligible, leaveBlocked = false } of [
+  { label: "alone does not invalidate its own submission", note: "", edited: false, eligible: false },
+  { label: "with operator context requires a fresh review", note: "Also review the new requirement", edited: false, eligible: true },
+  { label: "with an edited question and no extra text requires a fresh review", note: "", edited: true, eligible: true },
+  { label: "form keeps an exact Leave blocked answer decision-eligible", note: "", edited: false, eligible: true, leaveBlocked: true },
+]) {
+  test(`verified recovery retry ${label}`, async t => {
+    const { recoveryChoicesFor } = await import("../src/shared/workflow-recovery-moves.ts");
+    const { formatResponse, decisionLead } = await import("../src/shared/review-item.ts");
+    let calls = 0;
+    const h = await repairHarness(t, "operational-retry-" + (leaveBlocked ? "leave" : edited ? "edited" : note.length), async raw => fallbackWorkflowContext(raw, null),
+      undefined, { check: "upstream", engine: {
+        workflowPolicy: () => ({ ...getWorkflowPolicy(), checksEnabled: true }),
+        workflowCommand: slot => ({ ...emptyWorkflowCommandView(slot), defaultCommand: ["node", "--version"], onUnavailable: "block", maxRuns: 2 }),
+        checkDeps: () => ({ execute: async () => ++calls === 1 ? { kind: "unavailable", note: "fixture unavailable" }
+          : { kind: "exited", exitCode: 0, output: "verified", truncatedBytes: 0 } }),
+      } });
+    const reviews = new ReviewManager(h.registry);
+    const app = buildApp({ registry: h.registry, reviews, tasks: new TaskManager(h.registry),
+      queues: new QueueManager(h.registry), workflows: h.manager, authorizeWorkflowDecision: async () => true });
+    const initial = await h.manager.submit(h.binding.id, { requestId: "initial" }, Date.now() - 1000);
+    assert.ok(initial.ok);
+    const { run, submission } = initial.value;
+    await waitFor(() => h.store.getRun(run.id)?.status === "blocked", "expected a recoverable check failure");
+    const found = h.manager.run(run.id);
+    assert.equal(found.kind, "found");
+    const offer = recoveryChoicesFor(found.detail);
+    assert.ok(offer?.ask);
+    const retry = offer.choices[0]!;
+    assert.equal(retry.mode, "session");
+    assert.equal(retry.kind, "retry");
+    const form = requestInputReview(offer.ask);
+    if (edited) form.decisions![0]!.question = "Retry and include the new requirement in this review?";
+    const review = reviews.create(h.binding.sessionId!, "input", form.title, form.body, form.decisions!,
+      { workflowDecisionEligible: true, snoozable: true });
+    const decision = form.decisions![0]!;
+    const option = decision.options.find(item => item.label === (leaveBlocked ? "Leave blocked" : retry.label));
+    assert.ok(option);
+    const selections = [{ decisionId: decision.id, selected: [option.id], other: note || null }];
+    const response = formatResponse(form.decisions!, selections, decisionLead("input"));
+    const resolved = await app.request(`/api/reviews/${review.id}/resolve`, {
+      method: "POST", headers: { host: "127.0.0.1:7317", "content-type": "application/json", "sec-fetch-site": "same-origin" },
+      body: JSON.stringify({ action: "answer", by: "human", selections, response,
+        workflowDecisionRequestId: "f2345678-1234-4234-8234-123456789abc" }),
+    });
+    assert.equal(resolved.status, 200);
+    assert.equal(loadReview(review.id)?.workflowDecisionVerified, true);
+    assert.equal(loadReview(review.id)?.workflowDecisionEligible, eligible);
+    if (leaveBlocked) {
+      assert.equal(loadReview(review.id)?.response, response);
+      assert.equal(h.store.getRun(run.id)?.status, "blocked");
+      assert.equal(calls, 1);
+      return;
+    }
+    assert.ok(h.manager.retry(run.id, { requestId: retry.request.parameters.requestId }).ok);
+    await waitFor(() => h.store.getRun(run.id)?.status === "waiting_for_session", "retry did not settle");
+    assert.equal(h.store.getRun(run.id)?.currentPhase, eligible ? WORKFLOW_OPERATOR_DECISION_REFRESH_PHASE : "persona_feedback");
+    assert.deepEqual(h.store.getSubmission(submission.id)?.context, submission.context);
+  });
+}

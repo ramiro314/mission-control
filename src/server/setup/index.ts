@@ -1,4 +1,10 @@
+import { gitHubQuota } from "../github/quota.ts";
 import { MACOS_TERMINAL_ID } from "@shared/terminal.ts";
+import { shaperSignInsRow } from "./shaper-sign-ins.ts";
+import { noteShaperFolderScan, shaperSignIns as shaperSignInService, shaperSignInEnabled } from "../shaping/sign-in/index.ts";
+import { discoverShapers } from "../shaping/discovery.ts";
+import { getShapingConfig } from "../shaping/index.ts";
+import { GH_MINIMUM_VERSION, ghVersionAtLeast } from "@shared/gh-version.ts";
 import { mcpTrustStatus } from "./mcp-trust.ts";
 import { codeRabbitAuthReading, codeRabbitVersionReading, CODERABBIT_MANAGED_ENV, type CodeRabbitVersionReading } from "../workflows/coderabbit.ts";
 import { shellCommand } from "../terminal/shell.ts";
@@ -21,12 +27,14 @@ import {
   CMUX_SOCKET_CONTROL_REMEDY,
   ENVIRONMENT_ROW_METADATA,
   CODERABBIT_CHECK_REMEDY,
+  HERDR_DESKTOP_OPEN_REMEDY,
   HERDR_SERVER_REMEDY,
   INDEXED_REPOSITORIES_INFO,
   SETUP_DEPENDENCY_DISPLAY_ORDER,
   SETUP_DEPENDENCY_INFO,
   SETUP_FAMILY_IDS,
   setupDependencyFlagOn,
+  setupFamilyFlagOn,
   SETUP_FLAG_INPUTS,
   setupReadingFlags,
   TERMINAL_PAIR_INFO,
@@ -54,11 +62,12 @@ import { PIPELINE_PROVIDERS } from "../pipelines/providers.ts";
 import { conductorIntegrationEnabled } from "../pipelines/availability.ts";
 import { availableSetupDependencyIds } from "@shared/conductor-integration.ts";
 import { readCatalog } from "../skills/catalog.ts";
-import { getSkillsConfig, installedSkillsDirs } from "../skills/config.ts";
+import { getSkillsDeliveryConfig, installedSkillsDirs } from "../skills/config.ts";
 import { desiredSkillIds, skillDrift } from "../skills/reconcile.ts";
 import { binUnsupportedReason, resolveBin } from "../terminal/bin.ts";
 import { cmuxControlProbe } from "../terminal/cmux.ts";
 import { herdrServerProbe } from "../terminal/herdr.ts";
+import { herdrDesktopProbe } from "../terminal/herdr-desktop.ts";
 import { terminalBackendBin } from "../terminal/registry.ts";
 import { terminalTargetViews } from "../terminal/targets.ts";
 import { configuredTerminalTargetDeps } from "../terminals-config.ts";
@@ -73,6 +82,7 @@ import { MIN_NODE_MAJOR, nodePrerequisiteMessage } from "../../../scripts/init-p
 import { servingRuntime } from "../owned-runtime.ts";
 import type { FeatureFlagId } from "@shared/feature-flags.ts";
 import { AGY_SIGN_IN_COMMAND } from "@shared/gemini-sign-in.ts";
+import { AGY_MINIMUM_VERSION, AGY_UPDATE_COMMAND, agyVersionAtLeast } from "../agy/version.ts";
 import { AGY_PROBE_TIMEOUT_MS, readAgySignIn, readAgyVersion } from "./agy.ts";
 import { voiceMicrophoneSetupStatus, voiceModelSetupStatus } from "@shared/voice-models.ts";
 import { featureEnabled } from "../feature-flags/index.ts";
@@ -97,14 +107,14 @@ const DEPENDENCY_AGENT: Partial<Record<SetupDependencyId, AgentType>> = {
   "claude-cli": "claude",
   "codex-cli": "codex",
   "pi-cli": "pi",
-  "gemini-cli": "gemini",
 };
 
 const AGENT_EXECUTABLE: Record<AgentType, ExecutableId> = {
   claude: "claude",
   codex: "codex",
   pi: "pi",
-  gemini: "gemini",
+  gemini: "agy",
+  factory: "droid",
 };
 
 async function present(bin: string, deps: SetupDeps, id?: ExecutableId): Promise<SetupStatus> {
@@ -140,22 +150,6 @@ async function terminalStatus(id: SetupTerminalId, deps: SetupDeps): Promise<Set
   return path ? { state: "satisfied", evidence: path } : { state: "missing" };
 }
 
-/** Mission Control depends on GitHub CLI behavior only present from this release onward. */
-const GH_MINIMUM_VERSION = "2.100.0";
-
-/** Parse only stable `gh version X.Y.Z` output and compare numeric components. */
-function ghVersionAtLeast(versionOutput: string, minimum: string): boolean | null {
-  const match = /^gh version (\d+)\.(\d+)\.(\d+)(?:\s|$)/m.exec(versionOutput);
-  if (!match) return null;
-  const installed = match.slice(1, 4).map(Number);
-  const required = minimum.split(".").map(Number);
-  for (let index = 0; index < required.length; index++) {
-    if (installed[index]! > required[index]!) return true;
-    if (installed[index]! < required[index]!) return false;
-  }
-  return true;
-}
-
 async function ghCliStatus(deps: SetupDeps): Promise<SetupStatus> {
   const status = await present(deps.ghBin(), deps, "gh");
   if (status.state !== "satisfied") return status;
@@ -186,7 +180,17 @@ async function agyCliStatus(deps: SetupDeps): Promise<SetupStatus> {
       evidence: status.evidence,
     };
   }
-  return { ...status, evidence: `${status.evidence} (Antigravity CLI ${version})` };
+  const evidence = `${status.evidence} (Antigravity CLI ${version})`;
+  // Gemini sessions refuse an agy older than the one the driver was measured against (D16).
+  if (!agyVersionAtLeast(version)) {
+    return {
+      ...status,
+      state: "needs-setup",
+      why: `The installed Antigravity CLI ${version} is older than ${AGY_MINIMUM_VERSION}, which Gemini sessions need. Run \`${AGY_UPDATE_COMMAND}\` in a terminal, then press Re-check.`,
+      evidence,
+    };
+  }
+  return { ...status, evidence };
 }
 
 /**
@@ -252,7 +256,11 @@ async function nodeRuntimeStatus(deps: SetupDeps): Promise<SetupStatus> {
 async function ghAuthStatus(deps: SetupDeps): Promise<SetupStatus> {
   const path = await deps.resolveBinPath(deps.ghBin());
   if (!path) return { state: "missing" };
-  const result = await deps.runCommand(path, ["auth", "status", "--hostname", "github.com"]);
+  const runCommand = (bin: string, args: string[]) => gitHubQuota.execute("setup", args, deps.processEnv?.() ?? process.env,
+    argv => deps.runCommand(bin, argv),
+    stderr => ({ stdout: "", stderr, code: 1, outcomeUnknown: false, overflowed: false }));
+  const result = await runCommand(path, ["auth", "status", "--hostname", "github.com"]);
+  if (result.transient) return { state: "unknown", why: "GitHub authentication could not be checked.", evidence: null };
   const evidence = `${result.stdout}\n${result.stderr}`.trim();
   if (result.outcomeUnknown) {
     return { state: "unknown", why: "GitHub authentication did not finish checking.", evidence: evidence || null };
@@ -373,6 +381,42 @@ async function herdrStatus(deps: SetupDeps): Promise<SetupProbeResult> {
     status: { state: "needs-setup", why, evidence: installed.evidence },
     ...(startable ? { remedy: HERDR_SERVER_REMEDY } : {}),
   };
+}
+
+/** Needs both CLIs, an answering core and an open window; opening the app repairs the last two. */
+async function herdrDesktopStatus(deps: SetupDeps): Promise<SetupProbeResult> {
+  const installed = await terminalStatus("herdr-app", deps);
+  if (installed.state !== "satisfied") return { status: installed };
+  // Only the locator can answer for `hc`, which is not a terminal backend of its own.
+  if (deps.executableDiagnostic && !(await deps.executableDiagnostic("herdr-core"))) {
+    return {
+      status: {
+        state: "needs-setup",
+        why: "Herdr Desktop is installed but its hc command was not found. Mission Control reads and types into Herdr terminals through hc's core. Set MISSION_HERDR_CORE_BIN or put hc on PATH, then press Re-check.",
+        evidence: installed.evidence,
+      },
+    };
+  }
+  if (!deps.herdrDesktop) {
+    return { status: { state: "unknown", why: "Herdr Desktop check unavailable.", evidence: installed.evidence } };
+  }
+  const probe = await deps.herdrDesktop();
+  if (probe.core.state === "failed") {
+    return { status: { state: "needs-setup", why: probe.core.error, evidence: installed.evidence } };
+  }
+  if (typeof probe.window === "object") {
+    return { status: { state: "needs-setup", why: probe.window.failed, evidence: installed.evidence } };
+  }
+  if (probe.core.state === "stopped" || probe.window === "closed") {
+    const why = probe.window === "closed"
+      ? "Herdr Desktop is installed but not open. Mission Control opens new sessions as spaces in its window, so dispatch to Herdr Desktop fails until it is open."
+      : "Herdr Desktop is open but the herdr-core session Mission Control reads is not running. Check that the app and Mission Control use the same HC_SESSION.";
+    return {
+      status: { state: "needs-setup", why, evidence: installed.evidence },
+      remedy: HERDR_DESKTOP_OPEN_REMEDY,
+    };
+  }
+  return { status: { ...installed, evidence: `${installed.evidence} (herdr-core ${probe.core.version})` } };
 }
 
 /**
@@ -596,15 +640,15 @@ async function codeRabbitAuthStatus(deps: SetupDeps): Promise<SetupStatus | Setu
 export const SETUP_PROBES: Record<ActiveSetupDependencyId, SetupProbe> = {
   "claude-mcp-trust": async (deps) => deps.mcpTrust?.("claude") ?? { state: "unknown", why: "MCP trust check unavailable.", evidence: null },
   "codex-mcp-trust": async (deps) => deps.mcpTrust?.("codex") ?? { state: "unknown", why: "MCP trust check unavailable.", evidence: null },
-  "gemini-mcp-trust": async (deps) => deps.mcpTrust?.("gemini") ?? { state: "unknown", why: "MCP trust check unavailable.", evidence: null },
+  "agy-mcp-trust": async (deps) => deps.mcpTrust?.("gemini") ?? { state: "unknown", why: "MCP trust check unavailable.", evidence: null },
   "coderabbit-cli": codeRabbitStatus,
   "claude-cli": (deps) => agentStatus("claude-cli", deps),
   "codex-cli": (deps) => agentStatus("codex-cli", deps),
   "pi-cli": (deps) => agentStatus("pi-cli", deps),
-  "gemini-cli": (deps) => agentStatus("gemini-cli", deps),
   tmux: (deps) => terminalStatus("tmux", deps),
   cmux: cmuxStatus,
   herdr: herdrStatus,
+  "herdr-app": herdrDesktopStatus,
   wezterm: (deps) => terminalStatus("wezterm", deps),
   ghostty: (deps) => terminalStatus("ghostty", deps),
   "gh-cli": ghCliStatus,
@@ -750,6 +794,7 @@ export function defaultSetupDeps(): SetupDeps {
     backendUnsupported: (id) => binUnsupportedReason(terminalBackendBin(id)),
     herdrServer: () => herdrServerProbe(),
     cmuxControl: () => cmuxControlProbe(),
+    herdrDesktop: () => herdrDesktopProbe(),
     factoryKeyPresent: async () => Boolean(await readFactoryApiKey(STATE_DIR)),
     ghBin,
     processEnv: () => process.env,
@@ -764,7 +809,7 @@ export function defaultSetupDeps(): SetupDeps {
     },
     installedPlugins: () => installedPluginsRead(claudePluginsDir(environment.homeDir)),
     skills: (): SetupSkillsRead => {
-      const config = getSkillsConfig();
+      const config = getSkillsDeliveryConfig();
       const catalog = readCatalog();
       // The folders the config fills. One the session-scoped-skills cleanup retired holds none
       // of our links on purpose, so it is neither listed nor checked for drift.
@@ -799,6 +844,18 @@ export function defaultSetupDeps(): SetupDeps {
       };
     },
     environmentChecks: environmentCheckViews,
+    shaperSignIns: {
+      enabled: shaperSignInEnabled,
+      view: () => shaperSignInService.view(),
+      config: getShapingConfig,
+      // Reported to the sign-in service as Settings' own reads of the folder are, so a folder shaper
+      // added since the daemon started is a connection the service lists and can sign in.
+      folder: async () => {
+        const scan = await discoverShapers();
+        noteShaperFolderScan(scan);
+        return scan;
+      },
+    },
     readBannerDismissal: getSetupBannerDismissal,
     writeBannerDismissal: setSetupBannerDismissal,
   };
@@ -828,6 +885,8 @@ export async function setupChecksView(deps: SetupDeps = defaultSetupDeps()): Pro
   // rows under a stamp that says Voice is on, and the dashboard would never read it again.
   const flagEnabled = flagsAsOfNow(deps.flagEnabled ?? featureEnabled);
   const scoped: SetupDeps = { ...deps, flagEnabled };
+  // The Sign-ins row reads the same captured flags as its gate and the view's flagsKey, not the live ones.
+  const signInsSeam = deps.shaperSignIns && { ...deps.shaperSignIns, enabled: () => setupFamilyFlagOn("sign-ins", flagEnabled) };
   await deps.refreshPath?.();
   const platform = setupPlatform(deps.platform ?? process.platform);
   // Hidden dependencies are neither probed nor listed, so they cannot raise the banner or
@@ -838,7 +897,7 @@ export async function setupChecksView(deps: SetupDeps = defaultSetupDeps()): Pro
     .filter((id) => setupDependencyFlagOn(id, flagEnabled))
     .filter((id) => id !== MACOS_TERMINAL_ID || showMacosTerminal)
     .filter((id) => setupOfferedOn(SETUP_DEPENDENCY_INFO[id], platform) && !unsupportedOnHost(id, deps));
-  const [probed, environment, repositories, catalog] = await Promise.all([
+  const [probed, environment, repositories, catalog, signInsRow] = await Promise.all([
     // A fresh object per check: per-check readings shared between rows key on it.
     Promise.all(dependencyIds.map((id) => runProbe(id, scoped))),
     deps.environmentChecks(deps.environment),
@@ -846,6 +905,8 @@ export async function setupChecksView(deps: SetupDeps = defaultSetupDeps()): Pro
     flagEnabled(ENTERPRISE_PACKAGES_FLAG)
       ? readEnterprisePackages(deps.environment, join(stateDir(), "enterprise-packages.json"), deps.piAgentDir)
       : undefined,
+    // Only while both flags are on, and only when a switched-on shaper names a connection.
+    setupFamilyFlagOn("sign-ins", flagEnabled) ? shaperSignInsRow(signInsSeam) : null,
   ]);
   const probeById = new Map(dependencyIds.map((id, i) => [id, probed[i]!]));
   const usable = targets.find((target) => target.unavailable === null);
@@ -874,13 +935,14 @@ export async function setupChecksView(deps: SetupDeps = defaultSetupDeps()): Pro
           requirement: info.requirement,
           enables: info.enables,
           // The probe's own remedy when this reading has one; see `SetupProbeResult`.
-          remedy: probe.remedy ?? setupRemedy(info, platform),
+          remedy: probe.remedy ?? setupRemedy(info, platform, flagEnabled),
           status: probe.status,
         });
       }
     }
     if (family === "terminals") rows.push(derived);
     if (family === "repositories") rows.push(repositories);
+    if (family === "sign-ins" && signInsRow) rows.push(signInsRow);
     rows.push(...environmentRows.filter((row) => row.family === family));
   }
   const readingFlags = setupReadingFlags(flagEnabled);

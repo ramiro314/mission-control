@@ -44,7 +44,10 @@ test("the poller's branch lookup asks gh about origin's repository, not upstream
   commit(repo.dir);
   assert.equal(await queryPr(repo.dir, "feat/x"), null);
   const argv = JSON.parse(readFileSync(fakeGhArgv, "utf8")) as string[];
-  assert.deepEqual(argv.slice(0, 6), ["pr", "list", "--repo", "me/fork", "--head", "feat/x"]);
+  // Fork: the branch poller also reads `mergeable` and `baseRefName` for merge-conflict reactions
+  // (fork:pr-merge-conflict-reactions).
+  assert.deepEqual(argv, ["pr", "list", "--repo", "me/fork", "--head", "feat/x", "--state", "all",
+    "--json", "url,number,state,statusCheckRollup,createdAt,mergedAt,mergeCommit,headRefOid,mergeable,baseRefName", "--limit", "20"]);
 });
 
 test("the poller follows a gh default pin on another remote", async (t) => {

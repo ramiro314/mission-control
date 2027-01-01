@@ -11,6 +11,7 @@ import {
   type CheckGroupEmptiness,
   type CheckGroupTeardownOptions,
 } from "./check-group.ts";
+import { applyBackgroundQos } from "../platform/background-qos.ts";
 import { processLifetime } from "../platform/process-lifetime.ts";
 import { processStartIdentity } from "./check-identity.ts";
 import { setAwakeTimeout } from "../host-suspend.ts";
@@ -94,7 +95,7 @@ export interface CheckSpawnOutcome {
   supervisor: CheckSupervisorIdentity | null;
 }
 
-/** How long the shim gets to say "ready". Generous: it is one `node` start, nothing else. */
+/** Bound a stuck supervisor start independently of the command's longer deadline. */
 const DEFAULT_READY_MS = 30_000;
 
 /**
@@ -330,13 +331,16 @@ export async function spawnCheckProcess(request: CheckSpawnRequest): Promise<Che
     request.attemptId,
     ...request.command,
   ];
+  // Background priority can starve even the shim's readiness handshake on a busy Mac.
+  // Clamp the whole tree to utility so the shim can still spawn the command directly.
+  const launch = applyBackgroundQos(runtime.command, argv, { tier: "utility" });
 
   let child: ChildProcess;
   try {
     // Its own process group, which is what makes a single signal reach the descendants a
     // build spawns - and what makes the emptiness proof a question about a group rather
     // than about one process.
-    child = spawn(runtime.command, argv, {
+    child = spawn(launch.command, launch.args, {
       ...processLifetime.treeRootOptions,
       cwd: request.cwd,
       env: { ...request.env, ...runtime.env },
@@ -414,10 +418,10 @@ export async function spawnCheckProcess(request: CheckSpawnRequest): Promise<Che
    * abandoned, always abandoned.
    */
   let aborted = false;
-  const abortBeforeRelease = (reason: string): void => {
+  const abortBeforeRelease = (reason: string, details?: { supervisorTimedOut: true }): void => {
     if (aborted) return;
     aborted = true;
-    failure ??= infrastructure(reason);
+    failure ??= { kind: "infrastructure", reason, ...details };
     gate.destroy();
     child.kill("SIGKILL");
   };
@@ -427,6 +431,7 @@ export async function spawnCheckProcess(request: CheckSpawnRequest): Promise<Che
   const readyTimer = setAwakeTimeout(() => {
     abortBeforeRelease(
       `the check supervisor did not start within ${request.readyMs ?? DEFAULT_READY_MS}ms`,
+      { supervisorTimedOut: true },
     );
   }, request.readyMs ?? DEFAULT_READY_MS);
 
@@ -446,12 +451,15 @@ export async function spawnCheckProcess(request: CheckSpawnRequest): Promise<Che
     if (!supervisor) {
       abortBeforeRelease(
         `the check supervisor did not start within the command's ${request.timeoutMs}ms timeout`,
+        { supervisorTimedOut: true },
       );
       return;
     }
-    failure ??= infrastructure(
-      `the check command did not finish within ${request.timeoutMs}ms and its process group was terminated`,
-    );
+    failure ??= {
+      kind: "infrastructure",
+      reason: `the check command did not finish within ${request.timeoutMs}ms and its process group was terminated`,
+      commandTimeoutMs: request.timeoutMs,
+    };
     // Drive the group down now rather than waiting for a close that a hung build will never
     // send. The same promise is awaited below, so the ladder runs once.
     void tearDown().then(settle, settle);

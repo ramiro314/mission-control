@@ -1,3 +1,5 @@
+// First, on purpose: it fills the installed service's port and state home before harness-runtime reads them.
+import "./service-endpoint.ts";
 import { logMain } from "./main-log.ts";
 import { observeUpdateLaunch, unmanagedLaunchMessage } from "./launch-health.ts";
 import { removeMigrationSourceLogin } from "./migration-integration-ports.ts";
@@ -13,6 +15,7 @@ import { inspectMigrationIntegrations, repairMigrationIntegrations } from "./mig
 // open. The daemon and UI are reused unchanged.
 
 import { registerVoiceCardNotifications } from "./voice-card-notification.ts";
+import { registerVoiceFocusIpc } from "./voice-focus-ipc.ts";
 import { app, dialog, ipcMain, Notification, session, shell } from "electron";
 import { randomUUID } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
@@ -20,7 +23,8 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { stateDir, PORT, BASE_URL } from "@shared/harness-runtime.mjs";
 import { featureFlagsAt, stageBundledModAtStart } from "./headless-mod-stage.ts";
-import { startDaemon } from "./daemon.ts";
+import { daemonCompatibility, startDaemon } from "./daemon.ts";
+import { startDesktopBackground } from "./desktop-background.ts";
 import type { DaemonController } from "./daemon.ts";
 import {
   BACKGROUND_DRAIN_TIMEOUT_MS,
@@ -33,7 +37,8 @@ import { showStartupNoticeWindow } from "./startup-notice-window.ts";
 import { holdQuitUntilDrained } from "./quit-drain.ts";
 import { startForeman, type ForemanController } from "./foreman.ts";
 import { foremanLogPath } from "../server/foreman/decision-log.ts";
-import { createWindow, getMainWindow, onMainWindowClosed, onMainWindowLoaded, setStartupNotice, showWindow, stopWindowStartup } from "./window.ts";
+import { openLinkScript, parseOpenLink } from "./open-link.ts";
+import { createWindow, getMainWindow, onMainWindowClosed, onMainWindowLoaded, setStartupNotice, showLiveDurationRefusal, showWindow, stopWindowStartup } from "./window.ts";
 import { voiceRevealHandler } from "./voice-reveal.ts";
 import { installAppMenu, setRendererOwnsNumberRow } from "./menu.ts";
 import { createTray, destroyTray, setTrayVoice } from "./tray.ts";
@@ -47,6 +52,7 @@ import { armResidentLaunchAuthorization, armSessionControlAuthorization, armSess
 import { serveDashboardClick } from "./dashboard-click-ipc.ts";
 import { registerWindowBackgroundIpc } from "../server/window-background.ts";
 import { isQuitting, setQuitting } from "./lifecycle.ts";
+import { askServiceRecovery } from "./service-recovery-dialog.ts";
 import {
   createDefaultUpdaterPort,
   requestUpdateQuit,
@@ -243,6 +249,7 @@ const integrationActions = serialIntegrationActions({
 
 function registerIpc(updateController: UpdateController): void {
   registerVoiceCardNotifications(ipcMain, getMainWindow, Notification);
+  registerVoiceFocusIpc(ipcMain, getMainWindow, () => showWindow(paths.preload), onMainWindowClosed);
   ipcMain.handle("mission:voice-microphone", (event, action?: string) => {
     if (event.sender === getMainWindow()?.webContents && event.senderFrame === event.sender.mainFrame) {
       if (!voice) return "unavailable";
@@ -322,6 +329,20 @@ function registerIpc(updateController: UpdateController): void {
   registerWindowBackgroundIpc(ipcMain, getMainWindow);
 }
 
+// `mctl open` hands a dashboard link to the running app (`open -a <bundle> <link>`). Only the
+// daemon's own links, in the shapes `mctl open` prints, are followed (`parseOpenLink`), and the window then acknowledges the link to its own daemon.
+app.on("open-url", (event, url) => {
+  event.preventDefault();
+  const link = runtimeReady ? parseOpenLink(url, BASE_URL) : null;
+  if (link === null) return;
+  showWindow(paths.preload);
+  const wc = getMainWindow()?.webContents;
+  if (!wc) return;
+  const go = (): void => void wc.executeJavaScript(openLinkScript(link)).catch(() => undefined);
+  if (wc.isLoading()) wc.once("did-finish-load", go);
+  else go();
+});
+
 app.on("second-instance", () => { if (runtimeReady) showWindow(paths.preload); });
 
 app.on("activate", () => {
@@ -332,13 +353,15 @@ app.on("activate", () => {
 
 // The window hides on close and stays resident (menu bar), so we intentionally
 // do NOT quit when all windows are gone - the tray keeps the app (and alerts)
-// alive until the user explicitly quits. A Linux desktop with no tray host quits
+// alive until the app is asked to quit. A Linux desktop with no tray host quits
 // from the window's close handler instead (see tray-host.ts).
 app.on("window-all-closed", () => {
   /* keep running for the tray */
 });
 
+let stopWatchingService: (() => void) | undefined;
 function stopShell(): void {
+  stopWatchingService?.();
   setQuitting(true);
   stopWindowStartup();
   stopUpdateSubscription?.();
@@ -437,27 +460,33 @@ app.whenReady().then(async () => {
   if (launchWarning) logMain(`unmanaged app launch: ${launchWarning}`);
 
   let voiceSigner: Awaited<ReturnType<typeof shellVoiceSigner>>;
-  backgroundStart = ownElectronBackgroundStart(
+  const ownProcesses = (fresh: boolean): BackgroundStartOwnership<DaemonController, ForemanController> => ownElectronBackgroundStart(
     process.env.MISSION_DEV_SERVER_URL,
-    () =>
-      startDaemon({
-        serverEntry: paths.serverEntry,
-        voiceVerifier: process.platform === "darwin" ? () => voiceSigner?.daemonEnv.MISSION_VOICE_SHELL_PUBLIC_KEY : undefined,
-        webDir: paths.webDir,
-        // Logs live beside the daemon's own state (honors MISSION_HOME), matching where
-        // it keeps its db + token.
-        logPath: join(stateDir(), "daemon.log"),
-        requireFresh: requireFreshDaemon,
-        onUnitUnresponsive: () => setStartupNotice("service"),
-        ...(runningBundle ? { app: { executable: process.execPath, appRoot } } : {}),
-      }),
-    async () =>
-      startForeman({
-        workerEntry: paths.foremanEntry,
-        cwd: appRoot,
-        logPath: foremanLogPath(),
-      }),
+    () => startDaemon({
+      serverEntry: paths.serverEntry,
+      voiceVerifier: process.platform === "darwin" ? () => voiceSigner?.daemonEnv.MISSION_VOICE_SHELL_PUBLIC_KEY : undefined,
+      webDir: paths.webDir,
+      // Logs live beside the daemon's own state (honors MISSION_HOME), matching where
+      // it keeps its db + token.
+      logPath: join(stateDir(), "daemon.log"),
+      onLiveDurationComplete: () => { if (!isQuitting()) app.quit(); },
+      onLiveDurationRefused: () => {
+        if (isQuitting()) return;
+        showLiveDurationRefusal();
+        void backgroundStart?.stop();
+      },
+      requireFresh: fresh || requireFreshDaemon,
+      onUnitUnresponsive: () => setStartupNotice("service"),
+      ...(runningBundle ? { app: { executable: process.execPath, appRoot } } : {}),
+    }),
+    async () => startForeman({ workerEntry: paths.foremanEntry, cwd: appRoot, logPath: foremanLogPath() }),
   );
+  if (process.env.MISSION_DEV_SERVER_URL) backgroundStart = ownProcesses(false);
+  else stopWatchingService = startDesktopBackground({
+    service: { env: process.env, ...(runningBundle ? { appPath: runningBundle } : {}) },
+    baseUrl: BASE_URL, own: ownProcesses, publish: owner => { backgroundStart = owner; },
+    compatibility: daemonCompatibility, quitting: isQuitting, choose: askServiceRecovery, log: logMain,
+  });
 
   // The window owns readiness and keeps a local starting screen visible until it can load.
   // Menu and updater setup remain independent of a slow or unavailable daemon.
@@ -524,6 +553,7 @@ app.whenReady().then(async () => {
   void updaterStart;
 
   // Retain startup failure handling and process ownership; the window owns health polling.
+  if (!backgroundStart) throw new Error("Desktop startup did not publish a background owner");
   await backgroundStart.ready;
   // Headless mode: publish the bundled mod once the daemon can say whether the flag is on.
   void stageBundledModAtStart({ appRoot, stateDir: stateDir(), baseUrl: BASE_URL, log: logMain });

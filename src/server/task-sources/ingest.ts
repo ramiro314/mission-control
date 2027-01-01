@@ -1,4 +1,5 @@
 import { localSourceContent } from "@shared/task-source-sync.ts";
+import { WORK_STREAMS_FLAG_ID } from "@shared/feature-flag-registry.ts";
 import { saveSourceSync } from "./sync-store.ts";
 import { DispatchSchema } from "@shared/protocol.ts";
 import type {
@@ -8,11 +9,14 @@ import type {
   TaskSourceInstance,
 } from "@shared/task-source.ts";
 import { inTransaction, recordTaskSourceSeen, seenExternalIds } from "../db.ts";
+import { featureEnabled } from "../feature-flags/index.ts";
 import { resolveTaskRepoRoot, type TaskRepoRoot } from "../repos.ts";
-import type { TaskManager } from "../tasks.ts";
+import type { TaskManager, TaskWorkStreamSource } from "../tasks.ts";
 import type { Task } from "@shared/types.ts";
+import { getWorkStreamRow } from "../work-streams/store.ts";
+import { taskSourceById } from "./config.ts";
 import { dependenciesFor, orderByBlockers } from "./relations.ts";
-import { canRelateTo } from "./index.ts";
+import { canRelateTo, sourceKindRefresh } from "./index.ts";
 
 // Everything a task source does NOT get to do. A source returns candidates; this decides
 // which of them become new rows. Optional refresh of existing rows lives in sync.ts.
@@ -90,6 +94,7 @@ export async function ingestSweep(
   //    sweep can carry the same externalId (a paginated list that shifted under us), and
   //    without the in-memory half the second would be filed as new.
   const seen = seenOf(inst.id);
+  const tracksKind = sourceKindRefresh(inst) !== null;
   const fresh: TaskCandidate[] = [];
   for (const c of result.items) {
     const id = c.ref.externalId;
@@ -162,8 +167,24 @@ export async function ingestSweep(
       //    refusal included - a refused edge rolls this item back and names why.
       const { dependencies, sourceDependencies } = dependenciesFor(inst, c, linkedTasks, acceptsTaskEdge);
       transaction(() => {
+        // Recheck live source selection inside the transaction so a concurrent edit or stale
+        // stream cannot silently redirect imported work. Issue content never selects a stream.
+        let liveSource: TaskSourceInstance | undefined;
+        try {
+          liveSource = taskSourceById(inst.id);
+        } catch {
+          liveSource = undefined;
+        }
+        const savedStreamId = (liveSource ? liveSource.defaults.workStreamId : inst.defaults.workStreamId) ?? null;
+        let workStreamSource: TaskWorkStreamSource | undefined;
+        if (featureEnabled(WORK_STREAMS_FLAG_ID) && savedStreamId !== null) {
+          if (!getWorkStreamRow(savedStreamId)) {
+            throw new Error("Selected work stream no longer exists.");
+          }
+          workStreamSource = { inherit: [], fallbackStreamId: savedStreamId };
+        }
         remember(inst.id, c.ref.externalId, c.ref.url);
-        const task = tasks.create({
+        const createInput = {
           ...parsed.data,
           repoRoot,
           source: c.ref,
@@ -172,13 +193,24 @@ export async function ingestSweep(
           enabled: inst.defaults.enabled,
           ...(dependencies.length > 0 ? { dependencies } : {}),
           ...(sourceDependencies.length > 0 ? { sourceDependencies } : {}),
-        });
+        };
+        const task = tasks.createAutomatedTask(
+          createInput,
+          workStreamSource ? { workStream: workStreamSource } : undefined,
+        );
         saveSourceSync(task.id, inst.id, {
           origin: "imported", externalId: c.ref.externalId,
           defaults: { priority: inst.defaults.priority, labels: inst.defaults.labels },
+          ...(tracksKind && {
+            kindDefaults: {
+              fallback: inst.defaults.kind,
+              ...(parsed.data.agent === undefined && { agent: task.agent }),
+              workflowId: task.workflowId,
+            },
+          }),
           // The edges just made are the dependencies group's baseline.
           baseline: localSourceContent(task, canRelateTo(inst) ? { sourceId: inst.id,
-            tasks: dependencies.length > 0 ? linkedTasks() : [] } : null),
+            tasks: dependencies.length > 0 ? linkedTasks() : [] } : null, tracksKind),
           pending: null, conflicts: [],
           checkedAt: Date.now(), appliedAt: Date.now(), error: null,
         });

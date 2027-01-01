@@ -5,6 +5,7 @@ import { createModsProbeMemo, type ModsProbeMemo } from "../cli/setup-steps/mods
 import { resolveDeps, type SetupDeps } from "../cli/setup-steps/context.ts";
 import { runSetup, runSetupStepById } from "../cli/setup-steps/run.ts";
 import { SETUP_STEPS } from "../cli/setup-steps/index.ts";
+import { RETRO_SKILL_SETUP_FIX } from "../cli/setup-steps/skills.ts";
 import type { DoctorCheck, SetupStep, SetupStepOptions } from "../cli/setup-steps/types.ts";
 import { installMctlShim, MCTL_PATH_LINE, mctlCommandState, type MctlCommandState, type MctlShimSource } from "../main/mctl-shim.ts";
 import { HEADLESS_MODE_FLAG_ID } from "../shared/feature-flag-registry.ts";
@@ -125,6 +126,8 @@ const CHECK_LABELS: Record<string, string> = {
   "mod-calls": "Mods can load: the staged mod is valid",
   "mod-enabled": "Mod installed and enabled",
   "mod-current": "Mod is the current build",
+  "retro-skill": "Retro skill on",
+  "run-permission": "Claude can run mctl without asking",
 };
 
 /** Doctor checks the app answers by being the daemon, so readiness never shows them as rows. */
@@ -132,14 +135,14 @@ export const APP_KNOWN_CHECKS: ReadonlySet<string> = new Set(["daemon", "flag", 
 
 function checkRow(check: DoctorCheck): HeadlessReadinessRow {
   // The LaunchAgent is optional, so its check only warns, but "not installed" is a settled fact, not an unconfirmed one: the row is missing.
-  const state = check.status === "ok" ? "ok" : check.status === "warn" && check.name !== "foreman-launch-agent" ? "unknown" : "missing";
+  const state = check.status === "ok" ? "ok" : check.status === "warn" && (check.unverified || check.name !== "foreman-launch-agent") ? "unknown" : "missing";
   const label = CHECK_LABELS[check.name] ?? check.name;
   if (state === "ok") return { id: check.name, label, state, detail: oneLine(check.message), fix: { kind: "none" } };
   // A check that could not run says to fix another one first; running the mod step would not help.
   const blocked = check.message.startsWith("cannot be checked");
-  const stepFixed = check.name.startsWith("mod-");
-  const fix: HeadlessReadinessRow["fix"] = stepFixed && !blocked
-    ? { kind: "step", step: "mod" }
+  const fixStep = check.name.startsWith("mod-") ? "mod" : check.name === "retro-skill" && check.fix === RETRO_SKILL_SETUP_FIX ? "skills" : null;
+  const fix: HeadlessReadinessRow["fix"] = fixStep && !blocked
+    ? { kind: "step", step: fixStep }
     : check.fix ? { kind: "manual", text: check.fix } : { kind: "none" };
   return { id: check.name, label, state, detail: oneLine(check.message), fix, ...(blocked ? { waiting: true } : {}) };
 }

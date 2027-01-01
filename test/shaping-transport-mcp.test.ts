@@ -18,7 +18,7 @@ process.env.MISSION_SHAPER_SIGN_IN_STORE = "memory";
 const { SHAPING_CONFIG_DEFAULTS, ShaperSchema, ShapingContextSchema, SIGN_IN_REASONS } = await import("../src/shared/shaping.ts");
 const { SHAPER_SIGN_IN_FLAG_ID } = await import("../src/shared/feature-flag-registry.ts");
 const { applyFeatureFlagIntent } = await import("../src/server/feature-flags/index.ts");
-const { callMcp, foldedContextBlock, mcpToolArguments, sseResumeTracker } = await import("../src/server/shaping/transports/mcp.ts");
+const { callMcp, callMcpTool, foldedContextBlock, mcpToolArguments, sseResumeTracker } = await import("../src/server/shaping/transports/mcp.ts");
 const { runScope, shapeTask } = await import("../src/server/shaping/engine.ts");
 const { startGuidanceHttp } = await import("./fixtures/fake-guidance-mcp.mjs");
 const { shaperSignIns } = await import("../src/server/shaping/sign-in/index.ts");
@@ -30,7 +30,7 @@ import { tempDir } from "./temp-root.mjs";
 
 const FIXTURE = fileURLToPath(new URL("./fixtures/fake-guidance-mcp.mjs", import.meta.url));
 const RAW_STDIO = fileURLToPath(new URL("./fixtures/raw-stdio-mcp.mjs", import.meta.url));
-after(() => rmSync(home, { recursive: true, force: true }));
+const { closeDb } = await import("../src/server/db.ts");
 
 const TRACE = { traceparent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", tracestate: "mc=launch" };
 const TRACEPARENT_SHAPE = /^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$/;
@@ -218,6 +218,30 @@ test("folded mode calls the tool with exactly three arguments that carry every c
       assert.ok(task.includes(field), `${label}: the folded task carries ${field}`);
     }
     assert.equal(task.includes("/work/"), false, `${label}: never a local path`);
+  });
+});
+
+test("callMcpTool calls another tool of the same server with exactly the arguments it is given", async () => {
+  await eachServer("echo", [], async (server, label) => {
+    const local = server.type === "stdio";
+    const seen = echoed(await callMcpTool(request(local), shaper(server, "folded"), ctx(), "get_guidance", { catalog: "c", version: "v1" }));
+    assert.deepEqual(seen.arguments, { catalog: "c", version: "v1" }, `${label}: no task, repository or context rides along`);
+    const missing = await callMcpTool(request(local), shaper(server, "folded"), ctx(), "no_such_tool", {});
+    assert.equal(missing.kind, "failed", label);
+    assert.match((missing as { reason: string }).reason, /no_such_tool/, label);
+  });
+});
+
+test("callMcpTool resolves caller references in the shaper's headers, and fails closed when the caller names none", async () => {
+  await eachServer("echo", [], async (server, label) => {
+    if (server.type !== "http") return;
+    const marked = shaper({ ...server, headers: { "x-agent": "{caller.agent}" } });
+    const nobody = { ...request(false), context: { ...request(false).context, caller: { user: null, agent: null, conversation: null } } } as ShapingRequest;
+    const refused = await callMcpTool(nobody, marked, ctx(), "get_guidance", {});
+    assert.equal(refused.kind, "unavailable", label);
+    assert.match((refused as { reason: string }).reason, /caller\.agent/, label);
+    const named = { ...nobody, context: { ...nobody.context, caller: { user: null, agent: "claude", conversation: "t_1" } } } as ShapingRequest;
+    assert.equal((await callMcpTool(named, marked, ctx(), "get_guidance", { a: 1 })).kind, "data", label);
   });
 });
 
@@ -1593,6 +1617,10 @@ async function oneRefresh(fake: FakeOAuthServer, from: number): Promise<void> {
 
 before(() => { shaperSignIns.start(); });
 after(() => shaperSignIns.stop());
+after(() => {
+  closeDb();
+  rmSync(home, { recursive: true, force: true });
+});
 
 test("a signed-in MCP server receives the token on every request of the call, to its origin only, and the reply is its guidance", async (t) => {
   const { fake, held, shaper: marked } = await signedInMcp(t);

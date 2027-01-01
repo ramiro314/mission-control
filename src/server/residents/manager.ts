@@ -1,13 +1,15 @@
+import { withResidentLoopSchedule, type ResidentLoopScheduleEdit } from "@shared/resident-loop-schedule.ts";
 import { ensureResidentState, removeResidentState, residentStateDir } from "./state.ts";
-import { isReservedCallSign, reservedReferenceNameRefusal } from "@shared/voice-practice.ts";
+import { residentSpokenNameRefusal } from "@shared/voice-practice-names.ts";
 import { normalizeSpokenName } from "@shared/voice-names.ts";
-import { residentProfileTasks } from "./store.ts";
+import { residentProfileTasks, setResidentFallbackProblem } from "./store.ts";
 import { residentSpendProblem } from "./spend.ts";
 import { residentSkillIndex } from "./skill-index.ts";
 import { randomUUID } from "node:crypto";
 import { capabilitiesFor, harnessOffersRuntime, harnessUnavailableWhy } from "@shared/harness-capabilities.ts";
-import { GEMINI_INTEGRATION_FLAG_ID, RESIDENT_MODEL_FALLBACK_FLAG_ID } from "@shared/feature-flag-registry.ts";
+import { GEMINI_INTEGRATION_FLAG_ID, RESIDENT_MODEL_FALLBACK_FLAG_ID, RESIDENT_STANDING_INSTRUCTIONS_FLAG_ID } from "@shared/feature-flag-registry.ts";
 import { featureEnabled } from "../feature-flags/index.ts";
+import { standingInstructionsConfig } from "../instructions/config.ts";
 import { AGENT_IDENTITY } from "@shared/agent.ts";
 import type {
   CreateResidentMcpServer,
@@ -20,6 +22,7 @@ import { ResidentMcpCatalogCache, noGlobalMcp } from "./mcp-catalog.ts";
 import {
   removeResidentMcpRunState,
   residentMcpStateToRemove,
+  resolveMoveMcp,
   resolveResidentMcpSet,
   residentNativeMcpProblem,
   sweepResidentMcpCredentials,
@@ -43,11 +46,13 @@ import {
   residentLaunchInput,
   residentRoleProblem,
   residentGrantScope,
+  residentSessionMenuScope,
   type SessionGrantScope,
   residentRunControlRecorded,
   residentRepoSetProblem,
   residentFallbackFor,
   residentFallbackSettings,
+  residentFallbackWithholdsMcp,
   type ResidentExecutionSlot,
   residentRunSummary,
   type ResidentRunControl,
@@ -59,8 +64,10 @@ import {
   type ResidentProfile,
   type ResidentProfileRevision,
   type ResidentProfileRevisionRequest,
+  type ResidentControlSurface,
   type ResidentRun,
 } from "@shared/residents.ts";
+import { SESSION_CONTROL_NOT_ALLOWED } from "@shared/home-dispatch-resident-profiles.ts";
 import type { StandingInstructionsDelivery } from "@shared/standing-instructions.ts";
 import { isTerminalTask } from "@shared/task-status.ts";
 import type { Persona } from "@shared/workflow.ts";
@@ -82,6 +89,7 @@ import {
 import {
   defaultResidentHarnessAvailability,
   residentLaunchExecution,
+  residentPermissionProblem,
   type ResidentHarnessAvailability,
   type ResidentLaunchExecution,
 } from "./fallback.ts";
@@ -90,6 +98,11 @@ import {
   ResidentProfileLimitError,
   archiveResidentProfile,
   clearResidentRunControl,
+  bindMoveIdentity,
+  bindMoveSession,
+  commitResidentMove,
+  residentMove,
+  revokeMove,
   createResidentProfile,
   endResidentRun,
   endedResidentWorkspaces,
@@ -182,10 +195,12 @@ export interface ResidentRegistry {
   getSession(id: string): Session | undefined;
   // The existing session-control grant machinery, reused unchanged: the identity it binds and
   // rechecks, and the grant itself.
+  sessionControlEnabled(id: string, required?: SessionGrantScope): boolean;
+  sessionControlGrant(id: string): { scope: SessionGrantScope; grantId: string } | null;
   sessionControlIdentity(id: string): string | null;
   workEpisodeForSession(id: string): { episodeId: string } | null;
   taskForSession(sessionId: string, cwd: string | null): Task | undefined;
-  setSessionControlEnabled(id: string, enabled: boolean, scope?: SessionGrantScope): boolean;
+  setSessionControlEnabled(id: string, enabled: boolean, scope?: SessionGrantScope, residentRunId?: string): boolean;
 }
 
 /**
@@ -197,11 +212,13 @@ export interface ResidentRegistry {
  *   restored session's conversation, working directory, work episode and task all match.
  */
 type GrantWatch =
-  | { taskId: string; kind: "launch"; scope: SessionGrantScope }
+  | { taskId: string; kind: "launch"; scope: SessionGrantScope; surface: ResidentControlSurface }
   | { taskId: string; kind: "restore"; scope: SessionGrantScope; recorded: ResidentRunControl };
 
 export interface ResidentManagerDeps {
   registry: ResidentRegistry;
+  refreshOpening?: (conversationId: string) => void;
+  postNotice?: (notice: { title: string; body: string }) => void;
   /** `TaskManager.create`, bound, with the resident capability already applied. */
   createTask(input: CreateTaskInput, internal: InternalCreateOptions): Task;
   /** Any Persona the Library can name, built-in or authored, or null. */
@@ -243,11 +260,22 @@ export interface ResidentManagerDeps {
 
 /** How the launch route vouches for its caller. */
 export interface ResidentLaunchOptions {
+  /** A restart must still be launching the current revision the operator approved. */
+  expectedRevision?: number;
+  /** A restart ends the previous run only after the replacement has passed launch validation. */
+  beforeReserve?: () => void;
   /**
    * Whether this request may consume a desktop Launch click: never for a tool, an agent or a
    * foreign origin (`sessionControlCallerRefusal`). Off by default.
    */
   mayConsumeControlClick?: boolean;
+  /**
+   * The operator passed `--control-sessions` to `mctl resident start`: the explicit second key
+   * for this one launch. The pinned revision must still allow control, and the grant is recorded
+   * with the `cli` surface. It consumes no desktop click and is never implied: only the
+   * `/dispatch` launch route sets it, from that flag.
+   */
+  cliControlGrant?: boolean;
   /**
    * The launch is the system-resident supervisor's (`src/server/copilot/supervisor.ts`). A system
    * resident launches only this way: Dispatch, the dock and Restart on new profile are refused.
@@ -305,16 +333,16 @@ function builtinRefusal(profile: ResidentProfile, verb: "edited" | "archived"): 
 }
 
 /**
- * Why a profile save cannot give the resident this reference name: a voice practice call sign is
- * the practice agents' alone. Checked on save, never at launch, and only when the name changes,
+ * Why a profile save cannot give the resident a reserved reference name.
+ * Checked on save, never at launch, and only when the name changes,
  * so a profile saved with one before the names were reserved still saves and launches; voice
  * ignores that name (`activeReferenceName`).
  */
 function reservedReferenceNameProblem(settings: ResidentProfileRevision, previous: string | null): string | null {
   const next = settings.identity.referenceName?.trim();
-  if (!next || !isReservedCallSign(next)) return null;
+  if (!next) return null;
   if (previous && normalizeSpokenName(previous) === normalizeSpokenName(next)) return null;
-  return reservedReferenceNameRefusal(next);
+  return residentSpokenNameRefusal(next);
 }
 
 export class ResidentManager {
@@ -427,22 +455,20 @@ export class ResidentManager {
       if (!persona) return "the selected Persona no longer exists";
       if (persona.archivedAt !== null) return `the Persona ${persona.name} is archived`;
     }
-    const execution = this.executionProblem(settings);
+    const execution = this.executionProblem(settings, slot);
     if (execution) return execution;
     if (slot === "fallback") return null;
-    const fallback = settings.execution.fallback && this.executionProblem(this.fallbackSettings(settings));
+    const fallback = settings.execution.fallback && this.executionProblem(this.fallbackSettings(settings), "fallback");
     if (fallback) return `the fallback: ${fallback}`;
     return residentSpendProblem(settings);
   }
 
-  /** These settings as a run on their fallback reads them, with only the custom MCP servers that apply. */
   fallbackSettings(settings: ResidentProfileRevision): ResidentProfileRevision {
-    const custom = settings.mcp.selected.some((ref) => ref.source === "custom") ? listResidentMcpServers() : [];
-    return residentFallbackSettings(settings, (id, agent) => custom.some((server) => server.id === id && server.harnesses.includes(agent)));
+    return residentFallbackSettings(settings);
   }
 
   /** Why the harness these settings name cannot run them, or null. */
-  private executionProblem(settings: ResidentProfileRevision): string | null {
+  private executionProblem(settings: ResidentProfileRevision, slot: "primary" | "fallback" = "primary"): string | null {
     if (!isResidentAgent(settings.execution.agent)) {
       return `${settings.execution.agent} cannot run a resident`;
     }
@@ -452,15 +478,16 @@ export class ResidentManager {
       return `${settings.execution.agent} has no Agent SDK driver, so it cannot run a resident`;
     }
     // A system resident's read-only boundary covers its harness's own tools too, so it runs only
-    // where they can be withheld (`residentBuiltinToolsForTask`).
+    // where they can be withheld, or on its fallback held in a read-only sandbox
+    // (`residentSystemBoundaryForTask`).
     if (settings.identity.system === true) {
-      const harness = systemResidentHarnessProblem(settings.execution.agent);
+      const harness = systemResidentHarnessProblem(settings.execution.agent, slot);
       if (harness) return harness;
     }
     if (settings.workspace.additionalRepoRoots.length > 0 && !capabilitiesFor(settings.execution.agent).multiRepoDispatch) {
       return `${AGENT_IDENTITY[settings.execution.agent].label} cannot be given write access to more than one repo`;
     }
-    return this.mcpProblem(settings);
+    return slot === "fallback" ? null : this.mcpProblem(settings);
   }
 
   /**
@@ -529,6 +556,7 @@ export class ResidentManager {
     id: string,
     expectedRevision: number,
     request: ResidentProfileRevisionRequest,
+    options: { applySavedSchedule?: boolean } = {},
   ): ResidentProfileOutcome {
     // A client that omits the mode inherits it from the immutable revision it edited.
     // The store rejects a missing or stale base before writing.
@@ -542,7 +570,7 @@ export class ResidentManager {
     if (problem) return { ok: false, status: 400, error: problem };
     let write;
     try {
-      write = updateResidentProfile({ id, expectedRevision, settings, at: this.now() });
+      write = updateResidentProfile({ id, expectedRevision, settings, at: this.now(), ...options });
     } catch (error) {
       if (error instanceof ResidentNameConflictError) {
         return { ok: false, status: 409, error: error.message };
@@ -565,6 +593,33 @@ export class ResidentManager {
         };
       case "ok":
         this.deps.registry.upsertResidentProfile(write.profile);
+        return { ok: true, profile: write.profile };
+    }
+  }
+
+  updateLoopSchedule(id: string, expectedRevision: number, edit: ResidentLoopScheduleEdit): ResidentProfileOutcome {
+    const profile = getAvailableResidentProfile(id);
+    if (!profile) return { ok: false, status: 404, error: "no such resident profile" };
+    const { schedule, ...loop } = edit;
+    const loopSchedule = { schedule, loop };
+    if (!profile.builtin) {
+      return this.updateProfile(id, expectedRevision, withResidentLoopSchedule(profile.settings, loopSchedule), { applySavedSchedule: true });
+    }
+    const write = writeResidentProfileOverrides({
+      id, expectedRevision, loopSchedule, defaults: this.shippedDefaults(id) ?? profile.settings,
+      at: this.now(), problem: settings => this.settingsProblem(settings),
+    });
+    switch (write.status) {
+      case "not_found":
+        return { ok: false, status: 404, error: "no such resident profile" };
+      case "not_system":
+        return { ok: false, status: 409, error: "the profile does not accept built-in overrides" };
+      case "stale":
+        return { ok: false, status: 409, error: "the profile changed before the schedule was saved", profile: write.profile };
+      case "invalid":
+        return { ok: false, status: 400, error: write.error, profile: write.profile };
+      case "ok":
+        if (write.changed || write.appliedSchedule) this.deps.registry.upsertResidentProfile(write.profile);
         return { ok: true, profile: write.profile };
     }
   }
@@ -636,6 +691,11 @@ export class ResidentManager {
     const coupled = overrides === null ? null : coupleExecutionOverride(overrides, profile.settings);
     const harness = coupled?.execution?.agent ? systemResidentHarnessProblem(coupled.execution.agent) : null;
     if (harness) return { ok: false, status: 400, error: harness, profile };
+    // A system resident's fallback is the one it ships with, the operator's choice of harness and
+    // boundary (Phase 5): an override naming another, or none, is refused here, where nothing is stored.
+    if (coupled?.execution && Object.hasOwn(coupled.execution, "fallback")) {
+      return { ok: false, status: 400, error: `${profile.name}'s model fallback ships with Mission Control and cannot be changed.`, profile };
+    }
     if (coupled) {
       const previous = profile.settings.identity.referenceName ?? null;
       const merged = { ...profile.settings, identity: { ...profile.settings.identity, ...coupled.identity } };
@@ -716,6 +776,9 @@ export class ResidentManager {
       input.instructions,
       knownExtrasForSpelling(known, extraSpellings) ?? (resolved.ok ? resolved.extraRepoRoots : extraSpellings),
     );
+    if (!options.execution?.move && !options.systemLaunch && /^resident-(fallback|return):/.test(input.requestId)) {
+      return { ok: false, status: 409, code: "conflict", error: "This request id is reserved for automatic resident moves." };
+    }
     if (known) return this.replay(known, profileId, request, input.answerWhen);
     if (!resolved.ok) return { ok: false, status: 400, code: "invalid", error: resolved.error };
 
@@ -726,10 +789,34 @@ export class ResidentManager {
       return { ok: false, status: 409, code: "conflict", error: SYSTEM_RESIDENT_LAUNCH_REFUSAL };
     }
     const execution = planned;
-    const target = this.launchTarget(profileId, execution, request.additionalRepoRoots.length);
+    // An initial launch on the fallback starts without session control (its grant is never applied),
+    // so an explicit CLI grant is refused here rather than answered as a start without control.
+    if (options.cliControlGrant && execution.slot === "fallback" && !execution.move && !options.systemLaunch) {
+      return {
+        ok: false,
+        status: 409,
+        code: "conflict",
+        error: "this resident would start on its fallback model, and a launch on the fallback cannot be granted session control. Start it again when its primary is available, or without --control-sessions",
+      };
+    }
+    const target = this.launchTarget(profileId, execution, request.additionalRepoRoots.length, options.expectedRevision);
     if (!target.ok) return target;
     const { profile, revision, settings } = target;
     const system = isSystemResident(profile);
+    const move = execution.move;
+    // The grant is judged against the revision this launch pins, not the profile as the caller read it
+    // earlier: an edit in between must refuse here, before a run is reserved without the control asked for.
+    if (options.cliControlGrant && !move && !options.systemLaunch && residentGrantScope(settings.authority) !== "control") {
+      return { ok: false, status: 409, code: "conflict", error: SESSION_CONTROL_NOT_ALLOWED };
+    }
+    const source = move && getResidentRun(move.sourceId);
+    if (move && (!source || source.run.endedAt !== null || source.run.profileId !== profile.id
+      || source.run.launchState !== "launched" || source.run.loopState !== "paused"
+      || source.run.profileRevision !== revision || source.run.executionSlot === execution.slot
+      || !launchInputsMatch(source.launchInput, request)
+      || this.deps.registry.getTask(source.run.taskId)?.sessionId !== move.sessionId)) {
+      return { ok: false, status: 409, code: "conflict", error: "The resident or its repositories changed during the move." };
+    }
     const persona = settings.persona.personaId === ""
       ? null
       : this.deps.persona(settings.persona.personaId)!;
@@ -741,12 +828,15 @@ export class ResidentManager {
 
     const runId = randomUUID();
     const taskId = randomUUID();
+    options.beforeReserve?.();
     const reservation = reserveResidentRun({
       id: runId,
       profileId: profile.id,
       profileRevision: revision,
       executionSlot: execution.slot,
-      fallbackReason: execution.reason,
+      fallbackReason: system && execution.slot === "fallback" && residentFallbackWithholdsMcp(settings)
+        ? `${execution.reason ?? "Fallback"}. Connectors are disabled because this harness cannot check wake calls. Use the primary for connectors.`
+        : execution.reason,
       usageExhaustedAt: execution.exhaustedAt ?? null,
       taskId,
       launchRequestId: input.requestId,
@@ -754,11 +844,17 @@ export class ResidentManager {
       repoSpelling: spelling,
       extraRepoSpellings: extraSpellings,
       workspaceDir: request.repoRoot === null ? residentWorkspaceDir(runId) : null,
-      persona: snapshot,
+      persona: source ? source.run.persona : snapshot,
       runInstructions: normalizeRunInstructions(input.instructions),
+      sharedInstructions: featureEnabled(RESIDENT_STANDING_INSTRUCTIONS_FLAG_ID)
+        ? standingInstructionsConfig().residents : "",
       at: this.now(),
-      systemLiveSlot: system ? profile.id : null,
+      move,
+      systemLiveSlot: system && !move ? profile.id : null,
     });
+    if (!reservation.reserved && reservation.messageConflict) {
+      return { ok: false, status: 409, code: "conflict", error: reservation.messageConflict };
+    }
     if (!reservation.reserved && reservation.systemLive !== undefined) {
       return {
         ok: false,
@@ -786,7 +882,7 @@ export class ResidentManager {
     const accepted = new Promise<void>((resolve) => {
       accept = resolve;
     });
-    const settlement = this.authorizeAndSettle(stored.run, request, options.mayConsumeControlClick === true, accept);
+    const settlement = this.authorizeAndSettle(stored.run, request, options.mayConsumeControlClick === true, accept, options.cliControlGrant === true);
     const acceptance = Promise.race([accepted, settlement]);
     this.settling.set(runId, settlement);
     this.accepting.set(runId, acceptance);
@@ -810,7 +906,7 @@ export class ResidentManager {
   }
 
   /** The profile, pinned revision and settings a launch on `execution` runs, or why it cannot. */
-  private launchTarget(profileId: string, execution: ResidentLaunchExecution, additionalRepoCount: number):
+  private launchTarget(profileId: string, execution: ResidentLaunchExecution, additionalRepoCount: number, expectedRevision?: number):
     | { ok: true; profile: ResidentProfile; revision: number; settings: ResidentProfileRevision }
     | Extract<ResidentLaunchOutcome, { code: string }> {
     const profile = getAvailableResidentProfile(profileId);
@@ -821,12 +917,24 @@ export class ResidentManager {
     // A move between executions pins the revision the replaced run pinned, and a launch-time
     // fallback the revision its probe read.
     const revision = execution.revision ?? profile.revision;
+    if (expectedRevision !== undefined && profile.revision !== expectedRevision) {
+      return { ok: false, status: 409, code: "conflict", error: `The profile is now at revision ${profile.revision}, not the revision ${expectedRevision} this restart was for. Restart from its card to launch the current revision.` };
+    }
+    if (expectedRevision !== undefined && revision !== expectedRevision) {
+      return { ok: false, status: 409, code: "conflict", error: "The profile changed while planning the restart. Restart from its card to launch the current revision." };
+    }
     const pinned = revision === profile.revision ? profile.settings : residentProfileRevision(profile.id, revision);
     if (!pinned) return { ok: false, status: 409, code: "conflict", error: `revision ${revision} of this profile cannot be read` };
     if (execution.slot === "fallback" && !pinned.execution.fallback) {
       return { ok: false, status: 400, code: "invalid", error: "this resident's profile names no fallback" };
     }
     const settings = execution.slot === "fallback" ? this.fallbackSettings(pinned) : pinned;
+    if (!isSystemResident(profile) && (execution.slot === "fallback" || execution.move)) {
+      const incompatible = residentPermissionProblem(settings.execution.agent)
+        ?? residentPermissionProblem(pinned.execution.agent)
+        ?? residentNativeMcpProblem(settings);
+      if (incompatible) return { ok: false, status: 400, code: "invalid", error: incompatible };
+    }
     const problem = this.settingsProblem(settings, execution.slot);
     if (problem) return { ok: false, status: 400, code: "invalid", error: problem };
     // Refused here, with the harness named, rather than by the dispatcher after a task exists:
@@ -878,16 +986,33 @@ export class ResidentManager {
     request: ResidentLaunchInput,
     mayConsumeControlClick: boolean,
     accepted: () => void,
+    cliControlGrant = false,
   ): Promise<void> {
     // Authority comes from the run's pinned revision, never the profile as it reads now.
-    if (mayConsumeControlClick && residentGrantScope(run.settings.authority)) {
+    const initialFallback = !isSystemResident(run) && run.executionSlot === "fallback" && !residentMove(run.id);
+    if (!initialFallback && cliControlGrant && residentGrantScope(run.settings.authority) === "control") {
+      this.recordCliLaunchGrant(run);
+    } else if (!initialFallback && mayConsumeControlClick && residentGrantScope(run.settings.authority)) {
       await this.consumeLaunchClick(run);
     }
-    await this.createAndSettle(run, request, accepted);
+    await this.createAndSettle(run, request, accepted, initialFallback && mayConsumeControlClick);
     // The launch answers with the grant's outcome - applied or not - rather than with a consumed
     // click, so Dispatch and the dock can say which. Bounded like the launch itself: a session
     // that never gets an identity leaves the click recorded and the outcome pending.
     await this.awaitBriefly(this.grantDecided(run.id));
+  }
+
+  /** The explicit `--control-sessions` grant: recorded like a consumed click, with the `cli` surface. */
+  private recordCliLaunchGrant(run: ResidentRun): void {
+    const scope = residentGrantScope(run.settings.authority);
+    if (!scope) return;
+    try {
+      if (recordResidentRunControlAuthorized(run.id, this.now(), "cli")) {
+        this.grantWatches.set(run.id, { taskId: run.taskId, kind: "launch", scope, surface: "cli" });
+      }
+    } catch (error) {
+      console.error(`[residents] could not record the CLI control grant for resident run ${run.id}; it starts without control:`, error);
+    }
   }
 
   /** Resolves once this run has no grant waiting: decided, dropped, or never armed. */
@@ -925,7 +1050,7 @@ export class ResidentManager {
     if (!authorized || !scope) return;
     try {
       if (recordResidentRunControlAuthorized(run.id, this.now())) {
-        this.grantWatches.set(run.id, { taskId: run.taskId, kind: "launch", scope });
+        this.grantWatches.set(run.id, { taskId: run.taskId, kind: "launch", scope, surface: "desktop" });
       }
     } catch (error) {
       console.error(`[residents] could not record the Launch click for resident run ${run.id}; it starts without control:`, error);
@@ -945,9 +1070,10 @@ export class ResidentManager {
     run: ResidentRun,
     request: ResidentLaunchInput,
     accepted: () => void,
+    deferredClick: boolean,
   ): Promise<void> {
     try {
-      await this.createAndSettleUnguarded(run, request, accepted);
+      await this.createAndSettleUnguarded(run, request, accepted, deferredClick);
       return;
     } catch (error) {
       console.error(`[residents] could not settle resident run ${run.id}; it stays pending and is retried:`, error);
@@ -981,21 +1107,48 @@ export class ResidentManager {
     run: ResidentRun,
     request: ResidentLaunchInput,
     accepted: () => void,
+    deferredClick: boolean,
   ): Promise<void> {
     const execution = run.settings.execution;
     try {
-      // The run's effective MCP set, resolved once from the revision it pinned and the
-      // harness's configuration as it is now, and snapshotted before the task exists, so every
-      // start and resume reads only the snapshot. A set that cannot be pinned fails the launch
-      // with its reason, before any secret is bound.
-      const mcp = await resolveResidentMcpSet(run.settings, {
-        globals: (agent) => this.mcpCatalog.read(agent, true),
+      // Pin explicit definitions before task creation. A move uses the predecessor's
+      // snapshot. In all-native mode each driver also loads its own native configuration.
+      const deps = {
+        globals: (agent: ResidentProfileRevision["execution"]["agent"]) => this.mcpCatalog.read(agent, true),
         custom: listResidentMcpServers,
         customSecrets: customSecretValues,
-      });
+      };
+      const move = residentMove(run.id);
+      const primary = residentProfileRevision(run.profileId, run.profileRevision);
+      if (!primary) throw new Error("The pinned resident revision is missing.");
+      const mcp = move || run.executionSlot === "fallback"
+        ? await resolveMoveMcp(primary, run.settings, deps, move?.sourceId)
+        : await resolveResidentMcpSet(run.settings, deps);
       if (!mcp.ok) throw new Error(mcp.error);
-      if (mcp.servers) writeRunMcpSnapshot(run.id, mcp.servers, this.now());
+      if (move) {
+        const source = getResidentRun(move.sourceId)?.run;
+        const live = this.deps.registry.getSession(move.sessionId);
+        if (!source || source.endedAt !== null || source.loopState !== "paused"
+          || live?.task?.id !== source.taskId || live.agentSessionId !== move.conversation || live.cwd !== move.cwd
+          || this.deps.registry.getTask(source.taskId)?.sessionId !== move.sessionId) {
+          throw new Error("The resident session changed before replacement dispatch.");
+        }
+        if (!isSystemResident(source)) {
+          const problem = this.movePermissionProblem(source, live);
+          if (problem) throw new Error(problem);
+        }
+      }
       if (run.workspaceDir) createResidentWorkspace(run.id, run.workspaceDir);
+      if (!move && run.executionSlot === "fallback" && !isSystemResident(run)) {
+        const incompatible = residentPermissionProblem(run.settings.execution.agent)
+          ?? residentPermissionProblem(primary.execution.agent);
+        if (incompatible) throw new Error(incompatible);
+        if (deferredClick && residentGrantScope(run.settings.authority)) {
+          await this.consumeLaunchClick(run);
+        }
+      }
+      if (mcp.returnServers) writeRunMcpSnapshot(run.id, mcp.returnServers, this.now(), true);
+      else if (mcp.servers) writeRunMcpSnapshot(run.id, mcp.servers, this.now());
       this.deps.createTask(
         {
           repoRoot: run.workspaceDir ?? request.repoRoot!,
@@ -1030,13 +1183,46 @@ export class ResidentManager {
    */
   private settleFromEvidence(run: ResidentRun, task: Task | undefined): void {
     const at = this.now();
-    if (this.startedSession(run.taskId, task)) {
-      markResidentRunLaunched(run.id, !task || isTerminalTask(task.status) ? at : null, at);
+    const started = this.startedSession(run.taskId, task);
+    if (started) {
+      this.recordStartedLaunch(run, started, task, at);
     } else {
       markResidentRunFailed(run.id, task?.error ?? RESIDENT_SESSION_DID_NOT_START, at);
     }
     this.publishRun(run.id);
     this.cleanupEndedWorkspaces();
+  }
+
+  private recordStartedLaunch(run: ResidentRun, started: string, task: Task | undefined, at: number): void {
+    bindMoveSession(run.id, started);
+    const endedAt = !task || isTerminalTask(task.status) ? at : null;
+    // Handoffs report after takeover commits. An initial fallback has no predecessor to settle.
+    if (markResidentRunLaunched(run.id, endedAt, at) && endedAt === null
+      && run.executionSlot === "fallback" && !residentMove(run.id)) {
+      const primary = residentProfileRevision(run.profileId, run.profileRevision);
+      if (primary) this.postHarnessSwitchNotice(run, primary.execution.agent);
+    }
+  }
+
+  private postHarnessSwitchNotice(target: ResidentRun, source: ResidentProfileRevision["execution"]["agent"]): void {
+    const nativeMcp = target.settings.mcp.nativeSources === "all";
+    const system = isSystemResident(target);
+    if (system && !nativeMcp) return;
+    const from = AGENT_IDENTITY[source].label;
+    const to = AGENT_IDENTITY[target.settings.execution.agent].label;
+    const body = system
+      ? `The resident is using all native MCP sources on ${to}. Connectors, tools, logins and access may differ from ${from}.`
+      : nativeMcp
+        ? `The resident is using ${to}'s native sandbox, permissions and all native MCP sources. Command rules, connectors, tools, logins and access may differ from ${from}.`
+        : `The resident is using ${to}'s native sandbox and permissions. Command and tool rules may differ from ${from}.`;
+    try {
+      this.deps.postNotice?.({
+        title: `${target.settings.identity.name} switched to ${to}`,
+        body,
+      });
+    } catch (error) {
+      console.error(`[residents] could not post the harness switch notice for run ${target.id}:`, error);
+    }
   }
 
   /**
@@ -1170,9 +1356,8 @@ export class ResidentManager {
   // ---- launch composition (the dispatcher's one resident call site) ----
 
   /**
-   * The standing instructions a resident task launches with: the repository block, then the
-   * run's resident section. Read from the RUN, never the profile, so what reaches the agent
-   * is the revision and persona text it pinned.
+   * The repository block, the shared resident instructions, and the pinned role. Read the role
+   * from the run so the agent receives the revision and Persona it pinned.
    */
   composeLaunch(
     task: Task,
@@ -1184,7 +1369,9 @@ export class ResidentManager {
     if (!taskHasRepository(task) && stored.run.workspaceDir !== task.repoRoot) {
       throw new Error("resident task does not own its workspace");
     }
-    return composeResidentLaunch({ run: stored.run, agent: task.agent, runtime }, repository).standing;
+    return composeResidentLaunch(
+      { run: stored.run, agent: task.agent, runtime, residentInstructions: stored.sharedInstructions }, repository,
+    ).standing;
   }
 
   /**
@@ -1212,10 +1399,11 @@ export class ResidentManager {
     if (this.settling.has(run.id)) return;
     const task = this.deps.registry.getTask(run.taskId) ?? this.durableTask(run.taskId);
     const at = this.now();
-    if (this.startedSession(run.taskId, task)) {
+    const started = this.startedSession(run.taskId, task);
+    if (started) {
       // The driver accepted turn one before the crash. TaskManager's reconciliation binds the
       // task to that row; whether the session survives restore is the run-end path's question.
-      markResidentRunLaunched(run.id, !task || isTerminalTask(task.status) ? at : null, at);
+      this.recordStartedLaunch(run, started, task, at);
     } else {
       markResidentRunFailed(
         run.id,
@@ -1227,6 +1415,18 @@ export class ResidentManager {
   }
 
   private observe(event: ServerEvent): void {
+    // Bind a move to the first complete destination identity, including when the
+    // supervisor registers before it publishes the task binding.
+    const task = event.type === "task_upsert" ? event.task : event.type === "session_upsert" ? event.session.task : null;
+    if (task?.kind === "resident") {
+      const run = residentRunForTask(task.id)?.run;
+      const move = run && residentMove(run.id);
+      const sessionId = this.deps.registry.getTask(task.id)?.sessionId;
+      if (run && move && !move.identity && !move.settled && sessionId) {
+        const identity = this.grantIdentity(sessionId, task.id);
+        if (identity && identity !== "waiting") bindMoveIdentity(run.id, identity);
+      }
+    }
     switch (event.type) {
       case "task_upsert":
         if (event.task.kind === "resident" && isTerminalTask(event.task.status)) {
@@ -1367,12 +1567,13 @@ export class ResidentManager {
    * launch replay reads not granted rather than pending. Runs this daemon run launched or decided
    * are its own watches' business and are left alone.
    */
-  private watchRestoredGrants(): void {
+  watchRestoredGrants(): void {
     for (const { run } of listOpenResidentRuns()) {
       if (run.launchState !== "launched") continue;
       if (this.decidedGrants.has(run.id) || this.grantWatches.has(run.id)) continue;
       const scope = residentGrantScope(run.settings.authority);
-      if (!residentRunControlRecorded(run.control) || !scope) {
+      const move = residentMove(run.id);
+      if (!residentRunControlRecorded(run.control) || !scope || (move && (!move.settled || move.revoked || move.scope !== scope))) {
         if (run.control.authorizedAt !== null) {
           this.decidedGrants.add(run.id);
           clearResidentRunControl(run.id);
@@ -1441,7 +1642,7 @@ export class ResidentManager {
       }
       // A grant this restore cannot apply is forgotten too: otherwise a later restart would apply
       // from a record that this one refused.
-      if (!this.deps.registry.setSessionControlEnabled(sessionId, true, watch.scope)) {
+      if (!this.deps.registry.setSessionControlEnabled(sessionId, true, watch.scope, runId)) {
         clearResidentRunControl(runId);
         return;
       }
@@ -1450,7 +1651,7 @@ export class ResidentManager {
     }
     // A grant that could not be applied leaves the run with no record at all, so the launch
     // answers - and Dispatch and the dock say - that it started without control.
-    if (!identity || !this.deps.registry.setSessionControlEnabled(sessionId, true, watch.scope)) {
+    if (!identity || !this.deps.registry.setSessionControlEnabled(sessionId, true, watch.scope, runId)) {
       clearResidentRunControl(runId);
       return;
     }
@@ -1464,11 +1665,11 @@ export class ResidentManager {
       clearResidentRunControl(runId);
       throw error;
     }
-    this.logGrant(sessionId, runId, "launch_click", watch.scope);
+    this.logGrant(sessionId, runId, watch.surface === "cli" ? "cli_launch" : "launch_click", watch.scope);
   }
 
   /** The grant's audit line. Best effort: the grant and its record already agree without it. */
-  private logGrant(sessionId: string, runId: string, source: "launch_click" | "restore", scope: SessionGrantScope): void {
+  private logGrant(sessionId: string, runId: string, source: "launch_click" | "cli_launch" | "restore" | "handoff", scope: SessionGrantScope): void {
     try {
       logEvent(sessionId, this.now(), "session_control_grant", { enabled: true, residentRun: runId, source, scope });
     } catch (error) {
@@ -1492,6 +1693,83 @@ export class ResidentManager {
     return { conversationId: session.agentSessionId, cwd: session.cwd, episodeId: episode.episodeId };
   }
 
+  /** Use the live task's pinned authority for a trusted click on its session menu. */
+  sessionControlMenuScope(sessionId: string): SessionGrantScope | null {
+    const { registry } = this.deps;
+    const session = registry.getSession(sessionId);
+    const task = registry.taskForSession(sessionId, session?.cwd ?? null);
+    // The supervisor writes the SDK row before publishing the live task binding.
+    const sdkTaskId = session?.runtime === "sdk" ? getSdkSession(sessionId)?.taskId : null;
+    const sdkRun = sdkTaskId ? residentRunForTask(sdkTaskId)?.run : null;
+    const run = sdkRun ?? (task?.kind === "resident" ? residentRunForTask(task.id)?.run : null);
+    if (!run) return task?.kind === "resident" ? null : "control";
+    return task?.id === run.taskId && task.sessionId === sessionId
+      ? residentSessionMenuScope(run.settings.authority)
+      : null;
+  }
+
+  reportFallbackProblem(runId: string, problem: string | null): void {
+    if (setResidentFallbackProblem(runId, problem)) this.publishRun(runId);
+  }
+
+  movePermissionProblem(run: ResidentRun, session: Session): string | null {
+    if (isSystemResident(run)) return null;
+    return residentPermissionProblem(run.settings.execution.agent, session.permissionMode);
+  }
+
+  moveAuthority(sessionId: string) {
+    const registry = this.deps.registry;
+    const grant = registry.sessionControlGrant(sessionId);
+    return { scope: grant?.scope ?? null, grantId: grant?.grantId ?? null,
+      sourceEpisode: registry.workEpisodeForSession(sessionId)?.episodeId ?? null };
+  }
+
+  /** Decide synchronously at the completion boundary, after all launch and idle waits.
+   * A session-menu grant can follow a live move but never creates a restore record. */
+  moveGrant(source: ResidentRun, target: ResidentRun, from: string, to: string) {
+    const registry = this.deps.registry;
+    const move = residentMove(target.id);
+    const { scope, grantId, sourceEpisode } = this.moveAuthority(from);
+    if (!move || sourceEpisode !== move.sourceEpisode) return "identity-changed";
+    const old = this.grantIdentity(from, source.taskId);
+    const next = this.grantIdentity(to, target.taskId);
+    const recorded = source.control;
+    const durable = grantId === source.id;
+    if (!old || !next) return "identity-changed";
+    if (old === "waiting" || next === "waiting") return null;
+    if (move.identity && (next.conversationId !== move.identity.conversationId
+      || next.cwd !== move.identity.cwd || next.episodeId !== move.identity.episodeId)) return "identity-changed";
+    const transfer = scope && scope === move.scope && grantId && grantId === move.grantId && !isSystemResident(source) && !move.revoked
+      && !registry.sessionControlEnabled(to, "read")
+      && (!durable || (residentRunControlRecorded(recorded) && residentGrantScope(source.settings.authority) === scope
+        && old.conversationId === recorded.conversationId && old.cwd === recorded.cwd && old.episodeId === recorded.episodeId));
+    if (transfer && !move.identity) return null;
+    // A message, including one reported late, needs a durable destination even
+    // when there is no authority to transfer and startup missed the bind event.
+    if (!move.identity) bindMoveIdentity(target.id, next);
+    const identity = transfer ? next : null;
+    return {
+      persist: () => commitResidentMove(source, target, durable ? identity : null),
+      publish: () => {
+        if (scope) registry.setSessionControlEnabled(from, false);
+        if (identity && scope && !residentMove(target.id)?.revoked) {
+          const current = this.grantIdentity(to, target.taskId);
+          if (!current || current === "waiting" || current.conversationId !== identity.conversationId
+            || current.cwd !== identity.cwd || current.episodeId !== identity.episodeId
+            || !registry.setSessionControlEnabled(to, true, scope, durable ? target.id : undefined)) {
+            clearResidentRunControl(target.id);
+          } else {
+            this.decidedGrants.add(target.id);
+            this.logGrant(to, target.id, "handoff", scope);
+          }
+        }
+        // Publish the committed opening only after deciding the live grant.
+        if (move.opening) this.deps.refreshOpening?.(next.conversationId);
+        this.postHarnessSwitchNotice(target, source.settings.execution.agent);
+      },
+    };
+  }
+
   /**
    * The operator is turning this session's control off with the existing toggle, and the route
    * calls this before the live grant goes. When the session is a resident run's, forget the run's
@@ -1503,6 +1781,7 @@ export class ResidentManager {
     if (!taskId) return;
     const stored = residentRunForTask(taskId);
     if (!stored) return;
+    revokeMove(stored.run.id);
     this.dropGrantWatch(stored.run.id);
     clearResidentRunControl(stored.run.id);
   }

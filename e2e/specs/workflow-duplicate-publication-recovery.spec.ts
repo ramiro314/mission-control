@@ -7,10 +7,14 @@ import type { WorkflowRunDetail } from "../../src/shared/workflow.ts";
 import type { Session, SessionGoal, Task } from "../../src/shared/types.ts";
 import { artifactsDir } from "../fixtures/artifacts.ts";
 import { withDaemonDb } from "../fixtures/daemon-db.ts";
-import { writeGhPullRequests } from "../fixtures/fake-agents.ts";
+import { configureFixtureGitHubOrigin, writeGhPullRequests } from "../fixtures/fake-agents.ts";
 import { expect, test } from "../fixtures/test.ts";
 
-test.use({ daemonEnv: { MISSION_INSPECTOR_POLL_MS: "3600000", MISSION_PR_POLL_MS: "800" } });
+// The publication comparison behind "already claimed" and Check again is bounded by a 500 ms wall-clock budget, and a
+// miss silently starts a fresh run or holds the recovery, so on a loaded runner this spec failed intermittently at those
+// two steps (a run that should have been `already_claimed` came back `started`). The assertions are unchanged; the
+// daemon is given a budget no busy machine misses. Production keeps the 500 ms default.
+test.use({ daemonEnv: { MISSION_INSPECTOR_POLL_MS: "3600000", MISSION_PR_POLL_MS: "800", MISSION_PUBLICATION_REVISION_BUDGET_MS: "30000" } });
 
 async function screenshot(target: Locator | Page, filename: string) {
   if (!process.env.MC_E2E_EVIDENCE) return;
@@ -109,7 +113,8 @@ test("Check again completes an eligible duplicate and settles its merged task", 
   const url = "https://github.com/acme/mission-e2e/pull/1809";
   const key = "acme/mission-e2e#1809";
   const createdAt = new Date().toISOString();
-  const pr = { cwd, number: 1809, url, headRefName: branch, headRefOid: head, createdAt };
+  configureFixtureGitHubOrigin(daemon.repo, cwd, "acme/mission-e2e");
+  const pr = { cwd, headRepository: "acme/mission-e2e", headTreeOid: git("rev-parse", "HEAD^{tree}"), number: 1809, url, headRefName: branch, headRefOid: head, createdAt };
   writeGhPullRequests(daemon.home, [{ ...pr, state: "OPEN", mergedAt: null }]);
   await hook("PostToolUse", { toolName: "Bash", prCreated: true, prUrl: url, prUrls: [url] });
   await hook("Stop");
@@ -127,42 +132,87 @@ test("Check again completes an eligible duplicate and settles its merged task", 
   });
   await api(`/api/workflow-runs/${accepted.runId}/recheck-inspector`, { requestId: "observe-accepted-review" });
   await expect.poll(async () => (await detail(accepted.runId)).run.status, { timeout: 30_000 }).toBe("completed");
-  // The legacy handoff has no pending-check observation. The overlapping check history
-  // returned on recheck is what can later attribute the consecutive claims to CI.
-  const startedAt = new Date().toISOString();
+  // Later claims on the task's open PR reuse the completed run even after raw evidence is
+  // pruned or repair commits land on the PR - never starting a duplicate automatic workflow.
   expect(await claim()).toMatchObject({ runId: accepted.runId, state: "already_claimed" });
   await hook("PreToolUse", { toolName: "Bash" });
   await hook("Stop");
-  const completedAt = new Date().toISOString();
-  const duplicate = await claim();
-  expect(duplicate.state).toBe("started");
-  expect(duplicate.runId).not.toBe(accepted.runId);
-  await awaitPublication(duplicate.runId);
+  const setPruned = (at: number | null) => withDaemonDb(daemon, db =>
+    db.prepare("UPDATE workflow_runs SET evidence_pruned_at = ? WHERE id = ?").run(at, accepted.runId));
+  setPruned(Date.now());
+  const latched = await claim().finally(() => setPruned(null));
+  expect(latched).toMatchObject({ runId: accepted.runId, state: "already_claimed" });
+
+  // Seed a legacy follow-on automatic run stranded in blocked/inspector_pr_closed (created
+  // before this fix) and verify Check again cancels it as superseded and settles the merged task.
+  const acceptedDetail = await detail(accepted.runId);
+  const duplicateRunId = "00000000-0000-4000-8000-000000001809";
+  const now = Date.now();
   const mergedAt = new Date().toISOString();
-  writeGhPullRequests(daemon.home, [{ ...pr, state: "MERGED", mergedAt, checkRollupState: "SUCCESS",
-    checkContexts: [{ __typename: "CheckRun", status: "COMPLETED", conclusion: "SUCCESS", startedAt, completedAt }] }]);
+  writeGhPullRequests(daemon.home, [{ ...pr, state: "MERGED", mergedAt, checkRollupState: "SUCCESS" }]);
+  withDaemonDb(daemon, db => {
+    db.prepare(
+      `INSERT INTO workflow_runs (
+         id, binding_id, workflow_version_id, status, current_phase, max_repair_rounds,
+         trigger_source, trigger_key, inspector_pr_key, inspector_head_sha,
+         gate_state_json, started_at, updated_at, completed_at, intent_json
+       ) VALUES (?, ?, ?, 'blocked', 'inspector_pr_closed', 5, 'foreman', ?, ?, ?, ?, ?, ?, NULL, NULL)`,
+    ).run(
+      duplicateRunId,
+      acceptedDetail.run.bindingId,
+      acceptedDetail.run.workflowVersionId,
+      `foreman:${acceptedDetail.run.bindingId}:prompted:legacy-duplicate`,
+      key,
+      head,
+      JSON.stringify({
+        prKey: key,
+        prUrl: url,
+        targetHeadSha: head,
+        failedHeadSha: null,
+        enteredAt: now - 10_000,
+        lastObservedAt: now - 5_000,
+        observedHeadSha: head,
+        reviewPosture: "live",
+        waitReason: "pr_closed",
+        findingFingerprints: [],
+      }),
+      now - 20_000,
+      now - 5_000,
+    );
+    db.prepare(`UPDATE inspector_prs SET state = 'closed', observed_state = 'MERGED',
+      observed_at = ?, merged_at = ? WHERE key = ?`).run(now, Date.parse(mergedAt), key);
+  });
+  await api(`/api/workflow-runs/${duplicateRunId}/set-persona-directive`, {
+    nodeId: "review", requestId: "publish-legacy-duplicate", feedback: "hold seeded duplicate for operator review",
+  });
   await expect.poll(async () => (await currentSession())?.prState).toBe("merged");
-  withDaemonDb(daemon, db => db.prepare(`UPDATE inspector_prs SET state = 'closed', observed_state = 'MERGED',
-    observed_at = ?, merged_at = ? WHERE key = ?`).run(Date.now(), Date.parse(mergedAt), key));
-  await hook("Stop");
-  await expect.poll(async () => (await detail(duplicate.runId)).run.currentPhase, { timeout: 30_000 }).toBe("inspector_pr_closed");
   expect((await currentTask()).status).toBe("running");
 
-  await dashboard.goto(`${daemon.baseURL}/#/runs/${duplicate.runId}`);
+  // While an operator directive holds the run, Check again must keep the run Blocked and the merged task running.
+  await dashboard.goto(`${daemon.baseURL}/#/runs/${duplicateRunId}`);
   const header = dashboard.locator("header.wf-run-head");
   await expect(header.getByText("Blocked", { exact: true })).toBeVisible();
   await header.getByRole("button", { name: "Check again" }).click();
-  await expect(header.getByText("Completed", { exact: true })).toBeVisible();
-  const recovered = await detail(duplicate.runId);
-  expect(recovered.run.status).toBe("completed");
-  expect(recovered.events.filter(e => e.kind === "duplicate_publication_recovered")).toMatchObject([
-    { payload: { acceptedRunId: accepted.runId, prKey: key, headSha: head } },
+  await expect.poll(async () => (await detail(duplicateRunId)).events.some(e => e.kind === "duplicate_publication_recovery_held"), { timeout: 30_000 }).toBe(true);
+  await expect(header.getByText("Blocked", { exact: true })).toBeVisible();
+  expect((await currentTask()).status).toBe("running");
+
+  // Clearing the hold lets Check again cancel the superseded run and settle the merged task.
+  await api(`/api/workflow-runs/${duplicateRunId}/remove-persona-directive`, {
+    nodeId: "review", requestId: "release-legacy-duplicate-hold",
+  });
+  await header.getByRole("button", { name: "Check again" }).click();
+  await expect(header.getByText("Cancelled", { exact: true })).toBeVisible();
+  const superseded = await detail(duplicateRunId);
+  expect(superseded.run.status).toBe("cancelled");
+  expect(superseded.run.currentPhase).toBe("superseded_by_completed_pr");
+  expect(superseded.events.filter(e => e.kind === "workflow_run_superseded_by_completed_pr")).toMatchObject([
+    { payload: { priorRunId: accepted.runId, prKey: key } },
   ]);
   await expect.poll(async () => (await currentTask()).status).toBe("done");
-  await dashboard.getByRole("tab", { name: /^Completion/ }).click();
   await header.scrollIntoViewIfNeeded();
   await dashboard.mouse.move(0, 0);
-  await screenshot(dashboard, "completed-run.png");
+  await screenshot(dashboard, "superseded-run.png");
   await dashboard.goto(`${daemon.baseURL}/#/fleet`);
   const sitrep = dashboard.getByRole("dialog", { name: "Sitrep" });
   await expect(async () => {

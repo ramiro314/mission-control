@@ -172,9 +172,33 @@ function advisorResult(
 /** Main-thread native fields shared by the transcript and reply readers. */
 interface ClaudeRecord {
   id: string; ts: number; role: "user" | "assistant"; text: string; tools: ToolCall[];
+  compactionSummary?: true;
   parentId?: string | null; final?: boolean; toolResult?: boolean; advisor?: TranscriptAdvisor; takenMidTurn?: boolean;
-  /** Claude's own summary of what came before, recorded as a user turn the operator never typed. */
-  compactSummary?: boolean;
+  generation?: { provider?: string | null; model?: string | null; endpoint?: string | null };
+  /** Set on a prompt typed through Remote Control (`remoteControlPlatform`): the device it came from. */
+  clientPlatform?: string;
+}
+
+/**
+ * The device a Remote Control prompt was typed on, or null for any other record.
+ *
+ * Claude Code writes a prompt that reached it from claude.ai/code or the Claude app with
+ * `origin: { kind: "human" }` and the device in `clientPlatform` (`"android"` on 2.1.353). A prompt
+ * the SDK host wrote (Mission Control's own sends) carries `turnOrigin: "sdk"` and no `origin`. Both
+ * carry a `turnAttributionKey`, so that field alone says nothing about who typed. The row is the
+ * CLI's own durable record, so the tag survives a daemon restart without anything remembered here.
+ */
+function remoteControlPlatform(rec: Record<string, unknown>, nested?: Record<string, unknown>): string | null {
+  const origin = (nested?.origin ?? rec.origin) as { kind?: unknown } | null | undefined;
+  if (!origin || typeof origin !== "object" || origin.kind !== "human") return null;
+  const platform = nested?.clientPlatform ?? rec.clientPlatform;
+  return typeof platform === "string" && platform.trim() ? platform.trim() : null;
+}
+
+/** Locally typed prompts can lack origin metadata and start with a pasted continuation. */
+function compactionSummary(rec: Record<string, unknown>): boolean {
+  return rec.isCompactSummary === true && rec.turnOrigin !== "human"
+    && (rec.origin as { kind?: unknown } | undefined)?.kind !== "human";
 }
 
 function decodeClaudeRecord(o: unknown, read: ClaudeRecordRead = LIVE_READ): ClaudeRecord | null {
@@ -222,9 +246,23 @@ function decodeClaudeRecord(o: unknown, read: ClaudeRecordRead = LIVE_READ): Cla
     && (typeof rec.parentUuid === "string" || rec.parentUuid === null) ? rec.parentUuid : undefined;
   const final = rec.type === "assistant" && role === "assistant" && typeof rec.uuid === "string" && !!rec.uuid
     && !rec.parent_tool_use_id && m.stop_reason === "end_turn" && !!text && !tools.length && !advisor;
+  const model = role === "assistant" && typeof m.model === "string" && m.model.trim() ? m.model.trim() : null;
+  const provider = role === "assistant" && typeof rec.provider === "string" && rec.provider.trim()
+    ? rec.provider.trim()
+    : role === "assistant" && typeof m.provider === "string" && m.provider.trim()
+      ? m.provider.trim()
+      : null;
+  const endpoint = role === "assistant" && typeof rec.apiBaseUrl === "string" && rec.apiBaseUrl.trim()
+    ? rec.apiBaseUrl.trim()
+    : null;
+  const generation = role === "assistant" && (model || provider || endpoint)
+    ? { model, provider, ...(endpoint ? { endpoint } : {}) }
+    : undefined;
+  const clientPlatform = rec.type === "user" && role === "user" && !hasToolResult ? remoteControlPlatform(rec) : null;
   return { ...claudeIdentity(rec, role, text), role, text, tools, parentId, final, advisor,
-    toolResult: role === "user" && hasToolResult && !conversationText(text),
-    ...(role === "user" && rec.isCompactSummary === true ? { compactSummary: true } : {}) };
+    ...(role === "user" && compactionSummary(rec) && { compactionSummary: true as const }),
+    ...(generation ? { generation } : {}),
+    toolResult: role === "user" && hasToolResult && !conversationText(text), ...(clientPlatform ? { clientPlatform } : {}) };
 }
 
 /** A `compact_boundary` system record as an empty turn marking where context was compacted. */
@@ -278,13 +316,13 @@ function claudeReplyEvidence(o: unknown, emit: EmitReplyRecord) {
   }
   const record = decodeClaudeRecord(o);
   if (!record) return;
-  const { id, role, text, parentId, final, takenMidTurn } = record;
+  const { id, role, text, parentId, final, takenMidTurn, generation } = record;
   if (record.toolResult) {
     if (parentId !== undefined) emit({ kind: "link", id, parentId });
   } else if (role === "user" && /^\[Request interrupted by user(?: for tool use)?\]$/u.test(text)) {
     emit({ kind: "abort" });
   } else {
-    emit({ kind: "message", id, role, text, parentId, final, confirmsUptake: takenMidTurn });
+    emit({ kind: "message", id, role, text, parentId, final, confirmsUptake: takenMidTurn, ...(generation ? { generation } : {}) });
   }
 }
 
@@ -316,16 +354,18 @@ function readMessage(o: unknown, read: ClaudeRecordRead): TranscriptMessage | nu
   }
   const record = decodeClaudeRecord(o, read);
   if (!record || record.toolResult) return null;
-  const { role, tools, ts, id, advisor, takenMidTurn } = record;
+  const { role, tools, ts, id, advisor, takenMidTurn, clientPlatform } = record;
   // Claude emits local-command scaffolding as user prose. Hide it in the conversation.
   const text = role === "user" ? conversationText(record.text) : record.text;
   if (!text && !tools.length && !advisor) return null;
-  if (read.compaction && record.compactSummary) {
-    return { id, role, text, tools, ts, presentation: { kind: "compaction_summary" } };
+  if (read.compaction && record.compactionSummary) {
+    return { id, role, text, tools, ts, compactionSummary: true, presentation: { kind: "compaction_summary" } };
   }
   const receipt = record.final && writtenReplyReceipt(text);
   return { id, role, text, tools, ts, ...(advisor && { advisor }), ...(takenMidTurn && { takenMidTurn }),
-    ...(receipt && { writtenReplyReceipt: receipt }) };
+    ...(record.compactionSummary && { compactionSummary: true as const }),
+    ...(receipt && { writtenReplyReceipt: receipt }),
+    ...(clientPlatform && { origin: "remote" as const, clientPlatform }) };
 }
 
 /**
@@ -339,12 +379,15 @@ function readMessage(o: unknown, read: ClaudeRecordRead): TranscriptMessage | nu
  *
  * `commandMode: "prompt"` with no `origin` is what a person typed. The same attachment also
  * carries background-task completions (`task-notification`) and messages from a peer agent
- * (an `origin` naming it); neither is the operator speaking.
+ * (an `origin` naming it); neither is the operator speaking. A Remote Control prompt taken into a
+ * running turn may carry `origin: { kind: "human" }` with its device; that is the operator too,
+ * typed on their phone, so it is kept and tagged rather than dropped as a peer's.
  */
 function queuedPrompt(rec: Record<string, unknown>): ClaudeRecord | null {
   const a = rec.attachment as Record<string, unknown> | undefined;
   if (!a || typeof a !== "object" || a.type !== "queued_command") return null;
-  if (a.commandMode !== "prompt" || a.origin != null) return null;
+  const clientPlatform = remoteControlPlatform(rec, a);
+  if (a.commandMode !== "prompt" || (a.origin != null && !clientPlatform)) return null;
   let text = "";
   if (typeof a.prompt === "string") text = a.prompt;
   else if (Array.isArray(a.prompt)) {
@@ -355,7 +398,8 @@ function queuedPrompt(rec: Record<string, unknown>): ClaudeRecord | null {
     }
   }
   text = text.trim();
-  return { ...claudeIdentity(rec, "user", text), role: "user", text, tools: [], takenMidTurn: true };
+  return { ...claudeIdentity(rec, "user", text), role: "user", text, tools: [], takenMidTurn: true,
+    ...(clientPlatform ? { clientPlatform } : {}) };
 }
 
 // ---- the current TodoWrite narration -------------------------------------
@@ -690,7 +734,16 @@ export const claudeTranscript: TranscriptSpec = {
   locateByConversation: (session) => resolveTranscriptPath({ ...session, transcriptPath: null }),
   passiveRead: claudePassiveRead,
   messages: { ...claudeMessages, replyEvidenceAfter: jsonlReplyEvidence(claudeReplyEvidence) },
-  userMessageText: conversationText,
+  matchesUserMessage(sent, recorded) {
+    const rendered = conversationText(sent);
+    if (recorded === rendered) return true;
+    // Unwrapping command-name and command-args leaves the indentation of the XML
+    // between them. Only the separator may vary. Preserve every byte of the arguments.
+    const command = /^(\/\S+)\n\n/.exec(rendered)?.[1];
+    if (!command || !recorded.startsWith(command)) return false;
+    const args = recorded.slice(command.length);
+    return /^\s/.test(args) && args.trimStart() === rendered.slice(command.length + 2);
+  },
   // Locating is two `existsSync` calls off fields the session already carries, so there
   // is nothing worth caching and nothing to prune.
   retain: null,

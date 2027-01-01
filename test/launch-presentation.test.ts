@@ -37,7 +37,7 @@ process.env.HERDR_BIN = join(home, "missing-herdr");
 process.env.MISSION_CLAUDE_BIN = "/bin/echo";
 process.env.MISSION_PI_BIN = "/bin/echo";
 
-const { openDb } = await import("../src/server/db.ts");
+const { closeDb, openDb } = await import("../src/server/db.ts");
 const {
   upsertSessionLaunchTurn,
   getSessionLaunchTurn,
@@ -67,6 +67,7 @@ const { collectHits } = await import("../src/web/lib/find.ts");
 const assignRoots: string[] = [];
 
 after(() => {
+  closeDb();
   rmSync(home, { recursive: true, force: true });
   for (const root of assignRoots) rmSync(root, { recursive: true, force: true });
   delete process.env.MISSION_CLAUDE_BIN;
@@ -635,6 +636,39 @@ test("the SDK marker is durable BEFORE the session can stream", async () => {
     const restarted = new Registry();
     restarted.registerSdkSession({ id: session.id, agent: "claude", name: "n", cwd: "/wt/one" });
     assert.equal(restarted.launchTurnFor(session.id)?.displayText, HUMAN);
+  } finally {
+    restore();
+    handle.end();
+  }
+});
+
+test("a driver that falls back to in-prompt standing instructions or guidance still projects its delivered launch turn", async () => {
+  const registry = new Registry();
+  const supervisor = new SdkSupervisor(registry, MISSION_TEST_MCP_DEPS);
+  const fallbackTurnOne = `## Standing instructions\nAlways run lint.\n\n${COMPOSED}\n\n## Requesting operator input\nUse request_input.`;
+  const handle = Object.assign(fakeHandle(), { acceptedPromptText: fallbackTurnOne });
+  const restore = withFakeClaudeDriver(async () => handle);
+  try {
+    const session = await supervisor.start({
+      agent: "claude",
+      name: "Fallback launch",
+      cwd: "/wt/fallback",
+      prompt: COMPOSED,
+      acceptedGoalPrompt: HUMAN,
+      launchPresentation: { prompt: COMPOSED, displayText: HUMAN },
+      model: null,
+      effort: null,
+      permissionMode: null,
+      mcp: null,
+      taskId: "task-launch-fallback",
+    });
+    const marker = registry.launchTurnFor(session.id);
+    assert.equal(marker?.fingerprint, launchTextFingerprint(fallbackTurnOne));
+    assert.deepEqual(
+      launchPresentationFor(mkMessage({ text: fallbackTurnOne }), marker),
+      { kind: "launch", displayText: HUMAN },
+    );
+    assert.equal(launchPresentationFor(mkMessage({ text: COMPOSED }), marker), null);
   } finally {
     restore();
     handle.end();

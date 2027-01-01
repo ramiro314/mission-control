@@ -14,6 +14,7 @@ process.env.MISSION_PRODUCT_ISSUE_CLIENT = "browser";
 process.env.MISSION_CLAUDE_BIN = "/bin/echo";
 process.env.MISSION_CODEX_BIN = "/bin/echo";
 process.env.MISSION_PI_BIN = "/bin/echo";
+process.env.MISSION_AGY_BIN = "/bin/echo";
 process.env.MISSION_MCP_SERVER = join(home, "server.mjs");
 process.env.MISSION_CODEX_HOOK = join(home, "codex-hook.mjs");
 writeFileSync(process.env.MISSION_CODEX_HOOK, "// Registration fixture.\n");
@@ -25,7 +26,11 @@ const { prepareTaskRepositories } = await import("../src/server/task-repository-
 const { missionToolsAvailability } = await import("../src/server/mission-tools.ts");
 const { setHarnessesConfig } = await import("../src/server/harnesses.ts");
 const roots: string[] = [home];
-after(() => { for (const root of roots) rmSync(root, { recursive: true, force: true }); });
+const { closeDb } = await import("../src/server/db.ts");
+after(() => {
+  closeDb();
+  for (const root of roots) rmSync(root, { recursive: true, force: true });
+});
 
 function repo() {
   const fixture = mkOriginAndClone("mission-tools-repo-");
@@ -126,7 +131,6 @@ for (const agent of ["claude", "codex"] as const) {
       .replace(/"PATH"="[^"]*"/, '"PATH"="<PATH>"')
       .replace(/"GOCACHE"="(?:\\.|[^"\\])*"/, '"GOCACHE"="<GO_CACHE>"')
       .replace(/"MISSION_HOME"="[^"]*"/, '"MISSION_HOME"="<AGENT_HOME>"')
-      .replace(/"MISSION_AGENT_RUNTIME_DIR"="[^"]*"/, '"MISSION_AGENT_RUNTIME_DIR"="<AGENT_RUNTIME_DIR>"')
       .replace(/"MISSION_SCOUT_SUBMISSION_CREDENTIAL_FILE"="[^"]*"/,
         '"MISSION_SCOUT_SUBMISSION_CREDENTIAL_FILE"="<CREDENTIAL_FILE>"'));
     const serialized = JSON.stringify(stable, null, 2)
@@ -420,9 +424,16 @@ test("workflow-required evidence is refused early, while one successful probe re
   assert.equal(spawned, true, registry.getTask("installed-pi")!.error!);
 });
 
-test("a tickets follow-up's launch is granted complete_shape_tickets, and another shape launch is not", async () => {
+test("a tickets follow-up's launch is granted complete_shape_tickets, and another shape launch is not", async (t) => {
   const { reserveShapeTicketFollowup } = await import("../src/server/db.ts");
   const { COMPLETE_SHAPE_TICKETS_TOOL } = await import("../src/server/plans/tools.ts");
+  const { applyFeatureFlagIntent } = await import("../src/server/feature-flags/index.ts");
+  const { SESSION_SCOPED_SKILLS_FLAG_ID } = await import("../src/shared/feature-flag-registry.ts");
+  // The shape launch requires grill, html-plans and tickets. Upstream's default-on session skill
+  // folder cannot record Claude's folder trust under the test runner, so this case uses the
+  // planSkills fake below instead, as it did before that preview went default-on.
+  assert.equal(applyFeatureFlagIntent({ kind: "flag", id: SESSION_SCOPED_SKILLS_FLAG_ID, enabled: false }).ok, true);
+  t.after(() => { applyFeatureFlagIntent({ kind: "flag", id: SESSION_SCOPED_SKILLS_FLAG_ID, enabled: true }); });
   const clone = repo();
   const registry = new Registry();
   registry.upsertTask(mkTask({ id: "launch-followup", kind: "shape", agent: "claude", status: "backlog", repoRoot: clone }));
@@ -459,73 +470,15 @@ test("a tickets follow-up's launch is granted complete_shape_tickets, and anothe
   assert.ok(shapingTools.includes("request_plan_decisions"), "both are shape launches");
 });
 
-test("a terminal Gemini carries Mission tools and standing instructions in its own launch home", async () => {
-  // Gemini CLI 0.72.1 has no flag for an MCP server or for system text, so a terminal launch
-  // carries both in a private `GEMINI_CLI_HOME`: Mission's server in a copy of the operator's
-  // settings, the standing block in its global `GEMINI.md`. Nothing on the machine is consulted.
+test("a Gemini scout passes the Mission tools check on agy acp and reaches provisioning", async () => {
+  // Gemini runs on agy acp only: Mission's server rides each session/new, so a scout that
+  // requires Mission's tools is never refused for want of a terminal launch home.
   const { applyFeatureFlagIntent } = await import("../src/server/feature-flags/index.ts");
   const { GEMINI_INTEGRATION_FLAG_ID } = await import("../src/shared/feature-flag-registry.ts");
-  process.env.MISSION_GEMINI_BIN = "/bin/echo";
   assert.equal(applyFeatureFlagIntent({ kind: "flag", id: GEMINI_INTEGRATION_FLAG_ID, enabled: true }).ok, true);
   try {
     const clone = repo();
     const registry = new Registry();
-    const standingInstructions = async () => ({ text: "Never force-push.", mechanism: "gemini-home-memory" as const, sources: [] });
-    // Read while the launch's state home still exists; a failed launch removes it.
-    const capture = (args: readonly string[], env: Readonly<Record<string, string>> | undefined) => {
-      const home = env?.GEMINI_CLI_HOME ?? "";
-      const settings = home && existsSync(join(home, ".gemini", "settings.json"))
-        ? readFileSync(join(home, ".gemini", "settings.json"), "utf8")
-        : "";
-      const memory = home && existsSync(join(home, ".gemini", "GEMINI.md")) ? readFileSync(join(home, ".gemini", "GEMINI.md"), "utf8") : "";
-      const policy = args.includes("--policy") ? readFileSync(args[args.indexOf("--policy") + 1]!, "utf8") : "";
-      return { args: [...args], home, settings, memory, policy };
-    };
-
-    // A scout, which requires Mission's tools: the server rides the launch home, with the
-    // trust it starts under and the policy its operator-input tools run under.
-    registry.upsertTask(mkTask({ id: "gemini-terminal-scout", kind: "scout", agent: "gemini", status: "backlog", repoRoot: clone }));
-    let scout: ReturnType<typeof capture> | null = null;
-    await new Dispatcher(registry, async () => {}, {
-      resolveRuntime: () => "terminal",
-      standingInstructions,
-      verifyMissionMcpTools: async () => ({ ok: true }),
-      spawn: async (_label, _short, _cwd, _bin, args, _stateHome, _backend, env) => {
-        scout = capture(args ?? [], env);
-        throw new Error("captured terminal launch");
-      },
-    }).dispatch("gemini-terminal-scout");
-    assert.match(registry.getTask("gemini-terminal-scout")!.error!, /captured terminal launch/);
-    const launched = scout ?? capture([], undefined);
-    assert.ok(launched.args.includes("--skip-trust"), JSON.stringify(launched.args));
-    assert.match(launched.policy, /mcpName = "mission-control"\ntoolName = "request_input"/);
-    // The launch's own descriptor: the bundled server, with the loopback route as explicit env.
-    const servers = (JSON.parse(launched.settings) as {
-      mcpServers: Record<string, { command: string; args: string[]; env: Record<string, string> }>;
-    }).mcpServers;
-    assert.equal(servers["mission-control"]?.args.length, 1, launched.settings);
-    assert.ok(servers["mission-control"]?.env.MISSION_PORT, launched.settings);
-    assert.equal(launched.memory, "Never force-push.\n");
-
-    // An ordinary task carries the operator-input tools the same way, as every launch-scoped
-    // harness's dispatch does, so its questions reach the inbox rather than the pane.
-    registry.upsertTask(mkTask({ id: "gemini-plain", agent: "gemini", status: "backlog", repoRoot: clone }));
-    let plain: ReturnType<typeof capture> | null = null;
-    await new Dispatcher(registry, async () => {}, {
-      resolveRuntime: () => "terminal",
-      standingInstructions,
-      verifyMissionMcpTools: async () => ({ ok: true }),
-      spawn: async (_label, _short, _cwd, _bin, args, _stateHome, _backend, env) => {
-        plain = capture(args ?? [], env);
-        throw new Error("captured plain launch");
-      },
-    }).dispatch("gemini-plain");
-    assert.match(registry.getTask("gemini-plain")!.error!, /captured plain launch/);
-    const ordinary = plain ?? capture([], undefined);
-    assert.ok(ordinary.args.includes("--skip-trust"), JSON.stringify(ordinary.args));
-    assert.match(ordinary.settings, /"mission-control"/);
-    assert.equal(ordinary.memory, "Never force-push.\n");
-
     // The same scout on the Agent SDK runtime passes the availability check and reaches provisioning.
     registry.upsertTask(mkTask({ id: "gemini-sdk-scout", kind: "scout", agent: "gemini", status: "backlog", repoRoot: clone }));
     let reached = false;
@@ -536,6 +489,5 @@ test("a terminal Gemini carries Mission tools and standing instructions in its o
     assert.equal(reached, true, registry.getTask("gemini-sdk-scout")!.error!);
   } finally {
     applyFeatureFlagIntent({ kind: "flag", id: GEMINI_INTEGRATION_FLAG_ID, enabled: false });
-    delete process.env.MISSION_GEMINI_BIN;
   }
 });

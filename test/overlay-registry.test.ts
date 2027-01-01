@@ -164,18 +164,31 @@ test("only the Overlay primitive renders a backdrop", () => {
  * `topbar-popover-dismiss.test.ts`, and a backdrop would give a three-line explanation a modal
  * posture it should not have. Its one action opens Sitrep, which registers itself, so a
  * shortcut reaching through hits the same selected session it would have hit with it shut.
+ *
+ * `IntentHelp.tsx` is the compact `?` contextual help popover anchored to intent cards (in the
+ * Inbox and per-session Review modal) and to the Intent tab header. It joins for
+ * ForemanRecommendation's and SpendChip's reasons: it is a read-only explanation whose only
+ * control is Close, and routing it through `<Overlay>` would draw a modal backdrop over the
+ * intent card or tab it is explaining. When opened inside an existing `<Overlay>` (the Inbox
+ * or Review modal), it intercepts Escape and Tab in capture phase so only the popover peels
+ * away and focus returns to `?`, while the enclosing overlay stays registered.
  */
 const UNREGISTERED_DIALOGS = [
   "components/AlertBar.tsx",
   "components/FleetPauseControl.tsx",
   "components/ForemanBar.tsx",
   "components/ForemanRecommendation.tsx",
+  "components/IntentHelp.tsx",
   "components/KeepAwakeControl.tsx",
   "components/LostTasksControl.tsx",
   "components/SpendChip.tsx",
   "components/layouts/SubagentChip.tsx",
   "components/line/NextUpPlanner.tsx",
   "components/session-bits.tsx",
+  // Anchored searchable popovers (Views 07/08/11/13) without modal backdrops; capture Escape
+  // and outside clicks locally without blocking or stacking backdrops over Dispatch/Bulk edit.
+  "components/work-streams/WorkStreamCombobox.tsx",
+  "components/work-streams/WorkStreamMovePicker.tsx",
   "residents/ResidentsDock.tsx",
 ];
 

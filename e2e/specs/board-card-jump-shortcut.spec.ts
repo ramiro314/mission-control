@@ -4,8 +4,10 @@ import type { Locator, Page } from "@playwright/test";
 
 import { expect, test } from "../fixtures/test.ts";
 import { artifactsDir } from "../fixtures/artifacts.ts";
+import { openDisplaySection } from "../fixtures/display-items.ts";
 import type { DaemonHandle } from "../fixtures/daemon.ts";
 import { platformAriaKeyshortcuts, platformKeycap, platformKeycapPattern } from "../fixtures/keycaps.ts";
+import { DASHBOARD_REQUEST_HEADERS } from "../fixtures/dashboard-request.ts";
 
 /**
  * ⌘1 … ⌘9, ⌘0, ⌘-, ⌘= over the fleet's sessions: the keycap in each Board card's top-right
@@ -59,7 +61,7 @@ const ASKED_CARD = { title: "Zulu needs an answer", intent: "ask the human a que
 async function api<T>(daemon: DaemonHandle, path: string, body?: unknown): Promise<T> {
   const response = await fetch(`${daemon.baseURL}${path}`, {
     method: body === undefined ? "GET" : "POST",
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", ...DASHBOARD_REQUEST_HEADERS },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
   if (!response.ok) throw new Error(`${path} answered ${response.status}: ${await response.text()}`);
@@ -496,6 +498,7 @@ test("the Console rail prints the same keys beside its state words, and they ope
   // And the one switch takes the rail's keycaps down with the board's, which is what the
   // item's own description now promises about both surfaces.
   await dashboard.goto(`${daemon.baseURL}/#/settings/display`);
+  await openDisplaySection(dashboard, "Board cards");
   await dashboard.getByRole("checkbox", { name: "Jump shortcut", exact: true }).uncheck();
   await dashboard.goto(`${daemon.baseURL}/#/fleet`);
   await expect(idleRow).toHaveCount(1);
@@ -580,6 +583,7 @@ test("unchecking the item takes the keycaps off every card and stands the chords
   await expect(keycap(tile)).toHaveText(platformKeycap("⌘1"));
 
   await dashboard.goto(`${daemon.baseURL}/#/settings/display`);
+  await openDisplaySection(dashboard, "Board cards");
   const item = dashboard.getByRole("checkbox", { name: "Jump shortcut", exact: true });
   await expect(item).toBeChecked();
   await item.uncheck();
@@ -598,6 +602,7 @@ test("unchecking the item takes the keycaps off every card and stands the chords
 
   // And back, which is what makes it a preference rather than a one-way trim.
   await dashboard.goto(`${daemon.baseURL}/#/settings/display`);
+  await openDisplaySection(dashboard, "Board cards");
   await expect(item).not.toBeChecked();
   await item.check();
   await dashboard.goto(`${daemon.baseURL}/#/fleet`);
@@ -677,6 +682,7 @@ test("the shell is told the fleet owns the number row only on Fleet, and only wh
 
   // Released by the preference, which is what the item's own description promises.
   await dashboard.goto(`${daemon.baseURL}/#/settings/display`);
+  await openDisplaySection(dashboard, "Board cards");
   await dashboard.getByRole("checkbox", { name: "Jump shortcut", exact: true }).uncheck();
   await dashboard.goto(`${daemon.baseURL}/#/fleet`);
   await expect(dashboard.locator("main.board .tile")).toHaveCount(1);
@@ -723,6 +729,7 @@ test("the shortcut is not a rebindable action in the Keyboard panel", async ({
   // The switch that does exist, on the surface the request named, so the two panels
   // together say where this feature is turned on and off.
   await dashboard.goto(`${daemon.baseURL}/#/settings/display`);
+  await openDisplaySection(dashboard, "Board cards");
   await expect(
     dashboard
       .locator('[data-anchor="display/board-card"]')

@@ -22,7 +22,10 @@ const db = await import("../src/server/db.ts");
 const { pinAppleScriptGhostty } = await import("./helpers/apple-script-ghostty.ts");
 // Ghostty stands in for an emulator with stable pane UUIDs here; see the helper.
 pinAppleScriptGhostty();
-after(() => rmSync(home, { recursive: true, force: true }));
+after(() => {
+  db.closeDb();
+  rmSync(home, { recursive: true, force: true });
+});
 
 const proc = (pid: number, ppid: number, startMs = 1000): Proc => ({
   pid, ppid, startMs, startRaw: "", tty: "ttys1", command: "fixture",

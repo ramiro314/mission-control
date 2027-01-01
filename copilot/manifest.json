@@ -80,7 +80,7 @@
     {
       "id": "tasks",
       "title": "Dispatch, the backlog and task kinds",
-      "budgetTokens": 8900,
+      "budgetTokens": 9100,
       "source": {
         "doc": "docs/dispatch-and-backlog.md",
         "anchors": [
@@ -123,7 +123,7 @@
     {
       "id": "flags",
       "title": "Feature flags",
-      "budgetTokens": 4900,
+      "budgetTokens": 5400,
       "source": { "registry": "flags" }
     },
     {
@@ -135,7 +135,7 @@
     {
       "id": "troubleshooting",
       "title": "Troubleshooting: symptoms",
-      "budgetTokens": 1500,
+      "budgetTokens": 1600,
       "source": { "doc": "docs/troubleshooting.md", "anchors": ["troubleshooting"], "outline": true }
     },
     {

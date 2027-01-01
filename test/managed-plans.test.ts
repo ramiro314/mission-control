@@ -14,6 +14,7 @@ import { SavePlanInputSchema, type SavePlanInput } from "../src/shared/managed-p
 import { mkTask } from "./helpers/session-fixture.ts";
 import { seedGitRepo } from "./helpers/git-fixture.ts";
 import { tempDir } from "./temp-root.mjs";
+import { withoutCostSummary } from "./helpers/without-cost-summary.ts";
 
 const home = realpathSync(tempDir("mission-managed-plans-"));
 process.env.MISSION_HOME = join(home, "state");
@@ -676,6 +677,9 @@ test("a fork database stamped 5 for testing settings still gains upstream's mana
   const forkV5 = new DatabaseSync(path);
   try {
     upgradeDatabaseToCurrentSchema(forkV5);
+    // A fork version 5 database predates upstream's cost summary, whose triggers name the
+    // `tasks.plan_inputs` column this fixture drops.
+    withoutCostSummary(forkV5);
     for (const table of [
       "managed_plan_publications", "managed_plan_validations", "managed_plan_reviews",
       "managed_plan_reservations", "managed_plan_revisions", "managed_plans",
@@ -697,7 +701,7 @@ test("a fork database stamped 5 for testing settings still gains upstream's mana
     assert.deepEqual({ ...upgraded.prepare("SELECT settings_json, revision FROM testing_settings").get() },
       { settings_json: '{"tests":{"patterns":["test/**"]}}', revision: 3 }, "the fork's testing settings survive");
     assert.equal((upgraded.prepare("PRAGMA user_version").get() as { user_version: number }).user_version, CURRENT_DATABASE_SCHEMA_VERSION);
-    assert.equal(CURRENT_DATABASE_SCHEMA_VERSION, 137);
+    assert.equal(CURRENT_DATABASE_SCHEMA_VERSION, 196);
   } finally { upgraded.close(); }
 });
 

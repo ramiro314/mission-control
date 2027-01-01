@@ -6,6 +6,7 @@ import { ACTIVITY_CAP, describeRequest } from "./prompt.ts";
 import type { CapturedInputs, ReviewInput } from "./prompt.ts";
 import { parseModelJson } from "../llm/structured.ts";
 import { FOREMAN_MODEL_SPECS, resolveForemanModel } from "@shared/foreman-models.ts";
+import type { ProviderModelCatalogIds } from "@shared/model.ts";
 import { DEFAULT_LLM_RUNNER_ID } from "@shared/llm.ts";
 import type { LlmRunnerId } from "@shared/llm.ts";
 import { textlessAnswer, VerdictSchema } from "./verdict.ts";
@@ -13,6 +14,7 @@ import type { Verdict } from "./verdict.ts";
 import type { Pending } from "./pending.ts";
 import type { CheapAction, Divergence } from "@shared/foreman.ts";
 import { nullAsAbsent, providerJsonSchema } from "../llm/json-schema.ts";
+import { LiveRunDraining } from "../live-run.ts";
 
 // The cheap tier that sits in front of Foreman's full headless reviewer (see
 // docs/plans/foreman-watcher/plan.md). It disposes the structurally-determined and
@@ -495,6 +497,8 @@ export interface TriageDeps {
    * one provider (every test fixture) keeps compiling; the worker always passes its own.
    */
   runner?: LlmRunnerId;
+  /** Latest discovered provider catalogs from the daemon so Triage matches Settings. */
+  providerModels?: readonly string[] | ProviderModelCatalogIds;
 }
 
 /**
@@ -566,8 +570,12 @@ export function triagePosture(triage: unknown): TriagePosture {
 }
 
 /** The triage model from config, then env, then the Haiku default - against ITS provider. */
-export function triageModel(cfg: ForemanConfig, runner: LlmRunnerId = DEFAULT_LLM_RUNNER_ID): string {
-  return resolveForemanModel("triage", cfg, process.env, runner).id;
+export function triageModel(
+  cfg: ForemanConfig,
+  runner: LlmRunnerId = DEFAULT_LLM_RUNNER_ID,
+  providerModels?: readonly string[] | ProviderModelCatalogIds,
+): string {
+  return resolveForemanModel("triage", cfg, process.env, runner, providerModels).id;
 }
 
 /**
@@ -644,8 +652,9 @@ export async function triageSession(
 
   let raw: string;
   try {
-    raw = await deps.runModel(buildTriagePrompt(input), triageModel(cfg, deps.runner), TRIAGE_REPORT_JSON_SCHEMA);
+    raw = await deps.runModel(buildTriagePrompt(input), triageModel(cfg, deps.runner, deps.providerModels), TRIAGE_REPORT_JSON_SCHEMA);
   } catch (err) {
+    if (err instanceof LiveRunDraining) throw err;
     deps.onModelResult?.(String(err));
     return { kind: "route-up", reason: `tier1-failed: ${String(err)}` };
   }

@@ -95,8 +95,10 @@ copy it like the rest of the file. None of it is exposed through Mission Control
 
 ## Voice routing
 
-With the `voice` preview on, a spoken sentence that names alone cannot settle goes to one model
-step ([Voice addressing](voice.md#the-model-step)). Each model asked receives the spoken sentence
+Voice is available by default. Ambiguous speech stays local for manual selection until you
+explicitly turn on **Voice addressing** or choose [Allow model routing](voice.md#the-model-step).
+This applies to both key providers and the signed-in routing job, including after an upgrade.
+Each model asked receives the spoken sentence
 as text. To resolve an unclear name, it receives the candidate names and compares their sound.
 Task titles and resident descriptions stay out of the request. To distinguish a split from a
 mention, it receives the first and later names and the location of the later name in the
@@ -104,18 +106,62 @@ sentence when available. For a spoken answer to a card, it receives the card que
 offered option labels and any option details. Session transcripts and files stay out of these
 requests. Audio stays with the listener.
 
-- **A decision model** (OpenAI Decisions or Jev) receives it over HTTPS when one is in use. **A
-  key in the environment is enough**: with **Settings → Voice → Decision model** on Automatic,
-  `OPENAI_API_KEY` or `TYPESAFE_API_KEY` in the daemon's environment switches it on with no other
-  step, which is how an organization enables it with one variable. Settings names the provider in
+- **A decision model** (OpenAI Decisions or Jev) receives it over HTTPS when one is in use.
+  After opt-in, **Automatic** can use `OPENAI_API_KEY` or `TYPESAFE_API_KEY` from the
+  daemon's environment if neither key was saved in Settings. Settings names the provider in
   use and says what is sent to it, so a key picked up from the environment is not hidden. Choose
   **Off** there to stop it; nothing is sent to either provider while it is Off, whatever keys
   exist. A provider chosen by name is only ever sent its own key. The daemon rejects HTTP
   redirects from the provider or its configured gateway. A gateway must use HTTPS unless its
   address is loopback, where plain HTTP is allowed for a local stand-in. Gateway URLs may include
   a path prefix. Query strings and fragments are rejected.
-- **The `voice-routing` job** runs on the provider the agents use, through the CLI already logged
-  in on this machine, the same way every background job does, with tools disabled.
+- **The `voice-routing` job** can use signed-in Codex with tools disabled after opt-in,
+  including when there is no key, **Decision model** is **Off**, or the key provider fails.
+  Turn **Voice addressing** off in **Feature flags > Advanced** to stop both paths and Voice.
+
+[Conversation routing](voice.md#conversation-routing) needs a separate, machine-local
+opt-in in **Settings > Voice > Listening**. Sessions and settings restores cannot
+grant it. After a heard guest alert, a plausible switch can share the current words
+and anonymous choices in alert order. The request excludes review content, roster
+metadata, prior dialogue and audio. A name spoken in the utterance is part of that
+text. Provider errors can fall back to eligible signed-in Codex within the same
+deadline. Decision model Off disables this lookup including fallback. The Always-on
+pause check has separate consent and usage. Turning conversation routing off cancels
+the lookup, discards held words and returns to the original session if available.
+A submitted answer follows the existing review history policy.
+
+### Automatic Inbox summaries
+
+When [Focused Inbox](attention-and-alerts.md#focused-inbox) (`focused-inbox`) is enabled,
+`ui.inbox.automaticSummaries` defaults on with an explicit operator-only opt-out in **Settings >
+Inbox** and at first exposure in the Inbox. It is separate from spoken routing consent and
+private announcement wording:
+
+- **Strict original-provider pinning.** At Reply verification, each harness capability verifies
+  that the session is a daemon-managed embedded (`sdk`) Claude, Codex, or Gemini session launched
+  directly from the daemon environment (with no conflicting saved agent-environment overrides for
+  that provider's auth, config directory, or endpoint), checks the turn's generation metadata, and
+  hashes the provider and account/endpoint scope into an opaque digest (`provider_provenance`);
+  raw credentials, API keys, and endpoint URLs are never persisted or sent to the browser. Before
+  running `inbox-summary`, the daemon rechecks that every eligible Reply shares the exact same
+  verified provider and live daemon digest, that no conflicting saved agent-environment override
+  was added, and that the provider's active transport proves an isolated, tool-free, non-persistent
+  call (Claude SDK/print with `persistSession: false` / `--no-session-persistence`, Codex `exec`
+  with `--ephemeral` and `history.persistence="none"`, or Gemini Gen AI SDK). Terminal sessions
+  (whose shell environment the daemon cannot inspect), Pi sessions (which use Pi's own auth store),
+  Factory Droid sessions, mixed/proxied routes, and non-isolated transports stay on the local
+  preview without cross-provider fallback.
+- **Activation boundary and bounded input.** A durable activation epoch prevents pre-activation,
+  legacy, or pre-opt-out Replies from being sent retroactively on enable, restart, restore, or
+  unmute. Only sanitized written Reply bodies and temporary source ordinals (2 to 12 complete
+  Replies, up to 24 KiB combined) are sent; transcripts, Reports, attachments, questions, forms,
+  audio, request markers, validated `<spoken>` blocks, and locally detected secrets stay out.
+- **Extractive validation and ephemeral storage.** Before caching or publishing, the daemon checks
+  every returned paragraph verbatim against the live snapshot and requires all distinct updates
+  and corrections intact. Summaries live only in bounded daemon memory (at most 100 groups, 4 KiB
+  each), never in SQLite, backups, persistent browser storage, or diagnostics. Diagnostics record
+  only counts, safe reason codes, runner ids, and latency. Opting out aborts in-flight jobs and
+  clears derived text immediately, though text already sent to a provider cannot be recalled.
 
 ### Saved voice decision keys
 
@@ -230,6 +276,10 @@ boundary as task creation and editing. They read saved task configuration and du
 request references, including completed tasks. They do not expose session transcripts or
 private session state and do not require the session-control grant below.
 
+The `cost_report` tool (`POST /mcp/cost/report`) needs the daemon token and no session identity, and
+it changes nothing. Any session can read cost for every repository, with links to pull requests. It
+never returns titles, conversation text, or the ids of tasks and sessions.
+
 Task cancellation (`cancel_task`, `POST /mcp/tasks/cancel`) uses the same daemon-token boundary
 as task creation, dispatch and deletion, without a **Control other sessions** grant. See
 [task cancellation](tasks-and-scheduling.md) for cleanup and assigned-session behavior.
@@ -238,13 +288,29 @@ as task creation, dispatch and deletion, without a **Control other sessions** gr
 
 The per-session **Control other sessions** grant is opt-in and held by the Registry for the
 current daemon run. Its identity includes the process, native conversation id, working
-directory, work episode and task. Exactly three things create a grant, and each is a trusted
-click in the desktop dashboard: the session's own control menu, **Accept** on the session's own
+directory, work episode and task. Exactly four things create a grant. Three are trusted clicks in
+the desktop dashboard: the session's own control menu, **Accept** on the session's own
 ask for control (see [Session control requests](#session-control-requests)), and the **Launch**
 click for a resident profile whose pinned revision turns **Control other sessions** on (see
-[Resident launch grants](#resident-launch-grants)). Dispatch defaults, a launch from any other
-surface and session-control tools cannot create one; a tool can only ask. Resetting or
+[Resident launch grants](#resident-launch-grants)). The fourth is the operator's explicit
+`mctl resident start --control-sessions` for such a profile, which needs the machine token and
+the headless-mode preview (see [Resident launch grants](#resident-launch-grants)). Dispatch
+defaults, a launch from any other surface and session-control tools cannot create one; a tool can
+only ask. Resetting or
 replacing that identity revokes it.
+
+Copilot, the built-in guide, never holds a session-control grant. Its supervisor launches it,
+never a desktop click, and its profile turns **Control other sessions** off. The daemon refuses
+every session-control tool from Copilot's session with `copilot_tool_not_allowed`, including
+`request_session_control`, so it cannot even ask. Copilot can still act on tasks, schedules and
+settings when you ask, but never on a daily wake. See [Acting for you](copilot.md#acting-for-you).
+On Claude Code its harness's own tools are removed, except tool search (`ToolSearch`), which only
+loads the definitions of its connector tools on demand and is refused on a daily wake. On its Codex fallback they stay, inside a
+read-only sandbox with no network and no approvals, which the launch checks before Copilot's first
+turn. A shell there can read the machine token but cannot reach the daemon with it. Codex's tools
+that reach outside a sandbox by design, such as the browser, computer use, apps, plugins and web
+search, start switched off and are checked off before the thread opens; one that starts anyway
+stops the session. See [Model fallback](copilot.md#model-fallback).
 
 The delegated session-control MCP read/action endpoints require both the machine token and the existing signed
 Registry session credential. A public session id, working directory, task credential, or
@@ -254,7 +320,10 @@ into the same handlers the dashboard uses. It verifies review ownership before r
 retains item ownership and revision guards, and stamps the controller's identity itself.
 Delegated review and prompt attribution is attached to the exact in-process request after
 verification, never accepted from HTTP headers or a `by: "session:..."` body. Direct answer
-routes retain their human/Foreman grammar. Delegated single-option selections require the
+routes retain their human/Foreman grammar. A delegated answer that sends a form's selections
+without response text has that text written by the daemon, in the same wording the dashboard
+sends, so the asking agent reads the options that were chosen rather than "(no answer given)".
+Text the controller wrote is delivered as written. Delegated single-option selections require the
 request id returned by the target read, so an identical option on a replacement prompt does
 not accept a stale answer. Message routes likewise reject a caller-supplied `origin: "session"`;
 only the verified internal request receives the delegated message label.
@@ -274,7 +343,17 @@ to that daemon. Stop the standalone daemon and reopen the app to use the menu.
 
 Direct workflow decisions use the same private desktop channel. A trusted **Record decision**
 click authorizes the exact run, request ID, and decision text once, for 15 seconds. A local API
-request without that authorization cannot add an operator decision.
+request without that authorization cannot add an operator decision. A daemon without that channel
+reports `workflowDecisionChannel: false` on `GET /api/health` so the dashboard can say so before
+Submit. The field only changes what the dashboard says and asks. It never marks anything verified:
+the daemon confirms every request itself.
+
+The two routes refuse differently without the channel. An inbox answer
+(`POST /api/reviews/:id/resolve`) that names a request ID is refused with 409
+`workflow_decision_channel_unavailable`, and the dashboard offers to send it to the session without
+recording a decision. **Record decision** (`POST /api/workflow-runs/:id/record-decision`) cannot
+obtain its authorization, so it answers 403 and says to record the decision from the desktop app
+using its own daemon.
 
 ### Session control requests
 
@@ -285,9 +364,10 @@ request without that authorization cannot add an operator decision.
   It records one pending ask per session, bound to the same identity the grant binds, and draws
   it in the attention inbox. It grants nothing, and a long-poll route answers only the session that
   asked.
-- **Why it is not a review.** A review settles through `POST /api/reviews/:id/resolve`, which any
-  loopback caller can reach with a body-asserted `by: "human"`, and which Foreman and a session
-  holding the grant (`control_session` `resolve_review`) also use. An ask settled there would let
+- **Why it is not a review.** A review settles through `POST /api/reviews/:id/resolve`, which the
+  dashboard, Foreman and a session holding the grant (`control_session` `resolve_review`) all use,
+  and whose `human` check is a context check rather than authentication
+  ([Inbox card answers](#inbox-card-answers)). An ask settled there would let
   one agent grant itself or another agent authority, so an ask has no review, no review id and
   no action in `control_session`.
 - **The accept.** The card's **Accept** arms the private trusted click exactly as the menu does,
@@ -308,11 +388,146 @@ its own. It lets the operator's **Launch** or **Restart on new profile** click i
 app give a resident run the grant above. Restart authorizes the replacement launch, never
 copies the old run's grant.
 
+`mctl resident start <profile> --control-sessions` is the command-line equivalent of that click and
+is the only other way to give a launch the grant. It takes two keys together: the profile's pinned
+revision must allow control, and this launch must pass the flag. The daemon refuses a flag on a
+profile that does not allow it before it reserves a run, and no default, config value or
+environment variable stands in for the flag. The grant is applied and recorded exactly like a
+consumed click, consumes no desktop click, and the run records which surface granted it (`cli` or
+`desktop`), so an audit can tell them apart. A launch without the flag starts without control even
+when the profile allows it.
+
+An [automatic model fallback or return](residents.md#model-fallback) continues the same
+authorized work on the same revision. A daemon-only reservation links the two runs. A request
+id, profile preference or previous audit entry grants nothing. On restart, a legacy
+reservation without a handoff record cannot transfer a grant or authorize closure
+of the original session. The daemon checks the live
+Registry grant and scope before the first availability check and again at completion,
+the original session, conversation,
+working directory, task and episode, and the replacement's own first bound identity.
+For a move with a captured grant, the driver binds before receiving the opening
+prompt. Claude Code uses a fresh SDK session UUID and Codex binds its new thread.
+The completion transaction queues that prompt once as daemon work. Delivery waits
+for grant publication and rechecks the destination. A confirmed change of session,
+episode or working directory retires queued handoff turns, preserving their text
+under the original binding. For a session change, the live owner, stored task
+binding and recorded work episode must agree on the new session for the same
+conversation. The live session and stored SDK record must agree on the
+new directory for the same task and conversation.
+An unresolved binding or uncertain delivery still waits. After restart a recorded launch
+grant must be verified before the outbox sends the opening. Revocation removes
+the authorization, and a session-only grant never survives a daemon restart.
+A fallback or return retry after a failed launch or refused takeover checks current authority again. The
+failed reservation cannot restore a revoked grant.
+It switches the durable launch authorization to that identity in the transaction that completes
+the old task and requests closure. A menu-only grant can follow a live move at the same scope
+but creates no restart authorization. Each menu grant has a fresh identifier. Only a
+verified launch grant can resume with its original run identifier. The identifier
+alone confers no access. Revocation cancels transfer even before reservation,
+and a new grant of the same scope cannot revive the pending transfer. Replaying a
+settled move cannot apply a grant again. An identity mismatch cancels takeover, including
+on restart. If the original run loses its handoff pause, cancellation returns the
+bound message without transferring access, closing either session or changing the
+new pause state. Only the original identity can recover that message. Launch failure or an
+independent replacement end before takeover returns the same binding atomically,
+even after an operator pause or resume. Startup recovery accepts only the latest
+unsettled, ended attempt for the same open source run, profile revision and
+opposite execution slot. A completed takeover cannot return the message again.
+If the source already holds a newer request under a different identity, the
+daemon archives the earlier request with its original binding before clearing
+the reservation. Archived requests are never delivered on retry.
+The source holds the text before the first asynchronous check, and reservation transfers
+ownership atomically. At takeover, a request saved on the source since reservation
+replaces the earlier text only if the session, conversation, working directory
+and work episode match the reservation. This check also covers turns delivered
+before exhaustion, which have no outstanding outbox claim.
+After takeover, delivery requires the bound replacement identity.
+The outbox records newer operator input and blocks the pending resend in one
+transaction. Before the handoff has both bindings, the task's current session can
+establish message precedence only. It cannot establish authority or a delivery
+identity. Recovery checks accepted operator rows for the same run and session.
+In either direction, a confirmed change of task session, conversation, working directory or work
+episode permanently excludes the retained text from delivery. The current resident
+can still return to the primary. The daemon discards superseded text when takeover
+commits so a cancelled move can still return it to the original identity. The outbox
+transaction rechecks the task session, conversation, directory and work episode before consuming
+the message, even for runs without a grant. Live retries after an outbox refusal
+and startup recovery use the same checks. Only a committed queue insert consumes
+the pending handoff text. The queued request carries the replacement run ID.
+Before delivery and again at SDK acceptance, the daemon verifies the binding
+against the settled handoff. On a confirmed mismatch, one transaction returns
+the queued text to the original handoff as retained and removes that exact
+outbox revision. When the conversation changes, recovery finds queued handoff
+turns by run ID even if the queue still uses the old conversation key. It
+requires the live owner, task, recorded episode and SDK binding to agree on
+the new destination before retiring those rows. Ending residency atomically
+retains its queued handoff turns even if the session stays open. Startup
+recovers queued turns left by earlier versions. In-flight and uncertain
+sends remain with the outbox until their delivery status is resolved.
+If exhaustion precedes delivery confirmation, the
+outbox binds the sending claim to the original run and work episode. Confirmation
+rechecks the source identity and saves the words in the same transaction that
+removes the row. If confirmation cannot attach the words to the original
+identity or a newer request occupies the slot, the same transaction archives
+the words and original binding. If that write fails, the outbox row remains.
+A new claim clears that binding. When the source conversation,
+working directory or work episode changes, the source run retains the old text
+with its original binding. New input cannot erase that history while SDK
+verification is pending, including across a restart. The daemon verifies
+the session, conversation and directory against the stored SDK session before
+allowing a return without that text.
+Copilot never participates in grant transfer.
+
+Ordinary automatic moves require **Auto mode on dispatch** and that both the running session
+and destination harness match their autonomous dispatch permission mode (`auto` on Claude Code
+and Gemini, `approveForMe` on Codex). A session manually switched into another mode (such as
+`plan` or `readOnly`) is not moved automatically. Mission Control passes the resident's workspace,
+attached repositories and resident state directory to the destination driver, but it does **not**
+inject a command sandbox on Claude Code or verify cross-harness filesystem write confinement,
+network restrictions or custom permission rules on either harness. Each harness runs under
+whatever command sandbox, network access and tool permission rules its own native configuration
+provides (for example, a Claude Code fallback or return without a native sandbox runs Bash in
+`auto` mode without write confinement, and Codex follows its native `sandbox_workspace_write`
+configuration). Copilot keeps its own separately enforced read-only system boundary. For
+launch-time fallback, the initial policy and MCP checks run before consuming a desktop
+authorization click. After every ordinary harness switch (launch-time fallback, mid-run fallback
+or return), Mission Control posts a non-blocking Inbox notice explaining that the destination
+harness's native sandbox and permission rules apply and may differ from the previous harness.
+
+The replacement has fresh session credentials. Pinned server definitions and their secret
+values stay in daemon storage under the new run. Scoped launchers receive single-use tickets
+for that run, server and start. A pinned server that requires a native login or uses
+untranslatable tool policies blocks a move. In **All native sources (not pinned)** mode, each
+harness loads its own native configuration and logins. Only the scoped custom snapshot travels
+with the resident. The Inbox report explains that connectors, tools, logins and access may
+differ. Custom servers must authorize the destination harness in either mode.
+
+Copilot, Sidekick and Agent Shepherd default to all native sources. Copilot's Claude Code
+hook denies connector calls and tool search on daily wakes. Its Codex fallback cannot check connector calls
+before they run, so its active MCP snapshot is empty on every turn. Only the restricted
+Mission Control server receives per-tool launch approvals. Command approvals stay at
+`never`, and the daemon enforces Copilot's tool and wake restrictions on every call.
+Claude Code reloads native sources on return. The daemon stores selected custom servers
+(or the pinned set) and their secrets separately
+under a return-only key, outside the run IDs used for ticket issuance and redemption.
+The same backup redaction and end-of-run cleanup apply. A return checks the saved set
+and custom server eligibility before issuing fresh process credentials. A missing or
+redacted connector snapshot blocks restoration. A legacy fallback with no selected or
+inherited servers can return with an empty set.
+
 Bug Fix Inspector uses the same trusted launch click with a read-only scope pinned to its profile
 revision. The Registry binds that scope to the same identity and restores it on the same terms.
 It permits cross-session reads of sessions, transcripts, workflow runs and command output.
-Delegated session actions and workflow mutations require a separate full control grant.
 The session control menu shows **Read-only** and **Off** revokes the grant.
+
+An inspection-only resident's session control menu grants the read scope from its pinned
+revision on both its primary and fallback harnesses. Its full-control requests are refused.
+
+When an automatic move leaves a replacement without access, wait for Mission Control to bind
+the replacement conversation to its live resident task, then grant access with a fresh desktop
+click. A menu grant can follow a verified move as described above. It ends when you choose
+**Off**, the session's conversation identity changes, or the daemon restarts. The restart
+restoration rules below apply to launch grants.
 
 - **The click.** Inside the click, before the launch request is sent, the dashboard arms a
   single-use authorization bound to that launch's request id, the profile id and the profile
@@ -335,8 +550,8 @@ The session control menu shows **Read-only** and **Off** revokes the grant.
   is cleared, so the launch reports that it started without control. A launch that answers
   before the session has a full identity reports the grant as not granted yet; if the daemon
   restarts before it is applied, the consumed click is cleared and the run stays ungranted.
-- **After a restart.** This is the one grant that survives a daemon restart, and only for the
-  same conversation. After SDK restore it is applied again only when all four recorded fields are
+- **After a restart.** A launch grant can be restored for the same run and conversation.
+  After SDK restore it is applied again only when all four recorded fields are
   set and the restored session's conversation, working directory, work episode and task all
   match them. The process id is the only part of the identity a restart changes, and the only
   part not compared. A clear, a new conversation, a changed working directory, a replacement work
@@ -345,7 +560,7 @@ The session control menu shows **Read-only** and **Off** revokes the grant.
 - **Revocation.** Turning control off from the session's menu revokes the grant and clears the
   record, so a restart cannot restore it.
 
-A launch from the standalone browser, from a desktop app that adopted a standalone daemon, or
+An initial launch from the standalone browser, from a desktop app that adopted a standalone daemon, or
 from any caller other than that click starts without control. Dispatch says so before a launch
 from the standalone browser, the Residents dock and the Console band say so after any launch, and
 the session's menu stays the only way to grant control afterwards.
@@ -365,6 +580,107 @@ private click boundary specifically prevents local HTTP from self-granting this 
 it does not protect against OS-level UI automation or a compromised desktop process. Revocation
 refuses new requests; it does not undo an action already accepted by a runtime.
 
+## Remote Control
+
+Remote Control (`remote-control` preview, [sessions](sessions.md#remote-control)) opens a
+running Claude session to anyone signed in to the operator's claude.ai account, on any device.
+
+- **Who can turn it on.** A request in the operator dashboard's context. `POST /api/sessions/:id/remote-control`
+  and `POST /api/sessions/:id/remote-control/terminal` answer 404 while the flag is off. They
+  refuse with 403 any caller carrying an agent marker (the machine token, a scout credential or
+  an agent actor header), as delegated session control does, and any request that does not come
+  from the dashboard: a browser's `Sec-Fetch-Site: same-origin`, or an `Origin` naming the
+  daemon's own address. That second check is `isOperatorDashboardRequest`, the context check the
+  daemon already uses to tell the operator's dashboard from other readers. Beside the
+  session-control routes' caller refusal, it is a context check, not a credential: a local
+  process that sends no agent marker and sets those headers itself is served as the dashboard.
+  A credential-based gate is a follow-up decision for the operator. No MCP tool
+  turns it on, and Copilot's session refuses it. A phone user steering a session is an agent
+  caller here too.
+- **Confirmation.** Every switch-on opens a dialog naming the session, its reach and its
+  permission mode against what a phone user can do in each mode. A relaunch re-enables without
+  asking, because the operator already confirmed for that session. Only a disable or the end of
+  the session forgets it; [sessions](sessions.md#remote-control) lists which stops end a session
+  and which keep it.
+- **The link.** The link (`session_url`) is stored in `sdk_sessions.remote_control_url` and sent
+  only to the dashboard. It is never logged, and never written to telemetry, reports, evidence or
+  error messages; the driver logs only that Remote Control came on. `GET /api/sessions` and the
+  `/events` stream carry it only to a dashboard request (the same context check); every other
+  reader, and the session-control read, gets the session with the link removed. Opening it
+  needs the operator's own claude.ai sign-in, and the dashboard's **Open** opens only a
+  `https://claude.ai/` address.
+- **Phone messages.** A message typed on the phone counts as the operator's steering for Goal
+  and Foreman, because Claude Code records it on the conversation's own row as typed by a person
+  on another device signed in to the operator's account (`origin.kind: "human"` with a
+  `clientPlatform`). Mission Control's own messages carry ids the driver remembers, so they are
+  never read as the phone's. This reads the transcript the way every other operator turn is read:
+  a process that can write the session's transcript file can already write rows that read as the
+  operator, and Remote Control does not widen that.
+- **Phone inbox answers.** `POST /mcp/remote-inbox/list` and `/mcp/remote-inbox/answer` serve
+  the session's own MCP child: they need the machine token and find the calling session from the
+  environment the MCP child reports, as the MCP review channel does. An answer is recorded as `human`
+  only when every condition holds: the flag and the session's Remote Control are on; the call
+  falls inside a Remote Control turn the driver is tracking now (Phase 4's proof: a turn the CLI
+  started for a command Mission Control did not send), and that turn's text is known; the card
+  is pending and in scope (a task session's own cards, or any card for a resident); and the card
+  was first shown in an earlier Remote Control turn of this session, either by a list call or by
+  being relayed as a tool approval card. The daemon keeps the first turn that showed each card
+  and refuses an answer in that same turn, so the answer comes from a later message the operator
+  typed after the card was relayed to them. Without it, an agent steered by text it read could file a declined call
+  and approve its own card in one turn. What remains is the operator's own later message: an
+  agent can still misreport a card or misread an answer, which `reviews.via` keeps auditable
+  (it records the answering prompt). Each refusal is one
+  sentence the agent relays. The answer goes through the review manager, never through
+  `POST /api/reviews/:id/resolve`, whose caller rules are unchanged, and `control_session`
+  answers stay `session:<id>`. Because the phone answer is the operator's, it counts as
+  verified for workflow decisions (on an eligible question answered with text), and an intent
+  card records it with the surface `remote`. It does not confirm a Goal amendment: that keeps
+  its desktop-click rule, so the phone can keep the current Goal but a confirm is refused with
+  "Confirm the amendment in the desktop app." `reviews.via` records the turn (command id, prompt text and device) beside the
+  answer.
+- **Relayed approvals.** In a Remote Control turn, a tool call that would hold for permission is
+  denied at once and filed as an approval card (the same call repeated while its card is open
+  points at that card). An approving answer recorded as `human`, from the phone or the
+  dashboard, stores a one-time allow; a Foreman or `session:<id>` approval stores nothing. The allow is
+  keyed by session, tool name and the input as canonical JSON
+  (keys sorted at every depth). A later call that matches it exactly is allowed once and the
+  allow is removed; it lapses after 10 minutes. A deny or no answer stores nothing, a different
+  input or tool does not match. The allows and the pending cards' call bindings live only in
+  memory. After a restart, an old card can record an answer, but the call must request a fresh
+  approval. Dashboard-started turns keep the held approval, and Copilot and
+  sessions launched with the preview off get no gate at all.
+
+## Inbox card answers
+
+`POST /api/reviews/:id/resolve` answers, approves, rejects or dismisses an inbox card, and records
+who did. It refuses with 403 and a sentence any caller that cannot show the actor it records:
+
+- **`human`**, the default, is recorded only for the operator's dashboard: a request carrying no
+  machine token, signed agent credential or agent actor header, that the browser marks
+  `Sec-Fetch-Site: same-origin` or that names the daemon's own origin (`isOperatorDashboardRequest`).
+  A voice answer the voice router has already bound to the card (its native form claim) also
+  passes. A session's shell, a bare `curl` and a token-carrying tool are refused with "Only the
+  Mission Control dashboard can answer this card."
+- **`foreman`** is recorded only for a request carrying the machine token. The Foreman worker
+  sends it on this request alone. Without it the answer is refused with "Only Foreman can answer
+  this card as Foreman."
+- **`session:<id>`** is never taken from the body. The verified `control_session` endpoint sets it
+  after its own grant check ([Delegated session control](#delegated-session-control)).
+
+Every action counts, a dismissal included, because each one records who settled the card. The
+voice, workflow-decision, goal-amendment, intent and managed-plan checks still run after this one.
+
+Two limits, stated plainly. The `human` check is a context check, not authentication, as for
+`isOperatorDashboardRequest` everywhere else ([Local CodeRabbit Command](workflows.md#local-coderabbit-command)): a process on this machine
+that forges a same-origin browser request is treated as the dashboard. And any process that can
+read the 0600 token file, which includes code running as the operator, can answer as `foreman`.
+That is not answering as the operator, and Foreman's own invite rule still applies. Remote Control
+does not widen either limit: a phone reaches cards only through its own token-guarded route.
+
+`POST /api/sessions/:id/select-option` and `/submit-options` accept a body-asserted
+`by: "foreman"` without the token, and `/api/reviews/:id/snooze` and `/wake` use the looser
+`reviewOperatorActor` test. They are not covered here.
+
 ## Resident instruction changes
 
 A resident reads untrusted text as part of its work, so it cannot change its own standing role
@@ -379,6 +695,37 @@ caller is the signed session that asked, never a profile or Persona id in the re
 Like every review, the answer arrives on the dashboard's loopback route. That is the same
 single-user local trust boundary described above: it keeps Mission Control's own agents and
 delegated sessions from approving a change, not arbitrary shell code running as the operator.
+
+## Workflow library authoring approvals
+
+A session that edits the workflow library through the `workflow_library` MCP tool (preview
+flag **Workflow authoring through MCP**) writes a draft, a new Persona or a custom Session
+Action directly. Four writes reach live consumers, so the tool only asks for them:
+
+- publishing a workflow version (`request_publish`), optionally moving the caller's own binding
+  to it;
+- changing a built-in workflow's repair round limits (`request_round_limit`);
+- editing, archiving or changing the repository access of a Persona that a resident or open task
+  uses;
+- editing or resetting Grill, the one editable built-in Session Action.
+
+Each raises an Inbox card that the daemon words itself from the stored request. Session-written
+text appears only as a clipped, single-line name or inside a fenced, bounded quote, so a session
+cannot frame the question. The daemon applies the write only when the answer's actor is `human`,
+inside the transaction that records the answer, and only to the state the card showed: a changed
+draft, snapshot fingerprint, version number, Persona or Grill revision, or round limit settles the
+card `stale` and writes nothing. Foreman, a standing approval, `mctl`, a home session and a
+session acting through **Control other sessions** are refused before the answer settles, and the
+refusal is audited. A home session cannot answer a card at all; it is answered in the dashboard.
+Any actor that may dismiss a review may dismiss a card, because a dismissal writes nothing.
+
+The caller is the signed session that asked. A card outlives that session: it is exempt from
+orphaning, so the operator can still approve it after the session ends, and the write still
+applies. A rebind it asked for is then skipped, because the session it would move is gone. Every
+request and outcome leaves a `workflow_library_write` event under the requesting session's id.
+
+The answer arrives on the same loopback route as every review answer, inside the same
+single-user local trust boundary described above.
 
 ## Agent reports
 
@@ -525,49 +872,29 @@ the daemon, which could read an owner-only file before the launcher does.
 
 ## Gemini workspace trust
 
-Gemini CLI starts no MCP server, and allows no automatic approval mode, in a folder it has not
-been told to trust. An embedded Gemini session (`gemini --acp`) that carries Mission Control's
-MCP server is therefore started with `GEMINI_CLI_TRUST_WORKSPACE=true`, which trusts that
-process's workspace for its lifetime and writes nothing to `~/.gemini/trustedFolders.json`.
-A terminal Gemini session that carries Mission's server is started (and resumed) with
-`--skip-trust`, the argv spelling of the same per-process trust. A launch without Mission's
-server is not trusted.
+A Gemini session runs on Google's Antigravity CLI (`agy acp --disable-telemetry`) under your own
+agy login. Mission Control passes its MCP server, any attached worktrees
+(`additionalDirectories`) and the standing instructions (`_meta.antigravity.systemPrompt.append`)
+in each ACP session request, so it writes no setting, trust record or policy file for agy and
+nothing under `~/.gemini` apart from the skill links it owns. agy loads the MCP servers in your
+own `~/.gemini/config/mcp_config.json` into every session, beside Mission's.
 
-What that trust covers, as Gemini CLI 0.72.1 measures it (`scripts/probe-gemini-harness.ts
---phase3`):
+agy asks for every MCP tool call outside auto mode. The driver answers the ask itself only for
+Mission's own operator-input tools (`request_input` and `request_plan_decisions`), so the question
+reaches the Attention Inbox rather than an approval card. Every other Mission tool, and every other
+server's tool, is asked in the inbox. Bypass permissions starts agy with
+`--dangerously-skip-permissions`, and nothing that process runs asks.
 
-- The worktree's own `.gemini/settings.json` is loaded, including any MCP servers it declares,
-  as it would be for any folder you trusted yourself. Review a repository's `.gemini/` before
-  dispatching Gemini into it, as you would before running `gemini` there.
-- The operator's own user-settings MCP servers start beside Mission's, as in any Gemini session.
-- Auto Edit and YOLO, when the dispatch asks for them, are no longer refused for the worktree.
-
-A launch policy (`--policy`, written with mode `0600` into the session's private state
-directory) allows only `request_input` and `request_plan_decisions` from Mission's server without
-an approval card, and denies Gemini's own `ask_user`. Every other Mission tool, and every other
-server's tool, still follows your Gemini approval settings. Your own `policyPaths` are passed
-along unchanged; a policy path containing a comma is refused, because `--policy` would split it.
-
-A Gemini Resident pins its MCP set by three moves, measured by `scripts/probe-resident-mcp.ts
---gemini` against Gemini CLI 0.72.1. Its private `GEMINI_CLI_HOME` holds a copy of your settings
-without `mcpServers` or `mcp` and links no extension, because an extension can declare servers. The
-set arrives in `session/new`, with secret-bearing and global servers as scoped-launcher entries
-whose single-use credentials are minted for each process start. `--allowed-mcp-server-names`
-names exactly Mission's server and the set. The allowlist matches by name, so a server another
-layer declares under one of those names would start beside the pinned copy: a launch where the
-workspace's `.gemini/settings.json`, the system settings or the system defaults declare one is
-refused before any process starts. The settings copy is written with mode `0600` and carries the
-compaction threshold, never a secret.
-
-A Gemini session that carries standing instructions, and a terminal Gemini session that carries
-Mission's server, runs under a private `GEMINI_CLI_HOME` inside its state directory (mode `0700`).
-The overlay holds symbolic links back to every entry of your `~/.gemini`, so Gemini CLI reads your
-own credentials and extensions, and writes its chats to your own `~/.gemini/tmp`. Its real files,
-each written with mode `0600`, are the global `GEMINI.md` (your own global memory followed by the
-standing instructions) and, for a terminal launch carrying Mission's server, `settings.json`: a
-copy of yours with Mission's server added under `mission-control`, its environment naming the
-launch's loopback port and the path of its credential file. Nothing in the overlay is copied out
-of your credential files, and the overlay is removed with the session's state directory.
+A Gemini Resident pins its MCP set with a private `--gemini-dir`, measured by
+`scripts/probe-antigravity.ts` against agy 1.5.28 (`docs/plans/gemini-antigravity-migration/spike-findings.md`,
+answer 18): only a private dir keeps your `mcp_config.json` servers out of a session. The dir,
+inside the run's state directory, is a folder of symbolic links back to your `~/.gemini`, except
+that its `config` folder leaves out `mcp_config.json`. The pinned set arrives in `session/new`, with
+secret-bearing and global servers as scoped-launcher entries whose single-use credentials are
+minted for each process start. A session with its own skill folder uses the same kind of private
+dir, with your `config` linked and a real `skills` folder of links. The conversation store
+(`antigravity-cli`) is linked, so the transcript stays in your own store. Nothing in the dir is
+copied out of your credential files, and it is removed with the session's state directory.
 
 ## Task shaping
 

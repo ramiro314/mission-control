@@ -195,6 +195,8 @@ test("the Line's backlog drawer offers the same shape this, through the same rou
   })).ok()).toBe(true);
   await sweep(page, daemon, "gh");
   const [swept] = await tasks(page, daemon);
+  // The Line ships Disabled, and this spec uses the raw page fixture, so it switches the strip on.
+  await page.request.put(`${daemon.baseURL}/api/ui/config`, { data: { lineHidden: false } });
 
   await page.goto(`${daemon.baseURL}/#/fleet`);
   await page.getByRole("navigation", { name: "The Line" }).getByRole("button", { name: /^Backlog,/ }).click();
@@ -269,7 +271,8 @@ test("a task waiting on a declared dependency cannot be shaped from either layou
   };
   const base = await create({ intent: "Lay the base", title: "Lay the base" });
   await create({ intent: "Build on the base", title: "Build on the base", dependencies: [{ type: "task", taskId: base.id }] });
-  await page.request.put(`${daemon.baseURL}/api/ui/config`, { data: { layout: "board" } });
+  // Board for the card, and the Line switched on (it ships Disabled) for the drawer.
+  await page.request.put(`${daemon.baseURL}/api/ui/config`, { data: { layout: "board", lineHidden: false } });
   await page.goto(`${daemon.baseURL}/#/fleet`);
 
   // Board: the waiting card's button is present but disabled; the free card's is enabled.

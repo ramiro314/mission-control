@@ -59,12 +59,20 @@ function failure(result: { error?: string; message?: string }): string {
  *
  * A recorded walk's sequence survives wall-clock corrections and daemon restarts. For the
  * same walk, a finished or failed answer is further along than one still measuring.
+ *
+ * What cleanup holds is kept too, when the arriving answer lists Removed worktrees without
+ * it: the daemon lists the row as soon as the preview is on and reads what is held just after,
+ * and an answer taken between the two can be delivered after the reading. Shown, it would blank
+ * the row for good.
  */
 export function mergeStorageHealth(shown: StorageHealth | null, next: StorageHealth): StorageHealth {
-  if (!shown || measurementOrder(shown.usage, next.usage) <= 0) return next;
+  if (!shown) return next;
+  const unread = !next.removedWorktrees && next.usage.categories.some(({ id }) => id === "removed-worktrees");
+  const answer = unread && shown.removedWorktrees ? {...next, removedWorktrees: shown.removedWorktrees} : next;
+  if (measurementOrder(shown.usage, next.usage) <= 0) return answer;
   // The daemon evaluated the storage-limit occurrence against the selected total.
   // Backup failures, free-space warnings and configuration arrive independently.
-  return {...next, usage: shown.usage, problems: [
+  return {...answer, usage: shown.usage, problems: [
     ...next.problems.filter(problem => problem.kind !== "storage-limit"),
     ...shown.problems.filter(problem => problem.kind === "storage-limit"),
   ]};
@@ -124,10 +132,12 @@ export function useStorage(
 
   // A mode change invalidates reads started before the toggle, even if the walk time ties.
   const mode = live?.usage.tracking?.mode;
+  // So does the category set, which `worktree-evidence-cleanup` changes without a new walk.
+  const categories = live?.usage.categories.length;
   // `configRevision` moves when any window saves the backup config, and on every reconnect.
   useEffect(() => {
     void reload();
-  }, [reload, configRevision, mode]);
+  }, [reload, configRevision, mode, categories]);
 
   useEffect(() => {
     if (live) setHealth((shown) => mergeStorageHealth(shown, live));

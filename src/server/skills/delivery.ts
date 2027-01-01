@@ -9,7 +9,7 @@ import { prepareCodexSessionHome } from "../harness/codex/session-home.ts";
 import { AGENT_TYPES, type AgentType, type SessionRuntime } from "@shared/types.ts";
 import { AGENT_IDENTITY } from "@shared/agent.ts";
 import { raiseSessionSkillsRefusedNotice } from "./cleanup-notice.ts";
-import { getSkillsConfig, reconcileSkills } from "./config.ts";
+import { getSkillsDeliveryConfig, reconcileSkills } from "./config.ts";
 import {
   globalDeliveryFor,
   markSessionSkillsRefused,
@@ -37,7 +37,7 @@ export { forgetSessionSkillRefusals, globalSkillFolders } from "./global-deliver
 
 export const defaultDeliveryDeps: DeliveryDeps = {
   flag: () => featureEnabled(SESSION_SCOPED_SKILLS_FLAG_ID),
-  globalInstall: () => getSkillsConfig().globalInstall,
+  globalInstall: () => getSkillsDeliveryConfig().globalInstall,
   sessionRefused: sessionSkillsRefused,
 };
 
@@ -95,8 +95,8 @@ export interface SessionSkillsLaunch {
   args: readonly string[];
   /**
    * The folder an embedded runtime or a launch's private home is handed: the bundle root for an
-   * `sdk-option` runtime or the `gemini-cli-home` overlay, which links its skills into the
-   * launch's private home; the bundle's skills folder for an `app-server-roots` one. Null
+   * `sdk-option` runtime or the `agy-gemini-dir` overlay, which links its skills into the
+   * launch's private `--gemini-dir`; the bundle's skills folder for an `app-server-roots` one. Null
    * otherwise.
    */
   directory: string | null;
@@ -188,7 +188,7 @@ export function prepareSessionSkills(
       console.warn("[skills] session bundle:", problem);
       return { ...NOTHING, problems: [problem] };
     }
-    const bundle = materializeSessionBundle({ agent, owner, config: getSkillsConfig() });
+    const bundle = materializeSessionBundle({ agent, owner, config: getSkillsDeliveryConfig() });
     if (!bundle) return NOTHING;
     made = bundle;
     const problems = [...bundle.problems];
@@ -206,11 +206,11 @@ export function prepareSessionSkills(
         return { ...NOTHING, directory: join(root, ...spec.layout.skills), skills, problems };
       case "home-overlay":
         // Named by the harness's capability: Codex's private home is built here, from the bundle
-        // root itself; Gemini CLI's is built by its launch, which is handed the bundle root.
+        // root itself; agy's private `--gemini-dir` is built by its launch, which is handed the bundle root.
         switch (delivery.overlay) {
           case "codex-home":
             return { ...NOTHING, env: prepareCodexSessionHome(root), skills, problems };
-          case "gemini-cli-home":
+          case "agy-gemini-dir":
             return { ...NOTHING, directory: root, skills, problems };
         }
     }

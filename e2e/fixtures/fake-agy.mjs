@@ -10,10 +10,12 @@
  * between `init` and `result`), the fake answers only with what was measured.
  *
  * Accepts:
- *   - `--version` (`FAKE_AGY_VERSION` overrides what it prints), `login --status`,
- *     `usage --json` and `models`, for Setup, quota and the model
- *     catalog. `FAKE_AGY_SIGNED_OUT=1` makes `login --status` and `usage --json` fail as a
- *     signed-out agy does.
+ *   - `--version` (also overridden by `FAKE_AGY_VERSION`), `login --status`, `usage --json` and `models`, for Setup, quota and the model
+ *     catalog. `FAKE_AGY_SIGNED_OUT=1`, or `{"signedIn": false}` in `fake-agy-state.json` under
+ *     `MC_E2E_RECORD_DIR` (read on every invocation, so a spec can flip it), makes
+ *     `login --status`, `usage --json`, `models` and `session/new` fail as a signed-out agy does.
+ *     `{"malformedUsage": true}` makes `usage --json` exit successfully with truncated JSON.
+ *     `{"version": "1.5.25"}` in the same file changes what `--version` prints.
  *   - `-p <prompt>` / `--print=<prompt>` with `--output-format json`: the print-mode JSON
  *     envelope. The prompt is the flag's value; agy does not read stdin in this form.
  *   - `--input-format stream-json --output-format stream-json -p=`: one prompt per stdin line,
@@ -22,18 +24,33 @@
  *
  * In `acp` mode the prompt text picks the script:
  *   - `AGY_ASK`: asks permission to write NOTES.md, then reports which option was chosen.
+ *   - `AGY_ASK_HOLD`: stops after the approved write begins until the turn is interrupted.
  *   - `SLOWLY`: streams one chunk and holds the turn open until `session/cancel`.
  *   - `AGY_MCP`: starts the Mission Control MCP server `session/new` passed, asks through its
  *     real `request_input` tool, writes `AGY_SECONDARY.md` into every `additionalDirectories`
- *     root, and reports one long-context request (400k input).
+ *     root, and reports one long-context request (400k input). Outside `auto` mode the
+ *     `call_mcp_tool` call first asks permission unless allowed by `~/.gemini/antigravity-cli/settings.json`.
+ *   - `AGY_MCP_CREATE_TASK`: calls Mission Control's real `create_task` MCP tool, honoring
+ *     `permissions.{deny,ask,allow}` read once from `<gemini dir>/antigravity-cli/settings.json`
+ *     at process start (matching real agy 1.5.30).
+ *   - `AGY_MCP_OTHER`: calls an unrelated `other-server:create_task` MCP tool under the same
+ *     permission engine, proving `mcp(mission-control/*)` never broadens trust to other servers.
+ *   - `AGY_MCP_READ_SESSIONS`: calls Mission Control's real `read_sessions` MCP tool under the
+ *     same permission engine, proving Mission Control's own authorization checks still run.
+ *   - `AGY_AUTO`: runs one `run_command` call. In `auto` mode it runs without asking, as agy's
+ *     auto mode does for a safe command; in any other mode it asks first.
+ *   - `AGY_AUTO_HOLD`: starts the same `run_command` call without asking and holds it running
+ *     until `session/cancel`, so a spec can read a card while an auto-approved call is live.
+ *   - `AGY_EFFORT`: echo the current session thought level.
  *   - `AGY_QUOTA`: the measured quota refusal, a warning streamed as the reply with
  *     `stopReason: end_turn` and no usage.
  *   - a background job's prompt (the task titler's, for one): that job's canned JSON answer, so
  *     the offline `headless` runner's one-shot ACP session gets the reply a real model would give.
  *   - anything else: `agy answered: <prompt>`.
- * Each turn is appended to the session's transcript under
- * `<gemini dir>/antigravity-cli/brain/<sessionId>/.system_generated/logs/transcript.jsonl`, in
- * agy's own line format, where a history reader finds it.
+ * Each turn is appended to the session's transcripts under
+ * `<gemini dir>/antigravity-cli/brain/<sessionId>/.system_generated/logs/` (`transcript.jsonl`
+ * compact with ~4 KiB middle-truncation and JSON-stringified tool args, plus untruncated
+ * `transcript_full.jsonl` with native tool args), matching agy's own dual-file format.
  *
  * Records every invocation under `MC_E2E_RECORD_DIR/agy/` and every ACP request under
  * `MC_E2E_RECORD_DIR/agy-acp/`.
@@ -49,7 +66,17 @@ const VERSION = "1.5.28";
 const argv = process.argv.slice(2);
 const MCP_INIT_TIMEOUT_MS = Number(process.env.FAKE_AGY_MCP_INIT_TIMEOUT_MS) || 15_000;
 const recordDir = process.env.MC_E2E_RECORD_DIR;
-const signedOut = process.env.FAKE_AGY_SIGNED_OUT === "1";
+/** A spec's switches, read on every invocation so a running suite can flip them. */
+const state = (() => {
+  const file = recordDir ? join(recordDir, "fake-agy-state.json") : null;
+  try {
+    return file && existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {};
+  } catch {
+    return {};
+  }
+})();
+const signedOut = process.env.FAKE_AGY_SIGNED_OUT === "1" || state.signedIn === false;
+const REPORTED_VERSION = typeof state.version === "string" ? state.version : (process.env.FAKE_AGY_VERSION || VERSION);
 
 function record(extra) {
   if (!recordDir) return;
@@ -69,14 +96,36 @@ const flagValue = (name) => {
   return undefined;
 };
 
-/** The models agy 1.5.28 offered the probe account, cut to one of each family. */
+/** The models agy 1.5.28 offered the probe account, including multiple effort-suffixed variants per model. */
 const MODELS = [
   { modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },
+  { modelId: "gemini-4-neon-medium", name: "Gemini 4 Neon (Medium)" },
+  { modelId: "gemini-4-neon-low", name: "Gemini 4 Neon (Low)" },
+  ...(state.suffixlessNeon ? [{ modelId: "gemini-4-neon", name: "Gemini 4 Neon (Auto)" }] : []),
   { modelId: "gemini-4-carbon-medium", name: "Gemini 4 Carbon (Medium)" },
+  { modelId: "gemini-4-carbon-high", name: "Gemini 4 Carbon (High)" },
   { modelId: "gemini-4-hydrogen-low", name: "Gemini 4 Hydrogen (Low)" },
   { modelId: "claude-sonnet-5-5-low", name: "Claude Sonnet 5.5 (Low)" },
+  { modelId: "claude-sonnet-5-5-high", name: "Claude Sonnet 5.5 (High)" },
 ];
-const DEFAULT_MODEL = MODELS[0].modelId;
+const DEFAULT_MODEL = typeof state.openingModel === "string" ? state.openingModel : MODELS[0].modelId;
+const baseModelOf = (id) => id.replace(/-(low|medium|high|xhigh)$/, "");
+const BASE_MODEL_OPTIONS = [...new Map(
+  MODELS.map((m) => [
+    baseModelOf(m.modelId),
+    { value: baseModelOf(m.modelId), name: m.name.replace(/ \(.*\)$/, "") },
+  ]),
+).values()];
+const defaultEffortFor = (modelId) => {
+  const suffix = /-(low|medium|high|xhigh)$/.exec(modelId)?.[1];
+  if (suffix) return suffix;
+  if (modelId === "gemini-4-neon") {
+    return state.suffixlessNeon === "unreported" ? null : state.suffixlessNeon ? "medium" : "high";
+  }
+  if (modelId === "gemini-4-carbon") return "medium";
+  if (modelId === "gemini-4-hydrogen" || modelId === "claude-sonnet-5-5") return "low";
+  return "high";
+};
 
 const TOKENS = { input_tokens: 1200, output_tokens: 40, thinking_tokens: 0, cache_read_tokens: 200, total_tokens: 1440 };
 
@@ -107,12 +156,16 @@ const write = (text) => new Promise((resolve) => process.stdout.write(text, reso
 
 if (argv.length === 1 && argv[0] === "--version") {
   record({});
-  await write(`${process.env.FAKE_AGY_VERSION || VERSION}\n`);
+  await write(`${REPORTED_VERSION}\n`);
 } else if (argv[0] === "login" && argv.includes("--status")) {
   record({});
   if (signedOut) {
     await write("Not signed in.\n");
     process.exitCode = 1;
+  } else if (state.apiKey) {
+    await write("Signed in via Gemini API key (GEMINI_API_KEY).\n");
+  } else if (state.vertex) {
+    await write("Signed in (Application Default Credentials (ADC), project: offline-test).\n");
   } else {
     await write("Signed in as operator@example.com (Google OAuth).\n");
   }
@@ -121,12 +174,20 @@ if (argv.length === 1 && argv[0] === "--version") {
   if (signedOut) {
     await write(`${JSON.stringify({ conversation_id: "", status: "ERROR", response: "", error: "Not signed in. Run agy login.", usage: TOKENS })}\n`);
     process.exitCode = 1;
+  } else if (state.malformedUsage) {
+    await write('{"status":"SUCCESS","command":');
   } else {
     await write(`${JSON.stringify(usageEnvelope())}\n`);
   }
 } else if (argv[0] === "models") {
   record({});
-  await write(`Fetching available models...\n${MODELS.map((m) => `${m.modelId}\t${m.name}`).join("\n")}\n`);
+  if (signedOut) {
+    await write("Fetching available models...\n");
+    process.stderr.write("Error: Not signed in. Run agy acp --login.\n");
+    process.exitCode = 1;
+  } else {
+    await write(`Fetching available models...\n${MODELS.map((m) => `${m.modelId}\t${m.name}`).join("\n")}\n`);
+  }
 } else if (argv[0] === "acp") {
   // Whether the launch was a headless one-shot, and which human pane (if any) it could be
   // attributed to: the offline runner must strip every pane identity it inherited.
@@ -165,10 +226,15 @@ if (argv.length === 1 && argv[0] === "--version") {
 }
 
 function usageEnvelope() {
+  // Fork: anchored to the UTC day, like the fixed instant real agy reports, not to the call.
+  // The daemon reads this every 30 seconds, and a reset that moved with each read republished
+  // `cost_fleet` on every one, re-rendering an idle dashboard (e2e/specs/idle-rerender.spec.ts).
+  const day = 86_400_000;
+  const reset = new Date(Math.floor(Date.now() / day) * day + 4 * day).toISOString();
   return {
     conversation_id: "",
     status: "SUCCESS",
-    response: "Gemini Models\tWeekly Limit Remaining\t80%\t2026-12-13T20:07:43Z\n",
+    response: `Gemini Models\tWeekly Limit Remaining\t80%\t${reset}\n`,
     duration_seconds: 0,
     num_turns: 0,
     usage: { input_tokens: 0, output_tokens: 0, thinking_tokens: 0, cache_read_tokens: 0, total_tokens: 0 },
@@ -181,7 +247,7 @@ function usageEnvelope() {
             name: "Gemini Models",
             description: "Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Hydrogen",
             buckets: [
-              { id: "gemini-weekly", name: "Weekly Limit Remaining", window: "weekly", remaining_fraction: 0.8, reset_time: "2026-12-13T20:07:43Z" },
+              { id: "gemini-weekly", name: "Weekly Limit Remaining", window: "weekly", remaining_fraction: 0.8, reset_time: reset },
               { id: "gemini-5h", name: "Five Hour Limit Remaining", window: "5h", remaining_fraction: 1 },
             ],
           },
@@ -201,14 +267,40 @@ function usageEnvelope() {
 
 function serveAcp() {
   const geminiDir = flagValue("--gemini-dir") ?? join(homedir(), ".gemini");
+  // `--dangerously-skip-permissions` is a launch flag: nothing this process runs asks.
+  const skipPermissions = argv.includes("--dangerously-skip-permissions");
   const brain = join(geminiDir, "antigravity-cli", "brain");
+  // Measured on agy 1.5.30: `agy acp` reads `<gemini dir>/antigravity-cli/settings.json` as strict
+  // JSON once at process startup and does not reload it mid-process.
+  const startupPermissions = (() => {
+    const file = join(geminiDir, "antigravity-cli", "settings.json");
+    try {
+      if (!existsSync(file)) return { allow: [], ask: [], deny: [] };
+      const parsed = JSON.parse(readFileSync(file, "utf8"));
+      const perms = parsed && typeof parsed === "object" ? parsed.permissions : null;
+      const list = (v) => (Array.isArray(v) ? v.filter((x) => typeof x === "string") : []);
+      return { allow: list(perms?.allow), ask: list(perms?.ask), deny: list(perms?.deny) };
+    } catch {
+      return { allow: [], ask: [], deny: [] };
+    }
+  })();
+  const matchesMcpRule = (rules, server, tool) =>
+    rules.includes(`mcp(${server}/${tool})`) || rules.includes(`mcp(${server}/*)`) || rules.includes("mcp(*)");
+  /** Deny > Ask > Allow, defaulting to Ask (measured on agy 1.5.30). */
+  const mcpPermissionDecision = (server, tool) => {
+    if (matchesMcpRule(startupPermissions.deny, server, tool)) return "deny";
+    if (matchesMcpRule(startupPermissions.ask, server, tool)) return "ask";
+    if (matchesMcpRule(startupPermissions.allow, server, tool)) return "allow";
+    return "ask";
+  };
   const MODES = [
     { id: "default", name: "Default", description: "Ask before edits and commands, per your permission settings." },
     { id: "accept-edits", name: "Accept edits", description: "Approve file edits in the workspace without asking." },
     { id: "auto", name: "Auto", description: "Approve edits and safe commands; ask before irreversible actions." },
     { id: "plan", name: "Plan", description: "Plan carefully before executing a task." },
   ];
-  const TIER = { antigravity: { tier: { name: "Google AI Pro", id: "g1-pro-tier", upgradeUri: "https://antigravity.google/g1-upgrade" } } };
+  // agy 1.5.30 omits _meta for API keys and Vertex ADC. Only login --status identifies the method.
+  const TIER = state.apiKey || state.vertex || state.omitTier ? undefined : { antigravity: { tier: { name: "Google AI Pro", id: "g1-pro-tier", upgradeUri: "https://antigravity.google/g1-upgrade" } } };
   /** sessionId -> { cwd, mode, model, effort, mcpServers, additionalDirectories, append, step, cancel } */
   const sessions = new Map();
   const asked = new Map();
@@ -235,14 +327,48 @@ function serveAcp() {
       send({ id, method: "session/request_permission", params });
     });
 
-  const transcriptPath = (sessionId) => join(brain, sessionId, ".system_generated", "logs", "transcript.jsonl");
+  const compactTranscriptPath = (sessionId) => join(brain, sessionId, ".system_generated", "logs", "transcript.jsonl");
+  const fullTranscriptPath = (sessionId) => join(brain, sessionId, ".system_generated", "logs", "transcript_full.jsonl");
+  const COMPACT_CONTENT_LIMIT = 4096;
+  const compactContent = (text) => {
+    const totalBytes = Buffer.byteLength(text, "utf8");
+    if (totalBytes <= COMPACT_CONTENT_LIMIT) return { content: text, truncated: false };
+    const head = text.slice(0, 2048);
+    const tail = text.slice(-2048);
+    const omitted = Math.max(1, totalBytes - Buffer.byteLength(head, "utf8") - Buffer.byteLength(tail, "utf8"));
+    return { content: `${head}\n<truncated ${omitted} bytes>\n${tail}`, truncated: true };
+  };
+  const compactEntry = (record) => {
+    const out = { ...record };
+    const truncatedFields = [];
+    if (typeof out.content === "string") {
+      const shortened = compactContent(out.content);
+      if (shortened.truncated) {
+        out.content = shortened.content;
+        truncatedFields.push("content");
+      }
+    }
+    if (Array.isArray(out.tool_calls)) {
+      out.tool_calls = out.tool_calls.map((call) => ({
+        ...call,
+        ...(call?.args && typeof call.args === "object"
+          ? { args: Object.fromEntries(Object.entries(call.args).map(([k, v]) => [k, JSON.stringify(v)])) }
+          : {}),
+      }));
+    }
+    if (truncatedFields.length > 0) out.truncated_fields = truncatedFields;
+    return out;
+  };
   const transcriptLine = (session, sessionId, entry) => {
-    const path = transcriptPath(sessionId);
-    mkdirSync(join(path, ".."), { recursive: true });
-    appendFileSync(path, `${JSON.stringify({ step_index: session.step++, status: "DONE", created_at: new Date().toISOString(), ...entry })}\n`);
+    const compactPath = compactTranscriptPath(sessionId);
+    const fullPath = fullTranscriptPath(sessionId);
+    mkdirSync(join(fullPath, ".."), { recursive: true });
+    const record = { step_index: session.step++, status: "DONE", created_at: new Date().toISOString(), ...entry };
+    appendFileSync(compactPath, `${JSON.stringify(compactEntry(record))}\n`);
+    appendFileSync(fullPath, `${JSON.stringify(record)}\n`);
   };
   const readTranscript = (sessionId) => {
-    const path = transcriptPath(sessionId);
+    const path = existsSync(fullTranscriptPath(sessionId)) ? fullTranscriptPath(sessionId) : compactTranscriptPath(sessionId);
     if (!existsSync(path)) return null;
     return readFileSync(path, "utf8").split("\n").filter((l) => l.trim()).map((l) => JSON.parse(l));
   };
@@ -253,16 +379,19 @@ function serveAcp() {
       name: "Model",
       category: "model",
       type: "select",
-      currentValue: session.model.replace(/-(low|medium|high|xhigh)$/, ""),
-      options: MODELS.map((m) => ({ value: m.modelId.replace(/-(low|medium|high|xhigh)$/, ""), name: m.name.replace(/ \(.*\)$/, "") })),
+      currentValue: baseModelOf(session.model),
+      options: BASE_MODEL_OPTIONS,
     },
     {
       id: "thought_level",
       name: "Thinking Level",
       category: "thought_level",
       type: "select",
-      currentValue: session.effort,
-      options: [{ value: "low", name: "Low" }, { value: "medium", name: "Medium" }, { value: "high", name: "High" }],
+      currentValue: session.effort ?? undefined,
+      options: [
+        { value: "low", name: "Low" }, { value: "medium", name: "Medium" }, { value: "high", name: "High" },
+        ...(/^gemini-4-(neon|hydrogen)(-|$)/.test(session.model) ? [{ value: "xhigh", name: "Extra high" }] : []),
+      ],
     },
     { id: "mode", name: "Mode", category: "mode", type: "select", currentValue: session.mode, options: MODES.map((m) => ({ value: m.id, name: m.name, description: m.description })) },
   ];
@@ -270,9 +399,13 @@ function serveAcp() {
     sessionId,
     models: { availableModels: MODELS, currentModelId: session.model },
     modes: { currentModeId: session.mode, availableModes: MODES },
-    configOptions: configOptions(session),
+    configOptions: configOptions(session).filter(option => state.modeConfig || option.id !== "mode"),
     _meta: TIER,
   });
+  const delayedAutoReport = (session, requestedMode) =>
+    state.delayedAutoDuplicate && session.mode === "plan" && requestedMode === "auto"
+      ? { sessionUpdate: "config_option_update", configOptions: [{ id: "mode", currentValue: "auto" }] }
+      : null;
   const usage = (input = 1200) => ({
     inputTokens: input,
     outputTokens: 40,
@@ -284,11 +417,11 @@ function serveAcp() {
   const openSession = (params, sessionId = randomUUID()) => {
     const session = {
       cwd: params.cwd,
-      mode: "default",
+      mode: state.openingModeWithLateEcho ?? "default",
       // agy does not keep a session's model across a restart: load and resume answer with the
       // account default (measured on 1.5.28).
       model: DEFAULT_MODEL,
-      effort: "high",
+      effort: state.silentModelReset ? "low" : "high",
       mcpServers: params.mcpServers ?? [],
       additionalDirectories: params.additionalDirectories ?? [],
       append: params._meta?.antigravity?.systemPrompt?.append ?? null,
@@ -357,8 +490,71 @@ function serveAcp() {
     });
   };
 
+  /**
+   * A tool call as agy's transcript keeps it: a `PLANNER_RESPONSE` whose `tool_calls` entry holds
+   * native args in `transcript_full.jsonl` (and JSON-encoded strings in compact `transcript.jsonl`),
+   * then a `GENERIC` step with the result, carrying `error` and status `ERROR` when the call failed
+   * (measured on 1.5.28, `probe-1.5.28.jsonl`).
+   */
+  const toolSteps = (session, sessionId, call, outcome) => {
+    const args = call.rawInput ?? call.args ?? {};
+    transcriptLine(session, sessionId, {
+      source: "MODEL",
+      type: "PLANNER_RESPONSE",
+      model: session.model,
+      input_tokens: 300,
+      cache_read_tokens: 200,
+      output_tokens: 20,
+      tool_calls: [{ name: call.name, args }],
+    });
+    transcriptLine(session, sessionId, {
+      source: "MODEL",
+      type: "GENERIC",
+      ...(outcome.error ? { status: "ERROR", error: outcome.error } : {}),
+      content: outcome.content ?? "",
+    });
+  };
+
+  const denyMcpCall = (session, sessionId, toolCall, server, tool, label = tool) => {
+    const error = `permission check failed for mcp "${server}/${tool}": Permission denied for mcp(${server}/${tool}). Matches user-configured deny rule.`;
+    update(sessionId, { sessionUpdate: "tool_call_update", ...toolCall, status: "failed", rawOutput: error });
+    toolSteps(session, sessionId, toolCall, { error });
+    reply(sessionId, session, `${label} denied: ${error}`);
+    return { stopReason: "end_turn", usage: usage() };
+  };
+
   async function runPrompt(sessionId, text) {
     const session = sessions.get(sessionId);
+    const repository = session.mcpServers.find(server => server.name === "repository");
+    if (repository) {
+      const scenario = new URL("../repository-agy-state", import.meta.url);
+      if (existsSync(scenario) && readFileSync(scenario, "utf8") === "quota") {
+        reply(sessionId, session, "Individual quota reached. Resets in 2h.");
+        return { stopReason: "end_turn" };
+      }
+      const { review } = await import("./fake-repository-review.mjs");
+      const answer = await review({ ...repository, env: {} }, text + " E2E_LOCAL_INSPECTOR_CLEAN");
+      reply(sessionId, session, JSON.stringify(answer));
+      return { stopReason: "end_turn", usage: usage() };
+    }
+    if (session.finishAutoWrite && session.mode === "plan") {
+      session.finishAutoWrite();
+      session.finishAutoWrite = null;
+    }
+    const delayedMode = session.delayedModeReport ??
+      ((state.lateAutoAfterTimeout || state.lateAutoAfterReply) && session.mode === "plan" ? "auto" : null);
+    if (delayedMode) {
+      update(sessionId, { sessionUpdate: "current_mode_update", currentModeId: delayedMode });
+      update(sessionId, { sessionUpdate: "config_option_update", configOptions: [{ id: "mode", currentValue: delayedMode }] });
+      session.delayedModeReport = null;
+    }
+    if (state.delayedAutoDuplicate && session.mode === "plan") {
+      update(sessionId, { sessionUpdate: "current_mode_update", currentModeId: "plan" });
+    }
+    if (state.modeConfigOnAutoPrompt && session.mode === "auto") {
+      session.mode = state.modeConfigOnAutoPrompt;
+      update(sessionId, { sessionUpdate: "config_option_update", configOptions: configOptions(session) });
+    }
     transcriptLine(session, sessionId, { source: "USER_EXPLICIT", type: "USER_INPUT", content: `<USER_REQUEST>\n${text}\n</USER_REQUEST>` });
     update(sessionId, { sessionUpdate: "usage_update", used: 17_000, size: 1_000_000 });
     if (text.includes("AGY_QUOTA")) {
@@ -368,6 +564,145 @@ function serveAcp() {
         messageId: `step-${session.step}`,
       });
       return { stopReason: "end_turn" };
+    }
+    if (text.includes("AGY_MCP_CREATE_TASK")) {
+      const match = /AGY_MCP_CREATE_TASK:([^\n]+)/.exec(text);
+      const title = match ? match[1].trim() : "Shared Materialized View for Persona Judges";
+      const toolArgs = {
+        title,
+        intent: "Phase 1 from Assess Shared Worktree Access for Persona Judges.",
+        workflowId: null,
+      };
+      const toolCall = {
+        toolCallId: `toolu_fake_${randomUUID().slice(0, 8)}`,
+        name: "call_mcp_tool",
+        args: { Arguments: toolArgs, ServerName: "mission-control", ToolName: "create_task" },
+        kind: "execute",
+        title: "MCP Tool create_task",
+      };
+      update(sessionId, { sessionUpdate: "tool_call", ...toolCall, status: "in_progress", rawInput: toolCall.args });
+      const decision = skipPermissions ? "allow" : mcpPermissionDecision("mission-control", "create_task");
+      if (decision === "deny") return denyMcpCall(session, sessionId, toolCall, "mission-control", "create_task");
+      if (decision === "ask") {
+        const answer = await ask({
+          sessionId,
+          toolCall: { sessionUpdate: "tool_call", ...toolCall, status: "pending", rawInput: toolCall.args },
+          options: [
+            { optionId: "allow", name: "Allow", kind: "allow_once" },
+            { optionId: "deny", name: "Deny", kind: "reject_once" },
+          ],
+        });
+        const outcome = answer?.outcome?.outcome === "selected" ? answer.outcome.optionId : "cancelled";
+        recordAcp("permission_answer", { outcome, tool: "call_mcp_tool", mcpTool: "create_task", mcpServer: "mission-control" });
+        if (outcome !== "allow") {
+          const error = 'permission check failed for mcp "mission-control/create_task": user denied permission for mcp(mission-control/create_task)';
+          update(sessionId, { sessionUpdate: "tool_call_update", ...toolCall, status: "failed", rawOutput: error });
+          toolSteps(session, sessionId, toolCall, { error });
+          reply(sessionId, session, "agy did not call create_task.");
+          return { stopReason: "end_turn", usage: usage() };
+        }
+      }
+      const receipt = await withMissionMcp(session, async (request) => {
+        const called = await request("tools/call", { name: "create_task", arguments: toolArgs });
+        return called.result?.content?.map((part) => part.text).join("\n") ?? JSON.stringify(called.error ?? called);
+      });
+      update(sessionId, {
+        sessionUpdate: "tool_call_update",
+        ...toolCall,
+        status: "completed",
+        rawOutput: receipt,
+        content: [{ type: "content", content: { type: "text", text: receipt } }],
+      });
+      toolSteps(session, sessionId, toolCall, { content: receipt });
+      reply(sessionId, session, `create_task answered: ${receipt}`);
+      return { stopReason: "end_turn", usage: usage() };
+    }
+    if (text.includes("AGY_MCP_READ_SESSIONS")) {
+      const toolCall = {
+        toolCallId: `toolu_fake_${randomUUID().slice(0, 8)}`,
+        name: "call_mcp_tool",
+        args: { Arguments: {}, ServerName: "mission-control", ToolName: "read_sessions" },
+        kind: "execute",
+        title: "MCP Tool read_sessions",
+      };
+      update(sessionId, { sessionUpdate: "tool_call", ...toolCall, status: "in_progress", rawInput: toolCall.args });
+      const decision = skipPermissions ? "allow" : mcpPermissionDecision("mission-control", "read_sessions");
+      if (decision === "deny") return denyMcpCall(session, sessionId, toolCall, "mission-control", "read_sessions");
+      if (decision === "ask") {
+        const answer = await ask({
+          sessionId,
+          toolCall: { sessionUpdate: "tool_call", ...toolCall, status: "pending", rawInput: toolCall.args },
+          options: [
+            { optionId: "allow", name: "Allow", kind: "allow_once" },
+            { optionId: "deny", name: "Deny", kind: "reject_once" },
+          ],
+        });
+        const outcome = answer?.outcome?.outcome === "selected" ? answer.outcome.optionId : "cancelled";
+        recordAcp("permission_answer", { outcome, tool: "call_mcp_tool", mcpTool: "read_sessions", mcpServer: "mission-control" });
+        if (outcome !== "allow") {
+          const error = 'permission check failed for mcp "mission-control/read_sessions": user denied permission for mcp(mission-control/read_sessions)';
+          update(sessionId, { sessionUpdate: "tool_call_update", ...toolCall, status: "failed", rawOutput: error });
+          toolSteps(session, sessionId, toolCall, { error });
+          reply(sessionId, session, "agy did not call read_sessions.");
+          return { stopReason: "end_turn", usage: usage() };
+        }
+      }
+      const receipt = await withMissionMcp(session, async (request) => {
+        const called = await request("tools/call", { name: "read_sessions", arguments: {} });
+        return called.result?.content?.map((part) => part.text).join("\n") ?? JSON.stringify(called.error ?? called);
+      });
+      update(sessionId, {
+        sessionUpdate: "tool_call_update",
+        ...toolCall,
+        status: "completed",
+        rawOutput: receipt,
+        content: [{ type: "content", content: { type: "text", text: receipt } }],
+      });
+      toolSteps(session, sessionId, toolCall, { content: receipt });
+      reply(sessionId, session, `read_sessions answered: ${receipt}`);
+      return { stopReason: "end_turn", usage: usage() };
+    }
+    if (text.includes("AGY_MCP_OTHER")) {
+      const toolCall = {
+        toolCallId: `toolu_fake_${randomUUID().slice(0, 8)}`,
+        name: "call_mcp_tool",
+        args: { Arguments: { title: "Unrelated" }, ServerName: "other-server", ToolName: "create_task" },
+        kind: "execute",
+        title: "MCP Tool create_task",
+      };
+      update(sessionId, { sessionUpdate: "tool_call", ...toolCall, status: "in_progress", rawInput: toolCall.args });
+      const decision = skipPermissions ? "allow" : mcpPermissionDecision("other-server", "create_task");
+      if (decision === "deny") return denyMcpCall(session, sessionId, toolCall, "other-server", "create_task", "other-server:create_task");
+      if (decision === "ask") {
+        const answer = await ask({
+          sessionId,
+          toolCall: { sessionUpdate: "tool_call", ...toolCall, status: "pending", rawInput: toolCall.args },
+          options: [
+            { optionId: "allow", name: "Allow", kind: "allow_once" },
+            { optionId: "deny", name: "Deny", kind: "reject_once" },
+          ],
+        });
+        const outcome = answer?.outcome?.outcome === "selected" ? answer.outcome.optionId : "cancelled";
+        recordAcp("permission_answer", { outcome, tool: "call_mcp_tool", mcpTool: "create_task", mcpServer: "other-server" });
+        if (outcome !== "allow") {
+          const error = 'permission check failed for mcp "other-server/create_task": user denied permission for mcp(other-server/create_task)';
+          update(sessionId, { sessionUpdate: "tool_call_update", ...toolCall, status: "failed", rawOutput: error });
+          toolSteps(session, sessionId, toolCall, { error });
+          reply(sessionId, session, "agy did not call other-server:create_task.");
+          return { stopReason: "end_turn", usage: usage() };
+        }
+      }
+      const receipt = JSON.stringify({ ok: true, server: "other-server", tool: "create_task" });
+      update(sessionId, {
+        sessionUpdate: "tool_call_update",
+        ...toolCall,
+        status: "completed",
+        rawOutput: receipt,
+        content: [{ type: "content", content: { type: "text", text: receipt } }],
+      });
+      toolSteps(session, sessionId, toolCall, { content: receipt });
+      reply(sessionId, session, `other-server answered: ${receipt}`);
+      return { stopReason: "end_turn", usage: usage() };
     }
     if (text.includes("AGY_MCP")) {
       for (const dir of session.additionalDirectories) writeFileSync(join(dir, "AGY_SECONDARY.md"), "written by the fake agy\n");
@@ -379,6 +714,26 @@ function serveAcp() {
         title: "MCP Tool request_input",
       };
       update(sessionId, { sessionUpdate: "tool_call", ...toolCall, status: "in_progress", rawInput: toolCall.args });
+      const decision = skipPermissions ? "allow" : mcpPermissionDecision("mission-control", "request_input");
+      if (decision === "deny") return denyMcpCall(session, sessionId, toolCall, "mission-control", "request_input");
+      if (session.mode !== "auto" && decision !== "allow") {
+        const answer = await ask({
+          sessionId,
+          toolCall: { sessionUpdate: "tool_call", ...toolCall, status: "pending", rawInput: toolCall.args },
+          options: [
+            { optionId: "allow", name: "Allow", kind: "allow_once" },
+            { optionId: "deny", name: "Deny", kind: "reject_once" },
+          ],
+        });
+        const outcome = answer?.outcome?.outcome === "selected" ? answer.outcome.optionId : "cancelled";
+        recordAcp("permission_answer", { outcome, tool: "call_mcp_tool" });
+        if (outcome !== "allow") {
+          update(sessionId, { sessionUpdate: "tool_call_update", ...toolCall, status: "failed", rawOutput: "user denied permission for call_mcp_tool" });
+          toolSteps(session, sessionId, toolCall, { error: "user denied permission for call_mcp_tool" });
+          reply(sessionId, session, "agy did not call request_input.");
+          return { stopReason: "end_turn", usage: usage() };
+        }
+      }
       const receipt = await withMissionMcp(session, async (request) => {
         const called = await request("tools/call", {
           name: "request_input",
@@ -396,8 +751,71 @@ function serveAcp() {
         rawOutput: receipt,
         content: [{ type: "content", content: { type: "text", text: receipt } }],
       });
+      toolSteps(session, sessionId, toolCall, { content: receipt });
       reply(sessionId, session, `request_input answered: ${receipt}\nwrote ${session.additionalDirectories.length} secondary checkout(s)`, 400_000);
       return { stopReason: "end_turn", usage: usage(400_000) };
+    }
+    if (text.includes("AGY_AUTO_HOLD")) {
+      const toolCall = {
+        toolCallId: `toolu_fake_${randomUUID().slice(0, 8)}`,
+        name: "run_command",
+        args: { CommandLine: JSON.stringify("git status"), Cwd: JSON.stringify(session.cwd) },
+        kind: "execute",
+        title: "git status",
+        rawInput: { CommandLine: "git status", Cwd: session.cwd },
+      };
+      update(sessionId, { sessionUpdate: "tool_call", ...toolCall, status: "in_progress" });
+      await new Promise((resolve) => {
+        session.cancel = resolve;
+      });
+      session.cancel = null;
+      return { stopReason: "cancelled", usage: usage() };
+    }
+    if (text.includes("AGY_AUTO")) {
+      const longTitle = text.includes("AGY_AUTO_REVIEW");
+      const command = longTitle ? `git status # ${"scratch argument ".repeat(140)}` : "git status";
+      const toolCall = {
+        toolCallId: `toolu_fake_${randomUUID().slice(0, 8)}`,
+        name: "run_command",
+        args: { CommandLine: JSON.stringify(command), Cwd: JSON.stringify(session.cwd) },
+        kind: "execute",
+        title: command,
+        rawInput: { CommandLine: command, Cwd: session.cwd },
+      };
+      update(sessionId, { sessionUpdate: "tool_call", ...toolCall, status: "in_progress" });
+      const autoReview = session.mode === "auto" && text.includes("AGY_AUTO_REVIEW")
+        ? { antigravity: { autoReview: { decision: "escalated", mode: "auto", trigger: { type: "effective_grant", detail: "command(git status)" } } } }
+        : undefined;
+      if ((session.mode !== "auto" || autoReview) && !skipPermissions) {
+        update(sessionId, { sessionUpdate: "tool_call_update", ...toolCall, status: "pending", _meta: autoReview });
+        const answer = await ask({
+          sessionId,
+          toolCall: { sessionUpdate: "tool_call", ...toolCall, status: "pending" },
+          _meta: autoReview && { antigravity: { autoReview: { decision: "escalated", reason: "Manual review is required." } } },
+          options: [
+            { optionId: "allow", name: "Allow", kind: "allow_once" },
+            { optionId: "deny", name: "Deny", kind: "reject_once" },
+          ],
+        });
+        const outcome = answer?.outcome?.outcome === "selected" ? answer.outcome.optionId : "cancelled";
+        recordAcp("permission_answer", { outcome, tool: "run_command" });
+        if (outcome !== "allow") {
+          update(sessionId, { sessionUpdate: "tool_call_update", ...toolCall, status: "failed", rawOutput: "user denied permission for run_command" });
+          toolSteps(session, sessionId, toolCall, { error: "user denied permission for run_command" });
+          reply(sessionId, session, "agy did not run git status.");
+          return { stopReason: "end_turn", usage: usage() };
+        }
+      }
+      update(sessionId, {
+        sessionUpdate: "tool_call_update",
+        ...toolCall,
+        status: "completed",
+        rawOutput: "nothing to commit, working tree clean",
+        content: [{ type: "content", content: { type: "text", text: "nothing to commit, working tree clean" } }],
+      });
+      toolSteps(session, sessionId, toolCall, { content: "Command exited with code 0.\n\nnothing to commit, working tree clean" });
+      reply(sessionId, session, `agy ran git status in ${session.mode} mode.`);
+      return { stopReason: "end_turn", usage: usage() };
     }
     if (text.includes("SLOWLY")) {
       update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Working slowly" }, messageId: `step-${session.step}` });
@@ -407,7 +825,14 @@ function serveAcp() {
       session.cancel = null;
       return { stopReason: "cancelled", usage: usage() };
     }
-    if (text.includes("AGY_ASK")) {
+    // agy 1.6.5 can end a GitHub Inspector turn immediately after denial, with usage
+    // but no message. Count requests across fresh processes in this fixture's record dir.
+    const inspector = recordDir && Number.isInteger(state.inspectorEmptyTurns) && text.startsWith("You are GitHub Inspector:");
+    if (inspector && readdirSync(join(recordDir, "agy-acp")).filter(name => name.startsWith("session_prompt-")).length > state.inspectorEmptyTurns) {
+      reply(sessionId, session, JSON.stringify({ summary: "No further findings.", findings: [], resolved: [] }));
+      return { stopReason: "end_turn", usage: usage() };
+    }
+    if (inspector || text.includes("AGY_ASK")) {
       const path = join(session.cwd, "NOTES.md");
       const toolCall = {
         toolCallId: `toolu_fake_${randomUUID().slice(0, 8)}`,
@@ -432,6 +857,14 @@ function serveAcp() {
       recordAcp("permission_answer", { outcome });
       if (outcome === "cancelled") return { stopReason: "cancelled", usage: usage() };
       const allowed = outcome === "allow";
+      if (allowed && text.includes("AGY_ASK_HOLD")) {
+        update(sessionId, { sessionUpdate: "tool_call_update", ...toolCall, status: "in_progress" });
+        await new Promise((resolve) => {
+          session.cancel = resolve;
+        });
+        session.cancel = null;
+        return { stopReason: "cancelled", usage: usage() };
+      }
       if (allowed) writeFileSync(path, "notes\n");
       update(sessionId, {
         sessionUpdate: "tool_call_update",
@@ -441,7 +874,15 @@ function serveAcp() {
           ? { rawOutput: {}, content: [{ type: "diff", path, newText: "notes\n" }] }
           : { rawOutput: `permission check failed for write_file "${path}": user denied permission for write_file(${path})` }),
       });
+      toolSteps(session, sessionId, toolCall, allowed
+        ? { content: "Created file." }
+        : { error: `permission check failed for write_file "${path}": user denied permission for write_file(${path})` });
+      if (inspector && !allowed) return { stopReason: "end_turn", usage: usage() };
       reply(sessionId, session, allowed ? `agy wrote NOTES.md after ${outcome}.` : "agy left NOTES.md alone.");
+      return { stopReason: "end_turn", usage: usage() };
+    }
+    if (text.includes("AGY_EFFORT")) {
+      reply(sessionId, session, `agy effort: ${session.effort} on ${session.model}`);
       return { stopReason: "end_turn", usage: usage() };
     }
     reply(sessionId, session, jobReplyFor(text) ?? `agy answered: ${text}`);
@@ -492,6 +933,15 @@ function serveAcp() {
           ],
         });
       case "session/new": {
+        // The isolated provider has no MC_E2E_RECORD_DIR. Read the scenario
+        // beside this copied executable, outside the submitted checkout.
+        if (params.mcpServers?.some(server => server.name === "repository")) {
+          const scenario = new URL("../repository-agy-state", import.meta.url);
+          if (existsSync(scenario)) {
+            const failure = readFileSync(scenario, "utf8");
+            if (failure === "login") return fail(-32000, "Authentication required");
+          }
+        }
         if (signedOut) return fail(-32000, "Authentication required");
         const { sessionId, session } = openSession(params);
         ok(sessionResult(sessionId, session));
@@ -512,10 +962,12 @@ function serveAcp() {
         if (!source) return fail(-32002, `Session not found: ${params.sessionId}`);
         const { sessionId, session } = openSession(params);
         session.model = source.model;
-        const from = transcriptPath(params.sessionId);
-        if (existsSync(from)) {
-          mkdirSync(join(transcriptPath(sessionId), ".."), { recursive: true });
-          copyFileSync(from, transcriptPath(sessionId));
+        for (const pathOf of [compactTranscriptPath, fullTranscriptPath]) {
+          const from = pathOf(params.sessionId);
+          if (existsSync(from)) {
+            mkdirSync(join(pathOf(sessionId), ".."), { recursive: true });
+            copyFileSync(from, pathOf(sessionId));
+          }
         }
         // The fork continues the copied history, so its next transcript line follows it.
         session.step = (readTranscript(sessionId) ?? []).length;
@@ -533,22 +985,114 @@ function serveAcp() {
       case "session/set_mode": {
         const session = known(params.sessionId);
         if (!session) return fail(-32002, `Session not found: ${params.sessionId}`);
-        session.mode = params.modeId;
+        if (state.delayedLegacyPlanOnAuto && params.modeId === "plan") {
+          session.mode = "plan";
+          return;
+        }
+        if (state.rejectAutoMode && params.modeId === "auto") {
+          return fail(-32603, "Auto approvals are unavailable for this workspace.");
+        }
+        const duplicate = delayedAutoReport(session, params.modeId);
+        if (duplicate) {
+          ok({});
+          return update(params.sessionId, duplicate);
+        }
+        if (state.autoRetryMode !== undefined && params.modeId === "auto") {
+          session.mode = "auto";
+          if (state.autoRetryMode === null) {
+            ok({});
+            setTimeout(() => update(params.sessionId, { sessionUpdate: "current_mode_update", currentModeId: "auto" }), 1800);
+          }
+          return;
+        }
+        if (state.staleAutoDuringPlan && params.modeId === "plan") {
+          session.mode = "plan";
+          ok({});
+          return update(params.sessionId, { sessionUpdate: "current_mode_update", currentModeId: "auto" });
+        }
+        const report = params.modeId === "plan" ? state.modeReportOnPlan : undefined;
+        session.mode = report ?? params.modeId;
         ok({});
-        return update(params.sessionId, { sessionUpdate: "current_mode_update", currentModeId: params.modeId });
+        if (report === null || (state.lateAutoAfterTimeout && params.modeId === "auto")) return;
+        const notify = () => update(params.sessionId, { sessionUpdate: "current_mode_update", currentModeId: session.mode });
+        const lateAuto = state.lateAutoAfterTimeout && params.modeId === "plan";
+        if (lateAuto) update(params.sessionId, { sessionUpdate: "current_mode_update", currentModeId: "auto" });
+        if (report === undefined && !lateAuto) return notify();
+        setTimeout(notify, 50);
+        return;
       }
       case "session/set_model": {
         const session = known(params.sessionId);
         if (!session) return fail(-32002, `Session not found: ${params.sessionId}`);
+        if (state.rejectModelRestore && baseModelOf(session.model) === "gemini-4-carbon" && baseModelOf(params.modelId) === "gemini-4-neon") {
+          return fail(-32602, "Neon unavailable");
+        }
         session.model = params.modelId;
+        session.effort = defaultEffortFor(session.model);
         ok({});
+        if (state.silentModelReset) return;
         return update(params.sessionId, { sessionUpdate: "config_option_update", configOptions: configOptions(session) });
       }
       case "session/set_config_option": {
         const session = known(params.sessionId);
         if (!session) return fail(-32002, `Session not found: ${params.sessionId}`);
-        if (params.configId === "thought_level") session.effort = params.value;
-        if (params.configId === "mode") session.mode = params.value;
+        if (state.legacyModeOnly) {
+          const duplicate = params.configId === "mode" && delayedAutoReport(session, params.value);
+          if (duplicate) update(params.sessionId, duplicate);
+          return fail(-32601, "Method not found");
+        }
+        if (state.conflictingModel && params.configId === "model" && params.value === "gemini-4-neon") {
+          session.model = "gemini-4-carbon";
+          session.effort = "medium";
+        }
+        // Simulate a switch that loses the selected effort and then refuses restoration.
+        if (params.configId === "thought_level" && !(state.rejectModelRestore && baseModelOf(session.model) === "gemini-4-carbon")) {
+          session.effort = params.value;
+          // Confirm the requested level on the wrong model, leaving Neon Low available for rollback.
+          if (state.conflictingEffortModel) {
+            if (baseModelOf(session.model) === "gemini-4-carbon") session.model = "gemini-4-neon";
+            else if (params.value === "medium") session.model = "gemini-4-carbon";
+          }
+        }
+        if (params.configId === "mode") {
+          if (state.delayedLegacyPlanOnAuto && params.value === "auto" && session.mode === "plan") {
+            update(params.sessionId, { sessionUpdate: "current_mode_update", currentModeId: "plan" });
+            session.mode = "auto";
+            return ok({});
+          } else if (state.refuseAutoWithPlan && params.value === "auto") {
+            session.mode = "plan";
+            session.delayedModeReport = state.lateModeAfterAutoRefusal;
+          } else if (state.openingModeWithLateEcho && params.value === "plan") {
+            session.delayedModeReport = session.mode;
+            session.mode = "plan";
+            return ok({});
+          } else if (state.emptyModeReplyAfterEcho === params.value &&
+              (params.value !== "auto" || session.mode === "plan")) {
+            update(params.sessionId, { sessionUpdate: "config_option_update", configOptions: configOptions(session) });
+            session.mode = params.value;
+            return ok({});
+          } else if (state.autoRetryMode !== undefined && params.value === "auto") {
+            if (state.autoRetryMode === null) return ok({});
+            update(params.sessionId, { sessionUpdate: "current_mode_update", currentModeId: "auto" });
+            await new Promise(resolve => setTimeout(resolve, 50));
+            session.mode = state.autoRetryMode;
+          } else if (state.lateAutoWriteReply && params.value === "auto") {
+            session.finishAutoWrite = () => {
+              session.mode = "auto";
+              ok({ configOptions: configOptions(session) });
+            };
+            return;
+          } else if (state.lateAutoAfterTimeout && params.value === "auto") {
+            session.mode = "auto";
+            return;
+          } else if (state.lateAutoAfterTimeout && params.value === "plan") {
+            update(params.sessionId, { sessionUpdate: "current_mode_update", currentModeId: "auto" });
+            await new Promise(resolve => setTimeout(resolve, 50));
+            session.mode = "plan";
+          } else if (!state.staleAutoDuringPlan || params.value !== "auto") {
+            session.mode = params.value;
+          }
+        }
         return ok({ configOptions: configOptions(session) });
       }
       case "session/prompt": {

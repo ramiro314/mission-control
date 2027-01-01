@@ -1,13 +1,21 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { ArrowRight, Check, ChevronDown, Sparkles } from "lucide-react";
 import type { Session, ThinkingLevel } from "@shared/types.ts";
-import { sessionEffortLevels } from "@shared/harness-capabilities.ts";
+import { capabilitiesFor, sessionEffortLevels } from "@shared/harness-capabilities.ts";
 import { canMessage } from "@shared/pane.ts";
 import { api } from "../lib/api.ts";
+import { Icon } from "./Icon.tsx";
 import { Tooltip } from "./Tooltip.tsx";
 
 const GAP = 8;
 const WIDTH = 224;
+
+/** A driver can offer an absolute choice without knowing the previous level. */
+export function canChooseInitialEffort(session: Session): boolean {
+  return session.runtime === "sdk" && !!session.meta?.modelId && session.effortBaselineReady &&
+    !!capabilitiesFor(session.agent).effort?.driverOwnsEffort;
+}
 
 type Anchor = { left: number; top?: number; bottom?: number };
 type OptimisticEffort = {
@@ -122,8 +130,8 @@ export function EffortPicker({ session }: { session: Session }): React.JSX.Eleme
       </span>
     </Tooltip>
   );
-  if (!shown) return null;
-  if (!canPick || levels.length === 0) return <EffortChip level={shown} pending={pending !== null} />;
+  if (!shown && !canChooseInitialEffort(session)) return null;
+  if (!canPick || levels.length === 0) return shown ? <EffortChip level={shown} pending={pending !== null} /> : null;
 
   async function choose(next: ThinkingLevel): Promise<void> {
     if (next === shown) {
@@ -149,18 +157,18 @@ export function EffortPicker({ session }: { session: Session }): React.JSX.Eleme
   const chipLabel = pending
     ? `Reasoning effort: ${level ?? "unknown"} on this turn, ${pending} from the next turn. ` +
       `Change effort for this session`
-    : `Reasoning effort: ${shown}. Change effort for this session`;
+    : `Reasoning effort: ${shown ?? "unknown"}. Change effort for this session`;
   const chipTooltip = pending
     ? `Reasoning effort: ${pending} is set and applies from the next turn; this turn is ` +
       `still running ${level ?? "an unknown level"} - click to change it for this session`
-    : `Reasoning effort: ${shown} - click to change it for this session`;
+    : shown ? `Reasoning effort: ${shown} - click to change it for this session` : "Choose reasoning effort for this session";
 
   return (
     <>
       <Tooltip label={chipTooltip}>
       <button
         ref={chipRef}
-        className={`rt-pill rt-think rt-think-${shown} rt-think-btn${open ? " open" : ""}${
+        className={`rt-pill rt-think rt-think-${shown ?? "unknown"} rt-think-btn${open ? " open" : ""}${
           pending ? " rt-think-pending" : ""
         }`}
         aria-label={chipLabel}
@@ -173,8 +181,8 @@ export function EffortPicker({ session }: { session: Session }): React.JSX.Eleme
         }}
       >
         <EffortReading level={shown} supersedes={pending ? level : null} pending={pending !== null} />
-        <span className="mode-caret" aria-hidden>
-          ⌄
+        <span className="mode-caret" aria-hidden="true">
+          <Icon icon={ChevronDown} size="xs" />
         </span>
       </button>
       </Tooltip>
@@ -223,7 +231,11 @@ export function EffortPicker({ session }: { session: Session }): React.JSX.Eleme
                     </span>
                   </span>
                   {busy === option && <span className="mode-opt-spin" aria-label="changing" />}
-                  {active && busy === null && <span className="mode-opt-check" aria-hidden>✓</span>}
+                  {active && busy === null && (
+                    <span className="mode-opt-check" aria-hidden="true">
+                      <Icon icon={Check} size="sm" />
+                    </span>
+                  )}
                 </button>
                 </Tooltip>
               );
@@ -263,8 +275,8 @@ export function EffortReading({
   supersedes = null,
   pending = false,
 }: {
-  /** The level the pill prints - the pending one when there is one, else the live one. */
-  level: ThinkingLevel;
+  /** The pending or live level, or null when the driver has not reported one. */
+  level: ThinkingLevel | null;
   /**
    * The level `level` replaces, struck through before an arrow. Only the picker has this:
    * a turn already running cannot be moved onto a new level, so it says both.
@@ -275,14 +287,18 @@ export function EffortReading({
 }): React.JSX.Element {
   return (
     <>
-      <span className="rt-think-glyph" aria-hidden>✦</span>
+      <span className="rt-think-glyph" aria-hidden="true">
+        <Icon icon={Sparkles} size="xs" />
+      </span>
       {supersedes && (
         <>
           <span className="rt-think-was">{supersedes}</span>
-          <span className="rt-think-arrow" aria-hidden>→</span>
+          <span className="rt-think-arrow" aria-hidden="true">
+            <Icon icon={ArrowRight} size="xs" />
+          </span>
         </>
       )}
-      <span className="rt-think-word">{level}</span>
+      <span className="rt-think-word">{level ?? "Set effort"}</span>
       {pending && <span className="rt-think-next">next turn</span>}
     </>
   );

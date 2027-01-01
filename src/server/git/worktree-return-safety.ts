@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, type Hash } from "node:crypto";
 import { lstat, mkdir, mkdtemp, opendir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
@@ -76,16 +76,39 @@ async function submoduleBlocker(path: string, gitDir: string, index: string[]): 
 
 export interface IgnoredReturnInventory {
   roots: readonly string[];
-  fileListDigest: string;
+  /** A digest of the ignored files under each root, so clearing one root leaves the rest comparable. */
+  fileLists: ReadonlyMap<string, string>;
 }
 
-async function ignoredFileListDigest(path: string, fileList: string): Promise<string> {
-  const digest = createHash("sha256").update(fileList);
+/** Whether `current` holds exactly what `expected` did, less the roots `deleted` names. */
+export function ignoredInventoryUnchanged(
+  expected: IgnoredReturnInventory, current: IgnoredReturnInventory, deleted?: ReadonlySet<string>,
+): boolean {
+  const roots = expected.roots.filter((root) => !deleted?.has(root));
+  const lists = [...expected.fileLists].filter(([root]) => !deleted?.has(root));
+  return current.roots.length === roots.length && current.roots.every((root, i) => root === roots[i]) &&
+    current.fileLists.size === lists.length && lists.every(([root, digest]) => current.fileLists.get(root) === digest);
+}
+
+async function ignoredFileLists(path: string, roots: readonly string[], fileList: string): Promise<Map<string, string>> {
+  const known = new Set(roots);
+  const digests = new Map<string, Hash>();
+  let owner = "";
+  const add = (entry: string) => {
+    if (!owner || (entry !== owner && !entry.startsWith(`${owner}/`))) {
+      owner = entry.replace(/\/$/, "");
+      // An entry under no root is filed under "", which is never deleted and so always compared.
+      while (owner && !known.has(owner)) owner = owner.slice(0, Math.max(0, owner.lastIndexOf("/")));
+    }
+    let digest = digests.get(owner);
+    if (!digest) digests.set(owner, digest = createHash("sha256"));
+    digest.update(entry).update("\0");
+  };
+  const listed = fileList.split("\0").filter(Boolean);
+  for (const entry of listed) add(entry);
   // Git still lists ignored nested repositories as directories without --directory.
-  const nested = fileList.split("\0").filter((entry) => entry.endsWith("/"));
-  if (!nested.length) return digest.digest("hex");
-  const root = await realpath(path);
-  const pending = nested.map((entry) => entry.slice(0, -1));
+  const pending = listed.filter((entry) => entry.endsWith("/")).map((entry) => entry.slice(0, -1));
+  const root = pending.length ? await realpath(path) : path;
   const entries: string[] = [];
   const deadline = Date.now() + 30_000;
   for (const parent of pending) {
@@ -103,9 +126,8 @@ async function ignoredFileListDigest(path: string, fileList: string): Promise<st
       if (child.isDirectory()) pending.push(entry);
     }
   }
-  digest.update("\0");
-  for (const entry of entries.sort()) digest.update(entry).update("\0");
-  return digest.digest("hex");
+  for (const entry of entries.sort()) add(entry);
+  return new Map([...digests].map(([owned, digest]) => [owned, digest.digest("hex")]));
 }
 
 /** Ignored directories an install or build recreates, discounted at any depth by `regenerableIgnored`. */
@@ -217,11 +239,12 @@ export interface ReturnBlockerOptions {
    */
   publishedHead?: string | null;
   /**
+   * Explicit Inbox deletion may discard local files.
    * `preserved` means the caller already holds a verified archive of every uncommitted and
    * untracked file, so those no longer block. Unpublished commits then need a named branch, the
    * one ref that outlives the slot's reset; a detached HEAD would leave them unreachable.
    */
-  localWork?: "block" | "preserved";
+  localWork?: "block" | "preserved" | "discard";
 }
 
 type ReturnRuleOptions = ReturnBlockerOptions;
@@ -238,6 +261,7 @@ export async function worktreeReturnBlocker(
   options: ReturnBlockerOptions = {},
 ): Promise<string | null> {
   const git = returnGit(path, options.execute ?? run);
+  const allowLocal = options.localWork === "preserved" || options.localWork === "discard";
   try {
     const top = await git(["rev-parse", "--show-toplevel"]);
     if (top.code !== 0 || top.outcomeUnknown || top.overflowed ||
@@ -259,7 +283,7 @@ export async function worktreeReturnBlocker(
       return "commits could not be compared against origin";
     }
     if (commits.stdout.trim() !== "0" && options.publishedHead !== oid) {
-      if (options.localWork !== "preserved") return UNPUBLISHED_COMMITS;
+      if (!allowLocal) return UNPUBLISHED_COMMITS;
       const branch = await git(["symbolic-ref", "--quiet", "HEAD"]);
       if (branch.code !== 0 || branch.outcomeUnknown || branch.overflowed) {
         return "checkout has unpublished commits on a detached HEAD";
@@ -282,7 +306,7 @@ export async function worktreeReturnBlocker(
       return "working tree could not be read";
     }
     const records = status.stdout.split("\0").filter(Boolean);
-    if (options.localWork !== "preserved" && records.some((record) => !record.startsWith("# ") &&
+    if (!allowLocal && records.some((record) => !record.startsWith("# ") &&
         !(options.captureIgnored && record.startsWith("! ")) &&
         !(options.regenerableIgnored && record.startsWith("! ") && regenerableIgnoredPath(record.slice(2))))) {
       return options.ignoredFiles === "allow" || options.captureIgnored
@@ -327,9 +351,9 @@ export async function worktreeReturnBlocker(
       }
       fileList = listed.stdout;
     }
-    const fileListDigest = await ignoredFileListDigest(path, fileList).catch(() => null);
-    return fileListDigest === null ? "ignored checkout inventory could not be verified"
-      : options.captureIgnored({ roots, fileListDigest });
+    const fileLists = await ignoredFileLists(path, roots, fileList).catch(() => null);
+    return fileLists === null ? "ignored checkout inventory could not be verified"
+      : options.captureIgnored({ roots, fileLists });
   } catch {
     return "checkout safety could not be verified";
   }

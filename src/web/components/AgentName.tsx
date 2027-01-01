@@ -1,6 +1,7 @@
 import { useContext } from "react";
 import { inboxAction, spokenHintExample, spokenHintText, type HintName, type InboxActionId } from "@shared/inbox.ts";
 import { voiceButtonActions } from "../lib/voice-inbox.ts";
+import type { DIALOG_DEFAULT_KEEP_OPEN } from "../lib/dialog-default.ts";
 import { quotedReferenceName } from "@shared/voice-names.ts";
 import { residentAccentStyle } from "../residents/marker.ts";
 import { VoiceHintsContext, type AgentNameView } from "../lib/agent-names.ts";
@@ -91,6 +92,8 @@ export function InboxActionButton({
   disabled = false,
   cardOpen = false,
   dialogDefault = false,
+  dialogPress,
+  voiceEnabled = true,
   id,
   ariaLabel,
   ariaExpanded,
@@ -107,8 +110,23 @@ export function InboxActionButton({
   className?: string;
   disabled?: boolean;
   cardOpen?: boolean;
-  /** Let the enclosing dialog activate this button with Cmd+Enter or Ctrl+Enter. */
-  dialogDefault?: boolean;
+  /**
+   * Let the enclosing dialog activate this button with Cmd+Enter or Ctrl+Enter. `"keep-open"` is the
+   * same default whose click, by mouse or shortcut, is not a submit that may close the inbox when it
+   * leaves nothing in it: the choice for a button that became a default after its click was already
+   * a plain action. One value, so a default is one decision (`lib/dialog-default.ts`).
+   */
+  dialogDefault?: boolean | typeof DIALOG_DEFAULT_KEEP_OPEN;
+  /**
+   * For a button that is not the default at the moment but whose click is still a press the split
+   * inbox counts, and must keep the inbox open (`lib/dialog-default.ts`).
+   */
+  dialogPress?: typeof DIALOG_DEFAULT_KEEP_OPEN;
+  /**
+   * Opt a secondary control inside a parent card (such as a paired Reply inside a Report card)
+   * out of card-level voice action binding so voice commands always target the parent card.
+   */
+  voiceEnabled?: boolean;
   /**
    * The button's element id, so a field can name it as the button its own Cmd+Enter presses
    * (`data-dialog-default-button`, `lib/dialog-default.ts`).
@@ -120,6 +138,7 @@ export function InboxActionButton({
   ariaControls?: string;
 }): React.JSX.Element {
   const spec = inboxAction(action);
+  const voiceActive = voiceEnabled && spec.spoken !== null;
   return (
     <>
       <Tooltip label={tooltip}>
@@ -131,11 +150,12 @@ export function InboxActionButton({
           aria-label={ariaLabel}
           aria-expanded={ariaExpanded}
           aria-controls={ariaControls}
-          data-dialog-default={dialogDefault || undefined}
+          data-dialog-default={dialogDefault === true ? true : dialogDefault || undefined}
+          data-dialog-press={dialogPress}
           data-inbox-action={spec.id}
-          data-voice-action={spec.spoken && !(onDictate ? dictateDisabled : disabled) ? spec.id : undefined}
+          data-voice-action={voiceActive && !(onDictate ? dictateDisabled : disabled) ? spec.id : undefined}
           ref={button => {
-            if (!button || !spec.spoken) return;
+            if (!button || !voiceActive) return;
             voiceButtonActions.set(button, onDictate ?? onClick);
             return () => { voiceButtonActions.delete(button); };
           }}
@@ -144,7 +164,7 @@ export function InboxActionButton({
           {label ?? spec.label}
         </button>
       </Tooltip>
-      <SpokenHint action={action} name={name} cardOpen={cardOpen} />
+      {voiceEnabled && <SpokenHint action={action} name={name} cardOpen={cardOpen} />}
     </>
   );
 }

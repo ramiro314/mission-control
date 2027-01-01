@@ -84,6 +84,20 @@ test("preflight finds submitted shell respawners and gives an exact quoted booto
   assert.ok(!f.calls.some((call) => call.includes("bootout")));
 });
 
+test("the background service's own jobs are not a launch conflict, but a lookalike or another job still is", async () => {
+  for (const [label, env, expected] of [
+    ["com.mission-control.daemon", "MISSION_BACKGROUND_SERVICE => 1", []],
+    ["com.mission-control.foreman", "MISSION_BACKGROUND_SERVICE => 1", []],
+    ["com.mission-control.daemon", "PATH => /usr/bin", ["com.mission-control.daemon"]],
+    ["com.mission-control.recovery", "MISSION_BACKGROUND_SERVICE => 1", ["com.mission-control.recovery"]],
+  ] as const) {
+    const f = fixture();
+    f.outputs.set("list", "PID\tStatus\tLabel\n42\t0\t" + label + "\n");
+    f.outputs.set("print gui/501/" + label, "type = LaunchAgent\nprogram = " + binary + "\nenvironment = {\n " + env + "\n}\n");
+    assert.deepEqual((await inspectAppLaunch(bundle, f.ops)).jobs, expected, label + " with " + env);
+  }
+});
+
 test("only a registered runningboard application job is exempt, not a lookalike label", async () => {
   const f = fixture();
   const label = "application.com.mission-control.app.1.2";
@@ -610,6 +624,16 @@ test("a real command with no caller deadline is not killed at the old two-second
   await assert.rejects(realMacAppOps().run("/bin/sh", ["-c", "exec sleep 5"], 200), /within the time limit/);
 });
 
+test("a real command killed for its budget says so, and any other failure does not", async () => {
+  // A wait may read only a probe killed for running past its budget as "still not settled";
+  // every other failure must reach the person as itself (see `poll`).
+  // Fork: `exec`, as above, so the SIGKILL lands on `sleep`: CI's dash forks it, and the leak
+  // guard fails the file for the `sleep 5` left running.
+  await assert.rejects(realMacAppOps().run("/bin/sh", ["-c", "exec sleep 5"], 200), (error: Error & {timedOut?: boolean; budget?: number}) => error.timedOut === true && error.budget === 200);
+  await assert.rejects(realMacAppOps().run("/nonexistent/fixture-command", []), (error: Error & {timedOut?: boolean}) => error.timedOut === false);
+  assert.deepEqual(await realMacAppOps().run("/bin/sh", ["-c", "exit 3"]), {code: 3, stdout: ""});
+});
+
 test("a real command reads output past the old 8MB cap, and refuses past its own with a named error", async () => {
   // `launchctl dumpstate` is 6.5MB on a developer Mac and grows with its job count; the old 8MB
   // cap would have made a larger host's dump fail as a "time limit" it never hit.
@@ -680,10 +704,20 @@ test("dormant shell jobs with expanded executables fail closed without disclosin
   assert.deepEqual(await inspectAppLaunch(bundle, f.ops), {jobs: [], unregistered: []});
 });
 
-test("registers the replacement then waits for stale LaunchServices entries to disappear", async () => {
+test("registers the replacement and waits only for a registered instance that is still running", async () => {
   const f = fixture();
-  await assert.rejects(prepareAppLaunch(bundle, f.ops, 1000), /LaunchServices.*old instance/);
+  await assert.rejects(prepareAppLaunch(bundle, f.ops, 1000), /LaunchServices still lists an old instance that is still running \(pid 42\)/);
   assert.ok(f.calls[0]?.includes("lsregister -f"));
+  // macOS keeps a quit app's Foreground row for as long as anything it started still runs, and
+  // `open` launches a fresh instance regardless: a row whose pid exited is stale. This is the one
+  // wait every launch uses, the installer's and the relocation's and the rename's included.
+  f.outputs.set("ps", "1 0 S /sbin/launchd\n");
+  await prepareAppLaunch(bundle, f.ops, 1000);
+  // So is one whose pid now belongs to another program, and one whose process is a zombie.
+  f.outputs.set("ps", "1 0 S /sbin/launchd\n42 1 S /usr/bin/other\n");
+  await prepareAppLaunch(bundle, f.ops, 1000);
+  f.outputs.set("ps", `1 0 S /sbin/launchd\n42 1 Z ${binary}\n`);
+  await prepareAppLaunch(bundle, f.ops, 1000);
   f.outputs.set("apps", "");
   await prepareAppLaunch(bundle, f.ops, 1000);
 });

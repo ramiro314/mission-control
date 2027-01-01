@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { externalSourceKey } from "../workflows/external-binding.ts";
 import {
   ENSEMBLE_DRIVER_KEYS,
   ENSEMBLE_HARD_LIMITS,
@@ -49,6 +50,7 @@ import {
   type ReviewSubject,
 } from "./reviews/index.ts";
 import type { ReviewScheduler } from "../llm/review-scheduler.ts";
+import { liveRun, LiveRunDraining } from "../live-run.ts";
 
 /** The wall-clock budget for one review provider call. Matches the Workflow Persona ceiling. */
 const DEFAULT_REVIEW_TIMEOUT_MS = 120_000;
@@ -96,6 +98,8 @@ export interface ReplacementTaskRequest {
   snapshotSha: string;
   /** The run's member Task ids, winner first: the replacement shares their work unit. */
   workUnitFrom: string[];
+  /** Source work stream inheritance: winner's source task first, else the run's launch work stream. */
+  workStreamSource?: { inherit: readonly string[]; fallbackStreamId?: string | null };
 }
 
 /**
@@ -105,9 +109,14 @@ export interface ReplacementTaskRequest {
  * binding and run rather than creating a second. `ensureBinding` refuses a note key already owned
  * by a different active binding (a typed `conflict` the operator resolves or skips); `submit`
  * refuses a winner whose HEAD is not the snapshot or whose tree is dirty (a `mismatch` the engine
- * heals by restoring and resuming the SAME submission).
+ * heals by restoring and resuming the SAME submission). A stale capture instead waits for
+ * the operator to save any new work and explicitly retry or skip.
  */
 export interface EnsembleWorkflowHandoffDeps {
+  /** Read only. A held reservation must never be resumed by a background wake. */
+  acceptedReceipt(bindingId: string, sourceKey: string, expectedHeadSha: string): { runId: string; submissionId: string } | null;
+  /** Release only an unsubmitted Live claim when its operator explicitly skips it. */
+  skipPending(bindingId: string | null, sourceKey: string): FinalizeStepResult;
   ensureBinding(input: {
     sessionId: string;
     workflowVersionId: string;
@@ -118,12 +127,14 @@ export interface EnsembleWorkflowHandoffDeps {
     | { ok: false; reason: "conflict" | "unavailable" | "ineligible" | "other"; detail: string };
   submit(input: {
     bindingId: string;
+    winnerSessionId: string;
     sourceId: string;
     resultId: string;
     expectedHeadSha: string;
+    retryFailedCapture?: boolean;
   }): Promise<
     | { ok: true; runId: string; submissionId: string }
-    | { ok: false; reason: "mismatch" | "conflict" | "unavailable" | "other"; detail: string }
+    | { ok: false; reason: "mismatch" | "stale_capture" | "conflict" | "unavailable" | "other"; detail: string }
   >;
 }
 
@@ -146,6 +157,8 @@ export interface EnsembleFinalizeDeps {
     sessionId: string;
     snapshotSha: string;
     ref: string;
+    /** Capture retries must preserve the binding, run and original conversation. */
+    retryBindingId?: string;
   }): Promise<FinalizeStepResult>;
   /** HEAD sha and cleanliness of a worktree, for the pre-handoff exactness check. */
   worktreeHead(input: { worktreePath: string }): Promise<{ headSha: string | null; clean: boolean }>;
@@ -204,6 +217,12 @@ export interface MemberTaskRequest {
    * Task gets a new work unit and every later member, retry and replacement shares it.
    */
   workUnitFrom: string[];
+  /**
+   * Source work stream inheritance: first-wave members inherit the run's persisted launch work
+   * stream; retries inherit their prior attempt's task (falling back to the run's launch stream)
+   * rather than an arbitrary moved peer.
+   */
+  workStreamSource?: { inherit: readonly string[]; fallbackStreamId?: string | null };
 }
 
 /**
@@ -469,7 +488,7 @@ function reviewStageBudget(
     // `interrupted` and `cancelled` spend neither budget: nobody read an answer, so nobody gave
     // one. Interruptions are counted here rather than in shared because they are not a CHARGE -
     // they are the thing the crash-loop ceiling bounds, and only the daemon asks that question.
-    if (attempt.status === "interrupted") interrupted += 1;
+    if (attempt.status === "interrupted" && readReviewAttemptReceipt(attempt.output).kind !== "draining") interrupted += 1;
   }
   // Only the NEWEST row can owe a wait. An older backoff was either already served or made moot
   // by whatever opened a row after it - a restart's interruption included.
@@ -536,6 +555,8 @@ const NON_TERMINAL_RUN_STATUSES: readonly EnsembleStatus[] = [
 
 interface RunState {
   run: RunnableEnsembleRun;
+  /** Scoped to one operator-initiated advance. Never persisted or inherited by recovery. */
+  retryHandoffBindingId?: string;
   members: EnsembleMember[];
   attempts: EnsembleAttempt[];
   artifacts: EnsembleArtifact[];
@@ -867,6 +888,7 @@ export class EnsembleEngine {
    */
   async retryMember(runId: string, memberId: string): Promise<boolean> {
     return this.withRunLock(runId, async () => {
+      if (!liveRun.allowsStart()) return false;
       const state = this.load(runId);
       if (!state || ensembleIsTerminal(state.run.status)) return false;
       const member = state.members.find((m) => m.id === memberId);
@@ -920,19 +942,18 @@ export class EnsembleEngine {
         model: role.model,
         effort: role.effort,
         workUnitFrom: this.workUnitPeers(state.run.id, taskId),
+        workStreamSource: {
+          inherit: prior.taskId ? [prior.taskId] : [],
+          fallbackStreamId: state.run.workStreamId ?? null,
+        },
       });
-      // Dispatch the retry DIRECTLY, not through the wave's service loop: the member's original stage
-      // may already have SUCCEEDED (its peers settled while this one failed), and `advanceLocked`
-      // skips a succeeded member stage, so `launchReadyMembers` would never run and the reserved Task
-      // would sit backlog forever. `reserveAttempt` already moved the member to `launching`; take the
-      // attempt to `launching` and hand it to the owner, with the same rejection handling a wave launch has.
+      // Hand the retry to the Task owner now so the operator's launch-hold override applies.
+      // A deferred attempt returns to pending, where stage servicing can resume it later.
       this.store.setAttemptStatus(reserved.id, ["pending"], "launching", {}, now);
       // A person pressed Retry, so this launch is theirs and goes through the launch hold.
-      void this.tasks
-        .dispatch({ taskId, baseSha: input.baseSha, model: role.model, effort: role.effort, overridePauseHold: true })
-        .catch((err) =>
-          this.onDispatchRejected(state.run.id, member.id, reserved.id, err instanceof Error ? err.message : String(err), false),
-        );
+      void this.dispatchMember(state.run.id, member.id, reserved.id, {
+        taskId, baseSha: input.baseSha, model: role.model, effort: role.effort, overridePauseHold: true,
+      });
       this.event(runId, "member_retried", { memberId, attempt: attemptNumber }, `member_retried:${member.id}:${attemptNumber}`);
       // Advance so the downstream barrier re-opens: the retried member is no longer settled, so a run
       // parked at review returns to waiting until it submits.
@@ -958,6 +979,7 @@ export class EnsembleEngine {
       // on.
       if (stage.driverKind === "member" || stage.driverKind === "decision") return false;
       if (stage.driverKind === "review") {
+        if (!liveRun.allowsStart()) return false;
         const status = this.stageStatus(state, stage);
         const budget = reviewStageBudget(state.stageAttempts, stage.id);
         const waiting = budget.retryAt !== null && budget.retryAt > this.now();
@@ -1162,14 +1184,19 @@ export class EnsembleEngine {
       if (!state) return { ok: false, detail: "no such runnable ensemble" };
       if (state.run.status !== "finalizing") return { ok: false, detail: `run is ${state.run.status}, not finalizing` };
       if (skipWorkflowHandoff && state.run.workflowHandoff && state.run.workflowHandoff.state !== "submitted") {
+        const { deliveryMode, bindingId, sourceKey } = state.run.workflowHandoff;
+        if (deliveryMode === "live" && sourceKey) {
+          const released = this.finalize?.workflow?.skipPending(bindingId, sourceKey);
+          if (!released?.ok) return { ok: false, detail: released?.detail ?? "Cannot verify the pending workflow handoff." };
+        }
         this.store.setWorkflowHandoff(
           runId,
-          { ...state.run.workflowHandoff, state: "skipped", error: null },
+          { ...state.run.workflowHandoff, state: "skipped", restoreRetryRequired: false, previewResumePending: false, error: null },
           this.now(),
         );
         this.event(runId, "workflow_handoff_skipped", {}, `workflow_handoff_skipped:${runId}:${this.now()}`);
       }
-      await this.advanceLocked(runId);
+      await this.advanceLocked(runId, skipWorkflowHandoff ? null : state.run.workflowHandoff?.bindingId);
       this.publish(runId);
       const after = this.store.getRun(runId);
       return { ok: after?.status === "completed" || after?.status === "finalizing", detail: after?.error ?? undefined };
@@ -1424,7 +1451,7 @@ export class EnsembleEngine {
    * now `launching`, and the next step waits for an event. Every decision is recomputed from durable
    * rows, so a restart mid-loop resumes correctly.
    */
-  private async advanceLocked(runId: string): Promise<void> {
+  private async advanceLocked(runId: string, retryHandoffBindingId?: string | null): Promise<void> {
     let published = false;
     for (let guard = 0; guard < 64; guard++) {
       const state = this.load(runId);
@@ -1456,6 +1483,7 @@ export class EnsembleEngine {
       // clears the timer; a waiting one leaves it armed for the next wake.
       this.armDeadline(state);
 
+      if (retryHandoffBindingId) state.retryHandoffBindingId = retryHandoffBindingId;
       const step = await this.step(state, plan);
       if (step === "progressed") {
         published = true;
@@ -1478,7 +1506,12 @@ export class EnsembleEngine {
         return "published";
       }
       const status = this.stageStatus(state, stage);
-      if (status === "succeeded") continue;
+      if (status === "succeeded") {
+        // A manual retry can have been deferred after its original member stage succeeded.
+        // Resume that same attempt when the next instance admits launches again.
+        if (stage.driverKind === "member" && await this.launchReadyMembers(state, stage)) return "progressed";
+        continue;
+      }
       if (status === "failed") {
         await this.failRun(state.run.id, `stage ${stage.id} could not complete`);
         return "published";
@@ -1814,6 +1847,7 @@ export class EnsembleEngine {
     driver: ReviewDriver,
     opts: { operatorGranted?: boolean } = {},
   ): void {
+    if (!liveRun.allowsStart()) return;
     const now = this.now();
     const budget = reviewStageBudget(state.stageAttempts, stage.id);
     const attemptNumber = budget.latestNumber + 1;
@@ -1880,6 +1914,7 @@ export class EnsembleEngine {
     driver: ReviewDriver,
     signal: AbortSignal,
   ): Promise<void> {
+    using _operation = liveRun.track();
     const prepared = await this.withRunLock(runId, async () => this.prepareReview(runId, stageId, stageAttemptId));
     if (prepared.kind === "abandon") return;
     if (prepared.kind === "insufficient") {
@@ -1914,11 +1949,12 @@ export class EnsembleEngine {
     };
     let outcome: ReviewOutcome;
     try {
+      liveRun.assertCanStart();
       outcome = await driver.run(context);
     } catch (err) {
       outcome = {
         ok: false,
-        kind: "infrastructure",
+        kind: err instanceof LiveRunDraining ? "draining" : "infrastructure",
         detail: err instanceof Error ? err.message : String(err),
         evaluations: [],
       };
@@ -2139,13 +2175,16 @@ export class EnsembleEngine {
     // A failure, and which KIND decides which budget pays for it. The driver already classified
     // it; collapsing all three into one `failed` row is what made a provider blip cost the same
     // as a model returning prose, and made a restart cost the same as both.
-    if (outcome.kind === "interrupted") {
+    if (outcome.kind === "interrupted" || outcome.kind === "draining") {
       // Nobody read this answer, so nobody gave one: settle the row without spending anything.
       this.store.finishStageAttempt(
         stageAttemptId,
         ["running"],
         "interrupted",
-        { error: `${outcome.kind}: ${outcome.detail}` },
+        {
+          error: `${outcome.kind}: ${outcome.detail}`,
+          ...(outcome.kind === "draining" && { output: { kind: outcome.kind } }),
+        },
         now,
       );
       this.event(
@@ -2154,7 +2193,8 @@ export class EnsembleEngine {
         { stageId, detail: outcome.detail },
         `review_interrupted:${stageAttemptId}`,
       );
-      await this.advanceLocked(runId);
+      if (outcome.kind === "draining") this.setRunStatus(runId, "waiting", { activeStageId: stageId });
+      else await this.advanceLocked(runId);
       this.publish(runId);
       return;
     }
@@ -2310,6 +2350,9 @@ export class EnsembleEngine {
       model: role.model,
       effort: role.effort,
       workUnitFrom: this.workUnitPeers(run.id, taskId),
+      workStreamSource: run.workStreamId
+        ? { inherit: [], fallbackStreamId: run.workStreamId }
+        : undefined,
     });
     this.event(run.id, "member_created", { memberId: member.id, taskId }, `member_created:${member.id}`);
   }
@@ -2328,6 +2371,13 @@ export class EnsembleEngine {
       baseSha: attempt.baseSha,
       parentLabels: input.parentLabels,
     });
+    const priorMemberAttempt =
+      attempt.attempt > 1
+        ? state.attempts.find(
+            (candidate) =>
+              candidate.memberId === member.id && candidate.attempt === attempt.attempt - 1,
+          )
+        : undefined;
     this.tasks.create({
       taskId: attempt.taskId,
       runId: state.run.id,
@@ -2339,6 +2389,13 @@ export class EnsembleEngine {
       model: attempt.requestedModel,
       effort: attempt.requestedEffort,
       workUnitFrom: this.workUnitPeers(state.run.id, attempt.taskId),
+      workStreamSource:
+        priorMemberAttempt?.taskId || state.run.workStreamId
+          ? {
+              inherit: priorMemberAttempt?.taskId ? [priorMemberAttempt.taskId] : [],
+              fallbackStreamId: state.run.workStreamId ?? null,
+            }
+          : undefined,
     });
   }
 
@@ -2398,13 +2455,14 @@ export class EnsembleEngine {
    * TaskManager; the member is `launching` the instant its attempt is dispatched, and the engine
    * learns it is `running` from the next reconcile, never from the dispatch call returning.
    */
-  private async launchReadyMembers(state: RunState, stage: EnsembleStageSpec & { driverKind: "member"; roleKeys: string[] }): Promise<void> {
+  private async launchReadyMembers(state: RunState, stage: EnsembleStageSpec & { driverKind: "member"; roleKeys: string[] }): Promise<boolean> {
     const ceiling = state.run.plan.budget.maxConcurrentMembers;
     const roleSet = new Set(stage.roleKeys);
     let occupied = state.members.filter(
       (m) => OCCUPYING_MEMBER_STATUSES.includes(m.status ?? "pending") && this.attemptDispatched(state, m),
     ).length;
     const launchedTotal = state.attempts.length;
+    let launched = false;
     // A person's own Launch goes through the operator's launch hold; anything the engine launches
     // later on its own waits it out, pending, and the manager wakes the run when it lifts.
     const byOperator = this.operatorLaunches.has(state.run.id);
@@ -2413,10 +2471,10 @@ export class EnsembleEngine {
       if (member.status !== "launching") continue;
       const attempt = this.latestAttempt(state, member.id);
       if (!attempt || attempt.status !== "pending") continue; // already dispatched
-      if (occupied >= ceiling) break;
+      if (occupied >= ceiling || !liveRun.allowsStart()) break;
       if (launchedTotal > state.run.plan.budget.maxMembers) {
         await this.failRun(state.run.id, "a member launch would exceed the plan's hard member cap");
-        return;
+        return launched;
       }
       const held = byOperator ? null : this.launchHold();
       if (held) {
@@ -2424,33 +2482,37 @@ export class EnsembleEngine {
         break;
       }
       const role = state.run.plan.roles.find((r) => r.key === member.roleKey);
+      // The retry reservation is durable before Task creation, even on a succeeded stage.
+      if (attempt.taskId && this.tasks.status(attempt.taskId) === null) this.ensureMemberTask(state, member);
       this.store.setAttemptStatus(attempt.id, ["pending"], "launching", {}, this.now());
-      const memberId = member.id;
-      const attemptId = attempt.id;
       // Fire-and-forget so the launch loop is not blocked, but with a rejection handler: if the
       // dispatch itself is refused or throws, the member would otherwise sit `launching` with a Task
       // that never goes live, and no durable Task change would wake the run - the wave would stall
       // until a restart. The launch's own failures are still handled by the Dispatcher marking the
       // Task failed (which the reconcile then folds in); this covers the dispatch call rejecting.
-      void this.tasks
-        .dispatch({
-          taskId: attempt.taskId!,
-          baseSha: attempt.baseSha!,
-          model: role?.model ?? null,
-          effort: role?.effort ?? null,
-          ...(byOperator ? { overridePauseHold: true } : {}),
-        })
-        .catch((err) =>
-          this.onDispatchRejected(
-            state.run.id,
-            memberId,
-            attemptId,
-            err instanceof Error ? err.message : String(err),
-            !byOperator && err instanceof MemberLaunchHeldError,
-          ),
-        );
+      void this.dispatchMember(state.run.id, member.id, attempt.id, {
+        taskId: attempt.taskId!,
+        baseSha: attempt.baseSha!,
+        model: role?.model ?? null,
+        effort: role?.effort ?? null,
+        ...(byOperator ? { overridePauseHold: true } : {}),
+      });
       this.event(state.run.id, "member_launched", { memberId: member.id }, `member_launched:${attempt.id}`);
       occupied += 1;
+      launched = true;
+    }
+    return launched;
+  }
+
+  private async dispatchMember(runId: string, memberId: string, attemptId: string, request: MemberDispatchRequest): Promise<void> {
+    using _operation = liveRun.track();
+    try {
+      await this.tasks.dispatch(request);
+    } catch (error) {
+      await this.onDispatchRejected(
+        runId, memberId, attemptId, error instanceof Error ? error.message : String(error),
+        error instanceof LiveRunDraining || (!request.overridePauseHold && error instanceof MemberLaunchHeldError),
+      );
     }
   }
 
@@ -2464,19 +2526,18 @@ export class EnsembleEngine {
    * exactly as if the check had seen it. Decided from the refusal, never by asking the hold again:
    * the operator may already have resumed, and the wake that lift sent has then come and gone. The
    * wake below is what launches it in that case; while the hold stands, that wake holds it again.
-   * An operator's own retry claimed the override, so it is never deferred - nothing would launch it
-   * again.
+   * Timed drain defers even an operator's retry. The next instance can dispatch the same attempt.
    */
   private async onDispatchRejected(
     runId: string,
     memberId: string,
     attemptId: string,
     detail: string,
-    refusedForHold: boolean,
+    deferred: boolean,
   ): Promise<void> {
     await this.withRunLock(runId, async () => {
       const now = this.now();
-      if (refusedForHold) {
+      if (deferred) {
         this.store.setAttemptStatus(attemptId, ["launching"], "pending", {}, now);
         this.log("info", { event: "ensemble_member_launch_held", runId, memberId, reason: detail });
         return;
@@ -2679,6 +2740,7 @@ export class EnsembleEngine {
   // ---- terminal transitions ----
 
   private async completeRun(state: RunState): Promise<void> {
+    using _operation = liveRun.track();
     const readyArtifacts = state.artifacts.filter((a) => a.status === "ready");
     if (readyArtifacts.length === 0) {
       await this.failRun(state.run.id, "every member settled without producing an artifact");
@@ -2729,8 +2791,8 @@ export class EnsembleEngine {
     stage: EnsembleStageSpec & { driverKind: "finalize" },
   ): Promise<"published"> {
     const run = state.run;
-    if (!this.finalize) {
-      // No executor wired in: park at `finalizing` exactly as the launch/review-only phases did.
+    if (!this.finalize || !liveRun.allowsStart()) {
+      // Keep the durable decision for a later pass if finalization cannot start now.
       this.setRunStatus(run.id, "finalizing", { activeStageId: stage.id });
       return "published";
     }
@@ -2792,6 +2854,7 @@ export class EnsembleEngine {
     stageAttempt: EnsembleStageAttempt,
     plan: Extract<FinalizePlan, { kind: "select_one" }>,
   ): Promise<"published"> {
+    using _operation = liveRun.track();
     const deps = this.finalize!;
     const run = state.run;
     let progress = this.readFinalizationProgress(stageAttempt);
@@ -2889,9 +2952,18 @@ export class EnsembleEngine {
     const handoff = run.workflowHandoff;
     const handoffActive = handoff !== null && handoff.state !== "skipped";
     if (handoffActive && handoff!.state !== "submitted") {
-      const result = await this.runWorkflowHandoff(run, handoff!, ready.sessionId, snapshotSha, ref, plan.winnerArtifactId);
+      const result = await this.runWorkflowHandoff(state, handoff!, ready.sessionId, snapshotSha, ref, plan.winnerArtifactId);
       if (!result.ok) return this.parkFinalize(run.id, stageAttempt.id, progress, result.detail ?? "the workflow handoff is blocked");
     } else if (!handoffActive) {
+      // Skip preserves any edits made during a Live handoff. Recheck the selected
+      // commit just before delivery, leaving the checkout untouched if HEAD moved.
+      if (handoff?.deliveryMode === "live" && !progress.continuationDelivered && !progress.continuationInIntent) {
+        const head = ready.worktreePath && await deps.worktreeHead({ worktreePath: ready.worktreePath });
+        if (!head || head.headSha !== snapshotSha) {
+          return this.parkFinalize(run.id, stageAttempt.id, progress,
+            `Save your work and return the winner to ${snapshotSha} before retrying finalization.`);
+        }
+      }
       const delivered = await this.deliverWinnerContinuation(
         state,
         winnerMember,
@@ -2971,7 +3043,8 @@ export class EnsembleEngine {
       // Once the winner has been handed its continuation or bound to a Workflow it may be WORKING,
       // and re-touching its checkout would erase that work - so honor the receipt as-is. This is the
       // post-delivery window.
-      if (progress.continuationDelivered || handoffBound) {
+      const skippedLive = run.workflowHandoff?.state === "skipped" && run.workflowHandoff.deliveryMode === "live";
+      if (progress.continuationDelivered || handoffBound || (skippedLive && sessionId && worktreePath)) {
         return {
           ok: true,
           winner: { mode: "restored", ready: true },
@@ -3119,6 +3192,13 @@ export class EnsembleEngine {
       effort: winnerAttempt?.requestedEffort ?? role?.effort ?? null,
       snapshotSha,
       workUnitFrom: this.workUnitPeers(run.id, replacementTaskId, winnerAttempt?.taskId ?? null),
+      workStreamSource:
+        winnerAttempt?.taskId || run.workStreamId
+          ? {
+              inherit: winnerAttempt?.taskId ? [winnerAttempt.taskId] : [],
+              fallbackStreamId: run.workStreamId ?? null,
+            }
+          : undefined,
     });
     if (!materialize.ok && materialize.launchHeld) {
       // The hold began between this engine's check above and TaskManager's. Parked like the check
@@ -3260,7 +3340,7 @@ export class EnsembleEngine {
 
   /** Bind the winner session to the pinned Workflow version and submit its exact-clean snapshot once. */
   private async runWorkflowHandoff(
-    run: RunnableEnsembleRun,
+    { run, retryHandoffBindingId }: RunState,
     handoff: EnsembleWorkflowHandoff,
     sessionId: string | null,
     snapshotSha: string,
@@ -3269,6 +3349,17 @@ export class EnsembleEngine {
   ): Promise<{ ok: boolean; detail?: string }> {
     const deps = this.finalize!;
     const now = this.now();
+    const explicitRetry = retryHandoffBindingId !== undefined && retryHandoffBindingId === handoff.bindingId;
+    const sourceKey = externalSourceKey({ kind: "ensemble", sourceId: run.id, resultId }, handoff.workflowVersionId);
+    // A lost Live receipt can outlive the active binding, even on the first attempt.
+    if ((handoff.deliveryMode === "live" || handoff.restoreRetryRequired)
+        && handoff.bindingId && handoff.sourceKey === sourceKey && handoff.expectedHeadSha === snapshotSha) {
+      const receipt = deps.workflow?.acceptedReceipt(handoff.bindingId, sourceKey, snapshotSha);
+      if (receipt) return this.recordWorkflowReceipt(run.id, handoff, receipt);
+    }
+    if (handoff.restoreRetryRequired && !explicitRetry) {
+      return { ok: false, detail: handoff.error ?? "Retry finalization or skip the workflow handoff." };
+    }
     if (!deps.workflow) {
       this.store.setWorkflowHandoff(run.id, { ...handoff, state: "failed", error: "no workflow handoff boundary is available in this build" }, now);
       return { ok: false, detail: "no workflow handoff boundary is available" };
@@ -3278,7 +3369,6 @@ export class EnsembleEngine {
       // finalizing-run wake resumes this once its session appears.
       return { ok: false, detail: "waiting for the selected result's session before binding a workflow" };
     }
-    const sourceKey = `ensemble:${run.id}:result:${resultId}:workflow:${handoff.workflowVersionId}`;
     let bindingId = handoff.bindingId;
     if (bindingId === null) {
       this.store.setWorkflowHandoff(run.id, { ...handoff, state: "binding", sourceKey, expectedHeadSha: snapshotSha, error: null }, now);
@@ -3292,29 +3382,65 @@ export class EnsembleEngine {
       bindingId = bound.bindingId;
       this.store.setWorkflowHandoff(run.id, { ...handoff, state: "binding", sourceKey, expectedHeadSha: snapshotSha, bindingId, error: null }, this.now());
     }
-    const submitted = await deps.workflow.submit({ bindingId, sourceId: run.id, resultId, expectedHeadSha: snapshotSha });
+    const preview = handoff.deliveryMode === "preview" && handoff.triggerMode === "manual";
+    const resumePreview = preview && handoff.previewResumePending === true;
+    const retryFailedCapture = explicitRetry || resumePreview;
+    const pending = { ...handoff, sourceKey, expectedHeadSha: snapshotSha, bindingId };
+    const guidance = "Save new work outside the checkout before choosing Retry finalization, or choose Skip workflow handoff.";
+    if (retryFailedCapture) {
+      // Consume this attempt before Workflow can resume the reservation. A crash can
+      // leave it in capture_interrupted, which must not grant the next wake a reset.
+      pending.restoreRetryRequired = true;
+      pending.previewResumePending = false;
+      this.store.setWorkflowHandoff(run.id, {
+        ...pending, state: "failed", error: `Workflow recapture is unconfirmed. ${guidance}`,
+      }, this.now());
+    }
+    const submitted = await deps.workflow.submit({
+      bindingId, winnerSessionId: sessionId, sourceId: run.id, resultId, expectedHeadSha: snapshotSha, retryFailedCapture,
+    });
     if (!submitted.ok) {
+      if (submitted.reason === "stale_capture" || (handoff.deliveryMode === "live" && submitted.reason === "unavailable")
+          || (resumePreview && submitted.reason === "mismatch")) {
+        const detail = boundedText(`${guidance} ${submitted.detail}`, ENSEMBLE_LIMITS.errorText);
+        this.store.setWorkflowHandoff(run.id, { ...pending, state: "failed", restoreRetryRequired: true, error: detail }, this.now());
+        return { ok: false, detail };
+      }
       if (submitted.reason === "mismatch") {
-        // HEAD drifted or the tree is dirty: restore the SAME winner exactly and resume the SAME
-        // submission next pass - never a second binding, run, or round.
-        await deps.restoreWinner({ sessionId, snapshotSha, ref }).catch(() => undefined);
+        // Persist the hold before waiting on the pane so it also survives interrupted resets.
+        this.store.setWorkflowHandoff(run.id, {
+          ...pending, state: "failed", restoreRetryRequired: true,
+          error: "Snapshot restoration is unconfirmed. Save any new work before retrying finalization or skip the workflow handoff.",
+        }, this.now());
+        const restored = await deps.restoreWinner({ sessionId, snapshotSha, ref, retryBindingId: bindingId });
+        const resumeOnWake = restored.ok && preview;
+        const detail = !restored.ok
+          ? `Could not restore the selected snapshot. ${restored.detail} Retry finalization.`
+          : resumeOnWake
+            ? "The winner's snapshot was restored. Preview will resubmit automatically."
+            : "The winner drifted during capture. Its snapshot was restored. Retry finalization.";
         this.store.setWorkflowHandoff(
           run.id,
-          { ...handoff, state: "binding", sourceKey, expectedHeadSha: snapshotSha, bindingId, error: "the winner drifted from its snapshot; restored, will resubmit" },
+          { ...pending, state: restored.ok ? "binding" : "failed", restoreRetryRequired: !resumeOnWake,
+            previewResumePending: resumeOnWake, error: detail },
           this.now(),
         );
-        return { ok: false, detail: "the winner drifted from its snapshot during capture; restored and will resubmit" };
+        return { ok: false, detail };
       }
       const state: EnsembleWorkflowHandoff["state"] = submitted.reason === "conflict" ? "conflict" : "failed";
-      this.store.setWorkflowHandoff(run.id, { ...handoff, state, sourceKey, expectedHeadSha: snapshotSha, bindingId, error: submitted.detail }, this.now());
+      this.store.setWorkflowHandoff(run.id, { ...pending, state, error: submitted.detail }, this.now());
       return { ok: false, detail: submitted.detail };
     }
+    return this.recordWorkflowReceipt(run.id, pending, submitted);
+  }
+
+  private recordWorkflowReceipt(runId: string, handoff: EnsembleWorkflowHandoff, receipt: { runId: string; submissionId: string }) {
     this.store.setWorkflowHandoff(
-      run.id,
-      { ...handoff, state: "submitted", sourceKey, expectedHeadSha: snapshotSha, bindingId, runId: submitted.runId, submissionId: submitted.submissionId, error: null },
+      runId,
+      { ...handoff, state: "submitted", restoreRetryRequired: false, runId: receipt.runId, submissionId: receipt.submissionId, error: null },
       this.now(),
     );
-    this.event(run.id, "workflow_handoff_submitted", { workflowRunId: submitted.runId }, `workflow_handoff_submitted:${run.id}:${submitted.runId}`);
+    this.event(runId, "workflow_handoff_submitted", { workflowRunId: receipt.runId }, `workflow_handoff_submitted:${runId}:${receipt.runId}`);
     return { ok: true };
   }
 
@@ -3420,6 +3546,7 @@ export class EnsembleEngine {
     outcome: Extract<EnsembleOutcome, { kind: "no_consensus" | "retained" }>,
     now: number,
   ): Promise<"published"> {
+    using _operation = liveRun.track();
     const run = state.run;
     for (const member of state.members) {
       if (member.status === "submitted" || member.status === "reviewing") {

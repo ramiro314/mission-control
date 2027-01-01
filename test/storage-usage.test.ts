@@ -10,7 +10,7 @@ import type { DiskUsageListing, StorageUsageDeps, WalkListing } from "../src/ser
 import type { QueueManager } from "../src/server/queue.ts";
 import type { ReviewManager } from "../src/server/reviews.ts";
 import type { TaskManager } from "../src/server/tasks.ts";
-import type { StorageHealth, StorageVolume } from "../src/shared/storage-health.ts";
+import { MEASURED_STORAGE_CATEGORY_IDS, StorageUsageSchema, type StorageHealth, type StorageVolume } from "../src/shared/storage-health.ts";
 import { databaseBackupStatusFrom } from "../src/shared/database-backups.ts";
 import type { StorageAlertState, StorageLimitsConfig } from "../src/shared/storage-limits.ts";
 import { DEFAULT_STORAGE_LIMITS_CONFIG, storageAlertStateFrom } from "../src/shared/storage-limits.ts";
@@ -24,9 +24,12 @@ import { deferred } from "./helpers/deferred.ts";
 
 const stateHome = tempDir("mission-storage-usage-");
 process.env.MISSION_HOME = stateHome;
-after(() => rmSync(stateHome, { recursive: true, force: true }));
+after(() => {
+  closeDb();
+  rmSync(stateHome, { recursive: true, force: true });
+});
 
-const { getAppConfig, openDb, setAppConfig } = await import("../src/server/db.ts");
+const { closeDb, getAppConfig, openDb, setAppConfig } = await import("../src/server/db.ts");
 const { APP_CONFIG_ENTRIES } = await import("../src/shared/app-config-entries.ts");
 const { Registry } = await import("../src/server/registry.ts");
 const { buildApp } = await import("../src/server/routes.ts");
@@ -1690,6 +1693,63 @@ for (const written of ["harness.db", "root-file"]) {
       assert.equal(monitor.usage().measuredAt, null);
       assert.equal(row.detail.adopted, false);
       assert.equal(store.readRetainedWalk(), null);
+    }
+  });
+}
+
+const touch = (name: string) => `touch "$root/${name}"`;
+const grow = (name: string) => `dd if=/dev/zero bs=1024 count=64 >> "$root/${name}" 2>/dev/null`;
+const empty = (name: string) => `: > "$root/${name}"`;
+for (const {written, keeps, after} of [
+  {written: "harness.db is written in place (touch)", keeps: true, after: [touch("harness.db")]},
+  // du read the database at its opening size: the walked remainder sits at the low end of the range.
+  {written: "harness.db is written in place (append)", keeps: true, after: [grow("harness.db")]},
+  // ...or at the high end, when the database shrinks after du read it.
+  {written: "harness.db is truncated after du", keeps: true, after: [empty("harness.db")]},
+  {written: "root-file is written in place (touch)", keeps: false, after: [touch("root-file")]},
+  // The database's allowance does not absorb another file's change: below the low end...
+  {written: "harness.db and root-file both grow after du", keeps: false, after: [grow("harness.db"), grow("root-file")]},
+  // ...or above the high end.
+  {written: "harness.db and root-file are both truncated after du", keeps: false, after: [empty("harness.db"), empty("root-file")]},
+]) {
+  test(`a plain walk after a shrink ${keeps ? "keeps" : "rejects"} its newer total when ${written}`, async t => {
+    const root = tempDir("ledger-shrink-in-place-write-");
+    writeFileSync(join(root, "shrinking"), Buffer.alloc(1024 * 1024, 1));
+    writeFileSync(join(root, "root-file"), Buffer.alloc(64 * 1024, 1));
+    writeFileSync(join(root, "harness.db"), Buffer.alloc(64 * 1024, 1));
+    const db = openDb();
+    db.exec("DELETE FROM storage_reconciles; DELETE FROM storage_units; DELETE FROM storage_ledger_adoption; DELETE FROM storage_retained_walk");
+    const store = new StorageLedgerStore(db);
+    let now = 1000;
+    const monitor = new StorageUsageMonitor({root, ledgerEnabled: true, now: () => now, onChange() {}, store});
+    await monitor.measure();
+    const before = monitor.usage();
+    const bin = tempDir("ledger-shrink-in-place-write-bin-");
+    const {executableLocator} = await import("../src/server/executables/locator.ts");
+    const resolve = executableLocator.resolveCommand.bind(executableLocator);
+    t.mock.method(executableLocator, "resolveCommand", (cmd: string) =>
+      resolve(cmd, {env: {...process.env, PATH: bin + ":" + process.env.PATH}}));
+    // The shrink lands after the opening inventory and before du; the write lands after du,
+    // before the closing inventory, as a checkpoint after the walk's own commit can.
+    writeFileSync(join(bin, "du"), [
+      "#!/bin/sh", "set -e", "for root do :; done",
+      ': > "$root/shrinking"', '/usr/bin/du "$@"',
+      ...after,
+    ].join("\n"), {mode: 0o755});
+    now = 2000;
+    await monitor.measure();
+    const row = store.latestReconcile()!;
+    assert.equal(row.outcome, "complete");
+    assert.equal(monitor.usage().error, null);
+    if (keeps) {
+      assert.ok(row.walkedBytes! < before.totalBytes!);
+      assert.equal(monitor.usage().totalBytes, row.walkedBytes);
+      assert.equal(monitor.usage().updatedAt, 2000);
+    } else {
+      // Any other root file may have been linked or renamed away and back during du, and its
+      // size change is not one du's remainder can be checked against.
+      assert.equal(monitor.usage().totalBytes, before.totalBytes);
+      assert.equal(monitor.usage().updatedAt, before.updatedAt);
     }
   });
 }
@@ -4981,4 +5041,75 @@ test("incomplete slot walks preserve a full-walk charge through restart and veri
       assert.equal(live.slotBytes(path), expected);
     }
   }
+});
+
+test("turning worktree evidence cleanup on and off re-splits the saved measurement without a walk, however it is held", async () => {
+  const db = openDb();
+  const store = new StorageLedgerStore(db);
+  const directories = new Map([["", 1000], ["worktree-ignored-evidence", 300], ["worktree-holding", 200], ["workflow-repositories", 100],
+    ["workflow-evidence", 50], ["uploads", 90]]);
+  for (const held of ["adopted", "retained", "walk-only"] as const) {
+    db.exec("DELETE FROM storage_reconciles; DELETE FROM storage_units; DELETE FROM storage_ledger_update; DELETE FROM storage_ledger_adoption; DELETE FROM storage_retained_walk");
+    const ledgerEnabled = held !== "walk-only";
+    let expanded = false;
+    let walks = 0;
+    const deps = {root: ROOT, store, onChange() {}, ledgerEnabled, expandedCategories: () => expanded,
+      fileBytes: (path: string) => path.endsWith("/harness.db") ? 200 : null,
+      rootFiles: async () => new Map([["", 10], ["harness.db", 200], ["daemon.log", 50]]),
+      listDirectories: async (): Promise<WalkListing> => {
+        walks++;
+        const listing = {directories, partial: null};
+        // A retained walk's root files cannot be told apart, so the ledger keeps the walk whole.
+        return held === "retained" ? {...listing, kind: "pending", resolve: () => totalOnly(listing)} : fixtureListing(listing);
+      }};
+    const monitor = new StorageUsageMonitor(deps);
+    await monitor.measure();
+    const legacy = monitor.usage();
+    assert.deepEqual(legacy.categories.map(({id}) => id), [...MEASURED_STORAGE_CATEGORY_IDS]);
+    assert.equal("otherEntries" in legacy, false, "off, the payload is the original one");
+
+    expanded = true;
+    const shown = monitor.usage();
+    const size = (id: string) => shown.categories.find((category) => category.id === id)?.bytes;
+    assert.equal(size("removed-worktrees"), 500, held);
+    assert.equal(size("evidence"), 150);
+    assert.equal(shown.otherEntries?.find(({key}) => key === "uploads")?.bytes, 90);
+    assert.equal(shown.otherEntries?.find(({key}) => key === "daemon.log")?.bytes, held === "retained" ? undefined : 50);
+    assert.equal(shown.otherEntries?.reduce((sum, {bytes}) => sum + bytes, 0), size("other"));
+    assert.equal(shown.categories.reduce((sum, {bytes}) => sum + bytes, 0), shown.totalBytes);
+    assert.equal(StorageUsageSchema.safeParse(shown).success, true);
+
+    // Saved while it is on, a retained walk still names only the categories an older daemon reads.
+    await monitor.measure();
+    const saved = db.prepare("SELECT * FROM storage_retained_walk").all() as Array<Record<string, unknown>>;
+    assert.equal(saved.length, held === "retained" ? 1 : 0);
+    for (const row of saved) {
+      const json = Object.values(row).find((value): value is string => typeof value === "string" && value.startsWith("{"))!;
+      const measurement = JSON.parse(json) as {categories: Array<{id: string}>};
+      assert.deepEqual(measurement.categories.map(({id}) => id), [...MEASURED_STORAGE_CATEGORY_IDS]);
+      assert.equal("otherBytes" in measurement, false);
+    }
+    // The next daemon opens what was saved and works out the same split.
+    const reopened = new StorageUsageMonitor(deps).usage();
+    if (ledgerEnabled) assert.equal(reopened.categories.find(({id}) => id === "removed-worktrees")?.bytes, 500);
+
+    expanded = false;
+    assert.deepEqual(monitor.usage().categories, legacy.categories);
+    assert.equal(walks, 2);
+  }
+});
+
+test("a retained walk saved by an older daemon opens with the new categories at zero until the next walk", () => {
+  const store = new StorageLedgerStore(openDb());
+  store.saveRetainedWalk({
+    totalBytes: 900, measuredAt: 10, durationMs: 1, partial: null, pools: [], slotBytes: new Map(),
+    categories: MEASURED_STORAGE_CATEGORY_IDS.map((id) => ({id, bytes: id === "other" ? 600 : id === "evidence" ? 300 : 0})),
+  }, 10);
+  const usage = new StorageUsageMonitor({root: ROOT, store, ledgerEnabled: true, onChange() {}, expandedCategories: () => true}).usage();
+  const size = (id: string) => usage.categories.find((category) => category.id === id)?.bytes;
+  assert.equal(usage.totalBytes, 900);
+  assert.equal(size("removed-worktrees"), 0);
+  assert.equal(size("evidence"), 300);
+  assert.equal(size("other"), 600);
+  assert.deepEqual(usage.otherEntries, []);
 });

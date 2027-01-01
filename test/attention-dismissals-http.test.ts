@@ -33,19 +33,23 @@ const raw = new DatabaseSync(join(home, "harness.db"));
 raw.exec("PRAGMA user_version = 22;");
 raw.close();
 
-const { openDb, CURRENT_DATABASE_SCHEMA_VERSION } = await import("../src/server/db.ts");
+const { closeDb, openDb, CURRENT_DATABASE_SCHEMA_VERSION } = await import("../src/server/db.ts");
 const { Registry } = await import("../src/server/registry.ts");
 const { buildApp } = await import("../src/server/routes.ts");
 const store = await import("../src/server/attention-dismissals.ts");
 const { ATTENTION_DISMISSAL_LIMITS, DismissAttentionItemsSchema } = await import("../src/shared/protocol.ts");
 
-after(() => rmSync(home, { recursive: true, force: true }));
+after(() => {
+  closeDb();
+  rmSync(home, { recursive: true, force: true });
+});
 
-function setup() {
+function setup(caseOccurrence?: (itemId: string) => string | undefined) {
   const registry = new Registry();
   const events: ServerEvent[] = [];
   registry.subscribe((event) => events.push(event));
   const app = buildApp({
+    ...(caseOccurrence && { worktreeSweep: { caseOccurrence } as import("../src/server/worktrees/automatic-cleanup.ts").WorktreeSweep }),
     registry,
     reviews: {} as unknown as ReviewManager,
     tasks: {} as unknown as TaskManager,
@@ -233,6 +237,16 @@ test("one request is bounded: the largest request is stored whole, one key more 
   assert.equal(events.length, before, "nothing announced");
 });
 
+test("only workflow-run dismissals accept occurrences longer than 64 characters, up to 2048", () => {
+  for (const [itemId, limit] of [["review:r-1", 64], ["workflow-run:", 64], ["workflow-run:run-1:stop", 64], ["workflow-run:run-1", 2048]] as const) {
+    const accepts = (length: number) => DismissAttentionItemsSchema.safeParse({
+      items: [{ itemId, occurrence: "x".repeat(length), basis: 0 }],
+    }).success;
+    assert.equal(accepts(limit), true, itemId);
+    assert.equal(accepts(limit + 1), false, itemId);
+  }
+});
+
 test("the request schema refuses an oversized array without parsing its elements", () => {
   // GHSA-mrhx-c7xc-m3w5: Zod 3 parsed every element of a `z.array` - one issue per bad one -
   // before its length check. From Zod 4.6.6 the `.max()` runs first, so an oversized request of
@@ -299,4 +313,54 @@ test("a dismissal never expires and is never pruned, however many pile up or how
   const columns = (openDb().prepare("PRAGMA table_info(attention_dismissals)").all() as { name: string }[])
     .map((column) => column.name);
   assert.deepEqual(columns, ["revision", "item_id", "occurrence", "dismissed_at"]);
+});
+
+test("cleanup dismissal and reopen reject stale windows, changed cases, and forged bases atomically", async () => {
+  clear();
+  const itemId = "cleanup-case:stable";
+  const occurrence = "a".repeat(64);
+  let live: string | undefined = occurrence;
+  const { call } = setup(id => id === itemId ? live : undefined);
+  const item = { itemId, occurrence, basis: 0 };
+  const send = (items: unknown[]) => call("POST", { items });
+  assert.equal((await send([item, { ...item, itemId: "cleanup-case:missing" }])).status, 409);
+  assert.deepEqual(store.listAttentionDismissals(), []);
+  assert.equal((await send([item])).status, 200);
+  const basis = store.listAttentionDismissals()[0]!.revision;
+  const reopen = { ...item, basis, occurrence: "reopened", reopen: occurrence };
+  assert.equal((await send([reopen])).status, 200);
+  const cleared = store.listAttentionDismissals()[0]!;
+  assert.ok(cleared.revision > basis);
+  assert.equal(cleared.occurrence, "reopened");
+  assert.equal((await send([{ ...item, basis }])).status, 409);
+  assert.equal((await send([{ ...item, basis: cleared.revision + 1 }])).status, 409);
+  live = "b".repeat(64);
+  assert.equal((await send([{ ...item, basis: cleared.revision }])).status, 409);
+  live = undefined;
+  assert.equal((await send([{ ...item, basis: cleared.revision }])).status, 409);
+  assert.deepEqual(store.listAttentionDismissals(), [cleared]);
+});
+
+test("cleanup rejects duplicate IDs, mismatched reopen and repeat reopen without writing or emitting", async () => {
+  clear();
+  const item = { itemId: "cleanup-case:review", occurrence: "a".repeat(64), basis: 0 };
+  const { call, events } = setup(id => id === item.itemId ? item.occurrence : undefined);
+  const reject = async (items: unknown[]) => {
+    const before = store.listAttentionDismissals();
+    const changes = () => events.filter(event => event.type === "attention_dismissals_changed").length;
+    const count = changes();
+    assert.equal((await call("POST", { items })).status, 409);
+    assert.deepEqual(store.listAttentionDismissals(), before);
+    assert.equal(changes(), count);
+  };
+  await reject([item, item]);
+  assert.equal((await call("POST", { items: [item] })).status, 200);
+  const basis = store.listAttentionDismissals()[0]!.revision;
+  const reopen = { itemId: item.itemId, occurrence: "reopened", reopen: item.occurrence, basis };
+  await reject([{ ...reopen, reopen: "b".repeat(64) }]);
+  await reject([reopen, reopen]);
+  assert.equal((await call("POST", { items: [reopen] })).status, 200);
+  const cleared = store.listAttentionDismissals()[0]!;
+  assert.equal(cleared.occurrence, "reopened");
+  await reject([{ ...reopen, basis: cleared.revision }]);
 });

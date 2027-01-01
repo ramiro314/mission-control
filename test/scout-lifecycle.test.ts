@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { rename } from "node:fs/promises";
 import { join } from "node:path";
 import { seedGitRepo } from "./helpers/git-fixture.ts";
 import test, { after, beforeEach } from "node:test";
@@ -47,14 +48,16 @@ const { LegacyTreehouseService } = await import("../src/server/worktrees/legacy-
 const { ArchiveManager } = await import("../src/server/archives/manager.ts");
 const { RegistryArchiveTaskGateway } = await import("../src/server/archives/task-gateway.ts");
 const { collectScoutPromptTrail } = await import("../src/server/scouts/prompt-collector.ts");
+const { scoutRepoSlots } = await import("../src/server/scouts/repos.ts");
 const { ArchiveCaptureStore, clearArchiveCaptureJobs } = await import("../src/server/archives/capture-store.ts");
 const { captureArchive } = await import("../src/server/archives/capture.ts");
 const { clearArchiveTables } = await import("../src/server/archives/store.ts");
-const { openDb } = await import("../src/server/db.ts");
+const { closeDb, getTask, openDb, upsertTask } = await import("../src/server/db.ts");
 
 const db = openDb();
 after(() => {
   delete process.env.HERDR_BIN;
+  closeDb();
   rmSync(home, { recursive: true, force: true });
 });
 beforeEach(() => {
@@ -103,8 +106,10 @@ interface Harness {
 }
 
 function harness(options: {
+  captureStore?: InstanceType<typeof ArchiveCaptureStore>;
   afterSubmissionAttribution?: (subject: ArchiveSubject) => Promise<void>;
   promptCollector?: typeof collectScoutPromptTrail;
+  rename?: typeof rename;
 } = {}): Harness {
   const registry = new Registry();
   const library = mkdirp(join(home, `library-${++seq}`));
@@ -553,6 +558,39 @@ test("reclaiming an unarchived scout publishes what it wrote before the tree goe
   assert.equal(jobs.length, 1);
   assert.equal(jobs[0]!.status, "published");
   assert.equal(jobs[0]!.captureStatus, "complete", "the report it had written was recovered");
+});
+
+test("deleting a SQLite-only failed scout waits for its unsubmitted recovery job", async () => {
+  let failPublication = true;
+  const h = harness({ rename: async (from, to) => {
+    if (failPublication) throw new Error("archive library unavailable");
+    await rename(from, to);
+  } });
+  const { repoRoot, worktreePath } = makeWorktree({ "docs/reports/resume/report.html": validReportHtml() });
+  const task = mkScout({ repoRoot, status: "failed" });
+  upsertTask(task);
+  const store = new ArchiveCaptureStore(db);
+  const job = store.reserve({
+    kind: "scout", taskId: task.id, sessionId: null, episodeId: null,
+    producerId: h.scouts.producer.id, title: task.title, question: task.intent,
+    origin: { agent: task.agent, model: null, source: "manual" },
+    // The ledger remembers the source even after the task no longer tracks a checkout.
+    repos: scoutRepoSlots({ ...task, worktreePath }),
+  });
+  assert.equal(job.submission, null);
+  assert.equal(h.registry.getTask(task.id), undefined);
+
+  const refused = await h.tasks.remove(task.id);
+  assert.equal(refused.ok, false);
+  assert.match(refused.error ?? "", /archive library unavailable/);
+  assert.ok(getTask(task.id), "failed recovery keeps the task available for retry");
+  assert.equal(h.registry.getTask(task.id), undefined);
+
+  failPublication = false;
+  assert.deepEqual(await h.tasks.remove(task.id), { ok: true });
+  assert.equal(getTask(task.id), undefined);
+  assert.equal(store.get(job.operationKey)?.status, "published");
+  assert.equal(store.get(job.operationKey)?.captureStatus, "complete");
 });
 
 test("cancelling a scout that wrote nothing publishes an honest partial, never a claim", async () => {
@@ -1192,6 +1230,53 @@ test("the daemon derives the archive's identity - a submission carries none of i
 // Restart recovery
 // ---------------------------------------------------------------------------
 
+test("restart capture cannot bind stale digests to a same-path correction", async t => {
+  const { matchingSubmission, submissionDetails } = await import("../src/server/archives/submission-recovery.ts");
+  const store = new ArchiveCaptureStore(db, () => 1234567890000);
+  let publications = 0;
+  const h = harness({ captureStore: store, rename: async () => {
+    publications++;
+    throw new Error("fixture publication failure");
+  } });
+  const reportPath = "docs/reports/resume/report.html";
+  const original = validReportHtml("first");
+  const corrected = validReportHtml("fixed");
+  const tree = makeWorktree({ [reportPath]: original });
+  const task = mkScout({ ...tree, status: "failed" });
+  h.registry.upsertTask(task);
+  const subject = new RegistryArchiveTaskGateway(h.registry).subjectForTask(task.id, "scout")!;
+  const { operationKey } = store.reserve({ ...subject, kind: "scout", producerId: h.scouts.producer.id });
+  const repoSlot = subject.repos[0]!.slot;
+  const submission = { reportPath, summary: "Answer", tags: [], supporting: [], files: [{ repoSlot, path: reportPath }] };
+  store.recordSubmission(operationKey, submission);
+
+  // A correction arrives after staging, with identical metadata and in the same millisecond.
+  const remember = store.rememberDigests.bind(store);
+  t.mock.method(store, "rememberDigests", (...args: Parameters<typeof remember>) => {
+    writeFileSync(join(tree.worktreePath, reportPath), corrected);
+    store.recordSubmission(operationKey, submission);
+    return remember(...args);
+  }, { times: 1 });
+  await h.scouts.recoverJobs();
+  const pending = store.get(operationKey)!;
+  assert.equal(pending.submittedDigests, null);
+  assert.equal(pending.status, "submitted");
+  assert.equal(publications, 0);
+
+  await h.scouts.recoverJobs();
+  const failed = store.get(operationKey)!;
+  assert.equal(publications, 1);
+  assert.ok(failed.submittedDigests);
+  assert.ok(store.holdUnavailable(failed));
+  const held = store.get(operationKey)!;
+  const accepts = (html: string) => matchingSubmission(held, {
+    fingerprint: submissionDetails(held)!.fingerprint, originalConfirmed: true,
+    files: [{ name: repoSlot + "/" + reportPath, data: Buffer.from(html).toString("base64") }],
+  });
+  assert.equal(accepts(original), false);
+  assert.equal(accepts(corrected), true);
+});
+
 test("restart recovery waits only for a live scout with no durable submission", async () => {
   const h = harness();
   const store = new ArchiveCaptureStore(db);
@@ -1249,3 +1334,40 @@ test("restart recovery waits only for a live scout with no durable submission", 
 function escape(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
+
+test("cleanup preserves an evicted scout's prompt trail without admitting a live capture", () => {
+  const h = harness();
+  const task = mkScout({ status: "failed", sessionId: null });
+  upsertTask(task);
+  const gateway = new RegistryArchiveTaskGateway(h.registry);
+  assert.equal(h.registry.getTask(task.id), undefined);
+  assert.equal(gateway.subjectForTask(task.id, "scout"), null);
+  const subject = gateway.subjectForTask(task.id, "scout", "cleanup");
+  assert.ok(subject);
+  assert.deepEqual(gateway.scoutPromptTrailFor(subject)?.entries[0], {
+    kind: "initial", text: task.intent, at: null,
+  });
+  assert.equal(h.registry.getTask(task.id), undefined);
+});
+
+test("deleting an aged-out assigned scout cannot archive later work in its former session", async () => {
+  const h = harness();
+  const tree = makeWorktree();
+  const task = mkScout({ status: "failed", repoRoot: tree.repoRoot, updatedAt: 1 });
+  const session = bindSession(h, task, tree.worktreePath);
+
+  for (let index = 0; index <= 50; index++) {
+    h.registry.upsertTask(baseTask({ id: `newer-outcome-${index}`, status: "done", updatedAt: Date.now() }));
+  }
+  assert.equal(h.registry.getTask(task.id), undefined);
+  assert.equal(getTask(task.id)?.sessionId, session.id);
+
+  // Nobody assigned another task to this session. The operator used it for unrelated work
+  // after the scout stopped, so the old task still carries its session id.
+  const reportDir = mkdirp(join(tree.worktreePath, "docs/reports/later"));
+  writeFileSync(join(reportDir, "report.html"), validReportHtml());
+
+  assert.deepEqual(await h.tasks.remove(task.id), { ok: true });
+  assert.equal(getTask(task.id), undefined);
+  assert.deepEqual(new ArchiveCaptureStore(db).forTask(task.id), []);
+});

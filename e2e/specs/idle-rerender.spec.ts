@@ -187,6 +187,31 @@ async function historySettled(daemon: DaemonHandle): Promise<void> {
 }
 
 /**
+ * Waits until the daemon's first storage measurement has finished.
+ *
+ * A fresh daemon's storage ledger settles its pending units over its first minute and runs its
+ * first reconcile about two minutes in, and each step publishes a `storage_health` that moved,
+ * which App answers by re-rendering. On a slow runner the window below opened in the middle of
+ * that, as it does for History above: startup work that really changes what the daemon
+ * reports, not an idle re-render. So the window opens once the first measurement is in and the
+ * storage view reads the same twice running. The automatic worktree cleanup's first sweep,
+ * about a minute in, is over by then too.
+ */
+async function storageSettled(daemon: DaemonHandle): Promise<void> {
+  type View = { health: { usage: { measuredAt: number | null; measuring: boolean; tracking?: { pendingUnits: number } } } };
+  let previous = "";
+  await expect.poll(async () => {
+    const { health } = await api<View>(daemon, "/api/storage");
+    const current = JSON.stringify(health);
+    const { usage } = health;
+    const settled = usage.measuredAt !== null && !usage.measuring && (usage.tracking?.pendingUnits ?? 0) === 0 &&
+      current === previous;
+    previous = current;
+    return settled;
+  }, { timeout: 180_000, intervals: [2_000], message: "the daemon's first storage measurement should finish" }).toBe(true);
+}
+
+/**
  * Renders per component across an idle window, after proving the track is being read at
  * all - a React upgrade that moved it would otherwise pass these tests vacuously.
  *
@@ -196,6 +221,7 @@ async function idleWindow(page: Page, daemon: DaemonHandle, mustHaveRendered: st
   // Every hook's first read has landed by now.
   await page.waitForTimeout(6_000);
   await historySettled(daemon);
+  await storageSettled(daemon);
   expect(
     (await renders(page))[mustHaveRendered] ?? 0,
     `React's component track should have reported ${mustHaveRendered}'s first renders`,
@@ -210,7 +236,7 @@ async function idleWindow(page: Page, daemon: DaemonHandle, mustHaveRendered: st
 }
 
 test("an idle dashboard does not re-render App", async ({ dashboard, daemon }) => {
-  test.setTimeout(240_000);
+  test.setTimeout(360_000);
   await idleSession(daemon);
   await api(daemon, "/api/ui/config", { layout: "board" }, "PUT");
   const dev = await startDevDashboard(daemon);
@@ -237,7 +263,7 @@ test("an idle dashboard does not re-render App", async ({ dashboard, daemon }) =
  * in thirty seconds before the fix: one per App render.
  */
 test("an idle conversation does not re-render its tool runs", async ({ dashboard, daemon }) => {
-  test.setTimeout(240_000);
+  test.setTimeout(360_000);
   await api(daemon, "/api/tasks", {
     repoRoot: daemon.repo,
     title: "ran some tools",

@@ -12,6 +12,7 @@ import { WORKFLOW_LIMITS } from "../src/shared/workflow.ts";
 import {
   renderEvidenceReadinessPacket,
   renderPrHandoff,
+  renderSessionAction,
   renderUnchangedEvidenceNudge,
   renderWorkflowFeedback,
 } from "../src/server/workflows/feedback.ts";
@@ -172,6 +173,23 @@ test("repair feedback is deterministic, graph ordered, intent preserving, and co
   assert.equal(first.payloadSha256.length, 64);
 });
 
+test("repair feedback reinforces escalating material or deep-corner-case findings without breaking resumption", () => {
+  const rendered = renderWorkflowFeedback({
+    workflowName: "Review",
+    version,
+    run,
+    submission,
+    attempts: [attempt("first", "first", "scope expanding suggestion")],
+  });
+  assert.match(
+    rendered.payload,
+    /Before implementing a judge or reviewer finding that would materially change how the feature works, significantly increase scope, complexity, or effort, or only guard against a deep corner case unlikely to surface in practice, ask the operator through `request_input` with options, tradeoffs, and your recommendation\./,
+  );
+  assert.ok(rendered.payload.endsWith("Make only changes supported by this packet, then verify the work."));
+  assert.doesNotMatch(rendered.payload, /signal completion/);
+  assert.match(rendered.payload, /do not ask the human to resubmit the workflow/);
+});
+
 test("Test Evidence repairs name the native channel that can satisfy the rejection", () => {
   const evidenceAttempt = attempt("evidence", "evidence", "The submitted proof is incomplete");
   evidenceAttempt.verdict = {
@@ -216,6 +234,7 @@ test("repair feedback caps fields and total bytes with a stable truncation notic
   });
   assert.ok(Buffer.byteLength(rendered.payload) <= WORKFLOW_LIMITS.feedbackPayloadBytes);
   assert.match(rendered.payload, /Preserve the user's explicit intent\./);
+  assert.match(rendered.payload, /ask the operator through `request_input` with options, tradeoffs, and your recommendation\./);
   assert.match(rendered.payload, /Do not push or open a pull request on your own initiative/);
   assert.match(rendered.payload, /Once this task's pull request exists, you may push to update it/);
   assert.doesNotMatch(rendered.payload, /already authorized you to commit the scoped work/);
@@ -279,15 +298,34 @@ test("a handoff on the session's own checkout names no repository and keeps its 
     workflowEvidence: false,
   });
   assert.doesNotMatch(rendered.payload, /Repository:/);
-  assert.match(rendered.payload, /get_pull_request_policy immediately before creating each PR/);
+  assert.match(rendered.payload, /Immediately before creating each PR, call Mission Control's `get_pull_request_policy`/);
   assert.match(rendered.payload, /-F draft=true/);
   assert.match(rendered.payload, /Only the human may promote/);
   assert.match(
     rendered.payload,
-    /Use the invoked pull-request skill to commit all reviewed work, push it, and open the pull request/,
+    /Use the invoked pull-request skill to commit all reviewed work, push it, and create or update the pull request/,
   );
   assert.doesNotMatch(rendered.payload, /submit_workflow_evidence/);
   assert.match(rendered.payload, /do not ask the human to resubmit the workflow/);
+});
+
+test("both publication handoffs disclose reduced coverage and retain the PR policy", () => {
+  const coverageNotice = "Reduced coverage · Command · build was skipped by the operator after round 2.";
+  const workflow = { workflowName: "Release review", workflowVersion: 3, runId: "run-1", repoRoot: "/work/beta" };
+  const explicit = renderPrHandoff({
+    ...workflow, originalGoal: "Prepare the release", skillCommand: "/pull-request",
+    workflowEvidence: true, coverageNotice,
+  });
+  const action = renderSessionAction({
+    origin: { ...workflow, kind: "run" }, actionName: "Pull Request", promptMarkdown: "Prepare the release",
+    skillCommand: "/pull-request", workflowEvidence: true, coverageNotice, completionKind: "pull_request",
+  });
+  assert.ok(action.ok);
+  for (const packet of [explicit, action]) {
+    assert.ok(packet.payload.includes(coverageNotice));
+    assert.match(packet.payload, /get_pull_request_policy/);
+    assert.match(packet.payload, /Repository: \/work\/beta/);
+  }
 });
 
 test("an evidence preflight packet names the criteria, their ids, and what contests one", () => {

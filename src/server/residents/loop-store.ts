@@ -1,7 +1,11 @@
-import { RESIDENT_LOOP_OFF_REFUSAL, isSystemResident, residentLoops, type ResidentPacingReceipt, type ResidentPacingRequest, type ResidentRun } from "@shared/residents.ts";
+import {
+  RESIDENT_LOOP_OFF_REFUSAL, isSystemResident, residentFallbackRequestId, residentLoops, residentReturnRequestId,
+  type ResidentPacingReceipt, type ResidentPacingRequest, type ResidentRun,
+} from "@shared/residents.ts";
 import type { TranscriptMessage } from "@shared/types.ts";
 import { residentWakeMarker } from "@shared/resident-turn.ts";
 import type { DelegatedConversation } from "../delegated-turns.ts";
+import type { SessionMessages } from "../harness/index.ts";
 import { openDb, sessionSpendSince } from "../db.ts";
 import { getResidentRun, inResidentTransaction } from "./store.ts";
 
@@ -235,6 +239,22 @@ export function claimResidentWake(id: string, trigger: "loop" | "run_now", offse
     return claimedIteration(id)!;
   });
 }
+/** Inspect a transcript already matched to the claim's native conversation. Recovery and presentation use the same evidence. */
+export function findResidentWakeTurn(row: ResidentIteration, expected: string, transcript: SessionMessages | null): TranscriptMessage | null {
+  if (!transcript || row.transcript_offset === null) return null;
+  let offset = row.transcript_offset;
+  try {
+    for (;;) {
+      const page = transcript.read.after(transcript.path, offset, 50);
+      const turn = page.messages.find(m => m.role === "user" && m.origin !== "remote" && m.id && m.text === expected
+        && m.ts >= row.claimed_at - 5_000 && m.ts <= row.claimed_at + RESIDENT_DAY_MS);
+      if (turn) return turn;
+      if (page.atEnd || page.end <= offset) return null;
+      offset = page.end;
+    }
+  } catch { return null; }
+}
+
 /** Syntax is never authorship: bind a confirmed delivery to one native turn in its conversation. */
 export function residentWakePresentation(message: TranscriptMessage, conversation?: DelegatedConversation | null): string | null {
   const marker = /^\[mission-resident:([A-Za-z0-9-]+):(\d+)\]\n/.exec(message.text ?? "");
@@ -246,32 +266,27 @@ export function residentWakePresentation(message: TranscriptMessage, conversatio
   const expected = residentWakeTextFor(row, run);
   if (message.text !== expected) return null;
   if (row.message_id === null) {
-    const transcript = conversation.transcript;
-    if (!transcript || row.transcript_offset === null) return null;
-    let offset = row.transcript_offset;
+    const turn = findResidentWakeTurn(row, expected, conversation.transcript);
+    if (!turn) return null;
     try {
-      for (;;) {
-        const page = transcript.read.after(transcript.path, offset, 50);
-        const turn = page.messages.find(m => m.role === "user" && m.text === expected && m.ts >= row.claimed_at - 5_000 && m.ts <= row.claimed_at + RESIDENT_DAY_MS);
-        if (turn) {
-          openDb().prepare("UPDATE resident_iterations SET message_id = ?, message_ts = ? WHERE run_id = ? AND seq = ? AND message_id IS NULL")
-            .run(turn.id, turn.ts, row.run_id, row.seq);
-          row.message_id = turn.id; row.message_ts = turn.ts;
-          break;
-        }
-        if (page.atEnd || page.end <= offset) return null;
-        offset = page.end;
-      }
+      openDb().prepare("UPDATE resident_iterations SET message_id = ?, message_ts = ? WHERE run_id = ? AND seq = ? AND message_id IS NULL")
+        .run(turn.id, turn.ts, row.run_id, row.seq);
     } catch { return null; }
+    row.message_id = turn.id;
+    row.message_ts = turn.ts;
   }
   // Everything after the marker line: the loop prompt, and any restated standing task before it.
   return row.message_id === message.id && row.message_ts === message.ts
     ? expected.slice(residentWakeMarker(row.run_id, row.seq).length + 1) : null;
 }
-export function settleResidentClaim(row: ResidentIteration, delivery: "sent" | "released" | "unconfirmed", at: number): void {
+export function settleResidentClaim(row: ResidentIteration, delivery: "sent" | "released" | "unconfirmed", at: number,
+  { retryAt = at + 1000, recoveredTurn }: { retryAt?: number; recoveredTurn?: Pick<TranscriptMessage, "id" | "ts"> } = {}): void {
   inResidentTransaction(() => {
-    const changed = openDb().prepare(`UPDATE resident_iterations SET delivery = ?, sent_at = ?
-      WHERE run_id = ? AND seq = ? AND delivery = 'claimed'`).run(delivery, delivery === "sent" ? at : null, row.run_id, row.seq);
+    // On recovery pin the confirming turn in the same write, before any later reader could bind a copy.
+    const turn = delivery === "sent" ? recoveredTurn : undefined;
+    const changed = openDb().prepare(`UPDATE resident_iterations SET delivery = ?, sent_at = ?, message_id = ?, message_ts = ?
+      WHERE run_id = ? AND seq = ? AND delivery = 'claimed'`)
+      .run(delivery, delivery === "sent" ? at : null, turn?.id ?? null, turn?.ts ?? null, row.run_id, row.seq);
     if (!changed.changes) return;
     // Only a delivered restatement settles what it restated. A released one was never sent, and
     // an unconfirmed one may not have been, so the next wake restates again rather than risk none.
@@ -281,7 +296,7 @@ export function settleResidentClaim(row: ResidentIteration, delivery: "sent" | "
     if (delivery !== "released") openDb().prepare("UPDATE resident_runs SET iteration = iteration + 1 WHERE id = ?").run(row.run_id);
     if (delivery === "unconfirmed") pauseResident(row.run_id, "wake delivery unconfirmed");
     if (delivery === "released") openDb().prepare(`UPDATE resident_runs SET loop_state = 'waiting', next_wake_at = ?
-      WHERE id = ? AND ended_at IS NULL AND loop_state = 'working'`).run(at + 1000, row.run_id);
+      WHERE id = ? AND ended_at IS NULL AND loop_state = 'working'`).run(retryAt, row.run_id);
   });
 }
 export function pruneResidentLoop(at: number): void {
@@ -298,24 +313,44 @@ interface GuardrailRun { id: string; taskId: string; executionSlot: string }
 
 /**
  * The runs one resident's guardrails count together: this run, and each run a model-fallback move
- * replaced to reach it (`resident-fallback:<id>`, `resident-return:<id>`), back to the first one
- * that ended before `since`. A move between harnesses is the same standing task, so it neither
+ * replaced to reach it (`resident-fallback:<id>`, `resident-return:<id>`) with work in the window.
+ * A move between harnesses is the same standing task, so it neither
  * resets the iteration cap nor gives the resident a fresh spend cap. A Launch or Restart starts a
  * new chain, as it always has.
  */
 export function residentGuardrailRuns(run: ResidentRun, since: number): GuardrailRun[] {
-  const read = openDb().prepare("SELECT id, task_id, launch_request_id, execution_slot, ended_at FROM resident_runs WHERE id = ?");
+  const read = openDb().prepare(`SELECT id, task_id, launch_request_id, execution_slot, ended_at,
+    json_extract(handoff, '$.sourceId') AS source_id FROM resident_runs WHERE id = ?`);
   const out: GuardrailRun[] = [];
+  const legacyKeys: string[] = [];
   const seen = new Set<string>();
   let id: string | null = run.id;
-  while (id && !seen.has(id) && out.length < RESIDENT_MOVE_CHAIN_LIMIT) {
+  while (id && !seen.has(id) && seen.size < RESIDENT_MOVE_CHAIN_LIMIT) {
     seen.add(id);
-    const row = read.get(id) as { id: string; task_id: string; launch_request_id: string; execution_slot: string; ended_at: number | null } | undefined;
+    const row = read.get(id) as { id: string; task_id: string; launch_request_id: string; source_id: string | null; execution_slot: string; ended_at: number | null } | undefined;
     if (!row) break;
-    if (out.length > 0 && row.ended_at !== null && row.ended_at <= since) break;
-    out.push({ id: row.id, taskId: row.task_id, executionSlot: row.execution_slot });
+    // A live legacy sibling can outlast the predecessor's own accounting window.
+    legacyKeys.push(row.execution_slot === "fallback" ? residentReturnRequestId(row.id) : residentFallbackRequestId(row.id));
+    if (!out.length || row.ended_at === null || row.ended_at > since) {
+      out.push({ id: row.id, taskId: row.task_id, executionSlot: row.execution_slot });
+    }
     const prefix = RESIDENT_MOVE_PREFIXES.find((candidate) => row.launch_request_id.startsWith(candidate));
-    id = prefix ? row.launch_request_id.slice(prefix.length) : null;
+    // Retry keys identify the attempt. Follow the verified predecessor for
+    // current moves and retain the request-id path for pre-handoff rows.
+    id = row.source_id ?? (prefix ? row.launch_request_id.slice(prefix.length) : null);
+  }
+  // Count launched siblings once without spending traversal budget on retries.
+  // A legacy reservation may still be running after recovery. Its exact key
+  // and pinned revision are for accounting only and never authorize takeover.
+  if (out.length) {
+    const siblings = openDb().prepare(`SELECT id, task_id AS taskId, execution_slot AS executionSlot
+      FROM resident_runs WHERE launch_state = 'launched' AND (
+        (ended_at > ? AND json_extract(handoff, '$.settled') IS NULL
+          AND json_extract(handoff, '$.sourceId') IN (${out.map(() => "?").join(",")}))
+        OR (handoff IS NULL AND (ended_at IS NULL OR ended_at > ?)
+          AND profile_id = ? AND profile_revision = ? AND launch_request_id IN (${legacyKeys.map(() => "?").join(",")})))`)
+      .all(since, ...out.map(member => member.id), since, run.profileId, run.profileRevision, ...legacyKeys) as unknown as GuardrailRun[];
+    for (const attempt of siblings) if (!seen.has(attempt.id)) out.push(attempt);
   }
   return out;
 }

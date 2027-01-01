@@ -13,7 +13,7 @@ import {
   snoozeMeanwhileProblem,
   snoozedToolResultText,
 } from "../src/shared/review-snooze.ts";
-import { reminderClock, snoozedQuestions } from "../src/web/lib/review-snooze.ts";
+import { reminderClock, returnTime, snoozedQuestions } from "../src/web/lib/review-snooze.ts";
 import { timelineReviewsFor } from "../src/web/lib/timelineReviews.ts";
 import { mergeConversation } from "../src/web/lib/episodes.ts";
 import { attentionDismissalKeys, foldAttention } from "../src/web/lib/attention.ts";
@@ -144,7 +144,8 @@ test("the conversation shows a snoozed question where the operator snoozed it", 
 });
 
 test("a request_input card offers Remind me later beside Dismiss; other cards do not", () => {
-  assert.match(renderToStaticMarkup(createElement(ReviewCard, { review: question() })), /Remind me later…/);
+  const html = renderToStaticMarkup(createElement(ReviewCard, { review: question() }));
+  assert.match(html, /aria-label="Remind me later"[^>]*>.*?<svg[^>]*class="[^"]*clock-glyph[^"]*"[^>]*>.*?<\/svg>Remind<\/button>/s);
   assert.doesNotMatch(
     renderToStaticMarkup(createElement(ReviewCard, { review: question({ snoozable: undefined }) })),
     /Remind me later/,
@@ -152,7 +153,7 @@ test("a request_input card offers Remind me later beside Dismiss; other cards do
   // An open-ended request_input question offers it too, in its own action row.
   assert.match(
     renderToStaticMarkup(createElement(ReviewCard, { review: question({ decisions: null }) })),
-    /Chat about it.*Remind me later…/s,
+    /Chat about it.*aria-label="Remind me later"[^>]*>.*?Remind<\/button>/s,
   );
 });
 
@@ -235,4 +236,22 @@ test("a snoozed row names its agent by the one rule, a resident in its board col
     snoozedRowHead(mkSession({ id: "s2", name: "", task: null })),
     '<strong class="inbox-head-name is-untitled">a session</strong>',
   );
+});
+
+test("Answer now is the Cmd+Enter default of a snoozed question only, never of a snoozed plan", () => {
+  const session = mkSession({ id: "s1", name: "add-lint" });
+  const draw = (review: ReviewItem) => renderToStaticMarkup(createElement(SnoozedInboxRow, { review, session }));
+  const asked = draw(snoozed("judgment"));
+  assert.match(asked, /<button[^>]*data-dialog-default="true"[^>]*>\s*Answer now/);
+  assert.match(asked, /\(Cmd\+Enter\)/);
+  const plan = draw({ ...snoozed("hold"), kind: "plan-decisions" });
+  assert.match(plan, /Answer now/);
+  assert.doesNotMatch(plan, /data-dialog-default/);
+  assert.doesNotMatch(plan, /\(Cmd\+Enter\)/);
+});
+
+test("a return days away names its weekday until that could mean this week, then its date", () => {
+  assert.equal(returnTime(NOW + 24 * HOUR, NOW, "en-US", "UTC"), reminderClock(NOW + 24 * HOUR, NOW, "en-US", "UTC"));
+  assert.match(returnTime(NOW + 3 * 24 * HOUR, NOW, "en-US", "UTC"), /^(Mon|Tue|Wed|Thu|Fri|Sat|Sun) 2:30 PM$/);
+  assert.match(returnTime(NOW + 7 * 24 * HOUR, NOW, "en-US", "UTC"), /^[A-Z][a-z]{2} \d{1,2}, 2:30 PM$/);
 });

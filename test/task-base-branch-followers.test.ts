@@ -351,6 +351,7 @@ async function checkBaseFor(id: string, baseBranch: string | null, bindingRepoRo
         kindWorkflowDefaults: { ship: null },
         retention: { rawEvidenceDays: 30, completedRunDays: 180, maxCompletedRuns: 1_000 },
         checksEnabled: true,
+        checkConcurrency: 2,
         checkTestLease: false,
         checkTestConcurrency: null,
         autoTrustRepos: false,
@@ -401,6 +402,7 @@ test("the workflow PR action asks for the conflict fix against the task's base b
     origin: { kind: "run", workflowName: "Review", workflowVersion: 1, runId: "run-1", repoRoot: null },
     actionName: "Pull Request", promptMarkdown: "Open the PR.", skillCommand: null,
     workflowEvidence: false, pullRequestGrant: true, pullRequestConflicts: true, baseBranch: "release/2.0",
+    completionKind: "pull_request",
   });
   assert.ok(action.ok);
   assert.match(action.payload, /git merge origin\/release\/2\.0/);

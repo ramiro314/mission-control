@@ -14,11 +14,13 @@
  * no hand-written row: a test that has to fabricate state is a test proving the state is
  * unreachable in production.
  */
-import { test } from "node:test";
+import { replaceFixtureAddress, shareWorkflowUnit } from "./helpers/workflow-ownership.ts";
+import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { appendFileSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { WORKFLOW_OPERATOR_DECISION_REFRESH_PHASE } from "../src/shared/workflow-lifecycle.ts";
+import { resolveCapturedCommit } from "../src/server/workflows/commit-id.ts";
 import { prCreationFixture } from "./helpers/pr-creation-fixture.ts";
 import { mkSession, mkTask, mkTaskSummary } from "./helpers/session-fixture.ts";
 import type { CiCheckRun, CiObservation, WaitForCiState } from "../src/shared/wait-for-ci.ts";
@@ -27,6 +29,10 @@ import {
   home,
   sessionMessages,
   WorkflowStore,
+  buildApp,
+  QueueManager,
+  ReviewManager,
+  TaskManager,
   getForemanConfig,
   setForemanConfig,
   foremanPullRequestPacketPreferences,
@@ -84,9 +90,9 @@ test("only an action that completes on a pull request carries the creation grant
   }
 });
 
-test("a Pull Request skill action with session-turn completion receives the creation policy", async () => {
+test("a legacy Pull Request skill action with session-turn completion reads current standalone writing guidance", async () => {
   const h = await harness("pr-skill-turn-policy", {
-    actions: [{ id: "act", prompt: "# Create a pull request\n", skillId: "pull-request" }],
+    actions: [{ id: "act", prompt: "Inspect the pull request description.", skillId: "pull-request" }],
     pullRequest: false,
     deliveryMode: "live",
   });
@@ -102,10 +108,9 @@ test("a Pull Request skill action with session-turn completion receives the crea
     const delivery = h.store.listDeliveries(runId).find((item) => item.kind === "session_action")!;
     assert.deepEqual(h.injected, [delivery.payload]);
     assert.match(h.injected[0]!, /^\/mission-pull-request\n/);
-    assert.match(h.injected[0]!, /## Pull request creation policy/);
-    assert.match(h.injected[0]!, /get_pull_request_policy/);
-    assert.match(h.injected[0]!, /-F draft=true/);
-    assert.match(h.injected[0]!, /Only the human may promote it/);
+    assert.match(h.injected[0]!, /Read the current standalone writing instructions with get_pull_request_writing using version 1, operation draft and repoSlot repo-01/);
+    assert.ok(h.injected[0]!.endsWith("Inspect the pull request description."));
+    assert.doesNotMatch(h.injected[0]!, /Pull request creation policy|get_pull_request_policy|-F draft=true|Only the human may promote it/);
   } finally {
     await h.stop();
   }
@@ -125,7 +130,7 @@ test("scripted skill and workflow sessions create PRs from the live draft policy
     const runId = await runToAction(h);
     await waitFor(() => h.injected.length === 1, "the PR workflow packet was not delivered");
     assert.equal(waitingAttempt(h, runId)!.sessionAction?.completion.kind, "pull_request");
-    const skill = readFileSync(new URL("../skills/pull-request/SKILL.md", import.meta.url), "utf8");
+    const skill = readFileSync(new URL("../skills/pull-request/PUBLICATION.md", import.meta.url), "utf8");
     const paths = [
       { name: "pull-request skill", instructions: skill },
       { name: "workflow PR phase", instructions: h.injected[0]! },
@@ -193,7 +198,7 @@ for (const mode of ["create", "update"] as const) {
       const packet = h.injected[0]!;
       assert.match(packet, /After creating or updating the PR, read back its URL, published title and body from GitHub/);
       assert.match(packet, /Verify required notes posted in a comment by reading back that comment/);
-      assert.match(packet, /repair mismatches before reporting this action complete/);
+      assert.match(packet, /For authorized writes, repair mismatches and verify again before reporting completion/);
       assert.equal(waitingAttempt(h, runId)!.sessionAction?.completion.kind, "pull_request");
       h.reportWorking();
       t.diagnostic("Boundary: real workflow delivery, settings/MCP and CLI subprocesses; scripted session and stateful fake GitHub. No model calls or live GitHub writes. Checks below execute the instructed session's read-back procedure, not a daemon-enforced title/notes gate.");
@@ -1151,7 +1156,7 @@ test("a binding moved to another session without a transfer is not offered the r
     // Same conversation, different session, and no committed runtime transfer: the delivered
     // packet's anchor no longer reaches the binding's session.
     const binding = h.store.getBinding(run.bindingId)!;
-    h.store.reattachBinding(binding.id, {
+    replaceFixtureAddress(h.store, binding.id, {
       noteKey: binding.noteKey, sessionId: "some-other-session", sessionAgent: binding.sessionAgent,
       sessionName: binding.sessionName, sessionCwd: binding.sessionCwd, sessionRepoRoot: binding.sessionRepoRoot,
     });
@@ -1198,7 +1203,7 @@ test("a lost-session block's stored detail stays true after the binding is orpha
     for (const text of stored) {
       assert.ok(text, "a stored detail is missing");
       assert.match(text!, /While the workflow is still bound to this session, the action is checked again automatically/);
-      assert.match(text!, /If the workflow has been detached from the session, reattach it or cancel the run\./);
+      assert.match(text!, /If the workflow has been detached from the session, reattach it for the same unfinished task or work unit and submit a fresh review, or cancel the run\./);
       assert.doesNotMatch(text!, /When the session is running again this action is checked again automatically/);
     }
   } finally {
@@ -1334,6 +1339,31 @@ test("an uncertain write parks the action and is never automatically resent", as
   }
 });
 
+test("marking an uncertain Pull Request packet delivered after reattachment only settles its receipt", async () => {
+  const h = await harness("uncertain-reattached", { pullRequest: true });
+  try {
+    const runId = await runToAction(h);
+    await waitFor(() => h.store.listDeliveries(runId).some(item => item.state === "delivered"), "no action packet");
+    const delivery = h.store.listDeliveries(runId).find(item => item.kind === "session_action")!;
+    h.store.setDeliveryState(delivery.id, "uncertain", "daemon_restart_after_send_claim");
+    await h.manager.sweepSessionActions(SETTLED());
+    const blocked = h.store.getAttempt(delivery.nodeAttemptId!)!;
+    assert.equal(blocked.state, "error");
+    assert.match(blocked.error ?? "", /delivery_uncertain/);
+    assert.ok(h.manager.reattach(h.store.getRun(runId)!.bindingId, h.sessionId).ok);
+    const waiting = h.store.getRun(runId)!;
+    assert.equal(waiting.currentPhase, "reattached_resubmit_required");
+    const result = await h.manager.resolveDelivery(delivery.id, { resolution: "mark_delivered", requestId: "late-resolution" });
+    assert.ok(result.ok);
+    assert.equal(h.store.getDelivery(delivery.id)?.state, "delivered");
+    assert.deepEqual(h.store.getAttempt(blocked.id), blocked);
+    assert.deepEqual(h.store.getRun(runId), waiting);
+    assert.ok(!h.store.listEvents(runId).some(event => event.kind === "session_action_reopened"));
+  } finally {
+    await h.stop();
+  }
+});
+
 test("marking an uncertain packet delivered reopens the action and lets it finish", async () => {
   const h = await harness("uncertain-resolved", { downstream: true });
   try {
@@ -1443,7 +1473,7 @@ test("a refused packet blocks the action, and no restart quietly prepares anothe
 
 /** Hold the first write open, as a driver being torn down holds a send it never accepts; `release`
  * answers it with `answer`, and every later write lands normally. */
-function shutdownMidSend(answer: { ok: false; error: string; pasted: boolean; submitVerified: false; paneBlocked?: boolean }) {
+function shutdownMidSend(answer: { ok: false; error: string; pasted: boolean; submitVerified: false; paneBlocked?: boolean } | null) {
   let release: () => void = () => {};
   let held = false;
   return {
@@ -1459,6 +1489,41 @@ function shutdownMidSend(answer: { ok: false; error: string; pasted: boolean; su
 }
 
 const DRIVER_STOPPED = { ok: false as const, error: "no live driver for session shutdown", pasted: false, submitVerified: false as const };
+
+for (const outcome of ["delivered", "refused", "uncertain", "restart", "disconnect"] as const) {
+  test(`reattachment survives a delayed Pull Request send outcome: ${outcome}`, async () => {
+    const send = shutdownMidSend(outcome === "delivered" ? null : { ...DRIVER_STOPPED, pasted: outcome === "uncertain" });
+    const h = await harness(`late-pr-${outcome}`, { pullRequest: true, interceptInject: send.interceptInject });
+    try {
+      const runId = await runToAction(h);
+      await waitFor(() => send.held, "the action never reached the driver");
+      const attempt = waitingAttempt(h, runId)!;
+      const packet = h.store.listDeliveriesForAttempt(attempt.id)[0]!;
+      assert.equal(packet.state, "sending");
+      assert.ok(h.manager.reattach(h.store.getRun(runId)!.bindingId, h.sessionId).ok);
+      assert.equal(h.store.getAttempt(attempt.id)?.state, "cancelled");
+      const waiting = h.store.getRun(runId)!;
+      assert.equal(waiting.currentPhase, "reattached_resubmit_required");
+      if (outcome === "restart") h.store.recoverSendingDeliveries();
+      if (outcome === "disconnect") h.store.markSendingUncertainForSession(h.sessionId, "session_disappeared");
+      send.release();
+      const receipt = outcome === "restart" || outcome === "disconnect" ? "uncertain" : outcome;
+      await waitFor(() => h.store.getDelivery(packet.id)?.state === receipt,
+        "the original delivery must keep its receipt");
+      assert.deepEqual(h.store.getRun(runId), waiting);
+      if (receipt === "uncertain") {
+        assert.equal(h.store.resolveUncertainDelivery(packet.id, "mark_delivered", "inspected")?.delivery.state, "delivered");
+        assert.deepEqual(h.store.getRun(runId), waiting);
+      }
+      await h.manager.sweepSessionActions(SETTLED());
+      assert.equal(h.store.runSummary(runId)?.recovery?.primary, "resubmit");
+      assert.equal(h.store.listDeliveries(runId).length, 1);
+    } finally {
+      send.release();
+      await h.stop();
+    }
+  });
+}
 
 test("a daemon stopping mid-send leaves the action's packet for the restart, which sends it exactly once", async () => {
   const send = shutdownMidSend(DRIVER_STOPPED);
@@ -1586,6 +1651,83 @@ test("an uncertain write at shutdown stays uncertain: never resent, never offere
   }
 });
 
+async function verifySessionActionRetryAnswer(t: TestContext, h: Harness, runId: string,
+  phase: "delivery_refused" | "session_action_blocked") {
+  const { WORKFLOW_DECISION_RECORDING_FLAG, WORKFLOW_SESSION_RECOVERY_FLAG_ID } = await import("../src/shared/feature-flag-registry.ts");
+  const { applyFeatureFlagIntent, featureEnabled } = await import("../src/server/feature-flags/index.ts");
+  const { recoveryChoicesFor, sessionActionRedeliveryOffered } = await import("../src/shared/workflow-recovery-moves.ts");
+  const { requestInputReview } = await import("../src/shared/request-input.ts");
+  const { formatResponse, decisionLead } = await import("../src/shared/review-item.ts");
+  const { loadReview } = await import("../src/server/db.ts");
+  const enabled = featureEnabled(WORKFLOW_DECISION_RECORDING_FLAG);
+  applyFeatureFlagIntent({ kind: "flag", id: WORKFLOW_DECISION_RECORDING_FLAG, enabled: true });
+  t.after(() => applyFeatureFlagIntent({ kind: "flag", id: WORKFLOW_DECISION_RECORDING_FLAG, enabled }));
+  assert.ok(featureEnabled(WORKFLOW_SESSION_RECOVERY_FLAG_ID));
+  const found = h.manager.run(runId);
+  assert.equal(found.kind, "found");
+  assert.equal(found.detail.run.currentPhase, phase);
+  assert.equal(sessionActionRedeliveryOffered(found.detail), phase === "delivery_refused");
+  const offer = recoveryChoicesFor(found.detail);
+  assert.ok(offer?.ask);
+  const retry = offer.choices[0]!;
+  assert.equal(retry.mode, "session");
+  assert.equal(retry.kind, "retry");
+  assert.equal(retry.label, phase === "delivery_refused" ? "Send the action again" : "Check the action again");
+  const reviews = new ReviewManager(h.registry);
+  const app = buildApp({ registry: h.registry, reviews, tasks: new TaskManager(h.registry),
+    queues: new QueueManager(h.registry), workflows: h.manager, authorizeWorkflowDecision: async () => true });
+  const form = requestInputReview(offer.ask);
+  const review = reviews.create(h.sessionId, "input", form.title, form.body, form.decisions!,
+    { workflowDecisionEligible: true, snoozable: true });
+  const decision = form.decisions![0]!;
+  const option = decision.options.find(item => item.label === retry.label)!;
+  const selections = [{ decisionId: decision.id, selected: [option.id], other: null }];
+  const response = formatResponse(form.decisions!, selections, decisionLead("input"));
+  const resolved = await app.request(`/api/reviews/${review.id}/resolve`, {
+    method: "POST", headers: { host: "127.0.0.1:7317", "content-type": "application/json", "sec-fetch-site": "same-origin" },
+    body: JSON.stringify({ action: "answer", by: "human", selections, response,
+      workflowDecisionRequestId: "f2345678-1234-4234-8234-123456789abc" }),
+  });
+  assert.equal(resolved.status, 200);
+  const saved = loadReview(review.id)!;
+  assert.equal(saved.response, response);
+  assert.equal(saved.workflowDecisionVerified, true);
+  assert.equal(saved.workflowDecisionEligible, true);
+  assert.equal(h.store.getRun(runId)?.currentPhase, phase);
+  return retry.request.parameters.requestId;
+}
+
+test("an exact verified Send the action again answer stays decision-eligible on a refused session action", async t => {
+  const h = await harness("refused-retry-answer", { refuseInject: true });
+  t.after(() => h.stop());
+  // Before the action sweep, only the redelivery offer distinguishes this
+  // exact retry from an operational answer. The phase guard cannot help.
+  t.mock.method(h.manager, "sweepSessionActions", async () => {});
+  const runId = await runToAction(h);
+  await waitFor(() => h.store.listDeliveries(runId).some(item => item.state === "refused"), "no refusal");
+  await verifySessionActionRetryAnswer(t, h, runId, "delivery_refused");
+  assert.deepEqual(h.injected, []);
+});
+
+test("an exact verified Check the action again answer stays decision-eligible at session_action_blocked without redelivery", async t => {
+  const h = await harness("lost-retry-answer", { sessionActionSessionGraceMs: 1_000 });
+  t.after(() => h.stop());
+  const runId = await runToAction(h);
+  await waitFor(() => h.store.listDeliveries(runId).some(item => item.state === "delivered"), "no action packet");
+  h.reportWorking();
+  h.registry.applyDiscovery([]);
+  const away = Date.now();
+  await h.manager.sweepSessionActions(away);
+  await h.manager.sweepSessionActions(away + 2_000);
+  // Restore the session before the discovery listener can automatically recheck it.
+  await h.manager.stop();
+  h.registry.applyDiscovery([discovered(h.sessionId)]);
+  const requestId = await verifySessionActionRetryAnswer(t, h, runId, "session_action_blocked");
+  assert.ok(h.manager.retry(runId, { requestId }).ok);
+  assert.equal(h.store.getRun(runId)?.status, "waiting_for_action");
+  assert.equal(h.injected.length, 1);
+});
+
 test("Retry re-arms an action blocked on a refused packet and sends it once, without a round", async () => {
   const options: HarnessOptions = { refuseInject: true };
   const h = await harness("refused-retry", options);
@@ -1687,7 +1829,7 @@ test("a refused packet whose skill invocation went stale is never offered for re
     });
     assert.equal(fromDeliveries.ok, false);
     assert.equal(!fromDeliveries.ok && fromDeliveries.reason, "invalid_delivery_state");
-    assert.match(!fromDeliveries.ok ? fromDeliveries.message : "", /cannot be sent again from here/);
+    assert.match(!fromDeliveries.ok ? fromDeliveries.message : "", /Resubmit/);
     assert.equal(h.store.getDelivery(delivery.id)?.state, "refused");
     assert.deepEqual(h.injected, []);
   } finally {
@@ -1715,7 +1857,7 @@ test("a refused packet addressed to another session or conversation is not re-ar
   const { h, runId, delivery, binding } = await blockedOnRefusal("refused-moved-binding");
   try {
     // The binding now names another session, and the packet's target was never confirmed for it.
-    h.store.reattachBinding(binding.id, {
+    replaceFixtureAddress(h.store, binding.id, {
       noteKey: "moved-conversation", sessionId: "moved-session", sessionAgent: binding.sessionAgent,
       sessionName: binding.sessionName, sessionCwd: binding.sessionCwd, sessionRepoRoot: binding.sessionRepoRoot,
     });
@@ -1814,8 +1956,175 @@ test("a run an older build parked at delivery_blocked after retrying a refused a
   }
 });
 
+async function staleReviewRoutes(t: TestContext, h: Harness, runId: string) {
+  const app = buildApp({ registry: h.registry, reviews: new ReviewManager(h.registry), tasks: new TaskManager(h.registry),
+    queues: new QueueManager(h.registry), workflows: h.manager });
+  const { ensureToken } = await import("../src/server/auth.ts");
+  const { maintainScoutSessionCredentials } = await import("../src/server/scouts/session-credentials.ts");
+  const { sessionScoutCredentialLocator } = await import("../src/server/scouts/submission-auth.ts");
+  const { sessionScoutCredentialPath } = await import("../src/shared/harness-runtime.mjs");
+  t.after(maintainScoutSessionCredentials(h.registry));
+  h.registry.renameSession(h.sessionId, "Stale approval");
+  const credential = readFileSync(sessionScoutCredentialPath(`session:${sessionScoutCredentialLocator(h.sessionId)}`), "utf8").trim();
+  const headers = { host: "localhost", "content-type": "application/json" };
+  const mcp = (path: string, body: unknown) => app.request(`/mcp/workflows/${path}`, {
+    method: "POST", headers: { ...headers, "x-harness-token": ensureToken(), "x-mission-scout-credential": credential },
+    body: JSON.stringify(body),
+  });
+  return {
+    read: async () => {
+      const response = await mcp("read", { runId });
+      assert.equal(response.status, 200);
+      return await response.json() as {
+        summary: import("../src/shared/workflow.ts").WorkflowRunSummary;
+        recoveryChoices: import("../src/shared/workflow-recovery-moves.ts").RecoveryChoices;
+        attentionMoves: import("../src/shared/workflow-recovery-moves.ts").WorkflowAttentionMove[];
+      };
+    },
+    retry: () => mcp("act", { request: { action: "retry", runId, parameters: { requestId: `recovery-${runId}:old-retry` } } }),
+    dashboardRetry: () => app.request(`/api/workflow-runs/${runId}/retry`, {
+      method: "POST", headers, body: JSON.stringify({ requestId: "stale-dashboard" }),
+    }),
+  };
+}
+
+for (const changed of ["head", "tree"] as const) {
+  test(`a changed ${changed} blocks PR delivery, refuses dashboard and MCP Retry, and offers Resubmit until rounds run out`, async t => {
+    const { overrideFeatureFlag } = await import("./helpers/feature-flag-override.ts");
+    const { WORKFLOW_INBOX_CARDS_FLAG_ID } = await import("../src/shared/feature-flag-registry.ts");
+    overrideFeatureFlag(t, WORKFLOW_INBOX_CARDS_FLAG_ID, true);
+    const h = await harness(`publication-moved-${changed}`, {
+      pullRequest: true, maxRepairRounds: 1,
+      readPublishedCheckout: async () => ({
+        headOid: h.full(changed === "head" ? "unexpected" : "head-1"),
+        treeOid: h.full(changed === "tree" ? "unexpected" : "reviewed-tree"),
+        publicationTreeOid: h.full("reviewed-tree"), unpublishedPaths: [],
+      }),
+    });
+    t.after(() => h.stop());
+    const runId = await runToAction(h);
+    await waitFor(() => h.store.listDeliveries(runId).some(d => d.state === "refused"), "stale action was not refused");
+    assert.match(JSON.stringify(h.store.listEvents(runId).find(e => e.kind === "delivery_refused")), /checkout changed after review/);
+    const delivery = h.store.listDeliveries(runId)[0]!;
+    const reason = "The checkout changed after review. Resubmit for a fresh review.";
+    assert.equal(h.store.runSummary(runId)?.recovery?.primary, "resubmit", "even before the action sweep");
+    await h.manager.sweepSessionActions(SETTLED());
+    const recovery = h.store.runSummary(runId)!.recovery!;
+    assert.deepEqual(recovery.operations, ["cancel", "resubmit"]);
+    assert.equal(recovery.primary, "resubmit");
+    assert.equal(recovery.triage, "resubmit");
+    assert.equal(recovery.redeliversSessionAction, undefined);
+    const routes = await staleReviewRoutes(t, h, runId);
+    const { recoveryChoices, attentionMoves, summary } = await routes.read();
+    const choice = recoveryChoices.choices[0]!;
+    assert.equal(choice.kind, "resubmit");
+    assert.equal(choice.explanation, reason);
+    assert.equal(attentionMoves[0]?.request?.action, "resubmit");
+    assert.equal(summary.attention?.cause, reason);
+
+    for (const response of [await routes.dashboardRetry(), await routes.retry()]) {
+      assert.equal(response.status, 409);
+      assert.equal((await response.json()).error, reason);
+    }
+    const direct = await h.manager.retryDelivery(delivery.id, {
+      requestId: "stale-packet", expectedSessionId: delivery.sessionId, expectedNoteKey: delivery.noteKey,
+    });
+    assert.equal(direct.ok, false);
+    assert.equal(direct.message, reason);
+    assert.equal(h.store.rearmRefusedSessionAction({ runId, deliveryId: delivery.id, requestId: null, now: Date.now() }), null);
+    assert.deepEqual(h.store.getDelivery(delivery.id), delivery);
+    const events = h.store.listEvents(runId);
+    assert.equal(events.filter(e => e.kind === "delivery_retry_refused").length, 3);
+    assert.ok(!events.some(e => e.kind === "session_action_redelivery_armed"));
+    assert.equal(events.filter(e => e.kind === "delivery_refused").length, 1);
+    assert.deepEqual(h.injected, []);
+
+    // The next review is legal. A second mismatch on that last round has no Retry or Resubmit.
+    assert.equal(choice.mode, "session");
+    const fresh = await h.manager.resubmit(runId, choice.request.parameters);
+    assert.equal(fresh.ok, true);
+    await waitFor(() => h.store.listDeliveries(runId).filter(d => d.state === "refused").length === 2, "no second block");
+    await h.manager.sweepSessionActions(SETTLED());
+    const spent = h.store.runSummary(runId)!.recovery!;
+    assert.deepEqual(spent.operations, ["cancel"]);
+    assert.equal(spent.primary, null);
+    assert.equal(spent.triage, null);
+    assert.match(spent.resubmit!.refusal!, /used every repair round/);
+    const { recoveryChoices: explanation } = await routes.read();
+    assert.deepEqual(explanation.choices, []);
+    assert.equal(explanation.ask, null);
+    assert.match(explanation.instructions, /Resubmit is unavailable.*used every repair round/);
+    const retry = h.manager.retry(runId, { requestId: "spent" });
+    assert.equal(retry.ok, false);
+    assert.match(retry.message, /used every repair round/);
+    assert.deepEqual(h.injected, []);
+  });
+}
+
+for (const probe of ["checkout", "legacy commit", "legacy tree"]) test(`a temporary ${probe} read failure can retry the same PR action without a round`, async t => {
+  let readable = false;
+  const h = await harness(`publication-read-error-${probe}`, {
+    pullRequest: true,
+    omitContentTree: probe === "legacy tree",
+    resolveCommit: async (_root, sha) => {
+      if (!readable && probe === "legacy commit") throw new Error("temporary commit lookup failure");
+      return h.full(sha);
+    },
+    resolveCommitTree: async () => {
+      if (!readable && probe === "legacy tree") throw new Error("temporary tree lookup failure");
+      return h.full("reviewed-tree");
+    },
+    readPublishedCheckout: async () => {
+      if (!readable && probe === "checkout") throw new Error("temporary read error");
+      return { headOid: h.full("head-1"), treeOid: h.full("reviewed-tree"),
+        publicationTreeOid: h.full("reviewed-tree"), unpublishedPaths: [] };
+    },
+  });
+  t.after(() => h.stop());
+  const runId = await runToAction(h);
+  await waitFor(() => h.store.listDeliveries(runId).some(d => d.state === "refused"), "no refusal");
+  await h.manager.sweepSessionActions(SETTLED());
+  assert.deepEqual(h.injected, []);
+  assert.match(h.store.listDeliveries(runId)[0]!.error!, /could not be read/);
+  assert.equal(h.store.runSummary(runId)?.recovery?.primary, "retry");
+  assert.equal(h.store.runSummary(runId)?.recovery?.triage, "retry");
+  readable = true;
+  assert.equal(h.manager.retry(runId, { requestId: "retry-read" }).ok, true);
+  await waitFor(() => h.store.listDeliveries(runId)[0]?.state === "delivered", "not delivered");
+  assert.equal(h.store.currentRound(runId), 1);
+  assert.equal(h.injected.length, 1);
+});
+
+test("an invalid legacy commit still requires review even when the checkout is readable", async t => {
+  const h = await harness("invalid-legacy-commit", { pullRequest: true, resolveCommit: resolveCapturedCommit });
+  t.after(() => h.stop());
+  h.head.sha = "not-a-commit";
+  const runId = await runToAction(h);
+  await waitFor(() => h.store.listDeliveries(runId).some(d => d.state === "refused"), "no refusal");
+  assert.match(h.store.listDeliveries(runId)[0]!.error!, /could not be verified/);
+  assert.equal(h.store.runSummary(runId)?.recovery?.primary, "resubmit");
+  assert.deepEqual(h.injected, []);
+});
+
+test("a changed head still requires review when the legacy tree lookup fails", async t => {
+  const h = await harness("changed-head-tree-error", {
+    pullRequest: true, omitContentTree: true,
+    resolveCommitTree: async () => { throw new Error("temporary tree lookup failure"); },
+    readPublishedCheckout: async () => ({
+      headOid: h.full("unexpected"), treeOid: h.contentTree.oid,
+      publicationTreeOid: h.contentTree.oid, unpublishedPaths: [],
+    }),
+  });
+  t.after(() => h.stop());
+  const runId = await runToAction(h);
+  await waitFor(() => h.store.listDeliveries(runId).some(d => d.state === "refused"), "no refusal");
+  assert.match(h.store.listDeliveries(runId)[0]!.error!, /checkout changed after review/);
+  assert.equal(h.store.runSummary(runId)?.recovery?.primary, "resubmit");
+  assert.deepEqual(h.injected, []);
+});
+
 test("a run whose session closed names reattach as its way out, and reattaching resumes it", async () => {
-  const options: HarnessOptions = { refuseInject: true };
+  const options: HarnessOptions = { refuseInject: true, pullRequest: true };
   const h = await harness("closed-session", options);
   try {
     const runId = await runToAction(h);
@@ -1828,17 +2137,24 @@ test("a run whose session closed names reattach as its way out, and reattaching 
     assert.equal(h.store.getRun(runId)?.currentPhase, "session_disappeared");
     const gone = h.store.runSummary(runId)?.recovery;
     assert.deepEqual(gone?.operations, ["cancel"], "nothing argument-free revives a run with no session");
-    assert.match(gone?.resubmit?.refusal ?? "", /Reattach the workflow to a live session in the same checkout to resume this run/);
+    assert.match(gone?.resubmit?.refusal ?? "", /same unfinished task or work unit.*fresh review/);
 
     options.refuseInject = false;
     const bindingId = h.store.getRun(runId)!.bindingId;
     h.registry.applyDiscovery([discovered("closed-session-successor")]);
+    const refused = h.manager.reattach(bindingId, "closed-session-successor");
+    assert.ok(!refused.ok && refused.reason === "incompatible_session");
+    assert.deepEqual(h.injected, []);
+    shareWorkflowUnit(h.store, bindingId, "closed-session-successor");
     const reattached = h.manager.reattach(bindingId, "closed-session-successor");
     assert.equal(reattached.ok, true, JSON.stringify(reattached));
     assert.equal(h.store.getRun(runId)?.currentPhase, "reattached_resubmit_required");
     assert.equal(h.store.runSummary(runId)?.recovery?.primary, "resubmit");
     // The work moved on while the session was gone, as it does when a step is done by hand.
     h.head.sha = "head-after-close";
+    await h.manager.sweepResumptions(SETTLED());
+    await h.manager.sweepSessionActions(SETTLED());
+    assert.deepEqual(h.injected, [], "the original Pull Request instruction cannot reach a replacement");
     const resumed = await h.manager.resubmit(runId, { requestId: "resume-after-close" });
     assert.equal(resumed.ok, true, resumed.ok ? "" : resumed.message);
     await waitFor(() => h.store.listDeliveries(runId).some((item) => item.kind === "session_action"
@@ -2123,7 +2439,7 @@ for (const submitVerified of [false, true]) test(`a paste without a native recei
   } finally { await h.stop(); }
 });
 
-for (const mode of ["packet echo", "hook before append", "human copy", "competing human send", "two matching turns"] as const) {
+for (const mode of ["packet echo", "skill echo", "hook before append", "human copy", "competing human send", "two matching turns"] as const) {
   test(`verified terminal submission freezes only a corroborated native turn after restart: ${mode}`, async () => {
     const { bindSession } = await import("../src/server/terminal/registry.ts");
     const { stubRun } = await import("../src/server/util/exec.ts");
@@ -2139,6 +2455,7 @@ for (const mode of ["packet echo", "hook before append", "human copy", "competin
     let entered = false;
     const h = await harness(sessionId, {
       pullRequest: true,
+      actions: mode === "skill echo" ? [{ id: "publish", skillId: "pull-request", prompt: "Publish." }] : undefined,
       terminal: {
         pane: session => bindSession(session, async (_bin, args, opts) => {
           if (args.includes("load-buffer") && opts?.input) packet = opts.input;
@@ -2148,7 +2465,12 @@ for (const mode of ["packet echo", "hook before append", "human copy", "competin
               const live = h.registry.getSession(sessionId)!;
               noteOtherSend({ key: live.agentSessionId!, transcript: sessionMessages(live) }, packet);
             }
-            if (mode !== "hook before append") append(mode === "human copy" || mode === "competing human send" ? "human" : "packet", packet);
+            if (mode === "skill echo") {
+              append("packet", packet.replace("/mission-pull-request\n\n",
+                "<command-name>/mission-pull-request</command-name>\n        <command-args>") + "</command-args>");
+            } else if (mode !== "hook before append") {
+              append(mode === "human copy" || mode === "competing human send" ? "human" : "packet", packet);
+            }
             if (mode !== "human copy") {
               h.registry.applyHook({ agent: "claude", event: "UserPromptSubmit", sessionId: `agent-${sessionId}`,
                 cwd: "/repo", transcriptPath: path, env: { tmuxPane: `%${sessionId.length}` }, prompt: packet, ts: Date.now() });
@@ -2175,7 +2497,7 @@ for (const mode of ["packet echo", "hook before append", "human copy", "competin
       forgetInjections(h.sessionId);
       const binding = h.store.getBinding(h.store.getRun(run)!.bindingId)!;
       const anchors = h.store.listDeliveredTranscriptAnchors(h.sessionId, binding.noteKey);
-      const observed = mode === "packet echo" || mode === "hook before append";
+      const observed = mode === "packet echo" || mode === "skill echo" || mode === "hook before append";
       assert.equal(anchors[0]?.turn?.id, observed ? "packet" : undefined);
       const ids = readWorkflowIntentSnapshot(h.registry, binding, anchors)!.decisions
         .filter(d => d.source.kind === "transcript").map(d => d.source.id);
@@ -2207,6 +2529,13 @@ test("a Code Quality Judge repair must pass before the verified pull request act
     await waitFor(
       () => h.store.getRun(runId)?.status === "waiting_for_session",
       "the Code Quality Judge failure never returned to the session",
+    );
+    // The run reaches waiting_for_session while its repair packet is still `sending`, so wait
+    // for the write to settle before asserting what was typed.
+    await waitFor(
+      () => h.store.listDeliveries(runId).some((delivery) =>
+        delivery.kind === "persona_feedback" && delivery.state === "delivered"),
+      "the Code Quality Judge repair packet was never delivered",
     );
     assert.equal(
       h.store.listSubmissions(runId)
@@ -2418,6 +2747,21 @@ test("Wait for CI judges only the proven head, and passes green CI carrying its 
     // Still a shipping-only continuation: no readiness cycle for the PR segment.
     const child = h.store.listSubmissions(runId)[1]!;
     assert.equal(child.readiness, null);
+  } finally {
+    await h.stop();
+  }
+});
+
+// fork (flake-aware-testing): the stall card reads `runWork`, and a waiting Wait for CI attempt is
+// never in the scheduler, so without this an ordinary 45-minute CI wait read as stalled work.
+test("a waiting Wait for CI attempt is live work until its timeout, so a long CI wait is not a stall", async () => {
+  const h = await harness("ci-live-work", { pullRequest: true, waitForCiMinutes: 45 });
+  try {
+    const runId = await runToCiWait(h);
+    const work = h.manager.engine.runWork(runId);
+    assert.ok(work, "the waiting run reported no work");
+    assert.equal(work.live, true);
+    assert.equal(work.overdueSince, null, "a wait inside its timeout is not overdue");
   } finally {
     await h.stop();
   }
@@ -2772,8 +3116,14 @@ test("disabling Wait for CI passes it without reading CI", async () => {
 test("before the Inspector has polled, Wait for CI watches the head the continuation captured", async () => {
   const h = await harness("ci-unobserved", { pullRequest: true, waitForCiMinutes: 45 });
   try {
-    // Adopted from the creation hook, with no provider head yet: the action completes on
-    // adoption alone and records no expected head.
+    // Adopted from the creation hook, with no provider head yet. Publication readback then
+    // proves the reviewed tree on GitHub and reads the pull request's head there (what the real
+    // `readback` does with no observed head); the harness default models only an observed head.
+    h.manager.pullRequestWriting.readback = async (_binding, _submission, _scope, _url, head, reviewedTree) =>
+      head || reviewedTree
+        ? { kind: "verified", headOid: head ?? h.full(h.head.sha), ...(reviewedTree ? { headTreeOid: reviewedTree } : {}), state: "OPEN", observedAt: Date.now() }
+        : { kind: "unavailable", detail: "Missing head" };
+    // Wait for CI still takes its head from the continuation's capture, never the adapter.
     const runId = await runToCiWait(h, { observedHeadOid: null, observedState: null });
     await waitFor(
       () => (ciAttempts(h, runId)[0]!.output as { expectedHeadOid: string | null }).expectedHeadOid === h.full("head-2"),

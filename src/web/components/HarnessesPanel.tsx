@@ -1,5 +1,7 @@
 import { AgentEnvironmentSettings } from "./AgentEnvironmentSettings.tsx";
 import { useEffect, useState } from "react";
+import { ArrowRight, X } from "lucide-react";
+import { Icon } from "./Icon.tsx";
 import {
   type AdvisorChoice,
   type AgentType,
@@ -18,7 +20,7 @@ import type {
   HarnessAdvisorEnvironments,
   HarnessesConfigPatch,
 } from "@shared/protocol.ts";
-import { emptyHarnessAdvisorDefaults } from "@shared/protocol.ts";
+import { DEFAULT_HARNESSES_SESSION_RUNTIMES, emptyHarnessAdvisorDefaults } from "@shared/protocol.ts";
 import { modelLabel } from "@shared/model.ts";
 import { fetchHarnessAdvisorEnvironments } from "../lib/api.ts";
 import { AGENT_IDENTITY, agentList } from "@shared/agent.ts";
@@ -26,15 +28,16 @@ import {
   autoModeAgents,
   autoModeUnsupportedWhy,
   capabilitiesFor,
+  effortPickerLevels,
   resolveSessionRuntime,
   sdkRuntimeUnsupportedWhy,
   visibleAgentTypes,
 } from "@shared/harness-capabilities.ts";
 import { GEMINI_INTEGRATION_FLAG_ID } from "@shared/feature-flag-registry.ts";
 import { useFeatureFlag } from "../useFeatureFlag.ts";
-import { piManagedRuntimeReady } from "@shared/pi-managed-runtime.ts";
+import { PI_SDK_LABEL, piSdkAvailability, type PiSdkAvailability } from "@shared/pi-managed-runtime.ts";
 import { resolveTerminalBackend, type TerminalBackendId } from "@shared/terminal.ts";
-import type { SetupChecksView } from "@shared/setup-catalog.ts";
+import type { SetupChecksState } from "../useSetupChecks.ts";
 import { permissionModeDisplay } from "../lib/format.ts";
 import {
   ModelCatalogNotice,
@@ -102,6 +105,13 @@ function harnessPanelMeta(geminiEnabled: boolean): {
  *    `autoModeUnsupportedWhy` as its title - the sentence saying which of the two
  *    absences this is - so the reason is on the card, not just in the master row.
  */
+/** The clause about terminal dispatches, for a harness that has a terminal runtime at all. */
+function terminalTreatment(agent: AgentType): string {
+  return capabilitiesFor(agent).runtimes.includes("terminal")
+    ? "; terminal dispatches use the harness's own launch treatment instead"
+    : "";
+}
+
 function CardBadge({
   agent,
   label,
@@ -126,7 +136,7 @@ function CardBadge({
   if (!autoMode) return null;
   const tooltip = capabilities.permissionModes?.launchArgs
     ? `Dispatched ${label} sessions launch in ${modeLabel} permission mode via a launch flag, even while a folder-trust dialog hides the mode footer.`
-    : `Embedded ${label} dispatches start in ${modeLabel} through their driver; terminal dispatches use the harness's own launch treatment instead.`;
+    : `Embedded ${label} dispatches start in ${modeLabel} through their driver${terminalTreatment(agent)}.`;
   return (
     <Tooltip label={tooltip}>
       <span className="skill-badge skill-badge-always-on">auto mode on</span>
@@ -269,8 +279,8 @@ function AdvisorOverrides({
                 ))}
               </select>
             </Tooltip>
-            <span className="harness-advisor-arrow" aria-hidden>
-              →
+            <span className="harness-advisor-arrow" aria-hidden="true">
+              <Icon icon={ArrowRight} size="sm" />
             </span>
             <Tooltip label={`Which advisor dispatched ${name} sessions may consult`}>
               <select
@@ -295,7 +305,7 @@ function AdvisorOverrides({
                 aria-label={`Remove the ${name} advisor override`}
                 onClick={() => onPatch({ overrides: { [model]: null } })}
               >
-                ×
+                <Icon icon={X} size="sm" />
               </button>
             </Tooltip>
             {weaker && (
@@ -348,7 +358,8 @@ function HarnessCard({
   onEffort,
   onRuntime,
   onTerminalBackend,
-  piSdkReady,
+  piSdk,
+  onRecheck,
   advisor,
   advisorEnvironment,
   onAdvisor,
@@ -368,7 +379,8 @@ function HarnessCard({
   onEffort: (level: ThinkingLevel | null) => void;
   onRuntime: (runtime: SessionRuntime) => void;
   onTerminalBackend: (backend: TerminalBackendId | null) => void;
-  piSdkReady: boolean;
+  piSdk: PiSdkAvailability;
+  onRecheck: () => void;
 }): React.JSX.Element {
   const { resolve: resolveModels } = useHarnessModelCatalogs();
   const models = resolveModels(agent, model);
@@ -384,15 +396,21 @@ function HarnessCard({
   const resolvedTerminal = resolveTerminalBackend(terminalBackend);
   const sdkWhy = sdkRuntimeUnsupportedWhy(agent);
   // oxlint-disable-next-line repository/agent-comparison -- The panel reports readiness for the Pi SDK installation.
-  const piSdkBlocked = agent === "pi" && !piSdkReady;
-  const hasEffort = capabilitiesFor(agent).effort !== null;
-  const hasAdvisor = capabilitiesFor(agent).advisor !== null;
+  const isPi = agent === "pi";
+  const piSdkBlocked = isPi && piSdk.state !== "ready";
+  const sdkName = isPi ? PI_SDK_LABEL : "Agent SDK";
+  // Recommended only where it is what an untouched installation runs.
+  const sdkOption = DEFAULT_HARNESSES_SESSION_RUNTIMES[agent] === "sdk" ? `${sdkName} (recommended)` : sdkName;
+  const capabilities = capabilitiesFor(agent);
+  const hasEffort = capabilities.effort !== null;
+  const hasAdvisor = capabilities.advisor !== null;
+  const terminalHandoff = capabilities.resumes ? " Choose Continue in terminal when you want to take over." : "";
   const runtimeNote =
     runtime === null
       ? `Loading saved runtime default for ${label}.`
       : (sdkWhy ??
         (resolved?.runtime === "sdk"
-          ? "They run inside Mission Control on the Agent SDK - no terminal pane, questions answered from the card, and Continue in terminal when you want to take over."
+          ? `They run inside Mission Control on the ${sdkName} with no terminal pane and questions answered from the card.${terminalHandoff}`
           : resolvedTerminal.backend
             ? "They run in a terminal pane using the terminal selected above."
             : "They run in a terminal pane, selecting an available multiplexer or terminal app automatically."));
@@ -442,7 +460,7 @@ function HarnessCard({
                 aria-label={`Default effort for dispatched ${label} sessions`}
               >
                 <option value="">Harness default</option>
-                {capabilitiesFor(agent).effort?.levels.map((level) => (
+                {effortPickerLevels(agent, model).map((level) => (
                   <option key={level} value={level}>
                     {level}
                   </option>
@@ -466,7 +484,8 @@ function HarnessCard({
         {/* Rendered only for a harness that DECLARES the runtime, never for one we hope
             will get a driver later: the row would be a toggle that changes nothing. The
             absence is stated in the card's note below, composed from the capability. */}
-        {!sdkWhy && resolved && (
+        {/* A harness with one runtime (Gemini runs on agy acp only) has nothing to choose. */}
+        {!sdkWhy && resolved && capabilitiesFor(agent).runtimes.length > 1 && (
           <>
             <label className="harness-card-field-label" htmlFor={runtimeId}>
               Runtime
@@ -481,10 +500,10 @@ function HarnessCard({
                 aria-label={`Session runtime for dispatched ${label} sessions`}
               >
                 <option value="terminal">Terminal pane</option>
-                {/* The shipped default, and the runtime every in-app affordance is built
-                    for. Named as recommended in the option itself because the card note is
-                    only read AFTER a choice, so it cannot influence the one being made. */}
-                <option value="sdk" disabled={piSdkBlocked}>Agent SDK (recommended)</option>
+                {/* Where it is the shipped default, the option itself says so: the card
+                    note is only read AFTER a choice, so it cannot influence the one being
+                    made. */}
+                <option value="sdk" disabled={piSdkBlocked}>{sdkOption}</option>
               </select>
             </Tooltip>
           </>
@@ -552,20 +571,46 @@ function HarnessCard({
             </strong>
           </>
         )}
-        {piSdkBlocked && (
-          <>
-            {" "}
-            <strong>
-              Install Pi and the Mission Control Pi extension in{" "}
-              <Tooltip label="Open Setup to install the Pi Agent SDK prerequisites">
-                <a href="#/settings/setup">Setup</a>
-              </Tooltip>
-              , then re-check before enabling Agent SDK.
-            </strong>
-          </>
-        )}
+        {piSdkBlocked && <PiSdkUnavailable availability={piSdk} onRecheck={onRecheck} />}
       </p>
     </div>
+  );
+}
+
+/** Why the card will not offer Pi SDK, and the way to ask Setup again. */
+function PiSdkUnavailable({
+  availability,
+  onRecheck,
+}: {
+  availability: PiSdkAvailability;
+  onRecheck: () => void;
+}): React.JSX.Element | null {
+  if (availability.state === "ready") return null;
+  if (availability.state === "checking") {
+    return <strong role="status"> Checking whether {PI_SDK_LABEL} is available.</strong>;
+  }
+  return (
+    <>
+      {" "}
+      <strong role="status">
+        {PI_SDK_LABEL} is unavailable.{" "}
+        {availability.state === "check-failed" ? availability.why : availability.reasons.join(" ")}
+      </strong>{" "}
+      {availability.state === "blocked" && (
+        <>
+          Fix this in{" "}
+          <Tooltip label={`Open Setup to fix the ${PI_SDK_LABEL} prerequisites`}>
+            <a href="#/settings/setup">Setup</a>
+          </Tooltip>
+          , then re-check.{" "}
+        </>
+      )}
+      <Tooltip label="Ask Setup to inspect this machine again">
+        <button type="button" className="btn btn-ghost" onClick={onRecheck}>
+          Re-check
+        </button>
+      </Tooltip>
+    </>
   );
 }
 
@@ -598,7 +643,7 @@ export function HarnessesPanel({
   setup = null,
 }: {
   state: HarnessesState;
-  setup?: SetupChecksView | null;
+  setup?: Pick<SetupChecksState, "view" | "loading" | "error" | "refresh"> | null;
 }): React.JSX.Element {
   const { config, update, error } = state;
   const geminiEnabled = useFeatureFlag(GEMINI_INTEGRATION_FLAG_ID);
@@ -610,10 +655,11 @@ export function HarnessesPanel({
     autoSdkOnly,
     autoModeLabel,
   } = harnessPanelMeta(geminiEnabled);
-  const piSdkReady = piManagedRuntimeReady({
-    piCliInstalled: setup?.piCliReady === true,
-    piExtensionInstalled: setup?.piExtensionReady === true,
-  });
+  const piSdk = piSdkAvailability(setup ?? { view: null, loading: false, error: null });
+  // The dashboard's Setup reading dates from page load, and Pi may have been installed or
+  // repaired since. Opening this panel reads it again, through the same owner as Setup's.
+  const refreshSetup = setup?.refresh;
+  useEffect(() => { void refreshSetup?.(); }, [refreshSetup]);
   // `config` is null only in the pre-poll instant; the switch reads on (its shipped
   // default) and disables until the first read lands, so a toggle can't race the fetch.
   const autoMode = config?.autoModeOnDispatch ?? true;
@@ -651,7 +697,7 @@ export function HarnessesPanel({
             {autoSdkOnly.map((agent) => (
               <span key={agent}>
                 For {AGENT_IDENTITY[agent].label}, embedded dispatches apply that posture through
-                the driver; terminal dispatches use the harness's own launch treatment instead.{" "}
+                the driver{terminalTreatment(agent)}.{" "}
               </span>
             ))}
           </span>
@@ -688,7 +734,8 @@ export function HarnessesPanel({
             terminalBackend={config?.terminalBackend[card.agent] ?? null}
             autoMode={autoMode}
             disabled={!config}
-            piSdkReady={piSdkReady}
+            piSdk={piSdk}
+            onRecheck={() => void refreshSetup?.()}
             advisor={config?.advisor[card.agent] ?? EMPTY_ADVISOR[card.agent]}
             advisorEnvironment={advisorEnvironments?.[card.agent] ?? null}
             onAdvisor={(patch) => void update({ advisor: { [card.agent]: patch } })}

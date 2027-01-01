@@ -300,6 +300,13 @@ export interface ScheduleTemplate {
    */
   workflowId: string | null;
   /**
+   * Optional work stream id (`ws_...`) for future occurrences, or `null` for Default.
+   *
+   * Older revisions without this property read as `null` (Default). Prior occurrences are
+   * never retargeted when a schedule changes stream.
+   */
+  workStreamId?: string | null;
+  /**
    * The origin branch every run's task starts from and opens its pull request against, or
    * null for origin's default branch - the same field as `Task.baseBranch`, handed to each
    * task a run files. Checked to exist on origin when the mission is saved.
@@ -530,6 +537,7 @@ export const SCHEDULE_VALIDATION_FIELDS = [
   "repoRoot",
   "title",
   "intent",
+  "workStreamId",
   "baseBranch",
 ] as const;
 export type ScheduleValidationField = (typeof SCHEDULE_VALIDATION_FIELDS)[number];

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import test, { after } from "node:test";
 import { AGENT_TYPES, TASK_KINDS, type AgentType } from "../src/shared/types.ts";
 import { mkTask } from "./helpers/session-fixture.ts";
+import { capabilitiesFor } from "../src/shared/harness-capabilities.ts";
 import { tempDir } from "./temp-root.mjs";
 
 const home = tempDir("mission-session-scout-");
@@ -15,7 +16,12 @@ const { maintainScoutSessionCredentials } = await import("../src/server/scouts/s
 const { sessionScoutCredentialLocator, verifyScoutSubmissionCredential } = await import("../src/server/scouts/submission-auth.ts");
 const { sessionScoutCredentialPath, readSessionScoutSubmissionCredential } = await import("../src/shared/harness-runtime.mjs");
 const paths = new Set<string>();
-after(() => { for (const path of paths) rmSync(path, { force: true }); rmSync(home, { recursive: true, force: true }); });
+const { closeDb } = await import("../src/server/db.ts");
+after(() => {
+  for (const path of paths) rmSync(path, { force: true });
+  closeDb();
+  rmSync(home, { recursive: true, force: true });
+});
 let serial = 0;
 
 function fixture(shared?: InstanceType<typeof Registry>, agent: AgentType = "claude") {
@@ -36,7 +42,10 @@ function fixture(shared?: InstanceType<typeof Registry>, agent: AgentType = "cla
 }
 
 test("every harness, task kind and discovered taskless session uses signed live capabilities", () => {
-  for (const agent of AGENT_TYPES) for (const kind of [null, ...TASK_KINDS]) {
+  // A discovered session is a terminal process, so only a harness with a terminal runtime has
+  // one (Gemini runs on agy acp only).
+  const discoverable = AGENT_TYPES.filter((agent) => capabilitiesFor(agent).runtimes.includes("terminal"));
+  for (const agent of discoverable) for (const kind of [null, ...TASK_KINDS]) {
     const h = fixture(undefined, agent);
     try {
       if (kind) h.registry.upsertTask(mkTask({ id: `task-${h.id}`, kind, status: "running", sessionId: h.id, repoRoot: home, worktreePath: home }));

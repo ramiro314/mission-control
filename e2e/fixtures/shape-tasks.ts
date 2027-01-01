@@ -45,10 +45,16 @@ export interface SessionRow {
   agentSessionId: string | null;
 }
 
-export async function api<T>(daemon: DaemonHandle, path: string, body?: unknown, method?: string): Promise<T> {
+export async function api<T>(
+  daemon: DaemonHandle,
+  path: string,
+  body?: unknown,
+  method?: string,
+  headers: Record<string, string> = {},
+): Promise<T> {
   const response = await fetch(`${daemon.baseURL}${path}`, {
     method: method ?? (body === undefined ? "GET" : "POST"),
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", ...headers },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
   if (!response.ok) throw new Error(`${path} answered ${response.status}: ${await response.text()}`);

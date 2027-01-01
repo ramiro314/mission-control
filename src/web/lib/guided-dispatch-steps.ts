@@ -229,6 +229,7 @@ export const GUIDED_HARNESS_KEYS: Record<AgentType, string> = {
   codex: "x",
   pi: "i",
   gemini: "g",
+  factory: "f",
 };
 
 /**

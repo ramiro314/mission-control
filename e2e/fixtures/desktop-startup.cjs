@@ -65,7 +65,8 @@ app.whenReady().then(() => {
   ipcMain.handle("mission:card-jump-keys", () => undefined);
   ipcMain.handle("mission:version", () => "1.25.0");
   // The production menu install, as index.ts does it, so the spec reads the menu the shell installs.
-  require(menuModule).installAppMenu({ onOpenSettings: () => {}, onCheckForUpdates: () => {} });
+  // A scenario that does not read the menu passes no module.
+  if (menuModule) require(menuModule).installAppMenu({ onOpenSettings: () => {}, onCheckForUpdates: () => {} });
   const window = createWindow(path.join(process.cwd(), "dist/preload/index.cjs"), warning || null);
   if (healthModule) require(healthModule).observeUpdateLaunch(window.webContents, "/fixture/Mission Control.app", path.dirname(profile), ["--mission-update-launch", "a".repeat(32)]);
 });

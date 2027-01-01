@@ -1,4 +1,5 @@
-import type { ReplyTarget, ReportItem } from "../../src/shared/reports.ts";
+import { ReportBriefSchema } from "../../src/shared/protocol.ts";
+import { REPORT_BRIEF_LIMITS, REPORT_LIMITS, type ReplyTarget, type ReportItem, type ReportSession } from "../../src/shared/reports.ts";
 
 /** A report waiting to be read, from a standard session, with every later-phase field unset. */
 export function mkReport(over: Partial<ReportItem> & { id: string }): ReportItem {
@@ -53,6 +54,7 @@ export function mkReportControls(
       onToggle: (report: ReportItem) => { calls.toggled.push(report.id); },
       onMarkRead: async (report: ReportItem) => { calls.markedRead.push(report.id); return null; },
       targetFor: (_report: ReportItem): ReplyTarget => target,
+      sessionFor: (_report: ReportItem): ReportSession => ({ kind: "none" }),
       onReply: async (report: ReportItem) => { calls.replied.push(report.id); return null; },
       onFollowUp: async (report: ReportItem) => { calls.followedUp.push(report.id); return null; },
       onOpenDocument: (report: ReportItem) => { calls.openedDocument.push(report.id); },
@@ -77,5 +79,22 @@ export function reportCardProps(target: ReplyTarget = { kind: "live", sessionId:
     onOpenDocument: () => undefined,
     onPublish: () => undefined,
     onOpenArchive: () => undefined,
+  };
+}
+
+/** A report with every part at its own limit, link addresses included. */
+export function mkLargestReport() {
+  const line = (visible: number) => {
+    const open = `${"w".repeat(visible - 1)}[l](https://example.com/`;
+    return `${open}${"a".repeat(REPORT_BRIEF_LIMITS.raw - open.length - 1)})`;
+  };
+  return {
+    title: "t".repeat(REPORT_LIMITS.title),
+    body: "b".repeat(REPORT_LIMITS.body),
+    brief: ReportBriefSchema.parse({
+      outcome: line(REPORT_BRIEF_LIMITS.outcome),
+      needsYou: line(REPORT_BRIEF_LIMITS.needsYou),
+      watchOut: line(REPORT_BRIEF_LIMITS.watchOut),
+    }),
   };
 }

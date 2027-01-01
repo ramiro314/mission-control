@@ -49,7 +49,7 @@ writeFileSync(process.env.MISSION_MCP_SERVER, "// not executed by this test\n");
 const { Registry } = await import("../src/server/registry.ts");
 const { Dispatcher } = await import("../src/server/dispatcher.ts");
 const { TaskManager } = await import("../src/server/tasks.ts");
-const { openDb, getStandingInstructions, insertStandingInstructions, moveStandingInstructions } = await import(
+const { closeDb, openDb, getStandingInstructions, insertStandingInstructions, moveStandingInstructions } = await import(
   "../src/server/db.ts"
 );
 const { upsertSdkSession } = await import("../src/server/sdk/store.ts");
@@ -59,6 +59,8 @@ const { setHarnessesConfig } = await import("../src/server/harnesses.ts");
 const { standingInstructionsView, updateStandingInstructions } = await import(
   "../src/server/instructions/config.ts"
 );
+const { applyFeatureFlagIntent } = await import("../src/server/feature-flags/index.ts");
+const { RESIDENT_STANDING_INSTRUCTIONS_FLAG_ID } = await import("../src/shared/feature-flag-registry.ts");
 const { STANDING_INSTRUCTIONS_HEADING, STANDING_INSTRUCTIONS_MULTI_HEADING } = await import("../src/server/instructions/compose.ts");
 const { SdkSupervisor } = await import("../src/server/sdk/supervisor.ts");
 const { HARNESSES } = await import("../src/server/harness/index.ts");
@@ -76,6 +78,7 @@ const MISSION_DESCRIPTOR = { serverName: "mission-control", command: "/usr/bin/n
 const clones: string[] = [];
 
 after(() => {
+  closeDb();
   rmSync(home, { recursive: true, force: true });
   for (const root of clones) rmSync(root, { recursive: true, force: true });
   delete process.env.MISSION_CLAUDE_BIN;
@@ -306,6 +309,18 @@ async function sdkDispatch(options: {
 }
 
 // ---- the decisive regression guard ----
+
+test("a task launch receives repository instructions without the resident-only setting", async () => {
+  const repo = seedRepo("task-with-resident-setting");
+  setRule(repo, RULE);
+  const residents = "Only residents receive this guidance.";
+  assert.ok(updateStandingInstructions({ expectedEtag: standingInstructionsView().etag, residents }).ok);
+  assert.ok(applyFeatureFlagIntent({ kind: "flag", id: RESIDENT_STANDING_INSTRUCTIONS_FLAG_ID, enabled: true }).ok);
+  const run = await sdkDispatch({ agent: "claude", repo, taskId: "task-with-resident-setting", intent: "Check the branch" });
+  assert.equal(run.start.standingInstructions?.delivery.text, BLOCK);
+  assert.ok(!run.start.prompt.includes(residents));
+  assert.equal(run.registry.standingInstructionsFor(run.sessionId)?.text, BLOCK);
+});
 
 test("a repository with NO standing instructions dispatches a byte-identical prompt and argv", async () => {
   const repo = seedRepo("guard-repo");
@@ -1158,8 +1173,9 @@ test("Pi terminal uses an absolute extension path and sends pinned instructions 
   const intent = "THE-OPERATOR-REQUEST";
   const baseline = await terminalDispatch({ agent: "pi", repo, taskId: "pi-none", intent });
   assert.equal(baseline.env[MISSION_PI_DISPATCH_INSTRUCTIONS_ENV], "");
-  assert.equal(baseline.argv[1], resolve("pi-relative-extension-dir", "mission-control.js"));
-  assert.deepEqual(baseline.argv, ["--extension", baseline.argv[1], "--session-id", baseline.argv[3],
+  // The private skill path precedes the extension arguments.
+  const extension = resolve("pi-relative-extension-dir", "mission-control.js");
+  assert.deepEqual(baseline.argv.slice(-5), ["--extension", extension, "--session-id", baseline.argv.at(-2),
     withTaskKindContract(registryTask(baseline, "pi-none"), intent, {
       planDiscovery: await taskPlanDiscovery(registryTask(baseline, "pi-none")),
     })]);
@@ -1169,7 +1185,7 @@ test("Pi terminal uses an absolute extension path and sends pinned instructions 
   const expectedPrompt = withTaskKindContract(registryTask(run, "pi-rule"), intent, {
     planDiscovery: await taskPlanDiscovery(registryTask(run, "pi-rule")),
   });
-  assert.deepEqual(run.argv, ["--extension", baseline.argv[1], "--session-id", run.argv[3], expectedPrompt]);
+  assert.deepEqual(run.argv.slice(-5), ["--extension", extension, "--session-id", run.argv.at(-2), expectedPrompt]);
   assert.equal(run.env[MISSION_PI_DISPATCH_INSTRUCTIONS_ENV], BLOCK);
   assert.equal(run.prompt, expectedPrompt);
   assert.equal(run.prompt.includes(RULE), false);

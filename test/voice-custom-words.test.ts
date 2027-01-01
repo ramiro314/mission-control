@@ -7,6 +7,8 @@ import {
   customWordSpellingProblem,
   customWordWarnings,
   customWordWarningText,
+  DEFAULT_VOICE_CUSTOM_WORDS,
+  defaultVoiceCustomWords,
   formatCustomWords,
   importCustomWords,
   StoredVoiceCustomWordsSchema,
@@ -124,22 +126,47 @@ test("a longer form wins over a shorter one, and earlier words win ties", () => 
   assert.equal(applyCustomWords("alpha beta", chain), "beta gamma");
 });
 
-test("cancel and the focus verbs are never rewritten, and never written", () => {
+test("custom words protect Cancel, the focus verbs, and whole Inbox commands", () => {
   for (const verb of VOICE_FOCUS_VERB_WORDS) assert.ok(VOICE_CUSTOM_WORD_GUARDS.includes(verb), verb);
   assert.ok(VOICE_CUSTOM_WORD_GUARDS.includes("cancel"));
   // A stored list that holds them anyway (an older build, a hand edit) still never rewrites them.
-  const stored = words(["Kansas", ["cancel"]], ["Fokus", ["focus"]], ["Swapp", ["swap to"]], ["cancel", ["cancer"]], ["Switch", ["switch it"]]);
+  const stored = words(["Kansas", ["cancel"]], ["Fokus", ["focus"]], ["Swapp", ["swap to"]], ["cancel", ["cancer"]],
+    ["Switch", ["switch it"]], ["Index", ["inbox"]], ["Um Inbox", ["index"]]);
   assert.equal(applyCustomWords("cancel", stored), "cancel");
   assert.equal(applyCustomWords("focus Steve", stored), "focus Steve");
   assert.equal(applyCustomWords("swap to Steve", stored), "swap to Steve");
   assert.equal(applyCustomWords("cancer", stored), "cancer");
   assert.equal(applyCustomWords("switch it", stored), "switch it");
+  assert.equal(applyCustomWords("Um, inbox", stored), "Um, inbox");
+  assert.equal(applyCustomWords("index", stored), "index");
   assert.match(customWordSpellingProblem("cancel", "form") ?? "", /voice command/);
   assert.match(customWordSpellingProblem("please focus", "form") ?? "", /“focus” is a voice command/);
   assert.match(customWordSpellingProblem("Cancel", "word") ?? "", /never write it/);
   // A word that only contains one, such as a product name, may be written.
   assert.equal(customWordSpellingProblem("Nintendo Switch", "word"), null);
   assert.equal(VoiceConfigPatchSchema.safeParse({ customWords: words(["Kansas", ["cancel"]]) }).success, false);
+});
+
+test("saved Inbox forms correct ordinary addresses and preserve the standalone command", () => {
+  const list = words(["Atlas", ["Inbox"]], ["Inbox Monitor", ["Inbox Moniter"]]);
+  assert.deepEqual(StoredVoiceCustomWordsSchema.parse(list), list);
+  assert.equal(applyCustomWords("Inbox, check the build", list), "Atlas, check the build");
+  assert.equal(applyCustomWords("Inbox Moniter, check the build", list), "Inbox Monitor, check the build");
+  assert.equal(applyCustomWords("Um, Inbox.", list), "Um, Inbox.");
+  assert.equal(applyCustomWords("Index", words(["Inbox", ["Index"]])), "Index");
+  assert.equal(applyCustomWords("Check the Index", words(["Inbox", ["Index"]])), "Check the Inbox");
+});
+
+test("a prefix-only custom word cannot create or erase the Inbox command", () => {
+  const toNoise = words(["Bzz", ["buzz"]]);
+  const fromNoise = words(["Buzz", ["bzz"]]);
+  assert.equal(VoiceCustomWordListSchema.safeParse(toNoise).success, true);
+  assert.equal(applyCustomWords("Buzz inbox", toNoise), "Buzz inbox");
+  assert.equal(applyCustomWords("Bzz inbox", fromNoise), "Bzz inbox");
+  assert.equal(applyCustomWords("Buzz inbox is noisy", toNoise), "Bzz inbox is noisy");
+
+  const transcript = { text: "Buzz inbox", words: [{ text: "Buzz", startMs: 0, endMs: 100 }, { text: "inbox", startMs: 110, endMs: 400 }] };
+  assert.equal(applyCustomWordsToTranscript(transcript, toNoise), transcript);
 });
 
 test("multi-word forms and words keep the word timings aligned with the text", () => {
@@ -163,10 +190,18 @@ test("multi-word forms and words keep the word timings aligned with the text", (
 });
 
 test("the list is a voice setting: at most 100 words of 1 to 40 characters, five forms each, Normal by default", () => {
-  assert.deepEqual(VOICE_CONFIG_DEFAULTS.customWords, []);
+  assert.deepEqual(VOICE_CONFIG_DEFAULTS.customWords, [{ word: "Sidekick", heardAs: ["Side Kick"], boost: "strong" }]);
+  assert.deepEqual(DEFAULT_VOICE_CUSTOM_WORDS, [{ word: "Sidekick", heardAs: ["Side Kick"], boost: "strong" }]);
+  assert.notEqual(defaultVoiceCustomWords(), defaultVoiceCustomWords());
+  assert.deepEqual(VoiceConfigSchema.parse({}).customWords, [{ word: "Sidekick", heardAs: ["Side Kick"], boost: "strong" }]);
+  assert.deepEqual(VoiceConfigSchema.parse({ customWords: [] }).customWords, []);
+  assert.equal(applyCustomWords("Side kick, check the build", VOICE_CONFIG_DEFAULTS.customWords), "Sidekick, check the build");
+  assert.equal(applyCustomWords("ask side kick now", VOICE_CONFIG_DEFAULTS.customWords), "ask Sidekick now");
+  assert.equal(applyCustomWords("side kicks stay", VOICE_CONFIG_DEFAULTS.customWords), "side kicks stay");
   const patch = VoiceConfigPatchSchema.parse({ customWords: [{ word: "  MySQL ", heardAs: [" my  sequel", "My Sequel"] }] });
   assert.deepEqual(patch.customWords, [{ word: "MySQL", heardAs: ["my sequel"], boost: "normal" }]);
   assert.deepEqual(applyVoiceConfigPatch(VOICE_CONFIG_DEFAULTS, patch).customWords, patch.customWords);
+  assert.deepEqual(applyVoiceConfigPatch(VOICE_CONFIG_DEFAULTS, { customWords: [] }).customWords, []);
   const many = Array.from({ length: VOICE_CUSTOM_WORDS_MAX + 1 }, (_, index) => ({ word: `word${index}`, heardAs: [] }));
   assert.equal(VoiceCustomWordListSchema.safeParse(many.slice(0, VOICE_CUSTOM_WORDS_MAX)).success, true);
   assert.equal(VoiceCustomWordListSchema.safeParse(many).success, false);

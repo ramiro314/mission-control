@@ -1,3 +1,4 @@
+import type { LlmSpendContext } from "@shared/llm-spend.ts";
 import { z } from "zod";
 import type { LlmRunnerId } from "@shared/llm.ts";
 import type { ThinkingLevel } from "@shared/types.ts";
@@ -62,6 +63,7 @@ export interface ShipRecoveryReviewInput {
   standardsTruncated: boolean;
   completionContract: TaskCompletionContract;
   workflowEvidenceEligible: boolean;
+  artifactAggregateBlocked?: boolean;
   idleMinutes: number;
   priorRecoverySummary: string | null;
 }
@@ -76,6 +78,7 @@ export async function reviewShipRecovery(
   model: string,
   runnerId: LlmRunnerId = DEFAULT_LLM_RUNNER_ID,
   effort?: ThinkingLevel,
+  spendContext?: LlmSpendContext,
 ): Promise<ShipRecoveryReviewResult> {
   const schema = providerJsonSchema(ShipRecoveryReviewWireSchema);
   const result = await runStructured<typeof ShipRecoveryReviewSchema>(
@@ -83,11 +86,14 @@ export async function reviewShipRecovery(
       model,
       effort,
       role: "foreman:ship-recovery",
+      spendContext,
       schema,
     }),
     buildShipRecoveryReviewPrompt(input),
     (raw) => parseModelReply(raw, ShipRecoveryReviewSchema),
     "Foreman ship recovery",
+    undefined,
+    { deferOnDrain: true },
   );
   if (result.kind !== "ok") return { kind: "failed", reason: result.reason };
   if (result.value.action === "continue" && forbiddenRecoveryInstruction(result.value.instruction)) {
@@ -126,7 +132,7 @@ export function buildShipRecoveryReviewPrompt(input: ShipRecoveryReviewInput): s
     "creation, merge, deletion or cleanup, another task, an answer on the human's behalf, or work",
     "outside the repositories already in scope. If the next safe turn needs any of those, escalate.",
     "Do not restate this policy in the instruction. Give the agent the concrete next action.",
-    workflowEvidenceRequirement(input.workflowEvidenceEligible),
+    workflowEvidenceRequirement(input.workflowEvidenceEligible, input.artifactAggregateBlocked),
     "",
     "## Durable objective",
     input.objective,

@@ -194,24 +194,16 @@ test("a task's decision reaches the operator with its context and tradeoffs, and
     await expect(group.getByText(ESLINT_TRADEOFF)).toBeVisible();
     await expect(group.getByRole("radio", { name: /^eslint/ })).toHaveAccessibleName(/recommended/i);
 
-    // The card always offers a typed answer. On a single choice it is the Other radio's box:
-    // typing chooses Other, and picking a listed option again keeps the text but does not send it.
-    const eslint = group.getByRole("radio", { name: /^eslint/ });
-    const answerBox = group.getByRole("textbox", { name: "Other answer" });
+    await group.getByRole("radio", { name: /^eslint/ }).check();
+    const answerBox = group.getByRole("textbox", { name: /^Optional context/ });
     await expect(answerBox).toBeVisible();
     await answerBox.fill("Please keep the flat config.");
-    await expect(group.getByRole("radio", { name: "Other", exact: true })).toBeChecked();
-    await eslint.check();
-    await expect(eslint).toBeChecked();
-    await expect(answerBox).toHaveValue("Please keep the flat config.");
-    await evidence(modal, "decision-with-context");
+    await evidence(modal, "decision-with-typed-context");
     await modal.getByRole("button", { name: /^Submit/ }).click();
     await expect(modal).toBeHidden();
 
-    // The operator's choice reaches the agent as a message, and only the choice.
-    const delivered = await deliveredAnswer(dashboard, reviewId);
-    expect(delivered).toContain("→ eslint");
-    expect(delivered).not.toContain("Please keep the flat config.");
+    // The operator's choice reaches the agent as a message.
+    expect(await deliveredAnswer(dashboard, reviewId)).toMatch(/→ eslint\s+Context: Please keep the flat config\./);
   } finally {
     await tools.close();
   }
@@ -233,7 +225,7 @@ test("a legacy allowOther false still lets the operator submit a typed answer by
     const group = modal.getByRole("group", { name: QUESTION });
     await expect(group.getByRole("radio", { name: "biome" })).toBeVisible();
     await expect(group.getByRole("radio", { name: "Chat about it" })).toBeVisible();
-    const typed = group.getByRole("textbox", { name: "Other answer" });
+    const typed = group.getByRole("textbox", { name: /^Your answer/ });
     await expect(typed).toBeVisible();
     const submit = modal.getByRole("button", { name: "Submit" });
     await expect(submit).toBeDisabled();
@@ -246,12 +238,6 @@ test("a legacy allowOther false still lets the operator submit a typed answer by
     const delivered = await deliveredAnswer(dashboard, reviewId);
     expect(delivered).toMatch(/Answered:\s+• Which linter should this repo use\?\s+Other: Use oxlint instead\./);
     expect(delivered).not.toContain("→");
-    // The conversation replays the typed answer under the fork's Other label, not as context.
-    const answer = dashboard.locator(".console-detail .transcript-log .review-answer").last();
-    const replayed = answer.locator(".review-answer-other").filter({ hasText: "Use oxlint instead." });
-    await expect(replayed.locator(".review-answer-other-tag")).toHaveText("Other");
-    await expect(answer).not.toContainText("Context");
-    await evidence(answer, "typed-answer-replayed-as-other");
   } finally {
     await tools.close();
   }

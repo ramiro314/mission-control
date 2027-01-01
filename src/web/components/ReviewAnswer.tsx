@@ -3,6 +3,9 @@ import { ConversationTimestamp } from "./ConversationTimestamp.tsx";
 import { FOREMAN_DRAFT_ACCEPTED, selectedOptions } from "@shared/review-item.ts";
 import { ChatGlyph } from "./PlanDecisions.tsx";
 import { Tooltip } from "./Tooltip.tsx";
+import { InlineLinks, ReviewTitleText } from "./InlineLinks.tsx";
+import { plainLinkText } from "@shared/inbox-links.ts";
+import { remoteAnsweredLine } from "@shared/remote-inbox.ts";
 import { answeredDecisions, reviewAnswerVerb } from "../lib/reviews.ts";
 
 /**
@@ -50,7 +53,7 @@ export function ReviewAnswerCard({
       <div className="review-answer-head">
         <span className="review-answer-who">{reviewAnswerVerb(review)}</span>
         <span className="review-answer-title" id={titleId}>
-          {review.title}
+          <ReviewTitleText review={review} preferOriginalQuestion={answered.length === 0} />
         </span>
         <ConversationTimestamp at={review.resolvedAt ?? review.createdAt} className="turn-time" />
       </div>
@@ -83,6 +86,12 @@ export function ReviewAnswerCard({
         </div>
       ) : (
         <ReviewAnswerProse review={review} />
+      )}
+      {review.via && (
+        <p className="review-answer-via">
+          <b>{remoteAnsweredLine(review.via)}</b>
+          <span className="review-answer-via-prompt">“{review.via.promptText}”</span>
+        </p>
       )}
       {delivery && <ReviewDeliveryNote delivery={delivery} />}
     </div>
@@ -215,11 +224,16 @@ function AnsweredDecision({
   // block, so the reader is never shown a question with no visible outcome.
   const movedToChat = answer?.chat === true;
   const nothingPicked = chosen.size === 0 && !other && !movedToChat;
+  // Fork: Foreman's accepted draft is marked on the line that carries its words, as in
+  // `formatResponse`: the Other or Context text alone, or the note beside a pick.
+  const draftAccepted = answer?.foremanDraftAccepted
+    ? <span className="review-answer-foreman-draft">{FOREMAN_DRAFT_ACCEPTED}</span>
+    : null;
   return (
     <div className="review-answer-decision">
       {!labelledBy && (
         <p className="review-answer-q" id={questionId}>
-          {decision.question}
+          <InlineLinks text={decision.question} />
         </p>
       )}
       <ul className="review-answer-options" aria-labelledby={labelledBy ?? questionId}>
@@ -229,37 +243,40 @@ function AnsweredDecision({
             <li
               key={o.id}
               className={`review-answer-option${picked ? " is-picked" : ""}`}
-              aria-label={`${picked ? "Chosen" : "Not chosen"}: ${o.label}`}
+              aria-label={`${picked ? "Chosen" : "Not chosen"}: ${plainLinkText(o.label)}`}
             >
               <span className="review-answer-mark" aria-hidden="true">
                 {picked ? "●" : "○"}
               </span>
               <span className="review-answer-option-body">
                 <span className="review-answer-option-label">
-                  {o.label}
+                  <InlineLinks text={o.label} />
                   {o.recommended && <span className="decision-rec"> · recommended</span>}
                 </span>
-                {o.detail && <span className="decision-option-detail">{o.detail}</span>}
+                {o.detail && <span className="decision-option-detail"><InlineLinks text={o.detail} /></span>}
               </span>
             </li>
           );
         })}
       </ul>
+      {movedToChat && <MovedToChat />}
       {other && (
         <p className="review-answer-other">
-          <span className="review-answer-other-tag">Other</span>
+          {/* Named as the agent read it (`formatResponse`): beside a pick or a move to chat
+              the text was context for it, and only on its own was it an Other answer. */}
+          <span className="review-answer-other-tag">
+            {chosen.size > 0 || movedToChat ? "Context" : "Other"}
+          </span>
           {other}
-          {answer?.foremanDraftAccepted && (
-            <span className="review-answer-foreman-draft">{FOREMAN_DRAFT_ACCEPTED}</span>
-          )}
+          {!note && draftAccepted}
         </p>
       )}
-      {movedToChat && <MovedToChat />}
       {nothingPicked && <p className="review-answer-none">No option chosen.</p>}
       {note && (
         <p className="review-answer-other review-answer-note">
           <span className="review-answer-other-tag">Note</span>
           {note}
+          {draftAccepted}
         </p>
       )}
     </div>

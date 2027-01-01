@@ -14,6 +14,7 @@ const home = tempDir("mission-pipeline-commission-");
 process.env.HARNESS_HOME = join(home, "state");
 
 const {
+  closeDb,
   MAX_PIPELINE_COMMISSION_EVENTS,
   advancePipelineCommissionEvidence,
   countPipelineCommissionEvents,
@@ -60,7 +61,10 @@ const { overrideConductorIntegrationForTests } = await import("../src/server/pip
 overrideConductorIntegrationForTests(true);
 
 const db = openDb();
-after(() => rmSync(home, { recursive: true, force: true }));
+after(() => {
+  closeDb();
+  rmSync(home, { recursive: true, force: true });
+});
 
 const repo = realpathSync(home);
 mkdirSync(repo, { recursive: true });
@@ -828,6 +832,36 @@ test("retry preflight writes nothing when blocked and the durable guard reserves
   });
   assert.equal(blocked.ok, false);
   assert.equal(getPipelineCommission(held.id)?.attempts.length, 1, "blocked preflight reserves nothing");
+
+  let admitting = true;
+  let readinessChecks = 0;
+  const drained = await preparePipelineRetry({
+    sink: registry,
+    commission: failed,
+    guard,
+    capabilities: failed.capabilities!,
+    authorized: () => true,
+    beforeReserve: () => admitting ? null : "draining",
+    lifecycle: {
+      capability: async () => ({ ok: true, value: failed.capabilities! }),
+      readinessProbe: async () => {
+        readinessChecks++;
+        admitting = false;
+        return { ok: true, value: {
+          status: "ready", code: "ready", summary: "Ready", checkedCapabilities: ["git"],
+          retryable: false, remedy: null, diagnostic: null, fingerprint: "ready",
+        } };
+      },
+      create: async () => assert.fail("readiness must not create a replacement"),
+      inspectCorrelation: async () => assert.fail("readiness must not inspect a replacement"),
+      replay: async () => assert.fail("readiness must not replay a replacement"),
+      cancel: async () => assert.fail("readiness must not cancel the predecessor"),
+    },
+  });
+  assert.equal(readinessChecks, 1);
+  assert.partialDeepStrictEqual(drained, { ok: false, error: "draining" });
+  assert.equal(getPipelineCommission(held.id)?.attempts.length, 1, "drain after readiness reserves nothing");
+  assert.equal(getPipelineCommission(held.id)?.recovery, null);
 
   const persisted = getPipelineCommission(held.id)!;
   const currentAttempt = persisted.attempts[0]!;

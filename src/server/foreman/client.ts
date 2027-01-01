@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { PauseState } from "@shared/pause.ts";
 import { PlanPublicationContextSchema, type PlanPublicationContext } from "@shared/plan-publication.ts";
 import {
@@ -11,7 +12,8 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
-import { BASE_URL, envVar, stateDir } from "@shared/harness-runtime.mjs";
+import { BASE_URL, envVar, readToken, stateDir } from "@shared/harness-runtime.mjs";
+import { LIVE_RUN_DRAINING_CODE } from "@shared/daemon-protocol.ts";
 import {
   CLAUDE_TRANSPORT_ENV,
   CODEX_TRANSPORT_ENV,
@@ -27,11 +29,18 @@ import {
   LLM_RUNNER_IDS,
 } from "@shared/llm.ts";
 import type { ClaudeTransport, CodexTransport, GeminiTransport, LlmRunnerId } from "@shared/llm.ts";
+import type { ProviderModelCatalogIds } from "@shared/model.ts";
 import { FeatureFlagsConfigSchema, type FeatureFlagsConfig } from "@shared/feature-flags.ts";
 import { INTENT_MISMATCH_STATES, type IntentMismatchRead, type IntentMismatchState } from "@shared/intent.ts";
 import type { FileIntentMismatch } from "@shared/protocol.ts";
+import {
+  WorkflowUnstartedViewsSchema,
+  type WorkflowUnstartedExpected,
+  type WorkflowUnstartedView,
+} from "@shared/workflow-unstarted.ts";
 import { z } from "zod";
 import {
+  FOREMAN_LIVE_REMAINING_MS_HEADER,
   ForemanConfigSchema,
   HARNESS_MODEL_CATALOG_LIMITS,
   ModelIdSchema,
@@ -41,6 +50,7 @@ import {
   TRANSCRIPT_DEFAULT_TAIL_TURNS,
   WorkflowOperatorAnswersSchema,
 } from "@shared/protocol.ts";
+import { LiveRunDraining, withLiveRunAdmission } from "../live-run.ts";
 import type { ForemanHealthSnapshot } from "@shared/foreman-health.ts";
 import type {
   BacklogPlanInput,
@@ -125,6 +135,7 @@ export interface ForemanLlmSelection {
   codexTransport: CodexTransport;
   geminiTransport: GeminiTransport;
   codexModelIds?: string[];
+  providerModelIds?: ProviderModelCatalogIds;
   /**
    * The providers the daemon would run new work on right now. A role whose own or group
    * provider is missing here is walked past, exactly as the daemon walks past it, so a
@@ -166,23 +177,46 @@ export function availableRunnersFromStatus(runners: unknown): LlmRunnerId[] {
   });
 }
 
-async function get<T>(path: string): Promise<T> {
-  const res = await fetch(BASE_URL + path);
+async function get<T>(path: string, signal?: AbortSignal): Promise<T> {
+  const res = await fetch(BASE_URL + path, signal ? { signal } : undefined);
   if (!res.ok) throw new Error(`GET ${path} -> ${res.status}`);
   return (await res.json()) as T;
 }
 
-async function send(method: string, path: string, body?: unknown): Promise<Response> {
+/**
+ * Deadlines on the worker's unstarted-workflow requests, kept through the body read, so a daemon
+ * that stops answering costs one pass rather than holding it open. A claim that runs out answers
+ * `status: 0`; its deterministic request id makes the next pass's replay return the same run.
+ */
+const UNSTARTED_VIEW_TIMEOUT_MS = 10_000;
+const UNSTARTED_CLAIM_TIMEOUT_MS = 30_000;
+
+async function send(method: string, path: string, body?: unknown, signal?: AbortSignal,
+  extraHeaders: Record<string, string> = {}): Promise<Response> {
   return fetch(BASE_URL + path, {
     method,
     headers: { ...(body ? { "content-type": "application/json" } : {}),
       "x-mission-operation-id": randomUUID().replaceAll("-", ""),
-      "x-mission-operation-surface": "automation", "x-mission-operation-actor": "foreman" },
+      "x-mission-operation-surface": "automation", "x-mission-operation-actor": "foreman", ...extraHeaders },
     body: body ? JSON.stringify(body) : undefined,
+    signal,
   });
 }
 
 const enc = encodeURIComponent;
+
+const liveSettlement = new AsyncLocalStorage<{ done: boolean; releases: Array<() => Promise<void>> }>();
+
+/** Keep completed work owned through the worker operation that publishes its result. */
+export async function withForemanLiveSettlement<T>(run: () => Promise<T>): Promise<T> {
+  const operation = { done: false, releases: [] as Array<() => Promise<void>> };
+  try {
+    return await liveSettlement.run(operation, run);
+  } finally {
+    operation.done = true;
+    await Promise.all(operation.releases.map(release => release()));
+  }
+}
 
 /** The disabled-feature 404 (`requireFeature`), told apart from a missing session by its body. */
 async function isDisabledFeature(res: Response): Promise<boolean> {
@@ -195,6 +229,31 @@ export class WrapupAnswerError extends Error {
   constructor(sessionId: string, readonly status: number) {
     super(`setWrapupAnswer ${sessionId} -> ${status}`);
   }
+}
+
+class WrapupWriteError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+  }
+}
+
+const WRAPUP_TRANSPORT_CODES = new Set([
+  "ECONNREFUSED", "ECONNRESET", "EPIPE", "ETIMEDOUT",
+  "UND_ERR_SOCKET", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT", "UND_ERR_ABORTED",
+]);
+
+export function describeWrapupWriteFailure(error: unknown): string {
+  if (error instanceof WrapupWriteError && error.status >= 100 && error.status <= 599) {
+    return `HTTP ${error.status}`;
+  }
+  // Node fetch puts its transport error in `cause`. Neither error message is safe to log.
+  for (const detail of [error, error instanceof Error ? error.cause : undefined]) {
+    if (detail instanceof DOMException && detail.name === "AbortError") return "transport AbortError";
+    if (detail instanceof Error && "code" in detail && typeof detail.code === "string"
+      && WRAPUP_TRANSPORT_CODES.has(detail.code)) return `transport ${detail.code}`;
+  }
+  return "unknown failure";
 }
 
 // ---- headless spend delivery ----
@@ -1023,14 +1082,27 @@ export class ForemanClient implements ForemanActions {
       codexTransport?: string;
       geminiTransport?: string;
       codexModelIds?: unknown;
+      providerModelIds?: unknown;
       runners?: unknown;
     }>("/api/llm/status");
     const id = status?.runner?.id;
     const transport = status?.claudeTransport;
     const codex = status?.codexTransport;
     const gemini = status?.geminiTransport;
-    const codexModelIds = z.array(ModelIdSchema).max(HARNESS_MODEL_CATALOG_LIMITS.choices)
-      .safeParse(status?.codexModelIds).data;
+    const modelIdList = z.array(ModelIdSchema).max(HARNESS_MODEL_CATALOG_LIMITS.choices);
+    const codexModelIds = modelIdList.safeParse(status?.codexModelIds).data;
+    const rawProviderModels = status?.providerModelIds && typeof status.providerModelIds === "object"
+      ? status.providerModelIds as Record<string, unknown>
+      : null;
+    const parsedProviderModels: ProviderModelCatalogIds = {};
+    if (rawProviderModels) {
+      for (const runner of LLM_RUNNER_IDS) {
+        const parsed = modelIdList.safeParse(rawProviderModels[runner]).data;
+        if (parsed) parsedProviderModels[runner] = parsed;
+      }
+    }
+    if (codexModelIds && !parsedProviderModels.codex) parsedProviderModels.codex = codexModelIds;
+    const providerModelIds = Object.keys(parsedProviderModels).length > 0 ? parsedProviderModels : undefined;
     return {
       runner: id && isLlmRunnerId(id) ? id : DEFAULT_LLM_RUNNER_ID,
       claudeTransport: transport && isClaudeTransport(transport)
@@ -1046,6 +1118,7 @@ export class ForemanClient implements ForemanActions {
         : foremanGeminiTransportFallback(),
       availableRunners: availableRunnersFromStatus(status?.runners),
       ...(codexModelIds && { codexModelIds }),
+      ...(providerModelIds && { providerModelIds }),
     };
   }
 
@@ -1061,6 +1134,79 @@ export class ForemanClient implements ForemanActions {
       return (await res.json()) as ForemanLeaseResult;
     } catch {
       return null;
+    }
+  }
+
+  /** Admit one model launch or queued delivery and retain its exact daemon drain claim. */
+  async runWithLiveAdmission<T>(workerId: string, run: (signal?: AbortSignal) => Promise<T>): Promise<T> {
+    const id = randomUUID();
+    const route = "/api/foreman/heartbeat";
+    const startedAt = performance.now();
+    const transport = new AbortController();
+    const timer = setTimeout(() => transport.abort(), 5_000);
+    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    let deadline: number | undefined;
+    try {
+      const res = await send("POST", route, { workerId, liveWork: { kind: "acquire", id } }, transport.signal);
+      if (res.status === 409) {
+        const refusal = await res.json().catch(() => null) as { code?: unknown } | null;
+        if (refusal?.code === LIVE_RUN_DRAINING_CODE) throw new LiveRunDraining();
+      }
+      if (!res.ok) throw new Error(`Foreman live admission -> ${res.status}`);
+      if (res.status !== 204) {
+        const remaining = res.headers.get(FOREMAN_LIVE_REMAINING_MS_HEADER);
+        if (remaining === null) {
+          // A pre-protocol daemon returns the ordinary lease answer. Retain compatibility
+          // only if health confirms it is not running with a timed deadline.
+          const lease = await res.json() as ForemanLeaseResult | null;
+          if (lease?.leader !== true) throw new Error("that worker does not hold the Foreman lease");
+          const health = await get<{ ok?: boolean; liveRun?: string } | null>("/api/health", transport.signal);
+          if (health?.liveRun === "draining") throw new LiveRunDraining();
+          if (health?.ok !== true || (health.liveRun !== undefined && health.liveRun !== "unbounded")) {
+            throw new Error("the daemon cannot confirm Foreman live admission");
+          }
+        } else {
+          const remainingMs = Number(remaining);
+          if (!Number.isSafeInteger(remainingMs) || remainingMs < 0) throw new Error("invalid Foreman live admission");
+          // Count the round trip against the remaining time, never add time spent
+          // transferring the response to the daemon's deadline.
+          deadline = startedAt + remainingMs;
+          reader = res.body?.getReader();
+          if (!reader || (await reader.read()).done) throw new Error("the Foreman live admission connection closed");
+        }
+      }
+    } catch (error) {
+      transport.abort();
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+    if (!reader || deadline === undefined) return await run();
+
+    const liveDeadline = deadline;
+    const grantReader = reader;
+    const connectionLost = new AbortController();
+    let finishing = false;
+    const disconnect = () => {
+      if (!finishing) connectionLost.abort(new Error("the Foreman live admission connection closed"));
+    };
+    void grantReader.read().then(disconnect, disconnect);
+    try {
+      const assertAllowed = () => {
+        connectionLost.signal.throwIfAborted();
+        if (performance.now() >= liveDeadline) throw new LiveRunDraining();
+      };
+      assertAllowed();
+      return await withLiveRunAdmission(assertAllowed, () => run(connectionLost.signal));
+    } finally {
+      const release = async () => {
+        finishing = true;
+        await send("POST", route, { workerId, liveWork: { kind: "release", id } }, AbortSignal.timeout(5_000)).catch(() => {});
+        await grantReader.cancel().catch(() => {});
+      };
+      const operation = liveSettlement.getStore();
+      if (operation && !operation.done) operation.releases.push(release);
+      else await release();
     }
   }
 
@@ -1430,12 +1576,13 @@ export class ForemanClient implements ForemanActions {
     text: string,
     codeRabbit?: import("@shared/code-rabbit.ts").CodeRabbitFollowup,
     stack?: import("@shared/stacking.ts").StackPromptRequest,
+    postPrHoldMarker?: string,
   ): Promise<void> {
     let res: Response;
     try {
       // `origin` is what lets the conversation log say who typed this. Every inject from
       // this client is Foreman's: the human's own replies go through the dashboard.
-      res = await send("POST", `/api/sessions/${enc(id)}/inject`, { text, origin: "foreman", codeRabbit, stack });
+      res = await send("POST", `/api/sessions/${enc(id)}/inject`, { text, origin: "foreman", codeRabbit, stack, postPrHoldMarker });
     } catch (err) {
       throw new InjectError(`inject ${id} -> ${String(err)}`, true);
     }
@@ -1444,6 +1591,7 @@ export class ForemanClient implements ForemanActions {
         error?: string;
         pasted?: boolean;
         paneBlocked?: boolean;
+        code?: unknown;
       };
       // `paneBlocked` reads the opposite way round from `pasted`: a MISSING field means
       // false, because only the daemon can know a human is in copy-mode and silence is
@@ -1453,6 +1601,7 @@ export class ForemanClient implements ForemanActions {
         `inject ${id} -> ${res.status}${body.error ? `: ${body.error}` : ""}`,
         body.pasted !== false,
         body.paneBlocked === true,
+        res.status === 409 && body.pasted === false && body.code === LIVE_RUN_DRAINING_CODE ? body.code : undefined,
       );
     }
   }
@@ -1494,7 +1643,7 @@ export class ForemanClient implements ForemanActions {
       `/api/sessions/${enc(sessionId)}/queue/wrapup/${opts?.expectedIntent === undefined ? "asked" : "drain"}`,
       opts,
     );
-    if (!res.ok) throw new Error(`markWrapupAsked ${sessionId} -> ${res.status}`);
+    if (!res.ok) throw new WrapupWriteError(`markWrapupAsked ${sessionId} -> ${res.status}`, res.status);
   }
 
   /**
@@ -1511,23 +1660,20 @@ export class ForemanClient implements ForemanActions {
   /**
    * Say that a recorded direct handoff never reached the agent.
    *
-   * Returns whether the correction landed, and never throws for a refusal: the caller is
-   * already handling an injection failure, and a 409 here means the row moved on to a
-   * reason nobody should overwrite. A transport failure is reported the same way, because
-   * there is nothing useful this caller could do differently either way - the Ship it? card
-   * it raises next is the recovery, with or without the correction.
+   * The caller logs any failure without replaying the write. A 409 means the stored decision
+   * already moved on or no longer matches this handoff.
    */
   async markPromptedHandoffUndelivered(
     sessionId: string,
     logicalKey: string,
     generation: number,
-  ): Promise<boolean> {
+  ): Promise<void> {
     const res = await send(
       "POST",
       `/api/sessions/${enc(sessionId)}/queue/wrapup/prompted/undelivered`,
       { logicalKey, generation },
-    ).catch(() => null);
-    return Boolean(res?.ok);
+    );
+    if (!res.ok) throw new WrapupWriteError(`markPromptedHandoffUndelivered -> ${res.status}`, res.status);
   }
 
   /**
@@ -1565,14 +1711,17 @@ export class ForemanClient implements ForemanActions {
     if (!res.ok) throw new Error(`consumePromptedGeneration ${sessionId} -> ${res.status}`);
   }
 
-  /** Claim one exact daemon-revalidated pre-PR recovery attempt before injection. */
+  /** Claim one exact daemon-revalidated recovery attempt before injection. */
   async claimShipRecovery(sessionId: string, claim: PromptedRecoveryClaim): Promise<SessionQueue> {
     const res = await send(
       "POST",
       `/api/sessions/${enc(sessionId)}/queue/ship-recovery/claim`,
       claim,
     );
-    if (!res.ok) throw new Error(`claimShipRecovery ${sessionId} -> ${res.status}`);
+    if (!res.ok) {
+      const body = await res.json().catch(() => null) as { error?: string } | null;
+      throw new Error(`claimShipRecovery ${sessionId} -> ${res.status} ${body?.error ?? ""}`);
+    }
     return (await res.json()) as SessionQueue;
   }
 
@@ -1598,6 +1747,48 @@ export class ForemanClient implements ForemanActions {
     if (!res?.ok) return null;
     const parsed = FeatureFlagsConfigSchema.safeParse(((await res.json().catch(() => null)) as { config?: unknown } | null)?.config);
     return parsed.success ? parsed.data : null;
+  }
+
+  /**
+   * The daemon's unstarted-workflow view of every live session with an active Foreman Complete
+   * binding (`foreman-workflow-auto-submit`). `disabled` is the preview's 404; null is any other
+   * failure, which decides nothing: the shepherd then sends no continuation and the due pass
+   * claims nothing this pass.
+   */
+  async workflowUnstartedViews(): Promise<WorkflowUnstartedView[] | "disabled" | null> {
+    const res = await send("GET", "/api/workflow-unstarted", undefined, AbortSignal.timeout(UNSTARTED_VIEW_TIMEOUT_MS))
+      .catch(() => null);
+    if (!res) return null;
+    if (await isDisabledFeature(res)) return "disabled";
+    if (!res.ok) return null;
+    const parsed = WorkflowUnstartedViewsSchema.safeParse(await res.json().catch(() => null));
+    return parsed.success ? parsed.data.items : null;
+  }
+
+  /**
+   * Foreman's own submit of an unstarted workflow whose countdown ran out. The daemon re-checks
+   * every condition and wins only an armed record; a refusal answers its stable code. `status: 0`
+   * is a daemon that never answered: the submit may have happened, and the next pass's view says.
+   */
+  async claimUnstartedWorkflow(sessionId: string, expected: WorkflowUnstartedExpected): Promise<
+    | { ok: true; runId: string; idempotent: boolean }
+    | { ok: false; status: number; code: string | null; error: string }
+  > {
+    const res = await send("POST", `/api/sessions/${enc(sessionId)}/workflow-unstarted/claim`, { expected },
+      AbortSignal.timeout(UNSTARTED_CLAIM_TIMEOUT_MS)).catch(() => null);
+    if (!res) return { ok: false, status: 0, code: null, error: "the daemon could not be reached" };
+    const json = (await res.json().catch(() => null)) as
+      | { runId?: string; idempotent?: boolean; code?: string; error?: string }
+      | null;
+    if (res.ok && typeof json?.runId === "string") {
+      return { ok: true, runId: json.runId, idempotent: json.idempotent === true };
+    }
+    return {
+      ok: false,
+      status: res.status,
+      code: typeof json?.code === "string" ? json.code : null,
+      error: typeof json?.error === "string" ? json.error : `HTTP ${res.status}`,
+    };
   }
 
   /**
@@ -1713,13 +1904,17 @@ export class ForemanClient implements ForemanActions {
    * its other caller is the dashboard, so the worker has to say who it is; without that,
    * every Foreman auto-answer would render twice in the log, once as its own episode and
    * once as a gold "you answered" card nobody clicked.
+   *
+   * The machine token is what lets the route record `foreman` at all (plan 8.3 of
+   * docs/plans/remote-control-sdk-sessions). It rides on this request alone: on the worker's
+   * other requests it would make every one an agent caller and fail `isForemanCaller`.
    */
   async resolveReview(reviewId: string, action: "answer", response: string): Promise<unknown> {
     const res = await send("POST", `/api/reviews/${enc(reviewId)}/resolve`, {
       action,
       response,
       by: "foreman",
-    });
+    }, undefined, { "x-harness-token": readToken() });
     if (!res.ok) throw new Error(`resolveReview ${reviewId} -> ${res.status}`);
     return res.json();
   }

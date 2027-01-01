@@ -24,7 +24,7 @@ import type { ForemanModelRole } from "@shared/foreman-models.ts";
 import { honourStoredLlmRunner } from "@shared/llm.ts";
 import { providerOwningModel } from "@shared/model.ts";
 import type { LlmRunnerId, ResolvedLlmRunner } from "@shared/llm.ts";
-import { codexProviderModelIds } from "../harness/model-catalog-service.ts";
+import { daemonProviderModelIds } from "../harness/model-catalog-service.ts";
 import { APP_CONFIG_ENTRIES } from "@shared/app-config-entries.ts";
 import { getAppConfig, setAppConfig } from "../db.ts";
 import { getBacklogPlan } from "../backlog.ts";
@@ -327,8 +327,15 @@ function liveLease(now: number): ForemanLease | null {
   return cur && cur.expiresAt > now ? cur : null;
 }
 
-/** True when some worker currently holds a live lease - i.e. a leader is alive. */
-function leaderAlive(now: number): boolean {
+export function holdsForemanLease(workerId: string, now = Date.now()): boolean {
+  return liveLease(now)?.workerId === workerId;
+}
+
+/**
+ * True when some worker currently holds a live lease - i.e. a leader is alive. A row that only
+ * Foreman would act on says so when none does, rather than promising an action nothing will take.
+ */
+export function leaderAlive(now = Date.now()): boolean {
   return liveLease(now) !== null;
 }
 
@@ -471,7 +478,7 @@ export function foremanStatus(registry: Registry, now = Date.now()): ForemanStat
   // beside it, exactly as `LlmStatus` carries `jobRunners` beside `runner`.
   const groupRunner = foremanGroupRunnerResolved(cfg);
   const roleRunners = resolveForemanRunners(cfg, llmRunnerChoice(), liveLlmRunnerAvailable);
-  const models = resolveForemanModels(cfg, process.env, (role) => roleRunners[role].id, codexProviderModelIds());
+  const models = resolveForemanModels(cfg, process.env, (role) => roleRunners[role].id, daemonProviderModelIds());
   const leader = liveLease(now);
   const reported = leader && plannerHealthReport?.workerId === leader.workerId
     ? plannerHealthReport

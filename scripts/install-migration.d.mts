@@ -13,6 +13,7 @@ export interface MigrationJournal {
   failure?: string;
   inventory: unknown; targetProcess: ProcessRecord | null;
   retainedSwap?: {path: string; pid: number; revision: string} | null;
+  service?: {state: 'stopped' | 'restarted-from-target' | 'restarted-from-source'; jobs: string[]};
 }
 export interface MigrationPolicy { home?: string; systemDirectory?: string }
 export const MIGRATION_PROTOCOL: number;
@@ -21,7 +22,11 @@ export const MIGRATION_ACK: string;
 export const MIGRATION_LAUNCH: string;
 export const MIGRATION_STAGES: string[];
 export const MIGRATION_TIMEOUT_MS: number;
+export const SERVICE_STATES: readonly string[];
+export const SERVICE_STOP_ADVICE: string;
 export function readMigrationJson(path: string): any;
+/** Remove the launch record and any private sibling an interrupted publication left behind. */
+export function removeLaunchRecords(stateDirectory: string): void;
 export function atomicMigrationJson(path: string, value: unknown): void;
 export function receiptDigest(receipt: InstallReceipt): string;
 export function migrationBundleIdentity(bundle: string): MigrationIdentity;
@@ -41,9 +46,22 @@ export function withMigrationLock<T>(stateDirectory: string, action: (owner: Pro
 export interface MigrationPorts {
   helperReady?(journal: MigrationJournal): void | Promise<void>;
   inventory?: unknown; checkpoint?: (stage: string) => void;
-  waitForParent(): Promise<void>; waitForDaemonExit(): Promise<void>;
+  waitForParent(): Promise<void>; waitForDaemonExit(journal?: MigrationJournal): Promise<void | boolean>;
+  /** Waits for the bundle to empty, after the service has been stopped. Optional: `waitForParent` may do both. */
+  waitForBundle?(): Promise<void>;
+  /** The background service. All optional: a port set without them leaves the service alone. */
+  suspendService?(scope?: {bundle: string}): Promise<{jobs: string[]; failures: Array<{label: string; message: string}>}>;
+  stopService?(labels: readonly string[]): Promise<{ok: boolean; failures: Array<{label: string; message: string}>}>;
+  resumeService?(labels: readonly string[], appPath: string, from?: string): Promise<{ok: boolean; failures: Array<{label: string; message: string}>} | void>;
+  log?: (line: string) => void;
+  /** Back up the database for the new build's migration, before that build is installed. Rejecting rolls the update back. */
+  prepareDatabase?(plan: MigrationPlan): Promise<void>;
+  /** Every check that can refuse the launch, run before `target-launching` is recorded. Optional: `launchTarget` may do its own. */
+  prepareTargetLaunch?(plan: MigrationPlan): Promise<void>;
   launchTarget(plan: MigrationPlan): Promise<ProcessRecord>; waitForReady(journal: MigrationJournal): Promise<void>;
-  stopTarget(journal: MigrationJournal): Promise<void>; launchSource(source: string): Promise<void>;
+  stopTarget(journal: MigrationJournal): Promise<void>;
+  /** `inPlace`: the relaunch after an in-place restore, which counts the restored app as reopened whoever opened it. */
+  launchSource(source: string, options?: {inPlace?: boolean}): Promise<void>;
 }
 export function runMigration(plan: MigrationPlan, ports: MigrationPorts, options?: {policy?: MigrationPolicy; lock?: LockOperations}): Promise<{ committed: boolean; journal: MigrationJournal; error?: string; diagnostic?: string }>;
 export function recoverMigration(stateDirectory: string, ports: Pick<MigrationPorts, 'stopTarget' | 'launchSource'> & Partial<MigrationPorts>, options?: {policy?: MigrationPolicy; lock?: LockOperations}): Promise<MigrationJournal | null>;

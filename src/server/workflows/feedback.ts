@@ -1,11 +1,14 @@
 import { createHash } from "node:crypto";
-import { pullRequestPolicyContract } from "../skills/pull-request-policy.ts";
+import type { ReviewedPullRequest } from "./pull-request-writing.ts";
+import { pullRequestPolicyContract, pullRequestWritingForAction, pullRequestWritingPublication } from "../skills/pull-request-policy.ts";
+import { acknowledgesUnchangedCheckout } from "./session-action-adapters.ts";
 import { PersonaVerdictSchema, WorkflowContextSnapshotSchema } from "@shared/protocol.ts";
 import { repositoryCitationLabel, type RepositoryEvidenceHandle } from "@shared/repository-access.ts";
 import { PERSONA_TURN_LIMIT, WORKFLOW_LIMITS, isVerdictNode, verdictAuthor } from "@shared/workflow.ts";
 import type {
   EvidenceRef,
   PersonaVerdict,
+  SessionActionCompletionKind,
   WorkflowNodeAttempt,
   WorkflowEvidenceReadinessGapCode,
   WorkflowEvidenceReadinessResult,
@@ -19,6 +22,7 @@ import type { InspectorPosture } from "@shared/inspector.ts";
 import type { InspectorFindingsPolicy } from "@shared/workflow.ts";
 import { openPullRequestCommand } from "@shared/pr-command.mjs";
 import { executionAuthorizationContract } from "../execution-authorization.ts";
+import { reviewEscalationReinforcement } from "../ask-channel-prompt.ts";
 import { SUBMIT_WORKFLOW_EVIDENCE_TOOL } from "./evidence-tool.ts";
 import {
   workflowPullRequestCiContract,
@@ -46,8 +50,11 @@ const TRUNCATION_NOTICE = "\n\n[Workflow repair packet truncated deterministical
  * not put the signal back: an instruction whose effect depends on a binding setting the
  * model cannot see is one it will follow into silence.
  */
+const REVIEW_ESCALATION_REINFORCEMENT = reviewEscalationReinforcement();
+const INSPECTOR_DEFERRAL_INSTRUCTION =
+  "If the operator chooses to skip or defer a posted finding, reply on its GitHub thread with that decision so Inspector or the operator can resolve it on this head without unnecessary code changes or an empty commit; for an unposted finding, state the decision plainly and leave resolution to the operator in Mission Control.";
 const FINAL_INSTRUCTION =
-  "Preserve the user's explicit intent. Make only changes supported by this packet, then verify the work.";
+  `Preserve the user's explicit intent. ${REVIEW_ESCALATION_REINFORCEMENT} Make only changes supported by this packet, then verify the work.`;
 const encoder = new TextEncoder();
 
 export interface RenderedWorkflowFeedback {
@@ -78,12 +85,19 @@ export interface InspectorFeedbackInput {
   reviewPosture: InspectorPosture | null;
   policy: InspectorFindingsPolicy;
   freshPublishedReview?: boolean;
+  reviewNote?: string;
   findings: InspectorComment[];
   /** The pinned immutable workflow version contains at least one Persona. */
   workflowEvidence: boolean;
 }
 
 export interface PrHandoffInput {
+  coverageNotice?: string | null;
+  /** After detachment the session needs the action inline and standalone writing authority. */
+  detachedWorkflow?: { action: string; ended: boolean };
+  reviewedPullRequest?: ReviewedPullRequest;
+  /** Binding-derived slot for a handoff without a saved publication scope. */
+  bindingPullRequestRepoSlot?: string | null;
   workflowName: string;
   workflowVersion: number;
   runId: string;
@@ -162,6 +176,7 @@ export type SessionActionPacketOrigin =
   | { kind: "session"; sessionId: string };
 
 export interface SessionActionPacketInput {
+  coverageNotice?: string | null;
   origin: SessionActionPacketOrigin;
   /** The snapshot's name, for the envelope. Never re-read from the live library. */
   actionName: string;
@@ -185,8 +200,11 @@ export interface SessionActionPacketInput {
   pullRequestGrant?: boolean;
   /** The task's base branch, named only on a packet that may open a pull request. */
   baseBranch?: string | null;
-  /** PR completion or a required Pull Request skill, including older published actions. */
-  pullRequestPolicy?: boolean;
+  /** The immutable workflow action's completion contract. */
+  completionKind?: SessionActionCompletionKind;
+  reviewedPullRequest?: ReviewedPullRequest;
+  /** Binding-derived slot for a handoff without a saved publication scope. */
+  bindingPullRequestRepoSlot?: string | null;
   /**
    * Stacked pull requests: the base the session's pull request belongs on, computed when the
    * packet is prepared. Rendered only beside the pull-request policy, and only when non-null,
@@ -277,14 +295,22 @@ function testEvidenceRepairRecipe(verdict: PersonaVerdict): string[] {
 }
 
 /** The authorization contract and final instruction every finalized packet ends with. */
+/** How a packet's closing authorization reads. */
+interface PacketClosingOptions {
+  /** Only a PR handoff grants creation; repair and Inspector packets may only update one. */
+  pullRequestGrant?: boolean;
+  /** False once the workflow no longer owns resubmission, as on a detached handoff. */
+  workflowContinuation?: boolean;
+}
+
 function packetClosing(
   finalInstruction: string,
   workflowEvidence: boolean,
-  pullRequestGrant: boolean,
+  { pullRequestGrant = false, workflowContinuation = true }: PacketClosingOptions = {},
 ): string {
   const authorization = executionAuthorizationContract({
     workflowEvidence,
-    workflowContinuation: true,
+    workflowContinuation,
     pullRequestGrant,
   });
   return `${authorization}\n\n${finalInstruction}`;
@@ -295,15 +321,14 @@ function finalizePacket(
   truncated: boolean,
   finalInstruction: string,
   workflowEvidence: boolean,
-  /** Only the PR handoff grants creation; repair and Inspector packets may only update one. */
-  pullRequestGrant = false,
+  closing: PacketClosingOptions = {},
 ): {
   payload: string;
   payloadSha256: string;
   truncated: boolean;
 } {
   const cleanBody = sanitizeWorkflowFeedback(body).replace(/\s+$/u, "");
-  const finalBlock = packetClosing(finalInstruction, workflowEvidence, pullRequestGrant);
+  const finalBlock = packetClosing(finalInstruction, workflowEvidence, closing);
   let payload = `${cleanBody}\n\n${finalBlock}`;
   if (encoder.encode(payload).byteLength > WORKFLOW_LIMITS.feedbackPayloadBytes) truncated = true;
   if (truncated) {
@@ -351,7 +376,7 @@ const READINESS_ACTIONS: Record<WorkflowEvidenceReadinessGapCode, string> = {
 
 /** Render deterministic structural gaps without exposing internal evidence ids or local paths. */
 export function renderEvidenceCaptureRepairPacket(input: {
-  runId: string; round: number; attempt: number; limit: number; error: string;
+  runId: string; round: number; attempt: number; limit: number; error: string; failedItem: string;
   sources: Array<{ clientItemId: string; displayName: string; sourceLocator: string }>;
 }): RenderedWorkflowFeedback {
   let truncated = false;
@@ -363,14 +388,14 @@ export function renderEvidenceCaptureRepairPacket(input: {
   const lines = [
     "# Workflow evidence capture needs repair",
     `Run: ${input.runId}; round ${input.round}; automatic capture repair ${input.attempt} of ${input.limit}.`,
-    `Capture refused: ${bounded(input.error)}`,
+    `Capture refused for ${bounded(input.failedItem)}: ${bounded(input.error)}`,
     "No reviewer has evaluated this submission. Repair evidence preparation, then stop; Mission Control owns resubmission in this same round.",
     "",
     "The registered bytes are an integrity promise. Do not change a hash, delete a reservation, or edit Mission Control state to bypass the check.",
     "Inspect the sources below. Regenerate missing or invalid proof from the actual work and verify the final files before registering them.",
-    "Reserved registrations are immutable. Register changed content with a NEW item id. Do not restage an old stale id. Only the latest registration of a path is reserved, so an earlier id at the same path whose bytes changed is skipped rather than refused.",
-    "Automatic repair recognizes a new registration at the failed source path, or explicit restaging of a parent item under its unchanged id. If your replacement uses a new path, also restage one valid parent item unchanged. If none remains valid, regenerate the failed source at its original path and register it with a new item id. Unrelated registrations do not start a repair.",
-    "Re-register every needed item that was not frozen, including otherwise-valid text and command output in this failed batch. Already frozen proof can carry forward. The registration response and workflow evidence manifest identify the captured items.",
+    "Reserved registrations are immutable. Register changed content with a NEW item id. Do not restage an old stale id; two ids can point at one path, and both registrations must be consistent.",
+    "Account for each unfrozen item id separately, even when several ids share a path. Restage each valid item unchanged under its original id, including command output. For each changed file registration, use a separate new item id at the original path with the same proof kind and repository scope. Already frozen proof can carry forward. The registration response and workflow evidence manifest identify the captured items.",
+    "Only the failed item may move to a new path. On the new image or text artifact set replacesClientItemId to the failed item's original clientItemId. Keep the same proof kind and repository scope. If the tool lacks that field, regenerate the failed proof at its original path and register it under a new id. Restaging another item cannot identify a replacement.",
     "Update coverage links to the replacement ids. Use a new criterion claim id when an existing reserved claim changes, retaining the same criterion text. Register a complete, consistent proof and coverage set through submit_workflow_evidence using the issued repository scope.",
     "Do not modify a registered file afterwards. Prefer a distinct file path for each new capture. Confirm every registration succeeded and finish the turn; no commit, pull request or manual workflow submission is needed for this evidence repair.",
     "",
@@ -591,16 +616,18 @@ export function renderInspectorFeedback(input: InspectorFeedbackInput): Rendered
     return result.value;
   };
   const policyInstruction = input.freshPublishedReview
-    ? "Address the findings and reply to their GitHub threads with evidence. The published tree differs from the earlier reviewed tree, so a fresh full workflow review is required even if no code changes are needed. Verify and push any repairs, then finish this turn so Mission Control can review the published work."
+    ? `${REVIEW_ESCALATION_REINFORCEMENT} ${INSPECTOR_DEFERRAL_INSTRUCTION} Address the findings and reply to their GitHub threads with evidence. The published tree differs from the earlier reviewed tree, so a fresh full workflow review is required even if no code changes are needed. Verify and push any repairs, then finish this turn so Mission Control can review the published work.`
     : input.policy === "restart_workflow"
     // `restart_workflow` no longer asks for a signal, for `FINAL_INSTRUCTION`'s reason. The
-    // `inspector_only` arm below still ends in "wait for Inspector to review that new head",
-    // which remains literally true: that policy is resolved by the Inspector poller observing
-    // a pushed head, not by anything the session reports.
-    ? "Fix the findings, verify the work, then commit and push it."
-    : "This published policy permits bypassing Personas only for this GitHub Inspector repair. Fix the findings, verify the work, commit and push a new head, then wait for GitHub Inspector to review that new head.";
+    // `inspector_only` arm below ends in "wait for Inspector to review that new head" when code
+    // changes are pushed; when the operator defers a finding with no code changes,
+    // `waiting_for_new_head` in `manager.ts` (`reconcileHumanResolvedFindingsForHead`) also
+    // accepts same-head thread resolution without requiring an empty commit.
+    ? `${REVIEW_ESCALATION_REINFORCEMENT} ${INSPECTOR_DEFERRAL_INSTRUCTION} Fix the findings, verify the work, then commit and push it.`
+    : `This published policy permits bypassing Personas only for this GitHub Inspector repair. ${REVIEW_ESCALATION_REINFORCEMENT} ${INSPECTOR_DEFERRAL_INSTRUCTION} For findings that require code changes, fix the findings, verify the work, commit and push a new head, then wait for GitHub Inspector to review that new head.`;
   let header = sanitizeWorkflowFeedback([
     "GitHub Inspector reviewed the pinned pull request head and found changes that are required.",
+    ...(input.reviewNote ? [input.reviewNote, "After a push, update the PR note with the new head and verify it on GitHub."] : []),
     "",
     "Original user goal:",
     bounded(input.originalGoal),
@@ -614,7 +641,7 @@ export function renderInspectorFeedback(input: InspectorFeedbackInput): Rendered
   ].join("\n"));
   // The closing `finalizePacket` will append, sized as it will actually be sent: the
   // truncation notice is added only to a packet that ends up truncated.
-  const closingBytes = utf8Bytes(`\n\n${packetClosing(policyInstruction, input.workflowEvidence, false)}`);
+  const closingBytes = utf8Bytes(`\n\n${packetClosing(policyInstruction, input.workflowEvidence)}`);
   const noticeBytes = utf8Bytes(TRUNCATION_NOTICE);
   // Several header fields are each capped at the field limit, so together they can outgrow
   // the whole payload. The findings count is reserved first and the header takes what is
@@ -785,7 +812,7 @@ export function renderParkedRepairReminder(
 }
 
 /**
- * Render one authored SessionAction packet: a small envelope plus the exact prompt.
+ * Render a SessionAction packet. An unchanged PR checkout only needs an acknowledgment.
  *
  * Deliberately NOT routed through `finalizePacket`, and the difference is the whole point.
  * Every other packet is prose the DAEMON composed from verdicts or findings, so clipping it
@@ -801,7 +828,9 @@ export function renderParkedRepairReminder(
  * packet gets, applied to text that is otherwise passed through verbatim.
  */
 export function renderSessionAction(input: SessionActionPacketInput): RenderedSessionAction {
-  const header = [
+  // Fork (per-task-base-branch): a packet that may open a pull request names the base it opens
+  // against, under the addressing lines. The no-change acknowledgement opens nothing.
+  const headerFor = (namesBase: boolean): string[] => [
     `Mission Control session action: ${sanitizeWorkflowFeedback(input.actionName)}`,
     ...(input.origin.kind === "run"
       ? [
@@ -812,35 +841,45 @@ export function renderSessionAction(input: SessionActionPacketInput): RenderedSe
           : []),
       ]
       : [`Session: ${sanitizeWorkflowFeedback(input.origin.sessionId)}`]),
-    ...(input.pullRequestGrant ? baseBranchLines(input.baseBranch) : []),
+    ...(namesBase ? baseBranchLines(input.baseBranch) : []),
+    ...(input.coverageNotice ? [sanitizeWorkflowFeedback(input.coverageNotice)] : []),
     "",
   ];
-  // The skill invocation leads, exactly as the PR handoff's does, so the harness resolves it
-  // as the turn's first line. `deliveryBlock` re-checks this prefix immediately before the
-  // write, which is what stops a prepared packet invoking a link that has since drifted.
-  const lines = input.skillCommand
-    ? [sanitizeWorkflowFeedback(input.skillCommand), "", ...header]
-    : header;
-  const authorization = executionAuthorizationContract({
-    workflowEvidence: input.workflowEvidence,
-    workflowContinuation: input.origin.kind === "run",
-    pullRequestGrant: input.pullRequestGrant === true,
-  });
-  // The transcript reader collapses extra blank lines. Put one between policy sections
-  // so the confirmed instruction retains its exact identity in the next intent snapshot.
-  const policies: string[] = [];
-  if (input.origin.kind === "run" && input.pullRequestCi) {
-    policies.push(workflowPullRequestCiContract(input.pullRequestCiStrictness));
+  const header = headerFor(false);
+  const isWorkflow = input.origin.kind === "run";
+  const review = isWorkflow ? input.reviewedPullRequest : undefined;
+  const completionKind = isWorkflow ? input.completionKind : undefined;
+  let payload: string;
+  if (acknowledgesUnchangedCheckout(completionKind, review)) {
+    payload = [...header, NO_CHANGE_PUBLICATION].join("\n");
+  } else {
+    const addressed = headerFor(input.pullRequestGrant === true);
+    // The skill invocation leads so the harness resolves it as the turn's first line.
+    // `deliveryBlock` re-checks this prefix immediately before sending.
+    const lines = input.skillCommand
+      ? [sanitizeWorkflowFeedback(input.skillCommand), "", ...addressed]
+      : addressed;
+    const authorization = executionAuthorizationContract({
+      workflowEvidence: input.workflowEvidence,
+      workflowContinuation: input.origin.kind === "run",
+      pullRequestGrant: input.pullRequestGrant === true,
+    });
+    // The transcript reader collapses extra blank lines. Put one between policy sections
+    // so the confirmed instruction retains its exact identity in the next intent snapshot.
+    const policies: string[] = [];
+    if (completionKind === "pull_request") {
+      if (input.pullRequestCi) policies.push(workflowPullRequestCiContract(input.pullRequestCiStrictness));
+      if (input.pullRequestConflicts) {
+        policies.push(workflowPullRequestConflictContract(input.baseBranch ? sanitizeWorkflowFeedback(input.baseBranch) : null));
+      }
+      policies.push(...publicationPacketInstructions(review, input.bindingPullRequestRepoSlot,
+        input.stackInstruction ? sanitizeWorkflowFeedback(input.stackInstruction) : null));
+    } else if (review && review.kind !== "unchanged") {
+      policies.push(pullRequestWritingForAction(input.bindingPullRequestRepoSlot));
+    }
+    const body = [authorization, ...policies].join("\n\n");
+    payload = [...lines, body, ...(policies.length ? [""] : []), sanitizeWorkflowFeedback(input.promptMarkdown)].join("\n");
   }
-  if (input.origin.kind === "run" && input.pullRequestConflicts) {
-    policies.push(workflowPullRequestConflictContract(input.baseBranch ? sanitizeWorkflowFeedback(input.baseBranch) : null));
-  }
-  if (input.pullRequestPolicy) {
-    policies.push(pullRequestPolicyContract());
-    if (input.stackInstruction) policies.push(sanitizeWorkflowFeedback(input.stackInstruction));
-  }
-  const body = [authorization, ...policies].join("\n\n");
-  const payload = [...lines, body, ...(policies.length ? [""] : []), sanitizeWorkflowFeedback(input.promptMarkdown)].join("\n");
   // REFUSED, never truncated. Every other packet in this file clips, because every other
   // packet is prose the daemon composed and a shorter summary is still a true summary. This
   // one is the operator's own instruction, frozen into an immutable version: a prefix of
@@ -859,6 +898,31 @@ export function renderSessionAction(input: SessionActionPacketInput): RenderedSe
   };
 }
 
+/** Retire cached daemon instructions without matching a quotation in the goal or
+ * the action's immutable Markdown. New envelopes supersede frozen writing guidance. */
+export function hasObsoletePublicationInstructions(payload: string, promptMarkdown?: string): boolean {
+  const prompt = promptMarkdown && sanitizeWorkflowFeedback(promptMarkdown);
+  const envelope = prompt && payload.endsWith(prompt) ? payload.slice(0, -prompt.length) : payload;
+  // Repair packets append policy after the goal and the workflow metadata.
+  const instructions = envelope.replace(/\nOriginal user goal:\n[\s\S]*?(?=\n\nWorkflow: |$)/g, "");
+  return instructions.includes("## Prepare the pull request draft for review\nFor each issued repository")
+    || instructions.includes("## Reviewed pull request draft for ")
+    || instructions.includes("Use the result when its writing digest matches the reviewed digest ")
+    || instructions.includes("This submission has the legacy writing contract.");
+}
+
+const NO_CHANGE_PUBLICATION = "The reviewed checkout had no changes to publish. Return a no-change result and leave GitHub untouched.";
+
+function publicationPacketInstructions(review?: ReviewedPullRequest,
+  bindingSlot?: string | null, stackInstruction?: string | null): string[] {
+  if (review?.kind === "unchanged") return [NO_CHANGE_PUBLICATION];
+  const slot = review?.kind === "reviewed" ? review.scope.repoSlot : bindingSlot;
+  const sections = [pullRequestPolicyContract(slot)];
+  if (review && slot) sections.push(pullRequestWritingPublication(slot));
+  if (stackInstruction) sections.push(stackInstruction);
+  return sections;
+}
+
 /** Render the explicit human-chosen PR preparation handoff. */
 export function renderPrHandoff(input: PrHandoffInput): RenderedWorkflowFeedback {
   let truncated = false;
@@ -867,27 +931,49 @@ export function renderPrHandoff(input: PrHandoffInput): RenderedWorkflowFeedback
     truncated ||= result.truncated;
     return result.value;
   };
+  const review = input.reviewedPullRequest;
+  const unchanged = review?.kind === "unchanged";
+  const detached = input.detachedWorkflow;
   const body = [
+    ...(detached ? [
+      `Mission Control: the operator ${detached.ended ? "detached the workflow after this run ended" : "cancelled the run and detached the workflow"}. The workflow no longer owns publication. Push and open or update this repository's PR with the session's pull-request skill.`,
+      "",
+    ] : []),
     bounded(input.skillCommand),
     "",
-    "Prepare the reviewed work for the workflow's GitHub Inspector final gate.",
-    "",
-    pullRequestPolicyContract(),
-    "",
-    ...(input.stackInstruction ? [bounded(input.stackInstruction), ""] : []),
+    ...(!unchanged ? [
+      ...(detached ? [
+        "Use the current checkout and standalone PR writing instructions. This supersedes the earlier workflow handoff.",
+      ] : ["Prepare the reviewed work for the workflow's GitHub Inspector final gate."]),
+      "",
+      publicationPacketInstructions(detached ? undefined : review, input.bindingPullRequestRepoSlot,
+        input.stackInstruction ? bounded(input.stackInstruction) : null).join("\n\n"),
+      "",
+    ] : []),
     "Original user goal:",
     bounded(input.originalGoal),
     "",
     `Workflow: ${bounded(input.workflowName)} v${input.workflowVersion}`,
     `Run: ${input.runId}`,
+    ...(input.coverageNotice ? [bounded(input.coverageNotice)] : []),
     ...(input.repoRoot ? [`Repository: ${bounded(input.repoRoot)}`] : []),
     ...baseBranchLines(input.baseBranch),
   ].join("\n");
-  const instruction = input.repoRoot
-    ? "Use the invoked pull-request skill to commit the reviewed work in the repository named above, push it, and open that repository's pull request with a reviewer-ready description and concrete proof. Leave the task's other repositories alone; each has its own review and its own pull request."
-    : "Use the invoked pull-request skill to commit all reviewed work, push it, and open the pull request with a reviewer-ready description and concrete proof.";
+  if (detached) {
+    const action = bounded(detached.action);
+    const instruction = "Publish only this repository. The workflow has been detached and will not run a final gate. Do not merge.";
+    return {
+      // The operator chose this publish, so the packet carries the creation grant.
+      ...finalizePacket(body + "\n\n" + action, truncated, instruction, false,
+        { pullRequestGrant: true, workflowContinuation: false }),
+      failedPersonaCount: 0,
+    };
+  }
+  const instruction = unchanged ? NO_CHANGE_PUBLICATION : input.repoRoot
+    ? "Use the invoked pull-request skill to commit the reviewed work in the repository named above, push it, and create or update that repository's pull request with a reviewer-ready description and concrete proof. Leave the task's other repositories alone; each has its own review and its own pull request."
+    : "Use the invoked pull-request skill to commit all reviewed work, push it, and create or update the pull request with a reviewer-ready description and concrete proof.";
   return {
-    ...finalizePacket(body, truncated, instruction, input.workflowEvidence, true),
+    ...finalizePacket(body, truncated, instruction, input.workflowEvidence, { pullRequestGrant: true }),
     failedPersonaCount: 0,
   };
 }

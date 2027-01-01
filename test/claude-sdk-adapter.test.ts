@@ -26,6 +26,8 @@ import type {
 } from "../src/server/harness/claude/sdk-types.ts";
 import type { SdkEvent } from "../src/server/harness/types.ts";
 import { CompactionError } from "../src/server/harness/compaction.ts";
+import { LiveRun, LiveRunDraining } from "../src/server/live-run.ts";
+import { prEditHookFixture } from "./helpers/pr-edit-hook-fixture.ts";
 
 // What is at stake: this adapter is the only thing standing between the vendor's message
 // stream and every surface in the app. If a permission callback is projected wrongly, a
@@ -42,6 +44,8 @@ import { CompactionError } from "../src/server/harness/compaction.ts";
 
 /** A hand-driven query: frames go in when the test says so, controls are recorded. */
 class FakeQuery implements ClaudeSdkQuery {
+  getSettings?: ClaudeSdkQuery["getSettings"];
+  listPermissionRules?: ClaudeSdkQuery["listPermissionRules"];
   recoveryProcessId: number | null = null;
   runtimeClosed?: Promise<void>;
   readonly control: string[] = [];
@@ -147,6 +151,15 @@ function fakeDeps(): { deps: ClaudeSdkDeps; started: Promise<Harnessed> } {
         for await (const turn of prompt) turns.push(turn);
         query.end();
       })();
+      query.getSettings = async () => ({ effective: { sandbox: options.sandbox } });
+      if (options.allowedTools) query.listPermissionRules = async () => ({ state: {
+        originalCwd: options.cwd, managedOnly: false,
+        workspaceDirectories: (options.additionalDirectories ?? []).map(path => ({ path, source: "cliArg" })),
+        rules: [
+          ...(options.allowedTools ?? []).map(rule => ({ source: "cliArg", rule, behavior: "allow", editability: "session" } as const)),
+          ...(options.disallowedTools ?? []).map(rule => ({ source: "cliArg", rule, behavior: "deny", editability: "session" } as const)),
+        ],
+      } });
       resolveStarted({ query, options, turns });
       return query;
     },
@@ -194,6 +207,28 @@ function launchOpts(over: Record<string, unknown> = {}) {
     ...over,
   } as Parameters<ReturnType<typeof claudeSdkSpec>["launch"]>[0];
 }
+
+test("expiry while resolving the Claude executable prevents the query from starting", async () => {
+  let now = 0;
+  const run = new LiveRun(1000, () => now);
+  const { deps } = fakeDeps();
+  const executable = deps.executable;
+  deps.executable = async () => {
+    now = 1000;
+    return executable();
+  };
+  let queries = 0;
+  const query = deps.query;
+  deps.query = async (params) => {
+    queries += 1;
+    return query(params);
+  };
+  await assert.rejects(
+    claudeSdkSpec(deps).launch(launchOpts({ assertCanStart: () => run.assertCanStart() })),
+    LiveRunDraining,
+  );
+  assert.equal(queries, 0);
+});
 
 test("resident compaction waits for the observed native boundary and result", async () => {
   const { deps, started } = fakeDeps();
@@ -416,11 +451,15 @@ test("secondary worktrees reach the driver as additionalDirectories, and only wh
 });
 
 test("a launch's built-in tool list reaches the driver as tools, and an ordinary launch keeps the default set", async () => {
-  // A system resident (Copilot) launches with no built-ins: `tools: []` compiles to `--tools ""`,
-  // which removes Bash, file edits, web fetches, subagents and skills from the model.
+  // A system resident (Copilot) launches with tool search alone: `--tools ToolSearch` removes Bash,
+  // file edits, web fetches, subagents and skills from the model, and keeps its connectors deferred.
   const system = fakeDeps();
-  await claudeSdkSpec(system.deps).launch(launchOpts({ builtinTools: [] }));
-  assert.deepEqual((await system.started).options.tools, []);
+  await claudeSdkSpec(system.deps).launch(launchOpts({ builtinTools: ["ToolSearch"] }));
+  const systemOptions = (await system.started).options;
+  assert.deepEqual(systemOptions.tools, ["ToolSearch"]);
+  // Its own Mission tools stay in the prompt rather than behind tool search, which a wake refuses.
+  const systemMission = systemOptions.mcpServers?.["mission-control"] as { alwaysLoad?: boolean } | undefined;
+  assert.equal(systemMission?.alwaysLoad, true);
 
   const named = fakeDeps();
   await claudeSdkSpec(named.deps).launch(launchOpts({ builtinTools: ["Read"] }));
@@ -429,7 +468,11 @@ test("a launch's built-in tool list reaches the driver as tools, and an ordinary
   // Absent, not empty, on every other launch: an empty list would strip every session's tools.
   const plain = fakeDeps();
   await claudeSdkSpec(plain.deps).launch(launchOpts());
-  assert.equal("tools" in (await plain.started).options, false);
+  const plainOptions = (await plain.started).options;
+  assert.equal("tools" in plainOptions, false);
+  const plainMission = plainOptions.mcpServers?.["mission-control"] as Record<string, unknown> | undefined;
+  assert.ok(plainMission);
+  assert.equal("alwaysLoad" in plainMission, false);
 });
 
 test("a session skill folder rides additionalDirectories after the worktrees, and nothing changes without one", async () => {
@@ -1215,6 +1258,92 @@ test("an authentication failure the CLI never closes still ends the turn and rec
   assert.equal(starts[1]!.turns[0]?.message.content, "continue after claude login");
 });
 
+test("expiry while stopping a stale Claude query prevents its authentication relaunch", async (t) => {
+  let now = 0;
+  const run = new LiveRun(1000, () => now);
+  const { starts, deps } = wedgedAuthDeps({ staleIgnoresInputClose: true });
+  const startQuery = deps.query;
+  deps.query = async (params) => {
+    params.assertCanStart?.();
+    return startQuery(params);
+  };
+  const handle = await claudeSdkSpec(deps).launch(launchOpts({
+    prompt: "",
+    assertCanStart: () => run.assertCanStart(),
+  }));
+  t.after(() => handle.stop());
+
+  const stale = starts[0]!.query;
+  const stopStale = stale.return.bind(stale);
+  stale.return = () => {
+    now = 1000;
+    return stopStale();
+  };
+  stale.emit(INIT("agent-auth-expiring"));
+  await collect(handle.events, event => event.kind === "bound");
+  stale.emit(NOT_LOGGED_IN("agent-auth-expiring"));
+  await collect(handle.events, event => event.kind === "turn_done");
+  let ended = false;
+  const exit = collect(handle.events, event => event.kind === "exited").then((events) => {
+    ended = true;
+    return events;
+  });
+
+  await assert.rejects(handle.sendIfIdle({ text: "continue after claude login" }), LiveRunDraining);
+  assert.deepEqual(stale.control, ["return"]);
+  assert.equal(starts.length, 1);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(ended, false, "auth deferral leaves the conversation owned until daemon shutdown");
+  await handle.stop();
+  assert.ok((await exit).some(event => event.kind === "exited"));
+});
+
+test("expiry during a Claude replacement query's startup prevents its first submitted input", async (t) => {
+  let now = 0;
+  const run = new LiveRun(1000, () => now);
+  const { starts, deps } = wedgedAuthDeps({ staleIgnoresInputClose: false });
+  const startQuery = deps.query;
+  deps.query = async (params) => {
+    params.assertCanStart?.();
+    const query = await startQuery(params);
+    if (params.options.resume === "agent-auth-handoff") now = 1000;
+    return query;
+  };
+  const assertCanSubmit = () => run.assertCanStart();
+  const handle = await claudeSdkSpec(deps).launch(launchOpts({ prompt: "", assertCanStart: assertCanSubmit }));
+  t.after(() => handle.stop());
+  starts[0]!.query.emit(INIT("agent-auth-handoff"));
+  await collect(handle.events, event => event.kind === "bound");
+  starts[0]!.query.emit(NOT_LOGGED_IN("agent-auth-handoff"));
+  await collect(handle.events, event => event.kind === "turn_done");
+
+  await assert.rejects(handle.send({ text: "continue after claude login" }, assertCanSubmit), LiveRunDraining);
+  assert.equal(starts.length, 2, "the already-admitted replacement query started");
+  assert.equal(starts[1]!.turns.length, 0, "the new query never received the refused turn");
+});
+
+test("drain during a replacement start check leaves the Claude conversation owned", async t => {
+  let now = 0;
+  const run = new LiveRun(1000, () => now);
+  const { starts, deps } = wedgedAuthDeps({ staleIgnoresInputClose: false });
+  const handle = await claudeSdkSpec(deps).launch(launchOpts({ prompt: "", assertCanStart: () => run.assertCanStart() }));
+  t.after(() => handle.stop());
+  const checked = handle as unknown as { configureStartCheck(check: () => Promise<void>): void };
+  checked.configureStartCheck(async () => { now = 1000; run.assertCanStart(); });
+  starts[0]!.query.emit(INIT("agent-auth-checked-drain"));
+  await collect(handle.events, event => event.kind === "bound");
+  starts[0]!.query.emit(NOT_LOGGED_IN("agent-auth-checked-drain"));
+  await collect(handle.events, event => event.kind === "turn_done");
+  let exited = false;
+  const exit = collect(handle.events, event => event.kind === "exited").then(events => { exited = true; return events; });
+  await assert.rejects(handle.sendIfIdle({ text: "continue" }), LiveRunDraining);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(starts.length, 2);
+  assert.equal(exited, false, "a start-check drain refusal is not an agent exit");
+  await handle.stop();
+  assert.ok((await exit).some(event => event.kind === "exited"));
+});
+
 test("authentication recovery resumes even when the stale process never drains after return()", async (t) => {
   const { starts, deps } = wedgedAuthDeps({ staleIgnoresInputClose: true });
   const handle = await claudeSdkSpec(deps).launch(launchOpts({ prompt: "" }));
@@ -1969,7 +2098,7 @@ test("the SDK subprocess env adds no OpenTelemetry routing of its own", () => {
   assert.deepEqual(Object.keys(env).filter((name) => CLAUDE_OTEL_ROUTING.test(name)), []);
 });
 
-test("a turn Claude ended at capacity reports the failure on turn_done; other API errors do not", async () => {
+test("a turn Claude ended at capacity reports the failure on turn_done; other API errors end it as failed, never capacity", async () => {
   const { deps, started } = fakeDeps();
   const handle = await claudeSdkSpec(deps).launch(launchOpts());
   const { query } = await started;
@@ -2005,7 +2134,7 @@ test("a turn Claude ended at capacity reports the failure on turn_done; other AP
   });
   query.emit({ type: "result", subtype: "success", is_error: true, result: "API Error: 500 Internal server error", session_id: "agent-1" });
   const second = (await collect(handle.events, (e) => e.kind === "turn_done")).at(-1);
-  assert.equal(second?.kind === "turn_done" && second.failure, undefined);
+  assert.deepEqual(second?.kind === "turn_done" && second.failure, { kind: "failed", message: "API Error: 500 Internal server error" });
 
   // A stream with no assistant error frame: the error result alone still names the capacity.
   assert.equal(await handle.sendIfIdle({ text: "once more" }), "started");
@@ -2036,11 +2165,38 @@ test("a turn Claude ended at capacity reports the failure on turn_done; other AP
   );
   const highLoad = "Opus is experiencing high load, please use /model to switch to Sonnet";
   assert.deepEqual(await turnEndingWith("rate_limit", highLoad), { kind: "capacity", message: highLoad });
-  assert.equal(
-    await turnEndingWith("rate_limit", "You've hit your usage limit. Try again later."),
-    undefined,
-    "a usage limit is not capacity: waiting minutes does not refill a plan",
-  );
+  assert.deepEqual(await turnEndingWith("rate_limit", "API Error: 429 Too Many Requests"), { kind: "failed", message: "Claude Code ended the turn with an error." });
+  query.end();
+});
+
+test("a tagged Claude weekly-limit refusal survives a result without error details", async () => {
+  const { deps, started } = fakeDeps();
+  const handle = await claudeSdkSpec(deps).launch(launchOpts());
+  const { query } = await started;
+  const limit = "You've hit your weekly limit · resets Dec 17 at 3am (America/New_York)";
+  const assistant = {
+    type: "assistant", session_id: "agent-1",
+    message: { role: "assistant", content: [{ type: "text", text: limit }] },
+  };
+  const result = { type: "result", subtype: "success", is_error: true, session_id: "agent-1" };
+  const failure = async () => {
+    const done = (await collect(handle.events, (e) => e.kind === "turn_done")).at(-1);
+    return done?.kind === "turn_done" ? done.failure : null;
+  };
+
+  query.emit({ ...assistant, error: "rate_limit", parent_tool_use_id: null });
+  query.emit(result);
+  assert.deepEqual(await failure(), { kind: "exhausted", message: limit });
+
+  assert.equal(await handle.sendIfIdle({ text: "again" }), "started");
+  query.emit({ ...assistant, error: "rate_limit", parent_tool_use_id: "toolu_1" });
+  query.emit(result);
+  assert.deepEqual(await failure(), { kind: "failed", message: "Claude Code ended the turn with an error." }, "a subagent's refusal does not exhaust the parent turn");
+
+  assert.equal(await handle.sendIfIdle({ text: "quote the limit" }), "started");
+  query.emit(assistant);
+  query.emit({ ...result, is_error: false });
+  assert.equal(await failure(), undefined, "ordinary assistant prose is not a provider refusal");
   query.end();
 });
 
@@ -2085,10 +2241,11 @@ test("a turn Claude ended at its usage limit reports exhausted on turn_done; an 
   assert.equal(second?.kind === "turn_done" && second.failure?.kind, "exhausted");
 
   // An overlong prompt is the conversation's problem, not the account's: no fallback answers it.
+  // It is explained in plain words instead (`context_overflow`), which moves nothing.
   assert.equal(await handle.sendIfIdle({ text: "once more" }), "started");
   query.emit({ type: "result", subtype: "success", is_error: true, terminal_reason: "prompt_too_long", result: "Prompt is too long", session_id: "agent-1" });
   const third = (await collect(handle.events, (e) => e.kind === "turn_done")).at(-1);
-  assert.equal(third?.kind === "turn_done" && third.failure, undefined);
+  assert.equal(third?.kind === "turn_done" && third.failure?.kind, "context_overflow");
   query.end();
 });
 
@@ -2488,4 +2645,59 @@ test("failed authentication relaunch preserves positive closure after the pidles
   await closure;
   assert.equal(confirmed, true);
   assert.equal(starts.length, 1);
+});
+
+test("a launch's per-call refusal is a PreToolUse deny, before any allow rule; without one nothing is refused", async () => {
+  const refused = fakeDeps();
+  await claudeSdkSpec(refused.deps).launch(launchOpts({
+    refuseToolCall: (tool: string) => tool.startsWith("mcp__github__") ? `no ${tool} on a wake` : null,
+  }));
+  const hooks = (await refused.started).options.hooks as Record<string, Array<{ hooks: Array<(input: Record<string, unknown>) => Promise<unknown>> }>>;
+  const pre = hooks.PreToolUse![0]!.hooks[0]!;
+  assert.deepEqual(await pre({ tool_name: "mcp__github__create_issue", tool_input: {}, tool_use_id: "t1" }), {
+    hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: "no mcp__github__create_issue on a wake" },
+  });
+  assert.deepEqual(await pre({ tool_name: "mcp__mission-control__list_tasks", tool_input: {}, tool_use_id: "t2" }), {});
+
+  const plain = fakeDeps();
+  await claudeSdkSpec(plain.deps).launch(launchOpts());
+  const plainHooks = (await plain.started).options.hooks as typeof hooks;
+  assert.deepEqual(await plainHooks.PreToolUse![0]!.hooks[0]!({ tool_name: "mcp__github__create_issue", tool_input: {}, tool_use_id: "t3" }), {});
+});
+
+test("Claude SDK PreToolUse denies a stale PR edit and allows the current writing digest", async t => {
+  const edit = prEditHookFixture(t);
+  const { deps, started } = fakeDeps();
+  const handle = await claudeSdkSpec(deps).launch(launchOpts({ prompt: "" }));
+  t.after(() => handle.stop());
+  const { query, options } = await started;
+  query.emit(INIT("claude-pr-edit"));
+  await collect(handle.events, event => event.kind === "bound");
+  const hooks = options.hooks as Record<string, Array<{ hooks: Array<(input: Record<string, unknown>) => Promise<unknown>> }>>;
+  const pre = hooks.PreToolUse![0]!.hooks[0]!;
+  const call = (command: string, toolUseId: string) =>
+    pre({ session_id: "claude-pr-edit", tool_name: "Bash", tool_input: { command }, tool_use_id: toolUseId });
+
+  assert.deepEqual(await call(edit.staleCommand, "stale"), {
+    hookSpecificOutput: {
+      hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: edit.reason,
+    },
+  });
+  assert.deepEqual(await call(edit.currentCommand, "current"), {});
+  edit.assertRequests("claude", "claude-pr-edit", "/wt/one");
+});
+
+test("scoped opening binds Claude before accepting any work", async () => {
+  const { deps, started } = fakeDeps();
+  const held: string[] = [];
+  const handle = await claudeSdkSpec(deps).launch(launchOpts({
+    permissionMode: "auto", deferResidentOpening: (text: string) => held.push(text),
+  }));
+  const { options, turns } = await started;
+  assert.ok(options.sessionId);
+  const bound = (await collect(handle.events, e => e.kind === "bound")).find(e => e.kind === "bound");
+  assert.equal(bound?.agentSessionId, options.sessionId);
+  assert.deepEqual(turns, []);
+  assert.deepEqual(held, ["do the thing"]);
+  await handle.stop();
 });

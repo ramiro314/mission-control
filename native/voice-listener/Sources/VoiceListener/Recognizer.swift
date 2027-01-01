@@ -9,34 +9,68 @@ struct TimedWord: Encodable {
 }
 
 struct Utterance: Encodable {
+    struct Transcript: Encodable {
+        let text: String
+        let words: [TimedWord]
+    }
+
     let id = UUID().uuidString
     let backend = "fluidaudio"
     let text: String
     let words: [TimedWord]
     let capturedAt: Int64
+    let beforeInboxRewrite: Transcript?
+
+    init(text: String, words: [TimedWord], capturedAt: Int64, beforeInboxRewrite: Transcript? = nil,
+         deferInboxRewrite: Bool = false) {
+        self.text = text
+        self.words = words
+        self.capturedAt = capturedAt
+        self.beforeInboxRewrite = beforeInboxRewrite.flatMap { original in
+            let keepOriginal = deferInboxRewrite
+                ? original.text != text
+                : Recognizer.needsInboxRewriteValidation(original.text, text)
+            return keepOriginal ? original : nil
+        }
+    }
 }
 
 extension Utterance: HoldTranscript {
     /// Word timings stay relative to the first phrase's first sample, which also dates the message.
     static func message(_ phrases: [(segment: Segment, transcript: Utterance?)]) -> Utterance? {
         guard let first = phrases.first?.segment else { return nil }
-        var text: [String] = []
-        var words: [TimedWord] = []
-        for (segment, transcript) in phrases {
-            guard let transcript else { continue }
-            let offsetMs = Double(segment.startNs - first.startNs) / 1_000_000
-            text.append(transcript.text)
-            words += transcript.words.map { TimedWord(text: $0.text, startMs: $0.startMs + offsetMs, endMs: $0.endMs + offsetMs) }
+        func joined(original: Bool) -> Transcript {
+            var text: [String] = []
+            var words: [TimedWord] = []
+            for (segment, transcript) in phrases {
+                guard let transcript else { continue }
+                let source = original ? transcript.beforeInboxRewrite : nil
+                let offsetMs = Double(segment.startNs - first.startNs) / 1_000_000
+                text.append(source?.text ?? transcript.text)
+                words += (source?.words ?? transcript.words).map {
+                    TimedWord(text: $0.text, startMs: $0.startMs + offsetMs, endMs: $0.endMs + offsetMs)
+                }
+            }
+            return Transcript(text: text.joined(separator: " "), words: words)
         }
-        return text.isEmpty ? nil : Utterance(text: text.joined(separator: " "), words: words, capturedAt: first.capturedAt)
+        let corrected = joined(original: false)
+        guard !corrected.text.isEmpty else { return nil }
+        // A held command may span phrases. Decide whether to send the original only after joining.
+        let original = phrases.contains(where: { $0.transcript?.beforeInboxRewrite != nil }) ? joined(original: true) : nil
+        return Utterance(text: corrected.text, words: corrected.words, capturedAt: first.capturedAt, beforeInboxRewrite: original)
     }
 }
 
 struct Recognizer {
+    typealias InboxRewriteCheck = (String, String) async -> Bool
+
     let asr: AsrManager
     let ctc: CtcModels?
+    let cpuOnly: Bool
+    let permitsInboxRewrite: InboxRewriteCheck?
 
-    init(directory: URL) async throws {
+    init(directory: URL, permitsInboxRewrite: InboxRewriteCheck? = nil) async throws {
+        self.permitsInboxRewrite = permitsInboxRewrite
         // Vocabulary rescoring can emit transcript fragments at debug level.
         AppLogger.minimumLevel = .fault
         AppLogger.mirrorsToConsole = false
@@ -48,6 +82,7 @@ struct Recognizer {
         let confined = ProcessInfo.processInfo.environment["MISSION_VOICE_LISTENER_INSTANCE"] != nil
         let config = AsrModels.defaultConfiguration()
         if confined { config.computeUnits = .cpuOnly }
+        cpuOnly = config.computeUnits == .cpuOnly
         let models = try AsrModels.loadLocal(from: directory.appending(path: "parakeet-tdt-0.6b-v2-coreml"),
                                              version: .v2, configuration: config)
         try await asr.loadModels(models)
@@ -154,12 +189,33 @@ struct Recognizer {
         word.trimmingCharacters(in: CharacterSet.alphanumerics.inverted).replacingOccurrences(of: "’", with: "'").lowercased()
     }
 
+    // The generated grammar is a required invariant of the rewrite guard.
+    private static let inboxPattern = try! NSRegularExpression(pattern: InboxCommandGrammar.pattern)
+    static func matchesInboxCommand(_ text: String) -> Bool {
+        let normalized = text.precomposedStringWithCanonicalMapping.lowercased()
+        return inboxPattern.firstMatch(in: normalized, range: NSRange(normalized.startIndex..., in: normalized)) != nil
+    }
+
+    // Both the approval request and the routing payload use this rule for complete transcripts.
+    fileprivate static func needsInboxRewriteValidation(_ original: String, _ corrected: String) -> Bool {
+        original != corrected && (matchesInboxCommand(original) || matchesInboxCommand(corrected))
+    }
+
+    // Holds send both versions when either joined transcript is Inbox-shaped. The daemon
+    // checks the whole hold before routing, so a pause cannot turn its first phrase into a command.
+    private static func inboxRewriteAllowed(_ original: String, _ corrected: String, deferred: Bool,
+                                            check: InboxRewriteCheck?) async -> Bool {
+        guard !deferred, needsInboxRewriteValidation(original, corrected) else { return true }
+        return await check?(original, corrected) ?? false
+    }
+
     /// Writes the custom words the rescorer proposed into the transcript, under the same guards the
     /// daemon keeps: never over Cancel or a focus verb, the separator word or a roster name, never
     /// inside the opening address, and only where the proposal names the words it replaces. The
     /// word keeps its own spelling, and the heard words' outer punctuation.
     static func applyCustomWords(_ proposals: [WordReplacement], roster: [String], separator: String?,
-                                 protecting protected: Range<Int>?, text: inout String, words: inout [TimedWord]) {
+                                 protecting protected: Range<Int>?, deferInboxRewrite: Bool = false, checkInboxRewrite: InboxRewriteCheck? = nil,
+                                 text: inout String, words: inout [TimedWord]) async {
         guard !proposals.isEmpty,
               text.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ") == words.map(\.text).joined(separator: " ")
         else { return }
@@ -179,6 +235,7 @@ struct Recognizer {
             accepted.append(proposal)
         }
         guard !accepted.isEmpty else { return }
+        var correctedWords = words
         for proposal in accepted.sorted(by: { $0.range.lowerBound > $1.range.lowerBound }) {
             let range = proposal.range
             let first = words[range.lowerBound].text, last = words[range.upperBound - 1].text
@@ -201,9 +258,12 @@ struct Recognizer {
                 defer { startMs = next }
                 return TimedWord(text: part, startMs: startMs, endMs: next)
             }
-            words.replaceSubrange(range, with: replaced)
+            correctedWords.replaceSubrange(range, with: replaced)
         }
-        text = words.map(\.text).joined(separator: " ")
+        let correctedText = correctedWords.map(\.text).joined(separator: " ")
+        guard await inboxRewriteAllowed(text, correctedText, deferred: deferInboxRewrite, check: checkInboxRewrite) else { return }
+        text = correctedText
+        words = correctedWords
     }
 
     /// Rescores every window of the phrase with each custom-word session and collects the proposals,
@@ -256,7 +316,8 @@ struct Recognizer {
     }
 
     static func applyAddressCorrection(_ name: String, in range: Range<Int>, roster: [String], separator: String? = nil,
-                                       text: inout String, words: inout [TimedWord]) {
+                                       deferInboxRewrite: Bool = false, checkInboxRewrite: InboxRewriteCheck? = nil,
+                                       text: inout String, words: inout [TimedWord]) async {
         guard range.lowerBound == 0, !range.isEmpty, range.upperBound <= words.count else { return }
         // Let the router interpret a standalone Cancel, including its original quotation marks.
         // A roster suggestion for that one word would erase the control before routing.
@@ -303,7 +364,10 @@ struct Recognizer {
 
         spelling[0] = String(first[..<start]) + spelling[0]
         spelling[spelling.count - 1] += last[last.index(after: end)...]
-        text.replaceSubrange(start...end, with: name)
+        var correctedText = text
+        correctedText.replaceSubrange(start...end, with: name)
+        guard await inboxRewriteAllowed(text, correctedText, deferred: deferInboxRewrite, check: checkInboxRewrite) else { return }
+        text = correctedText
         if spelling.count == range.count {
             for (index, part) in zip(range, spelling) { words[index].text = part }
             return
@@ -323,7 +387,194 @@ struct Recognizer {
         words.replaceSubrange(range, with: corrected)
     }
 
-    func transcribe(_ segment: Segment, boosting: Boosting?, separator: String? = nil,
+    /// The speech helper emits a fixed 44-byte mono PCM16 header. Keep the
+    /// leading silence in the samples so times stay relative to player start.
+    static func playbackReference(_ wav: Data) throws -> [Float] {
+        let (samples, rate) = try wav.withUnsafeBytes { bytes -> ([Float], Double) in
+            guard bytes.count >= 44 else { throw CaptureError.format }
+            let rate = bytes.loadUnaligned(fromByteOffset: 24, as: UInt32.self)
+            let size = Int(bytes.loadUnaligned(fromByteOffset: 40, as: UInt32.self))
+            guard rate > 0, size > 0, size <= bytes.count - 44, size.isMultiple(of: 2),
+                  bytes.loadUnaligned(fromByteOffset: 20, as: UInt16.self) == 1,
+                  bytes.loadUnaligned(fromByteOffset: 22, as: UInt16.self) == 1,
+                  bytes.loadUnaligned(fromByteOffset: 34, as: UInt16.self) == 16 else { throw CaptureError.format }
+            let pcm = stride(from: 44, to: 44 + size, by: 2).map {
+                Float(bytes.loadUnaligned(fromByteOffset: $0, as: Int16.self)) / 32768
+            }
+            return (pcm, Double(rate))
+        }
+        return try AudioConverter().resample(samples, from: rate)
+    }
+
+    func playbackWords(_ wav: Data, recovery: Bool, alignment: inout PlaybackAlignment) async throws -> [PlaybackWord] {
+        let mono = try Self.playbackReference(wav)
+        // Give the decoders extra right context on the second pass without
+        // moving any onset or changing the WAV sent to the player.
+        let input = recovery ? mono + Array(repeating: Float.zero, count: 3200) : mono
+        try Task.checkCancellation()
+        var decoder = TdtDecoderState.make(decoderLayers: await asr.decoderLayerCount)
+        let result = try await asr.transcribe(input, decoderState: &decoder)
+        let tokens = result.tokenTimings ?? []
+        let primary = tokens.map { PlaybackWord(text: $0.token, startMs: $0.startTime * 1000) }
+        if !recovery { alignment.firstTokens = primary }
+        let words = buildWordTimings(from: tokens).map { PlaybackWord(text: $0.word, startMs: $0.startTime * 1000) }
+        return try await alignedPlaybackWords(words, mono: mono, recovery: recovery, alignment: &alignment, primary: primary)
+    }
+
+    // The installed English decoder can transcribe Japanese phonetically.
+    // Read each caption segment locally, keeping the daemon's boundaries.
+    private static func readings(_ word: String) -> [String] {
+        let latin = CFOptionFlags(kCFStringTokenizerAttributeLatinTranscription)
+        guard let tokenizer = CFStringTokenizerCreate(nil, word as CFString, CFRange(location: 0, length: word.utf16.count),
+            latin | CFOptionFlags(kCFStringTokenizerUnitWord), Locale(identifier: "ja") as CFLocale) else { return [] }
+        var reading = ""
+        while !CFStringTokenizerAdvanceToNextToken(tokenizer).isEmpty {
+            guard let part = CFStringTokenizerCopyCurrentTokenAttribute(tokenizer, latin) as? String else { return [] }
+            reading += part.lowercased()
+        }
+        guard !reading.isEmpty else { return [] }
+        // The topic particle is pronounced wa. English ASR can hear its
+        // consonant as v, omit devoiced vowels, or shorten a long o.
+        if word == "は" { return ["wa", "va", reading] }
+        let shortened = reading.replacingOccurrences(of: "ou", with: "o")
+            .replacingOccurrences(of: "([ksthp])[iu](?=[ksthp])", with: "$1", options: .regularExpression)
+        return [reading, shortened]
+    }
+
+    /// Compare the entire sequence without decoder spaces. A timestamp belongs
+    /// only to the segment in which its token starts. A token spanning a boundary
+    /// cannot supply the next onset, and a gap ends the confirmed prefix.
+    static func segmentedPlayback(_ reference: [String], primary: [PlaybackWord], secondary: [PlaybackWord],
+                                  phonetic: Bool = false) -> [PlaybackWord] {
+        guard reference.count > 1 else { return [] }
+        let heard = primary.map(\.key).joined()
+        guard !heard.isEmpty, secondary.map(\.key).joined() == heard else { return [] }
+        let onsets = [primary, secondary].map { tokens in
+            var times: [Int: Double] = [:]
+            var offset = 0
+            for token in tokens where !token.key.isEmpty {
+                times[offset] = token.startMs
+                offset += token.key.count
+            }
+            return times
+        }
+        var rest = heard[...]
+        var offset = 0
+        var result: [PlaybackWord] = []
+        for (index, word) in reference.enumerated() {
+            let variants = phonetic ? readings(word) : [word]
+            guard let match = variants.first(where: { rest.hasPrefix($0) }) else { return [] }
+            let end = offset + match.count
+            // Wait for the complete initial consonant when the decoder
+            // splits a digraph across frames.
+            let initial = phonetic && ["sh", "ch", "ts"].contains(String(match.prefix(2))) ? 2 : 1
+            // Use the later observation if both decodes timed this segment.
+            let starts = onsets.compactMap { times -> Double? in
+                if let time = times[offset + initial - 1] { return time }
+                return (offset..<end).lazy.compactMap { times[$0] }.first
+            }
+            if index == result.count, let start = starts.max() {
+                result.append(PlaybackWord(text: word, startMs: start))
+            }
+            rest = rest.dropFirst(match.count)
+            offset = end
+        }
+        return rest.isEmpty ? result : []
+    }
+
+    /// Reassemble each word before comparing the two decodes. An insertion
+    /// or omission ends agreement even if adjacent words share a subword.
+    static func playbackPrefix(_ words: [PlaybackWord], tokens: [PlaybackWord],
+                               alignment: PlaybackAlignment = PlaybackAlignment()) -> [PlaybackWord] {
+        var decoded: [PlaybackWord] = []
+        for token in tokens {
+            if token.text.hasPrefix("▁") || token.text.hasPrefix(" ") {
+                decoded.append(PlaybackWord(text: String(token.text.dropFirst()), startMs: token.startMs))
+            } else if let last = decoded.popLast() {
+                decoded.append(PlaybackWord(text: last.text + token.text, startMs: last.startMs))
+            }
+        }
+        let spoken = words.filter { !$0.key.isEmpty }
+        let evidence = decoded.filter { !$0.key.isEmpty }
+        var prefix: [PlaybackWord] = []
+        for (index, word) in spoken.enumerated() {
+            // The WAV's first audible sample can establish the opening word alone.
+            if index == 0 { prefix.append(word) }
+            guard index < evidence.count else { break }
+            var start = evidence[index].startMs
+            if word.key != evidence[index].key {
+                // A spelling disagreement needs full-word acoustic support at
+                // this same position within one 80 ms CTC frame. Never guess
+                // from a shared initial or bridge inserted or missing words.
+                guard alignment.reference.count == spoken.count, evidence.count == spoken.count,
+                      alignment.alternatives.count == spoken.count, alignment.reference[index] == word.key,
+                      let alternate = alignment.alternatives[index].first(where: {
+                          $0.key == word.key && abs($0.startMs - start) <= 80
+                      }) else { break }
+                start = max(start, alternate.startMs)
+            }
+            if index > 0 {
+                prefix.append(PlaybackWord(text: word.text, startMs: max(word.startMs, start)))
+            }
+        }
+        return prefix
+    }
+
+    func alignedPlaybackWords(_ words: [PlaybackWord], mono: [Float], recovery: Bool,
+                              alignment: inout PlaybackAlignment, primary: [PlaybackWord] = []) async throws -> [PlaybackWord] {
+        var tokens: [PlaybackWord] = []
+        if words.count > 1 || alignment.reference.count > 1, let ctc {
+            let spotter = CtcKeywordSpotter(models: ctc)
+            // Short clips can lose edge tokens. Give the recovery pass up to
+            // two seconds of same-speaker context beyond the clip. Only
+            // frames from the original interval can establish word times.
+            let input = recovery ? mono + mono.prefix(32_000) : mono
+            let result = try await spotter.spotKeywordsWithLogProbs(audioSamples: input, customVocabulary: CustomVocabularyContext(terms: []))
+            try Task.checkCancellation()
+            var previous: Int?
+            for (frame, scores) in result.logProbs.enumerated() {
+                let start = Double(frame) * result.frameDuration
+                if start * 16_000 >= Double(mono.count) { break }
+                guard let id = scores.indices.max(by: { scores[$0] < scores[$1] }) else { continue }
+                defer { previous = id }
+                guard id != previous, id != spotter.blankId, let token = ctc.vocabulary[id] else { continue }
+                if !recovery && (token.hasPrefix("▁") || token.hasPrefix(" ")) {
+                    // Keep only competing word starts at least half as likely
+                    // as the best token. The scores are log probabilities.
+                    let cutoff = scores[id] - log(Float(2))
+                    let alternatives = scores.indices.compactMap { index -> PlaybackWord? in
+                        guard index != id, scores[index] >= cutoff, let value = ctc.vocabulary[index],
+                              value.hasPrefix("▁") || value.hasPrefix(" ") else { return nil }
+                        return PlaybackWord(text: String(value.dropFirst()), startMs: start * 1000)
+                    }
+                    alignment.alternatives.append(alternatives)
+                }
+                tokens.append(PlaybackWord(text: token, startMs: start * 1000))
+            }
+        }
+        var prefix = Self.playbackPrefix(words, tokens: tokens, alignment: alignment)
+        if recovery, alignment.reference.count > 1 {
+            var segments = Self.segmentedPlayback(alignment.reference, primary: primary, secondary: tokens)
+            // CTC has no kana vocabulary. Require both differently padded
+            // primary decodes to agree on the full reading instead.
+            if segments.isEmpty, alignment.reference.joined().range(of: "[ぁ-んァ-ヶ]", options: .regularExpression) != nil {
+                let romanized = primary.map(\.key).joined() != alignment.reference.joined()
+                segments = Self.segmentedPlayback(alignment.reference, primary: primary,
+                                                  secondary: alignment.firstTokens, phonetic: romanized)
+            }
+            if !segments.isEmpty { prefix = segments }
+        }
+        var aligned: [PlaybackWord] = []
+        for word in prefix {
+            var onset = max(0, Int(ceil(word.startMs * 16)))
+            while onset < mono.count && abs(mono[onset]) < 0.003 { onset += 1 }
+            guard onset < mono.count, Double(onset) / 16 > (aligned.last?.startMs ?? -1) else { break }
+            aligned.append(PlaybackWord(text: word.text, startMs: Double(onset) / 16))
+        }
+        return aligned
+    }
+
+    func transcribe(_ segment: Segment, boosting: Boosting?, separator: String? = nil, deferInboxRewrite: Bool = false,
                     onAddressSuggestion: ((String, Range<Int>) -> Void)? = nil) async throws -> Utterance? {
         var decoder = TdtDecoderState.make(decoderLayers: await asr.decoderLayerCount)
         let result = try await asr.transcribe(segment.samples, decoderState: &decoder)
@@ -340,25 +591,28 @@ struct Recognizer {
         var words = buildWordTimings(from: tokens).map {
             TimedWord(text: $0.word, startMs: $0.startTime * 1000, endMs: $0.endTime * 1000)
         }
+        let original = Utterance.Transcript(text: text, words: words)
         let address = boosted?.replacements.first(where: { $0.shouldReplace && $0.wordRange?.lowerBound == 0 })
         // Custom words first, over the whole phrase but never inside the address the roster may correct.
         if let boosting, !boosting.words.isEmpty {
             let proposals = await customWordProposals(boosting, tokens: tokens, samples: segment.samples)
             try Task.checkCancellation()
-            Self.applyCustomWords(proposals, roster: boosting.roster, separator: separator, protecting: address?.wordRange,
-                                  text: &text, words: &words)
+            await Self.applyCustomWords(proposals, roster: boosting.roster, separator: separator, protecting: address?.wordRange,
+                                        deferInboxRewrite: deferInboxRewrite, checkInboxRewrite: permitsInboxRewrite, text: &text, words: &words)
         }
         if let boosting, let address, let range = address.wordRange, let name = address.replacementWord {
             onAddressSuggestion?(name, range)
-            Self.applyAddressCorrection(name, in: range, roster: boosting.roster, separator: separator,
-                                        text: &text, words: &words)
+            await Self.applyAddressCorrection(name, in: range, roster: boosting.roster, separator: separator,
+                                              deferInboxRewrite: deferInboxRewrite, checkInboxRewrite: permitsInboxRewrite,
+                                              text: &text, words: &words)
         }
-        return Utterance(text: text, words: words, capturedAt: segment.capturedAt)
+        return Utterance(text: text, words: words, capturedAt: segment.capturedAt,
+                         beforeInboxRewrite: original, deferInboxRewrite: deferInboxRewrite)
     }
 }
 
 extension Recognizer: SegmentTranscriber {
-    func transcribe(_ segment: Segment, boosting: Boosting?, separator: String?) async throws -> Utterance? {
-        try await transcribe(segment, boosting: boosting, separator: separator, onAddressSuggestion: nil)
+    func transcribe(_ segment: Segment, boosting: Boosting?, separator: String?, deferInboxRewrite: Bool) async throws -> Utterance? {
+        try await transcribe(segment, boosting: boosting, separator: separator, deferInboxRewrite: deferInboxRewrite, onAddressSuggestion: nil)
     }
 }

@@ -5,7 +5,7 @@ import {
   HARNESS_CAPABILITIES,
   type ModelDiscoverySpec,
 } from "../src/shared/harness-capabilities.ts";
-import { MODEL_CATALOG, providerModelDefault } from "../src/shared/model.ts";
+import { HARNESS_MODEL_CATALOG, MODEL_CATALOG, providerModelDefault, voiceRoutingModelDefault } from "../src/shared/model.ts";
 import { AGENT_TYPES, type AgentType } from "../src/shared/types.ts";
 import {
   HARNESS_MODEL_CATALOG_LIMITS,
@@ -18,6 +18,7 @@ import {
   HarnessModelCatalogService,
   type ModelCatalogSpecs,
 } from "../src/server/harness/model-catalog-service.ts";
+import { defaultChoiceProviderModel } from "../src/server/voice/choice-providers.ts";
 
 const liveChoice: HarnessModelCatalogChoice = {
   id: "openai/gpt-5.6-sol",
@@ -35,6 +36,7 @@ function specs(piDiscover: ModelCatalogSpecs["pi"]["discover"]): ModelCatalogSpe
     codex: { shipped: MODEL_CATALOG.codex, discover: null },
     pi: { shipped: MODEL_CATALOG.pi, discover: piDiscover },
     gemini: { shipped: MODEL_CATALOG.gemini, discover: null },
+    factory: { shipped: MODEL_CATALOG.factory, discover: null },
   };
 }
 
@@ -50,6 +52,7 @@ test("the shared response is exhaustive and rejects every bounded field outside 
     codex: { ...catalog, source: "shipped", refreshedAt: null },
     pi: catalog,
     gemini: { ...catalog, source: "shipped", refreshedAt: null },
+    factory: { ...catalog, choices: [], source: "shipped", refreshedAt: null },
   };
   assert.equal(HarnessModelCatalogsSchema.safeParse(valid).success, true);
   assert.equal(HarnessModelCatalogsSchema.safeParse({ ...valid, pi: undefined }).success, false);
@@ -90,7 +93,7 @@ test("the shared response is exhaustive and rejects every bounded field outside 
 test("every harness explicitly owns shipped models and a discovery decision", () => {
   assert.deepEqual(Object.keys(HARNESSES).sort(), [...AGENT_TYPES].sort());
   for (const agent of AGENT_TYPES) {
-    assert.deepEqual(HARNESSES[agent].models.shipped, MODEL_CATALOG[agent]);
+    assert.deepEqual(HARNESSES[agent].models.shipped, HARNESS_MODEL_CATALOG[agent]);
     assert.equal("discover" in HARNESSES[agent].models, true);
   }
   assert.equal(typeof HARNESSES.claude.models.discover, "function");
@@ -175,13 +178,7 @@ test("static harnesses never discover, while one successful Pi probe is cached f
 
   const first = await service.getCatalogs();
   assert.equal(calls, 1);
-  assert.deepEqual(first.claude.choices, MODEL_CATALOG.claude.map((choice) => ({
-    ...choice,
-    provider: null,
-    contextWindow: null,
-    reasoning: null,
-    inputModes: [],
-  })));
+  assert.deepEqual(first.claude.choices, MODEL_CATALOG.claude);
   assert.equal(first.claude.source, "shipped");
   assert.equal(first.codex.source, "shipped");
   assert.equal(first.pi.source, "live");
@@ -402,4 +399,113 @@ test("the service remains exhaustive when its specs are traversed generically", 
   const result = await service.getCatalogs();
   assert.deepEqual(Object.keys(result), [...AGENT_TYPES]);
   assert.deepEqual(seen, ["pi"]);
+});
+
+test("disabling discovery returns shipped models even when a live catalog was cached", async () => {
+  let enabled = false;
+  let probes = 0;
+  const service = new HarnessModelCatalogService({
+    specs: specs(async () => {
+      probes++;
+      return { ok: true, choices: [liveChoice] };
+    }),
+    discoveryEnabled: () => enabled,
+  });
+
+  assert.equal((await service.getCatalogs({ refresh: true })).pi.source, "shipped");
+  assert.equal(probes, 0);
+  enabled = true;
+  assert.equal((await service.getCatalogs()).pi.source, "live");
+  enabled = false;
+  assert.equal((await service.getCatalogs()).pi.source, "shipped");
+  assert.equal(probes, 1);
+});
+
+test("providerModelIds gates discovered Claude, Codex and Gemini catalogs by latest probe health", async () => {
+  let claudeOk = false;
+  let codexOk = true;
+  let geminiOk = false;
+  const service = new HarnessModelCatalogService({
+    specs: {
+      ...specs(null),
+      claude: {
+        shipped: MODEL_CATALOG.claude,
+        discover: async () => claudeOk
+          ? { ok: true, choices: [{ ...liveChoice, id: "claude-haiku-5-6", label: "Haiku 5.6", provider: null }] }
+          : { ok: false, problem: "process_failed" },
+      },
+      codex: {
+        shipped: MODEL_CATALOG.codex,
+        discover: async () => codexOk
+          ? { ok: true, choices: [{ ...liveChoice, id: "gpt-6.2-luna", label: "GPT-6.2 Luna", provider: null }] }
+          : { ok: false, problem: "process_failed" },
+      },
+      gemini: {
+        shipped: HARNESS_MODEL_CATALOG.gemini,
+        discover: async () => geminiOk
+          ? { ok: true, choices: [{ ...liveChoice, id: "gemini-4.5-hydrogen", label: "Gemini 4.5 Hydrogen", provider: null }] }
+          : { ok: false, problem: "unavailable" },
+      },
+    },
+  });
+
+  // Before any probe succeeds, no discovered provider catalogs are reported.
+  assert.equal(service.providerModelIds(), undefined);
+
+  // Codex-only success returns only codex (failed claude and gemini are excluded).
+  await service.getCatalogs({ refresh: true });
+  assert.deepEqual(service.providerModelIds(), { codex: ["gpt-6.2-luna"] });
+
+  // Successful claude and gemini probes are included and drive latest Haiku/Luna/Hydrogen defaults.
+  claudeOk = true;
+  geminiOk = true;
+  await service.getCatalogs({ refresh: true });
+  const allLive = service.providerModelIds();
+  assert.deepEqual(allLive, {
+    codex: ["gpt-6.2-luna"],
+    claude: ["claude-haiku-5-6"],
+    gemini: ["gemini-4.5-hydrogen"],
+  });
+  assert.equal(providerModelDefault("claude", "cheap", allLive), "claude-haiku-5-6");
+  assert.equal(voiceRoutingModelDefault("codex", allLive), "gpt-6.2-luna");
+  assert.equal(voiceRoutingModelDefault("gemini", allLive), "gemini-4.5-hydrogen");
+
+  // Degraded claude/gemini probes retain stale picker choices but are excluded from providerModelIds().
+  claudeOk = false;
+  geminiOk = false;
+  const degraded = await service.getCatalogs({ refresh: true });
+  assert.equal(degraded.claude.source, "cached");
+  assert.equal(degraded.gemini.source, "cached");
+  assert.deepEqual(service.providerModelIds(), { codex: ["gpt-6.2-luna"] });
+
+  // When every provider's latest probe fails, providerModelIds() returns undefined.
+  codexOk = false;
+  await service.getCatalogs({ refresh: true });
+  assert.equal(service.providerModelIds(), undefined);
+
+  // Recovery re-enables each provider once its probe succeeds again.
+  claudeOk = true;
+  geminiOk = true;
+  await service.getCatalogs({ refresh: true });
+  assert.deepEqual(service.providerModelIds(), {
+    claude: ["claude-haiku-5-6"],
+    gemini: ["gemini-4.5-hydrogen"],
+  });
+});
+
+test("defaultChoiceProviderModel uses discovered Claude/Codex catalogs and drops unavailable Codex Luna", () => {
+  assert.equal(defaultChoiceProviderModel("claude", undefined), "claude-haiku-5-5");
+  assert.equal(
+    defaultChoiceProviderModel("claude", { claude: ["claude-haiku-5-5", "claude-haiku-5-6"] }),
+    "claude-haiku-5-6",
+  );
+  assert.equal(defaultChoiceProviderModel("codex", undefined), "gpt-6-luna");
+  assert.equal(
+    defaultChoiceProviderModel("codex", { codex: ["gpt-6-luna", "gpt-6.2-luna"] }),
+    "gpt-6.2-luna",
+  );
+  assert.equal(
+    defaultChoiceProviderModel("codex", { codex: ["gpt-6.2-sol"] }),
+    null,
+  );
 });

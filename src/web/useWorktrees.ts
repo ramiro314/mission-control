@@ -36,11 +36,15 @@ function mergeConfig(current: WorktreesConfig, patch: WorktreesConfigPatch): Wor
     if (value.claim === null) delete next.claim;
     repositories[key] = next as WorktreesConfig["repositories"][string];
   }
-  return { ...current, ...patch, repositories } as WorktreesConfig;
+  const automaticCleanup = { ...current.automaticCleanup, ...patch.automaticCleanup };
+  return { ...current, ...patch, automaticCleanup, repositories } as WorktreesConfig;
 }
 
-/** A refused save carries the daemon's error text, which for a schema refusal is Zod's issue list. */
-export type WorktreesConfigUpdate = { ok: true } | { ok: false; error: string };
+/**
+ * A refused save carries the daemon's error text, which for a schema refusal is Zod's issue list.
+ * Fork: the claim editor's name for upstream's `WorktreeSaveResult`.
+ */
+export type WorktreesConfigUpdate = WorktreeSaveResult;
 
 export interface WorktreesState {
   inventory: WorktreeInventory | null;
@@ -54,16 +58,36 @@ export interface WorktreesState {
   operations: WorktreeOperationView[];
   refresh: () => Promise<void>;
   /**
-   * Save a policy patch. A refusal is reported in the panel's banner unless `inline` is set,
-   * for a caller that shows the error beside the fields it belongs to instead.
+   * Resolves with the outcome, so a section can say why its own save did not stick. A refusal is
+   * also reported in the panel's banner unless `inline` is set, for a caller that shows the error
+   * beside the fields it belongs to instead.
    */
-  updateConfig: (patch: WorktreesConfigPatch, options?: { inline?: boolean }) => Promise<WorktreesConfigUpdate>;
+  updateConfig: (patch: WorktreesConfigPatch, options?: { inline?: boolean }) => Promise<WorktreeSaveResult>;
   requestPreview: (request: WorktreeActionRequest) => Promise<void>;
   executePreview: (acks: WorktreeRiskKey[]) => Promise<boolean>;
   discardPreview: () => void;
   dismissOperation: (id: string) => Promise<void>;
   /** Cancel a queued or running Warm. */
   cancelOperation: (id: string) => Promise<void>;
+}
+
+/** What a configuration save came to: saved, or refused with the daemon's reason. */
+export type WorktreeSaveResult = { ok: true } | { ok: false; error: string };
+
+/**
+ * Editable day-count draft synchronized with its saved value.
+ *
+ * Resets only when `savedDays` changes, so ordinary refreshes preserve unsaved edits without
+ * remounting sibling sections via numeric React keys.
+ */
+export function useSavedDaysDraft(savedDays: number): [string, (next: string) => void] {
+  const [prevSavedDays, setPrevSavedDays] = useState(savedDays);
+  const [draft, setDraft] = useState(() => String(savedDays));
+  if (savedDays !== prevSavedDays) {
+    setPrevSavedDays(savedDays);
+    setDraft(String(savedDays));
+  }
+  return [draft, setDraft];
 }
 
 /** An accepted Execute, shown until an inventory read that began after it lands. */
@@ -155,18 +179,18 @@ export function useWorktrees(revision = 0, enabled = true): WorktreesState {
   const updateConfig = useCallback(async (
     patch: WorktreesConfigPatch,
     options: { inline?: boolean } = {},
-  ): Promise<WorktreesConfigUpdate> => {
+  ): Promise<WorktreeSaveResult> => {
     const before = inventoryRef.current;
-    if (!before) return { ok: false, error: "Worktree inventory is not loaded yet." };
+    if (!before) return { ok: false, error: "the worktree inventory has not loaded yet" };
     const optimistic = { ...before, config: mergeConfig(before.config, patch) };
     setInventory(optimistic);
     setPreview(null);
     setPreviewError(null);
     setPreviewChanged(false);
     // Never rejects: every outcome, a thrown request included, comes back as a
-    // `WorktreesConfigUpdate`, so a caller holding a pending state always gets to clear it.
-    const operation = writeChain.current.then(async (): Promise<WorktreesConfigUpdate> => {
-      const refused = (error: string): WorktreesConfigUpdate => {
+    // `WorktreeSaveResult`, so a caller holding a pending state always gets to clear it.
+    const operation = writeChain.current.then(async (): Promise<WorktreeSaveResult> => {
+      const refused = (error: string): WorktreeSaveResult => {
         if (inventoryRef.current === optimistic) setInventory(before);
         if (!options.inline) setError(`That policy change did not stick: ${error}`);
         return { ok: false, error };

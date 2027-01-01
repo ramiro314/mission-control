@@ -13,7 +13,7 @@ import {
 } from "@shared/residents.ts";
 import type { ThinkingLevel } from "@shared/types.ts";
 import { Tooltip } from "../components/Tooltip.tsx";
-import { ModelCatalogOptions, useHarnessModelCatalogs } from "../model-catalog.tsx";
+import { ModelCatalogOptions, resolveResidentModelCatalog, useHarnessModelCatalogs } from "../model-catalog.tsx";
 import { useFeatureFlag } from "../useFeatureFlag.ts";
 import { useOfferedResidentAgents } from "./offered-agents.ts";
 
@@ -26,8 +26,8 @@ export function residentFallbackSummary(fallback: ResidentExecutionFallback | nu
 /**
  * The resident profile editor's model fallback: one collapsed "Advanced" row at the foot of the
  * Harness, model and effort card (layout B, chosen by the operator). Behind the
- * `resident-model-fallback` preview; with the flag off nothing is drawn and a saved fallback is
- * kept as it is. See `docs/residents.md#model-fallback-preview`.
+ * `resident-model-fallback` flag, on by default; with the flag off nothing is drawn and a saved fallback is
+ * kept as it is. See `docs/residents.md#model-fallback`.
  */
 export function ResidentFallbackFields({ draft, disabled, onChange }: {
   draft: ResidentProfileRevision;
@@ -35,7 +35,7 @@ export function ResidentFallbackFields({ draft, disabled, onChange }: {
   onChange: (fallback: ResidentExecutionFallback | null) => void;
 }): React.JSX.Element | null {
   const enabled = useFeatureFlag(RESIDENT_MODEL_FALLBACK_FLAG_ID);
-  const { resolve: resolveModels } = useHarnessModelCatalogs();
+  const { snapshot: modelCatalogSnapshot } = useHarnessModelCatalogs();
   const fallback = draft.execution.fallback;
   const primary = draft.execution.agent;
   const offered = useOfferedResidentAgents(fallback ? [fallback.agent] : []).filter((agent) => agent !== primary);
@@ -64,7 +64,6 @@ export function ResidentFallbackFields({ draft, disabled, onChange }: {
       <Tooltip label={`Show the harness and model this resident runs on when ${primaryLabel} cannot`}>
         <summary>
           <span className="resident-fallback-title">Advanced: model fallback</span>
-          <span className="resident-mode-chip is-on-call">preview</span>
           <span className="resident-fallback-summary">· {residentFallbackSummary(fallback)}</span>
         </summary>
       </Tooltip>
@@ -105,7 +104,7 @@ export function ResidentFallbackFields({ draft, disabled, onChange }: {
                 onChange={(event) => change({ model: event.target.value || null })}
               >
                 <option value="">harness default</option>
-                <ModelCatalogOptions catalog={resolveModels(fallback.agent, fallback.model ?? "")}
+                <ModelCatalogOptions catalog={resolveResidentModelCatalog(modelCatalogSnapshot.catalogs[fallback.agent], fallback.agent, fallback.model ?? "")}
                   optionSuffix={(choice) => !residentLoops(draft.loop) || residentModelSpendAvailable(fallback.agent, choice.id) ? null : "spend cap unavailable"} />
               </select>
             </Tooltip>

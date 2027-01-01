@@ -1,3 +1,4 @@
+import { LEGACY_PULL_REQUEST_PROMPT } from "../src/server/workflows/pull-request-guidance-snapshot.ts";
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import { join, relative } from "node:path";
@@ -57,7 +58,15 @@ const NO_REPOSITORY_ARGV = new Set([
   '["--version"]',
   '["auth", "status"]',
   '["auth", "status", "--hostname", "github.com"]',
+  '["auth", "status", "--active", "--hostname", host]',
+  '["auth", "status", "--hostname", host]',
   '["api", "user", "--jq", ".login"]',
+  // The clone service's viewer: the token's own organizations, read beside its login.
+  '["api", "user/orgs?per_page=100", "--jq", ".[].login"]',
+  // The picker's GitHub group: GitHub's own rate-limit figure, and the signed-in account's own
+  // repositories (`viewer.repositories`) or a name search scoped by `user:` and `org:` qualifiers.
+  '["api", "rate_limit"]',
+  '["api", "graphql", ...args]',
   // `scripts/install-app.mjs`: `authProbe: () => ["api", "user", "--jq", ".login"]`.
   "GH_ARGS.authProbe()",
 ]);
@@ -78,18 +87,34 @@ const GH_CALLS: Readonly<Record<string, readonly GhCall[]>> = {
   "src/server/base-branch-move.ts": [
     { fn: "newestMergedPullRequest", argv: "mergedPrListArgs(branch, repo.repo)", how: "resolver", why: "`--repo` from `checkoutGitHubRepository`; no gh call when it fails" },
   ],
+  "src/server/repo-clone/github-list.ts": [
+    { fn: "readBudget", argv: '["api", "rate_limit"]', how: "none", why: "GitHub's own GraphQL budget for the token, read free of charge" },
+    { fn: "graphql", argv: '["api", "graphql", ...args]', how: "none", why: "the token's own recent repositories, or a name search scoped to the token's own login and organizations" },
+  ],
+  "src/server/repo-clone/jobs.ts": [
+    { fn: "RepoCloneJobs.clone", argv: '["repo", "clone", `${resolution.owner}/${resolution.name}`, hidden, "--", "--progress", "--config", "protocol.file.allow=never"]', how: "explicit", why: "owner and name resolved by `gh repo view` from a reference `parseGitHubRepositoryReference` accepted, always on github.com" },
+  ],
+  "src/server/repo-clone/resolve.ts": [
+    { fn: "resolveRepoClone", argv: '["repo", "view", target, "--json", VIEW_FIELDS]', how: "explicit", why: "`target` is the `owner/name` the shared reference parser returned, always on github.com" },
+  ],
+  "src/server/repo-clone/viewer.ts": [
+    { fn: "readViewer", argv: '["--version"]', how: "none", why: "the installed gh's own version" },
+    { fn: "readViewer", argv: '["api", "user", "--jq", ".login"]', how: "none", why: "the token's own login" },
+    { fn: "readViewer", argv: '["api", "user/orgs?per_page=100", "--jq", ".[].login"]', how: "none", why: "the token's own organizations, one page of at most a hundred" },
+  ],
   "src/server/github/branch-update.ts": [
     { fn: "readBranchSnapshot", argv: '["api", "graphql", "-f", `query=${QUERY}`, "-F", `owner=${pr.owner}`, "-F", `name=${pr.repo}`, "-F", `number=${pr.number}`]', how: "explicit", why: "owner and name parsed from the PR URL" },
     { fn: "update", argv: '["api", "--method", "PUT", `repos/${pr.owner}/${pr.repo}/pulls/${pr.number}/update-branch`, "-f", `expected_head_sha=${head}`]', how: "explicit", why: "owner and name parsed from the PR URL" },
   ],
   "src/server/inspector/github.ts": [
-    { fn: "authenticatedLogin", argv: '["api", "user", "--jq", ".login"]', how: "none", why: "the token's own login" },
+    { fn: "authenticatedLoginResult", argv: '["api", "user", "--jq", ".login"]', how: "none", why: "the token's own login" },
     { fn: "fetchPr", argv: '["api", "graphql", "-f", `query=${PR_QUERY(includeCodeRabbitComments)}`, "-F", `owner=${owner}`, "-F", `name=${repo}`, "-F", `number=${number}`]', how: "explicit", why: "owner and name parsed from the PR URL" },
     { fn: "fetchReviewPage", argv: '["api", "graphql", "-f", `query=${REVIEW_PAGE_QUERY}`, "-F", `owner=${owner}`, "-F", `name=${repo}`, "-F", `number=${number}`, "-F", `before=${before}`]', how: "explicit", why: "owner and name parsed from the PR URL" },
     { fn: "fetchThreadPage", argv: '["api", "graphql", "-f", `query=${THREAD_PAGE_QUERY}`, "-F", `owner=${owner}`, "-F", `name=${repo}`, "-F", `number=${number}`, "-F", `after=${after}`]', how: "explicit", why: "owner and name parsed from the PR URL" },
     { fn: "fetchIssueCommentPage", argv: '["api", "graphql", "-f", `query=${ISSUE_COMMENT_PAGE_QUERY}`, "-F", `owner=${owner}`, "-F", `name=${repo}`, "-F", `number=${number}`, "-F", `after=${after}`]', how: "explicit", why: "owner and name parsed from the PR URL" },
     { fn: "readDiffResource", argv: '["api", `repos/${owner}/${repo}/${resource}`, "-H", "Accept: application/vnd.github.v3.diff"]', how: "explicit", why: "owner and name parsed from the PR URL" },
     { fn: "fetchCompareRange", argv: `["api", \`repos/\${owner}/\${repo}/pulls/\${number}\`, "--jq", '.base.sha + "..." + .head.sha']`, how: "explicit", why: "owner and name parsed from the PR URL" },
+    { fn: "fetchPrFiles", argv: '["api", "graphql", "-f", `query=${PR_FILES_QUERY}`, "-f", `owner=${owner}`, "-f", `name=${repo}`, "-F", `number=${number}`, ...(after ? ["-f", `after=${after}`] : [])]', how: "explicit", why: "owner and name parsed from the PR URL" },
     { fn: "fetchHeadSha", argv: '["api", `repos/${owner}/${repo}/pulls/${number}`, "--jq", ".head.sha"]', how: "explicit", why: "owner and name parsed from the PR URL" },
     { fn: "postReview", argv: '["api", "--method", "POST", `repos/${owner}/${repo}/pulls/${number}/reviews`, "--input", "-"]', how: "explicit", why: "owner and name parsed from the PR URL" },
     { fn: "replyToComment", argv: '["api", "--method", "POST", `repos/${owner}/${repo}/pulls/${number}/comments/${commentId}/replies`, "--input", "-"]', how: "explicit", why: "owner and name parsed from the PR URL" },
@@ -103,6 +128,8 @@ const GH_CALLS: Readonly<Record<string, readonly GhCall[]>> = {
     { fn: "retargetPr", argv: '["api", "--method", "PATCH", `repos/${owner}/${repo}/pulls/${number}`, "--input", "-"]', how: "explicit", why: "stacking: owner and name parsed from the child PR URL" },
   ],
   "src/server/pr.ts": [
+    { fn: "listOpen", argv: "args", how: "explicit", why: "the publication verifier passes its checkout's GitHub origin to prListArgs" },
+    { fn: "queryUniqueOpenPrUrl", argv: '["repo", "view", repository, "--json", "defaultBranchRef"]', how: "explicit", why: "the same publication repository supplies the default branch for disambiguating open PRs" },
     { fn: "queryPr", argv: "prListArgs(branch, repo.repo, search)", how: "resolver", why: "the episode search; `--repo` from `checkoutGitHubRepository`, no gh call when it fails" },
     { fn: "queryPr", argv: "prListArgs(branch, repo.repo)", how: "resolver", why: "`--repo` from `checkoutGitHubRepository`; no gh call when it fails" },
     { fn: "queryPrUrl", argv: '["pr", "view", url, "--json", "state,mergedAt,mergeCommit,mergeable,baseRefName,headRefOid"]', how: "url", why: "the adopted PR's URL" },
@@ -131,6 +158,17 @@ const GH_CALLS: Readonly<Record<string, readonly GhCall[]>> = {
     { fn: "push", argv: "ghIssueCreateArgs(cfg, draft, target.repo)", how: "resolver", why: "`sourceRepository`, and the created URL is checked against it" },
     { fn: "annotate", argv: "ghIssueCommentArgs(ready.cfg, notice)", how: ["explicit", "url", "resolver"], why: "`issueTargetFor`: the item's `owner/repo#n` id, else its URL, else the resolved Repository (`writebackConfig`)" },
     { fn: "resolve", argv: "ghIssueCloseArgs(ready.cfg, notice)", how: ["explicit", "url", "resolver"], why: "`issueTargetFor`, as the comment" },
+    { fn: "inspectDeleteClose", argv: '["auth", "status", "--active", "--hostname", host]', how: "none", why: "active-account authentication probe for the linked issue's GitHub host during interactive delete-close opt-in" },
+    { fn: "inspectDeleteClose", argv: '["auth", "status", "--hostname", host]', how: "none", why: "fallback host authentication probe when an older gh predates `--active`" },
+    { fn: "commentDeleteClose", argv: "ghDeleteCommentArgs(ready.cfg, input.ref, input.reason)", how: ["explicit", "url", "resolver"], why: "`issueTargetFor`: the item's `owner/repo#n` id, else its URL, else the resolved Repository (`writebackConfig`)" },
+    { fn: "closeDeleteItem", argv: "ghDeleteCloseArgs(ready.cfg, input.ref, closeReason)", how: ["explicit", "url", "resolver"], why: "`issueTargetFor`: the item's `owner/repo#n` id, else its URL, else the resolved Repository (`writebackConfig`)" },
+  ],
+  "src/server/workflows/post-review-repair.ts": [
+    { fn: "readBranchRefActivity", argv: '["api", "--hostname", "github.com", "-H", "Cache-Control: no-cache", `repos/${repository}/activity?${query}`]', how: "explicit", why: "`repos/${repository}/activity` using the PR snapshot's head repository" },
+    { fn: "readCommitCheckContextPage", argv: '["api", "graphql", "-H", "Cache-Control: no-cache", "-f", `query=${CHECK_CONTEXT_PAGE_QUERY}`, "-F", `owner=${owner}`, "-F", `name=${repo}`, "-F", `sha=${sha}`, "-F", `after=${after}`]', how: "explicit", why: "owner and name parsed from the PR URL" },
+    { fn: "readWorkflowRunPullRequests", argv: '["api", "--hostname", "github.com", "-H", "Cache-Control: no-cache", `repos/${repository}/actions/runs/${runId}`]', how: "explicit", why: "`repos/${repository}/actions/runs/${runId}` using the verified pinned PR repository" },
+    { fn: "readCommitEvidenceBatch", argv: "args", how: "explicit", why: "GraphQL query with explicit `-F owner=${owner}` and `-F name=${repo}` parsed from the PR URL" },
+    { fn: "readPostReviewRepairEvidence", argv: '["api", "--hostname", "github.com", `repos/${owner}/${repo}/git/commits/${sha}`]', how: "explicit", why: "the opening commit lookup uses the owner and repository parsed from the PR URL" },
   ],
   "scripts/distribution-input.mjs": [
     { fn: "read", argv: "['api', '--hostname', 'github.com', `repos/${BINARY_REPO}/${endpoint}`]", how: "explicit", why: "`BINARY_REPO`, the canonical repository distribution publishes from" },
@@ -177,8 +215,24 @@ const GH_CALLS: Readonly<Record<string, readonly GhCall[]>> = {
 
 /** Each `gh` binary the scanner cannot follow to a call, and why it runs nothing unclassified. */
 const GH_MENTIONS: Readonly<Record<string, readonly GhMention[]>> = {
+  "src/server/github/quota.ts": [
+    { fn: "credential", line: 'const dir = env.GH_CONFIG_DIR || join(env.XDG_CONFIG_HOME || join(env.HOME || homedir(), ".config"), "gh");', why: "the CLI configuration directory name, never an executable" },
+  ],
+  "src/server/repo-setup/open-pr.ts": [
+    { fn: "findPreviousSetupRun", line: "const listed = await execute(\"gh\", repoSetupPrListArgs(origin.repository), { cwd: repo.path, timeoutMs: options.timeoutMs ?? REPO_SETUP_LOOKUP_TIMEOUT_MS });", why: "the agent setup lookup's runner seam (a test's fake gh); `repoSetupPrListArgs` always carries `--repo github.com/<owner>/<name>` with origin's repository, read by `repoSetupGitHubOrigin`, and no gh call is made without one" },
+  ],
+  "src/server/repo-setup/guards.ts": [
+    { fn: "repoSetupPrIsDraft", line: "const result = await (deps.run ?? githubRunner(\"repo-setup\"))(\"gh\", [\"pr\", \"view\", url, \"--json\", \"isDraft\"], { cwd: checkout, timeoutMs: STAGE_TIMEOUT_MS });", why: "the setup Pull Request stage's runner seam; the adopted pull request's URL names the repository" },
+    { fn: "mergedPullRequestCommits", line: "const result = await execute(\"gh\", [\"api\", \"--hostname\", \"github.com\", `repos/${repository}/commits/${oid}/pulls`], { cwd: checkout, timeoutMs: STAGE_TIMEOUT_MS });", why: "the default-branch check's runner seam; `api --hostname github.com` on `repos/<owner>/<name>/...` with origin's GitHub repository" },
+  ],
+  "src/shared/repo-setup.ts": [
+    { fn: "repoSetupPrCheckCommand", line: "const argv = [\"gh\", ...repoSetupPrListArgs(repository), \"--jq\", repoSetupPrJqFilter(candidates)];", why: "the agent setup task's first-step command, written into turn one; `repoSetupPrListArgs` carries `--repo github.com/<owner>/<name>` with origin's repository" },
+  ],
+  "src/server/repo-clone/gh.ts": [
+    { fn: "runGh", line: "argv => spawnStreaming(ghBin(), argv, { ...options, env }),", why: "the clone service's one gh runner: it adds only the github.com host and no-prompt environment, and every caller names its repository in `args` (`jobs.ts` and `resolve.ts`) or asks about the token alone (`viewer.ts`)" },
+  ],
   "src/main/updater.ts": [
-    { fn: "runGh", line: 'env: {...executable.env, GH_HOST: "github.com", GH_PROMPT_DISABLED: "1", GH_DEBUG: "", DEBUG: ""},', why: "the located gh's child environment, handed to the same `execFile` that runs it" },
+    { fn: "runGh", line: 'const env = { ...executable.env, GH_HOST: "github.com", GH_PROMPT_DISABLED: "1", GH_DEBUG: "", DEBUG: "" };', why: "the located gh's child environment, handed to the same `execFile` that runs it" },
     { fn: "latestRelease", line: "latestRelease: () => latestStableBinary(runGh, options.currentVersion()),", why: "hands `runGh` to `update-binary-release.ts`, whose every call is `api` on `repos/${BINARY_REPO}/...`" },
     { fn: "binaryForCommit", line: "binaryForCommit: (commit) => binaryForCommit(runGh, commit),", why: "hands `runGh` to `update-binary-release.ts`, whose every call is `api` on `repos/${BINARY_REPO}/...`" },
     { fn: "latestReadyAlpha", line: "latestReadyAlpha: (installedCommit, headCommit) => latestReadyAlpha(runGh, installedCommit, headCommit),", why: "hands `runGh` to `update-binary-release.ts`, whose every call is `api` on `repos/${BINARY_REPO}/...`" },
@@ -194,7 +248,7 @@ const GH_MENTIONS: Readonly<Record<string, readonly GhMention[]>> = {
     { fn: "ghBin", line: 'return envVar("GH_BIN") || "gh";', why: "`ghBin()` itself; its calls are scanned" },
   ],
   "src/server/executables/catalog.ts": [
-    { fn: "<module>", line: 'gh: spec("gh", "GitHub CLI", "gh", "GH_BIN"),', why: "the executable catalog entry" },
+    { fn: "<module>", line: 'gh: spec("gh", "GitHub CLI", "gh", "GH_BIN", { preferLoginShellPath: true }),', why: "the executable catalog entry" },
   ],
   "src/server/setup/index.ts": [
     { fn: "ghCliStatus", line: 'if (status.state !== "satisfied") return status;', why: "returns the setup status; the only run is the `--version` probe" },
@@ -207,6 +261,10 @@ const GH_MENTIONS: Readonly<Record<string, readonly GhMention[]>> = {
   "src/shared/setup-catalog.ts": [
     { fn: "<module>", line: 'argv: ["brew", "install", "gh"],', why: "the install remedy's package name" },
     { fn: "<module>", line: 'package: "gh",', why: "the Linux instruction remedy's package name; it runs nothing" },
+    { fn: "<module>", line: 'argv: ["gh", "auth", "login", "--web", "--hostname", "github.com"],', why: "the gh-auth sign-in remedy Setup shows with the `repository-clone` preview; it signs in to github.com and names no repository" },
+  ],
+  "src/server/setup/install.ts": [
+    { fn: "<module>", line: '{ executable: "gh", argv: ["gh", "auth", "login", "--web", "--hostname", "github.com"], daemonHome: true },', why: "the approved sign-in argv the install route opens in a visible terminal; it signs in to github.com and names no repository" },
   ],
   "scripts/distribution-github.mjs": [
     { fn: "githubDistributionTransport", line: "export function githubDistributionTransport({command = 'gh', env = process.env} = {}) {", why: "every call it makes names `BINARY_REPO`: `api` on `repos/${BINARY_REPO}/...` and `release upload --repo BINARY_REPO`" },
@@ -222,6 +280,7 @@ const GH_MENTIONS: Readonly<Record<string, readonly GhMention[]>> = {
 /** Calls whose first argument is the program they run. A `gh` binary there is a call site. */
 const RUNNERS = new Set([
   "run",
+  "runGitHub",
   "runner",
   "runCommand",
   "capture",
@@ -615,6 +674,13 @@ function ghSites(file: string, source: string, entries: readonly Entry[] = [GH_B
     if (ts.isIdentifier(argv)) {
       const owner = parameterOwner(at, argv.text);
       if (owner) {
+        // The quota tracker passes argument 1 to its runner, optionally appending
+        // --include. Keep following that argument to the original repository target.
+        if (ts.isArrowFunction(owner) && ts.isCallExpression(owner.parent)
+          && owner.parent.expression.getText(tree) === "gitHubQuota.execute"
+          && owner.parent.arguments[3] === owner && owner.parameters[0]?.name.getText(tree) === argv.text) {
+          return argvSite(owner.parent, 1);
+        }
         const wrapper = wrapperOf(owner, argv.text);
         return wrapper ? discover(wrapper) : unread(at);
       }
@@ -1313,7 +1379,6 @@ const AGENT_TEXT_SOURCES = [
  * Shipped action text is snapshotted by built-in workflow versions and pinned by digest in
  * `test/builtin-workflows.test.ts`, so it cannot change here; it defers to the pull-request skill.
  */
-const FROZEN_AGENT_TEXT = new Set(["actions/pull-request.md"]);
 
 function markdownFiles(directory: string): string[] {
   const files: string[] = [];
@@ -1424,7 +1489,6 @@ function agentTextProblems(where: string, quoted: string): string[] {
 function agentTexts(): { where: string; text: string }[] {
   const markdown = [...markdownFiles(join(ROOT, "skills")), ...markdownFiles(join(ROOT, "actions"))]
     .map((path) => relative(ROOT, path))
-    .filter((file) => !FROZEN_AGENT_TEXT.has(file))
     .map((file) => ({ where: file, text: readFileSync(join(ROOT, file), "utf8") }));
   const code = AGENT_TEXT_SOURCES.flatMap((file) =>
     agentStrings(file, readFileSync(join(ROOT, file), "utf8")).map((text) => ({ where: file, text })));
@@ -1441,8 +1505,7 @@ test("agent instructions name their repository and never leave it to gh", () => 
 
 test("the frozen pull-request action is exempt, not clean", () => {
   // If this stops failing the scan, the exemption is dead weight and should go.
-  const text = readFileSync(join(ROOT, "actions/pull-request.md"), "utf8");
-  assert.notDeepEqual(agentTextProblems("actions/pull-request.md", text), []);
+  assert.notDeepEqual(agentTextProblems("legacy published Pull Request prompt", LEGACY_PULL_REQUEST_PROMPT), []);
 });
 
 test("agent text that leaves the repository to gh is refused", () => {

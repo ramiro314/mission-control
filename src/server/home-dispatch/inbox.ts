@@ -1,34 +1,48 @@
+import { workflowCoverageNotice } from "@shared/workflow-stage-exceptions.ts";
+import { projectInboxStageLedger, workflowStageLedgerEnabled } from "../workflows/stage-ledger.ts";
 import { realpathSync } from "node:fs";
 import { basename } from "node:path";
 import type { Handler } from "hono";
 import {
   HomeDispatchInboxQuerySchema,
+  isScopedStageFix,
   INBOX_STATES,
   type HomeDispatchGlobal,
   type HomeDispatchInbox,
+  SESSION_FIGURE_KINDS,
   type HomeDispatchInboxItem,
+  type HomeDispatchSessionFigures,
   type InboxState,
+  type SessionFigureKind,
 } from "@shared/home-dispatch.ts";
-import { inboxStateFor, needsYouOrder, workflowSlug } from "@shared/home-dispatch-inbox.ts";
+import { inboxStateFor, needsYouOrder, runBlockedReason, sessionNeedsYou, workflowItemId, workflowSlug } from "@shared/home-dispatch-inbox.ts";
+import { stateDisplay } from "@shared/inbox/tone.ts";
+import { activePaneDialog } from "@shared/session.ts";
 import { sessionCallSign } from "@shared/display-name.ts";
+import { retroOfferReasons, retroReasonWords } from "@shared/retro-offer-rule.ts";
 import { answeringCallSign } from "@shared/voice-practice.ts";
 import { canMessage } from "@shared/pane.ts";
 import { sessionModelLabel } from "@shared/model.ts";
 import { VOICE_FLAG } from "@shared/voice.ts";
-import { MODV2_KEYS_FLAG_ID } from "@shared/feature-flag-registry.ts";
+import { HEADLESS_MODE_FLAG_ID } from "@shared/feature-flag-registry.ts";
 import { taskHasRepository } from "@shared/task.ts";
-import type { ResidentProfile, ResidentRunSummary } from "@shared/residents.ts";
-import { TASK_KINDS, type ReviewItem, type Session, type Task, type TaskKind } from "@shared/types.ts";
-import { workflowRunIsOpen, type WorkflowRunSummary } from "@shared/workflow.ts";
+import { isSystemResident, type ResidentProfile, type ResidentRunSummary } from "@shared/residents.ts";
+import { TASK_KINDS, type ForemanEpisode, type ReviewItem, type Session, type Task, type TaskKind } from "@shared/types.ts";
+import { workflowRoundFigures, workflowRunIsOpen, workflowRunWaitsOnOperator, type WorkflowBindingSummary, type WorkflowRunSummary } from "@shared/workflow.ts";
+import type { WorkflowRunDetail } from "@shared/workflow.ts";
 import { workflowStageProgress } from "@shared/workflow-stage-status.ts";
+import { openEpisodesByKey } from "../db.ts";
 import { featureEnabled } from "../feature-flags/index.ts";
+import { noteKeyFor } from "../registry.ts";
 import { foremanPresence, getForemanConfig } from "../foreman/config.ts";
 import { getUiConfig } from "../ui-config.ts";
 import { activeAgentCount } from "../foreman/backlog-machine.ts";
-import { pendingFor, reviewBelongsTo, taskOwningSession } from "./approval.ts";
+import { pendingFor, reviewBelongsTo, taskOwningSession, type InboxPending } from "./approval.ts";
 import { resolveCaller, taskOrigins, type ResolvedCaller } from "./caller.ts";
+import { fixesFor } from "./fix-offer.ts";
+import { isRetroReview, loadRetroKnown, type RetroKnown } from "./retro-review.ts";
 import { reviewerRowsFor, runChecksFor } from "./reviewers.ts";
-import { canMessageTask, type HomeDispatchCaller, type TaskOrigin } from "./sessions.ts";
+import { taskCanMessage, type HomeDispatchCaller, type TaskOrigin } from "./sessions.ts";
 import type { HomeDispatchDeps, HomeDispatchHandler } from "./stub.ts";
 import { shapingFor, type InboxShaping } from "./shaping.ts";
 import { subagentCountsFor } from "./subagent-state.ts";
@@ -46,7 +60,7 @@ function realPath(p: string): string | null {
   }
 }
 
-function sameRepo(a: string | null, b: string | null): boolean {
+export function sameRepo(a: string | null, b: string | null): boolean {
   if (a === null || b === null) return false;
   const ra = realPath(a);
   return ra !== null && ra === realPath(b);
@@ -98,7 +112,7 @@ export function repoIdentityFor(
 }
 
 /** The repositories a task belongs to: its own, when it has one, then its attached ones. */
-function taskRepoRoots(task: Task): string[] {
+export function taskRepoRoots(task: Task): string[] {
   return [...(taskHasRepository(task) ? [task.repoRoot] : []), ...task.extraRepos.map((r) => r.repoRoot)]
     .filter((r): r is string => Boolean(r));
 }
@@ -144,29 +158,31 @@ export function visibleResidents(
 }
 
 /**
- * Every pending review of a session that this task could have asked, oldest first. The first is the
+ * Every pending review of a session that this task could have asked and that still applies (an
+ * inactive Goal amendment or intent card is left out, as everywhere else), oldest first. The first is the
  * item's `pending`; each further one is listed as its own item, so none is left out of `needsYou`.
  * One created before the task started belongs to a task that held the session earlier
  * (`reviewBelongsTo`), and is not attributed to this one.
  */
 function pendingOf(deps: Pick<HomeDispatchDeps, "registry">, sessionId: string | null, task: Task): ReviewItem[] {
   if (!sessionId) return [];
-  return deps.registry.pendingReviews(sessionId)
+  return deps.registry.actionablePendingReviews(sessionId)
     .filter((r) => reviewBelongsTo(task, r.createdAt))
     .sort((a, b) => a.createdAt - b.createdAt);
 }
 
 /**
- * How much a run matters to the person: one stopped for them first, then one still going, then one
- * that ended. A session has one run per repository it changed, so the task shows the most pressing.
+ * How much a run matters to the person: one a person owes something (`workflowRunWaitsOnOperator`,
+ * the dashboard's rule) first, then one still going, which includes a wait that clears by itself,
+ * then one that ended. A session has one run per repository it changed, so the task shows the most pressing.
  */
 function runPriority(run: WorkflowRunSummary): number {
-  if (run.status === "blocked" || run.status === "waiting_for_action") return 2;
+  if (workflowRunWaitsOnOperator(run)) return 2;
   return run.status === "completed" || run.status === "cancelled" || run.status === "failed" ? 0 : 1;
 }
 
 /** Every workflow run of each session, for a task to pick its own from. */
-function runsBySession(deps: Pick<HomeDispatchDeps, "workflows">): Map<string, WorkflowRunSummary[]> {
+export function runsBySession(deps: Pick<HomeDispatchDeps, "workflows">): Map<string, WorkflowRunSummary[]> {
   const out = new Map<string, WorkflowRunSummary[]>();
   for (const summary of deps.workflows?.runs() ?? []) {
     if (!summary.sessionId) continue;
@@ -182,12 +198,18 @@ function runsBySession(deps: Pick<HomeDispatchDeps, "workflows">): Map<string, W
  * the most recently updated wins, so a completed run in one repository never hides a blocked run in
  * another.
  */
-function runForTask(task: Task, summaries: readonly WorkflowRunSummary[] | undefined): WorkflowRunSummary | undefined {
+export function runForTask(
+  task: Task,
+  summaries: readonly WorkflowRunSummary[] | undefined,
+  /** When given, only runs of these bindings count: the workflows bound to the task now. */
+  boundBindingIds?: ReadonlySet<string>,
+): WorkflowRunSummary | undefined {
   const taskStart = task.dispatchedAt ?? task.createdAt;
   let best: WorkflowRunSummary | undefined;
   for (const summary of summaries ?? []) {
     // A summary without a start (an older daemon's) cannot be placed, so it is kept, as before.
     if (summary.startedAt !== undefined && summary.startedAt < taskStart) continue;
+    if (boundBindingIds && !boundBindingIds.has(summary.bindingId)) continue;
     const better = !best
       || runPriority(summary) > runPriority(best)
       || (runPriority(summary) === runPriority(best) && summary.updatedAt > best.updatedAt);
@@ -196,25 +218,109 @@ function runForTask(task: Task, summaries: readonly WorkflowRunSummary[] | undef
   return best;
 }
 
-function blockedReasonOf(run: WorkflowRunSummary): string | null {
-  if (run.status === "blocked") return run.phase || null;
-  if (run.status === "waiting_for_action") return run.actionWait ?? (run.phase || null);
-  return null;
-}
-
 /**
  * The run's stages as the dashboard's stage meter draws them, read only for an open run: a finished
  * run's ladder no longer moves, and each read loads the run's attempts. Absent when the run has no
  * stage list, or its detail cannot be read.
  */
-function stagesOf(deps: Pick<HomeDispatchDeps, "workflows">, run: WorkflowRunSummary): Pick<NonNullable<HomeDispatchInboxItem["run"]>, "stages" | "stageIndex"> {
-  if (!workflowRunIsOpen(run.status)) return {};
-  const found = deps.workflows?.run(run.id);
-  const progress = found?.kind === "found" ? workflowStageProgress(found.detail) : null;
+function stagesOf(detail: WorkflowRunDetail | null): Pick<NonNullable<HomeDispatchInboxItem["run"]>, "stages" | "stageIndex"> {
+  const progress = detail ? workflowStageProgress(detail) : null;
   return progress ? { stages: progress.stages, stageIndex: progress.current } : {};
 }
 
-function runBlock(deps: Pick<HomeDispatchDeps, "workflows">, run: WorkflowRunSummary): NonNullable<HomeDispatchInboxItem["run"]> {
+type BoundWorkflow = Pick<WorkflowBindingSummary, "id" | "workflowId" | "workflowName" | "workflowVersion">;
+
+/**
+ * The workflows bound to each session now (active bindings only), read once per inbox build. Empty
+ * with `headless-mode` off, so the card is then drawn from every run as it always was.
+ */
+function boundWorkflowsBySession(deps: Pick<HomeDispatchDeps, "workflows">): Map<string, BoundWorkflow[]> {
+  const out = new Map<string, BoundWorkflow[]>();
+  if (!featureEnabled(HEADLESS_MODE_FLAG_ID)) return out;
+  for (const binding of deps.workflows?.bindingSummaries() ?? []) {
+    if (binding.state !== "active" || !binding.sessionId) continue;
+    out.set(binding.sessionId, [...(out.get(binding.sessionId) ?? []), binding]);
+  }
+  return out;
+}
+
+/** What the card describes for a task: the run of a bound workflow, or the workflow still waiting to start. */
+interface TaskWorkflow {
+  run?: WorkflowRunSummary;
+  waiting?: BoundWorkflow;
+  /** The newest run of a workflow that is no longer bound, for the one history line. */
+  previous?: WorkflowRunSummary;
+}
+
+function workflowOfTask(
+  deps: Pick<HomeDispatchDeps, "workflows">,
+  task: Task,
+  summaries: readonly WorkflowRunSummary[] | undefined,
+  bound: readonly BoundWorkflow[] | undefined,
+): TaskWorkflow {
+  // With the flag off the card is drawn from the runs there are, as it always was.
+  if (!featureEnabled(HEADLESS_MODE_FLAG_ID)) return { run: runForTask(task, summaries) };
+  const taskStart = task.dispatchedAt ?? task.createdAt;
+  const newest = (runs: Iterable<WorkflowRunSummary>): WorkflowRunSummary | undefined => {
+    let best: WorkflowRunSummary | undefined;
+    for (const summary of runs) {
+      if (summary.startedAt !== undefined && summary.startedAt < taskStart) continue;
+      if (!best || summary.updatedAt > best.updatedAt) best = summary;
+    }
+    return best;
+  };
+  if (!bound || bound.length === 0) {
+    // Nothing is bound (the binding was archived, for example by unbinding a replacement that never
+    // started). A run a rebind replaced is over for good and never comes back as the main card.
+    const replaced = (summaries ?? []).filter((s) => s.status === "cancelled" && deps.workflows?.runEndedReason(s.id) === "replaced");
+    const kept = (summaries ?? []).filter((s) => !replaced.includes(s));
+    const run = runForTask(task, kept);
+    const previous = newest(replaced);
+    return { ...(run ? { run } : {}), ...(previous ? { previous } : {}) };
+  }
+  const ids = new Set(bound.map((b) => b.id));
+  const run = runForTask(task, summaries, ids);
+  const previous = newest((summaries ?? []).filter((s) => !ids.has(s.bindingId)));
+  return { ...(run ? { run } : { waiting: bound[0] }), ...(previous ? { previous } : {}) };
+}
+
+const HISTORY_OUTCOMES = new Set<string>(["completed", "failed", "cancelled"]);
+
+/**
+ * The one history line about the workflow a task had before: how its run ended, the round it ended
+ * in and its final checks. Read only for the one run of a task that is rebound and unfinished, so an
+ * inbox read of a busy fleet loads no more than it did.
+ */
+function historyOf(
+  deps: Pick<HomeDispatchDeps, "workflows">,
+  run: WorkflowRunSummary,
+): NonNullable<HomeDispatchInboxItem["history"]> | null {
+  const replaced = run.status === "cancelled" && deps.workflows?.runEndedReason(run.id) === "replaced";
+  if (!replaced && !HISTORY_OUTCOMES.has(run.status)) return null;
+  return {
+    slug: workflowSlug(run.workflowName),
+    version: run.workflowVersion,
+    outcome: replaced ? "replaced" : run.status as "completed" | "failed" | "cancelled",
+    round: run.round > 0 ? run.round : null,
+    checks: runChecksFor(run.id),
+  };
+}
+
+function runBlock(deps: Pick<HomeDispatchDeps, "workflows" | "registry">, run: WorkflowRunSummary, resolved: ResolvedCaller, contract?: string): NonNullable<HomeDispatchInboxItem["run"]> {
+  const open = workflowRunIsOpen(run.status);
+  const found = open || run.attention || run.status === "completed" ? deps.workflows?.run(run.id) : null;
+  const detail = found?.kind === "found" ? found.detail : null;
+  const fixes = fixesFor(deps, run, detail, contract);
+  const sameRepository = sameRepo(resolved.caller.repoRoot, run.repoRoot || detail?.binding.sessionRepoRoot || null);
+  const visibleFixes = fixes?.fixes.filter(fix => sameRepository || !isScopedStageFix(fix.id));
+  const coverageNotice = workflowCoverageNotice(detail?.coverage ?? null, run.status === "completed");
+  const wantsLedger = run.attention && workflowStageLedgerEnabled() && featureEnabled(HEADLESS_MODE_FLAG_ID)
+    && (resolved.allRepos || sameRepo(resolved.caller.repoRoot, run.repoRoot || detail?.binding.sessionRepoRoot || null));
+  const stale = detail && (detail.summary.attention?.stopKey !== run.attention?.stopKey || detail.summary.updatedAt !== run.updatedAt);
+  const ledger = wantsLedger && deps.workflows && detail && !stale
+    ? projectInboxStageLedger(deps.workflows, detail, "session") : null;
+  const stageLedgerState = !wantsLedger ? undefined : ledger ? "available"
+    : stale ? "stale" : found?.kind === "corrupt" ? "corrupt" : "unavailable";
   return {
     workflowId: run.workflowId,
     slug: workflowSlug(run.workflowName),
@@ -224,10 +330,29 @@ function runBlock(deps: Pick<HomeDispatchDeps, "workflows">, run: WorkflowRunSum
     step: run.round > 0 ? run.round : null,
     of: run.maxRepairRounds,
     checks: runChecksFor(run.id),
-    blockedReason: blockedReasonOf(run),
+    blockedReason: runBlockedReason(run),
+    ...(coverageNotice && detail?.coverage && { coverageNotice, coverageCounts: detail.coverage.counts }),
+    ...(run.attention ? { attention: run.attention } : {}),
+    // Daemon-counted, as the dashboard counts them, so the pane does no round arithmetic.
+    ...(featureEnabled(HEADLESS_MODE_FLAG_ID)
+      ? { rounds: workflowRoundFigures(run, visibleFixes?.some((fix) => fix.runnable) ?? false) }
+      : {}),
     reviewers: reviewerRowsFor(run.id),
-    ...stagesOf(deps, run),
+    ...stagesOf(open ? detail : null),
+    ...(ledger && { stageLedger: ledger }),
+    ...(stageLedgerState && { stageLedgerState }),
+    ...(fixes && visibleFixes?.length ? { runId: fixes.runId, fixes: visibleFixes } : {}),
   };
+}
+
+/**
+ * The retro offer, from the one rule the dashboard's Run retro button reads. Nothing for a task
+ * with no live session row, for a rule that says no, and (through the session's own `retro`) once a
+ * retro has started. A reason this build cannot word is kept by name and left out of `because`.
+ */
+function retroBlock(session: Session | undefined, run: WorkflowRunSummary | undefined): Pick<HomeDispatchInboxItem, "retro"> {
+  const reasons = session ? retroOfferReasons(session, run ?? null) : null;
+  return reasons ? { retro: { reasons, because: retroReasonWords(reasons) } } : {};
 }
 
 function prBlock(task: Task, session: Session | undefined): HomeDispatchInboxItem["pr"] {
@@ -247,8 +372,19 @@ function queuePositions(tasks: readonly Task[]): Map<string, number> {
   return new Map(queued.map((t, i) => [t.id, i + 1]));
 }
 
+/** A task's pending request as the item carries it, marked when it is a retro's memory review. */
+function pendingItemFor(review: ReviewItem, task: Task, resident: boolean, retroKnown: () => RetroKnown): InboxPending {
+  const pending = pendingFor(review, resident);
+  return !resident && isRetroReview(review, task, retroKnown()) ? { ...pending, retroReview: true } : pending;
+}
+
 /** The id prefix of an item that stands for a pending review no task can be named for. */
 export const UNATTRIBUTED_ITEM_PREFIX = "review:";
+
+export function workflowTask(deps: Pick<HomeDispatchDeps, "registry">, sessionId: string, startedAt?: number): Task | undefined {
+  const owner = taskOwningSession(deps, sessionId, startedAt);
+  return owner && "task" in owner && !("unestablished" in owner) ? owner.task : undefined;
+}
 
 /**
  * The pending questions no single task can be named for, as dashboard-only items. Two cases: another
@@ -265,7 +401,7 @@ export function unattributedItems(
   origins: Map<string, TaskOrigin> = taskOrigins(),
 ): HomeDispatchInboxItem[] {
   const out: HomeDispatchInboxItem[] = [];
-  for (const review of deps.registry.pendingReviews()) {
+  for (const review of deps.registry.actionablePendingReviews()) {
     const owner = taskOwningSession(deps, review.sessionId, review.createdAt);
     // A review a task owns is listed with that task. One whose session has no task at all is still a
     // question that needs the person, so it is listed here, from the asking session alone.
@@ -301,8 +437,17 @@ function unattributedItem(
     canMessage: false,
     agent: (session?.agent ?? holder?.agent)!,
     runtime: session?.runtime ?? null,
-    pending: { ...pendingFor(review, false), dashboardOnly: true, allowsText: false },
+    pending: { ...unanswerable(pendingFor(review, false)), dashboardOnly: true, allowsText: false },
   };
+}
+
+/**
+ * A request no task owns cannot be answered from the pane or the mod's dialog, so it carries no form
+ * to walk and no `multiSelect`, which a mod reads as answerable beside `dashboardOnly`.
+ */
+function unanswerable(pending: InboxPending): InboxPending {
+  const { form: _form, multiSelect: _multiSelect, ...rest } = pending;
+  return rest;
 }
 
 /**
@@ -310,7 +455,7 @@ function unattributedItem(
  * review (`review:{id}`), carrying the task's title, kind and harness, and answerable like the first:
  * the answers route accepts this id for the task that owns the review.
  */
-function furtherPendingItem(review: ReviewItem, main: HomeDispatchInboxItem, resident: boolean): HomeDispatchInboxItem {
+function furtherPendingItem(review: ReviewItem, main: HomeDispatchInboxItem, task: Task, resident: boolean, retroKnown: () => RetroKnown): HomeDispatchInboxItem {
   return {
     taskId: `${UNATTRIBUTED_ITEM_PREFIX}${review.id}`,
     title: main.title,
@@ -324,9 +469,35 @@ function furtherPendingItem(review: ReviewItem, main: HomeDispatchInboxItem, res
     canMessage: main.canMessage,
     agent: main.agent,
     runtime: main.runtime,
-    pending: pendingFor(review, resident),
+    pending: pendingItemFor(review, task, resident, retroKnown),
     ...(main.resident ? { resident: main.resident } : {}),
   };
+}
+
+/**
+ * Every live session by what it is, for the banner's `N sessions` (a session that has exited but is
+ * not removed yet is left out, the one place this differs from the dashboard top bar's `sessions`
+ * segment, which is the registry's whole list). Each session is placed once, by the task that owns it
+ * (`taskOwningSession`, as the inbox's own items are): an operator resident under `resident`, as the
+ * Residents dock lists it (`withoutSystemResidents`), the system resident under `copilot`, any other
+ * task under its kind and a session no task owns under `other`. The kinds always sum to `total`.
+ */
+export function sessionFiguresOf(
+  deps: Pick<HomeDispatchDeps, "registry">,
+  residents: ReadonlyMap<string, VisibleResident>,
+): HomeDispatchSessionFigures {
+  const kinds = Object.fromEntries(SESSION_FIGURE_KINDS.map((k) => [k, 0])) as Record<SessionFigureKind, number>;
+  let total = 0;
+  for (const session of deps.registry.sessionList()) {
+    if (session.state === "exited") continue;
+    const owner = taskOwningSession(deps, session.id);
+    const task = owner && "task" in owner ? owner.task : undefined;
+    const run = task ? residents.get(task.id)?.run : undefined;
+    const kind: SessionFigureKind = !task ? "other" : run && isSystemResident(run) ? "copilot" : task.kind;
+    kinds[kind] += 1;
+    total += 1;
+  }
+  return { total, kinds };
 }
 
 /** Foreman's agent slots: the live agents against the `maxSessions` ceiling. */
@@ -335,36 +506,146 @@ function slotsOf(deps: Pick<HomeDispatchDeps, "registry">): HomeDispatchInbox["s
   return { used: activeAgentCount(sessions, deps.registry.listTasks()), ceiling: getForemanConfig().maxSessions };
 }
 
+/** The id prefix of a `pending` the inbox derives from a session's own state, with no review behind it. */
+export const SESSION_ASK_PREFIX = "session:";
+
+/**
+ * Whether a Foreman episode is about the request the session shows now, so an old recommendation is
+ * never printed beside a newer prompt: its recorded menu rows equal the rows on screen, or, with no
+ * menu recorded, its question holds the prompt. With nothing on the pane, only an episode that
+ * recorded no menu can be the ask.
+ */
+function episodeIsAboutPrompt(episode: ForemanEpisode, dialog: ReturnType<typeof activePaneDialog>): boolean {
+  if (!dialog) return episode.menu === null;
+  const prompt = dialog.prompt?.trim();
+  const sameQuestion = prompt ? episode.question.includes(prompt) : false;
+  if (episode.menu) {
+    // Rows alone do not identify a prompt ("Delete staging?" and "Delete production?" both offer
+    // Yes and No), so the question must also be the one on screen whenever the screen names it.
+    const shown = dialog.options.map((o) => o.label);
+    const sameRows = episode.menu.options.length === shown.length && episode.menu.options.every((o, i) => o.label === shown[i]);
+    return sameRows && (!prompt || sameQuestion);
+  }
+  return sameQuestion;
+}
+
+/** The latest unresolved Foreman episode of each session that needs the person, in one query. */
+function openEpisodesFor(sessions: readonly Session[]): Map<string, ForemanEpisode> {
+  return openEpisodesByKey(sessions.filter((s) => sessionNeedsYou(s)).map((s) => noteKeyFor(s)));
+}
+
+/**
+ * The words a session that needs the person gives, with its prompt's rows, from the dashboard's own
+ * readings. Foreman's recommendation is the summary only while its latest unresolved episode for the
+ * session is escalated and is about this prompt.
+ */
+export function sessionAskPending(session: Session, openEpisodes: ReadonlyMap<string, ForemanEpisode> = new Map()): InboxPending {
+  const dialog = activePaneDialog(session);
+  const label = stateDisplay(session).label;
+  const rows = dialog?.options.map((option) => option.label).filter((text) => text.trim() !== "") ?? [];
+  const question = dialog ? (dialog.prompt?.trim() || label) : label;
+  const open = openEpisodes.get(noteKeyFor(session));
+  const recommendation = open?.disposition === "escalated" && episodeIsAboutPrompt(open, dialog) ? open.recommendation?.trim() : undefined;
+  return {
+    reviewId: `${SESSION_ASK_PREFIX}${session.id}`,
+    kind: "question",
+    question,
+    ...(rows.length > 0 ? { options: rows } : {}),
+    allowsText: false,
+    ...(recommendation ? { summary: recommendation } : {}),
+    link: `/#/fleet?session=${encodeURIComponent(session.id)}`,
+    dashboardOnly: true,
+  };
+}
+
+/**
+ * A session no task owns that needs the person is still something the dashboard shows in Needs you,
+ * so it is one dashboard-only waiting item of its own, unless a review already stands for it (that
+ * review is listed by `unattributedItems`, or by the task that owns it).
+ */
+export function sessionOnlyItems(
+  deps: Pick<HomeDispatchDeps, "registry">,
+  resolved: ResolvedCaller,
+  openEpisodes: ReadonlyMap<string, ForemanEpisode>,
+): HomeDispatchInboxItem[] {
+  const out: HomeDispatchInboxItem[] = [];
+  for (const session of deps.registry.sessionList()) {
+    if (!sessionNeedsYou(session) || taskOwningSession(deps, session.id) !== undefined) continue;
+    if (deps.registry.actionablePendingReviews(session.id).length > 0) continue;
+    out.push({
+      taskId: `${SESSION_ASK_PREFIX}${session.id}`,
+      title: session.name,
+      kind: "chat",
+      state: "waiting",
+      origin: "dashboard",
+      ...repoIdentityFor(resolved.caller, { roots: session.repoRoot ? [session.repoRoot] : [] }),
+      changedAt: session.lastActivity ?? session.lastSeen,
+      canMessage: false,
+      agent: session.agent,
+      runtime: session.runtime ?? null,
+      pending: sessionAskPending(session, openEpisodes),
+    });
+  }
+  return out;
+}
+
 /**
  * What the inbox knows of one task before it is shaped into an item: its session, the requests it
  * owns, its after-work run and its state. `buildInbox` reads it once per task for the items and for the counts, so
  * the counts and the `global` block cannot disagree about what state a task is in.
  */
 function taskFacts(
-  deps: Pick<HomeDispatchDeps, "registry">,
+  deps: Pick<HomeDispatchDeps, "registry" | "workflows">,
   task: Task,
   runs: Map<string, WorkflowRunSummary[]>,
+  bound: Map<string, BoundWorkflow[]>,
   now: number,
 ) {
   const session = task.sessionId ? deps.registry.getSession(task.sessionId) : undefined;
   // A review belongs to the one task that owns its session; a task that merely shares the session
   // (an earlier one) never shows the question, and an ambiguous session shows it on neither.
   const owner = task.sessionId ? taskOwningSession(deps, task.sessionId) : undefined;
-  const owned = owner && "task" in owner && owner.task.id === task.id ? pendingOf(deps, task.sessionId, task) : [];
+  const ownsSession = owner && "task" in owner && owner.task.id === task.id;
+  const owned = ownsSession ? pendingOf(deps, task.sessionId, task) : [];
   const [pending, ...furtherPending] = owned;
-  const run = task.sessionId ? runForTask(task, runs.get(task.sessionId)) : undefined;
+  // The session the dashboard tones `attention` needs the person with no review behind it, but only
+  // for the one task that owns the session, as a review is. A session that still holds a pending
+  // review is not asking twice: that review is its own item (the task's, or the unattributed one a
+  // taken-over session's is listed as), and it is the ask.
+  const sessionAsks = !pending && session !== undefined && owner !== undefined && "task" in owner && owner.task.id === task.id
+    && deps.registry.actionablePendingReviews(session.id).length === 0
+    && sessionNeedsYou(session);
+  // A stop belongs to one task even when a previous task still points to the session.
+  const summaries = task.sessionId ? runs.get(task.sessionId) : undefined;
+  const { run, waiting, previous } = task.sessionId
+    ? workflowOfTask(deps, task, ownsSession ? summaries : summaries?.filter(s => !s.attention), bound.get(task.sessionId))
+    : ({} as TaskWorkflow);
   const state = inboxStateFor({
     taskStatus: task.status,
     enabled: task.enabled,
     hasPending: pending !== undefined,
-    runStatus: run?.status ?? null,
+    sessionNeedsYou: sessionAsks,
+    run: run ?? null,
     settledAt: task.completedAt ?? task.updatedAt,
     now,
   });
-  return { session, pending, furtherPending, run, state };
+  // The history line leaves with the task: it shows only while the replacement waits or runs.
+  const live = (state === "running" || state === "waiting" || state === "blocked") && (task.status === "running" || task.status === "dispatching");
+  const history = previous && live && (!run || workflowRunIsOpen(run.status)) ? historyOf(deps, previous) : null;
+  return { session, pending, sessionAsk: sessionAsks ? session : undefined, furtherPending, run, waiting, history, state };
 }
 
 /**
+/**
+ * Whether the pane lists this task (7.7): it is in one of the inbox states. A finished task past its
+ * ready or failed window is not, and neither is anything the operator could not select. The task-ID
+ * routes use it so the wider access of a home session reaches exactly the tasks the pane can show,
+ * never one it hides. A resident's task counts: the Residents tab lists it.
+ */
+export function taskListedInPane(deps: Pick<HomeDispatchDeps, "registry" | "workflows">, task: Task, now: number = Date.now()): boolean {
+  return taskFacts(deps, task, runsBySession(deps), boundWorkflowsBySession(deps), now).state !== null;
+}
+
 /**
  * Builds the inbox (7.7). It is global: every task and every pending question, whatever started it
  * and whichever repository it is in, each carrying its repository identity and an `inThisRepo`
@@ -377,13 +658,21 @@ export function buildInbox(
   now: number = Date.now(),
   /** Where an item's `shaping` comes from; the stub until task-shaping Phase 2 lands. Tests inject their own. */
   shapingOf: (task: Task) => InboxShaping | undefined = shapingFor,
+  fixContract?: string,
 ): HomeDispatchInbox {
   const { caller } = resolved;
   const tasks = deps.registry.listTasks();
   const origins = taskOrigins();
   const residents = visibleResidents(deps, caller);
+  // Foreman's open episodes for the sessions that need the person, read once for the whole inbox.
+  const openEpisodes = openEpisodesFor(deps.registry.sessionList());
   const runs = runsBySession(deps);
+  const bound = boundWorkflowsBySession(deps);
   const positions = queuePositions(tasks);
+  const shownRuns = new Set<string>();
+  // The retro starts, read once and only if a pending review needs them to be told from any other.
+  let known: RetroKnown | undefined;
+  const retroKnown = (): RetroKnown => (known ??= loadRetroKnown());
   const items: HomeDispatchInboxItem[] = [];
   const noStates = () => Object.fromEntries(INBOX_STATES.map((st) => [st, 0])) as Record<InboxState, number>;
   const counts = noStates();
@@ -396,13 +685,14 @@ export function buildInbox(
   for (const task of tasks) {
     const origin = origins.get(task.id) ?? NO_ORIGIN;
     const resident = residents.get(task.id);
-    const { session, pending, furtherPending, run, state } = taskFacts(deps, task, runs, now);
+    const { session, pending, sessionAsk, furtherPending, run, waiting, history, state } = taskFacts(deps, task, runs, bound, now);
     // One count per task, whatever the task is shown as: a task with several pending requests is one
     // waiting task, and a resident without a request is still a running task. The `global` block
     // reads these same counts.
     if (state !== null) count(task.kind, state);
     // A resident run is in the inbox only while it has a request; the Residents tab lists the rest.
-    if (resident && !pending) continue;
+    // A request is a question, a session ask or a workflow stop.
+    if (resident && !pending && !sessionAsk && !run?.attention) continue;
     if (state === null) continue;
 
     const started = task.dispatchedAt ?? task.createdAt;
@@ -427,40 +717,67 @@ export function buildInbox(
         originRepo: origin.originRepo,
         startedBySession: origin.originSessionId,
       })),
-      changedAt: Math.max(task.updatedAt, pending?.createdAt ?? 0),
+      changedAt: !pending && run?.attention ? run.attention.since : Math.max(task.updatedAt, pending?.createdAt ?? 0),
       ...(inBacklog ? {} : { startedAt: started }),
       ...(positions.has(task.id) ? { queuePosition: positions.get(task.id)! } : {}),
       ...(elapsedMs !== undefined ? { elapsedMs } : {}),
       ...(costUsd !== undefined ? { costUsd } : {}),
       ...(subagents ? { subagents } : {}),
       // A home session is offered the message box only where the send route would accept it (7.23).
-      canMessage: session
-        ? canMessage(session)
-          && (caller.surface !== "home-session" || canMessageTask(caller, origin, { residentVisible: resident !== undefined }) === null)
-        : false,
+      canMessage: caller.surface === "home-session" ? taskCanMessage(caller, origin, session) : session ? canMessage(session) : false,
       agent: task.agent,
       runtime: session?.runtime ?? null,
       ...(model ? { model } : {}),
       ...(pr ? { pr } : {}),
-      ...(run ? { run: runBlock(deps, run) } : {}),
-      ...(pending ? { pending: pendingFor(pending, resident !== undefined) } : {}),
+      ...(run && !(pending && run.attention) ? { run: runBlock(deps, run, resolved, fixContract) } : {}),
+      ...(waiting ? { workflow: { workflowId: waiting.workflowId, slug: workflowSlug(waiting.workflowName), version: waiting.workflowVersion, state: "waiting" as const } } : {}),
+      ...(history ? { history } : {}),
+      // A real review always wins over the session-derived ask.
+      ...(pending ? { pending: pendingItemFor(pending, task, resident !== undefined, retroKnown) } : sessionAsk ? { pending: sessionAskPending(sessionAsk, openEpisodes) } : {}),
       ...(resident ? { resident: { runId: resident.run.id, name: resident.name } } : {}),
       ...(shaping ? { shaping } : {}),
+      ...retroBlock(session, run),
     };
+    if (run?.attention && !pending) {
+      shownRuns.add(run.id);
+      if (run.repoRoot && task.extraRepos.length) item.title += ` · ${repoNameOf(run.repoRoot)}`;
+    }
     items.push(item);
-    for (const review of furtherPending) items.push(furtherPendingItem(review, item, resident !== undefined));
+    for (const review of furtherPending) items.push(furtherPendingItem(review, item, task, resident !== undefined, retroKnown));
+  }
+
+  // A question can occupy the task row, a session can have several repositories, and
+  // a manually bound session need not have a task at all. Keep each remaining stop reachable.
+  for (const [sessionId, summaries] of runs) {
+    for (const run of summaries) {
+      if (!run.attention || shownRuns.has(run.id)) continue;
+      const session = deps.registry.getSession(sessionId);
+      if (!session) continue;
+      const task = workflowTask(deps, sessionId, run.startedAt);
+      const root = run.repoRoot || session.repoRoot;
+      const kind = task?.kind ?? "chat";
+      const title = task?.title ?? session.name;
+      items.push({
+        taskId: workflowItemId(run.id), title: root ? `${title} · ${repoNameOf(root)}` : title,
+        kind, state: "blocked", origin: (task && origins.get(task.id)?.originSurface) ?? "dashboard",
+        ...repoIdentityFor(caller, { roots: task ? taskRepoRoots(task) : root ? [root] : [] }),
+        changedAt: run.attention.since, canMessage: false, agent: session.agent, runtime: null,
+        run: runBlock(deps, run, resolved, fixContract),
+      });
+      count(kind, "blocked");
+    }
   }
 
   // A question no task owns (taken over, ambiguous or taskless) is one waiting item that needs the
   // person, so it is counted too, and `needsYou` and the counts agree.
-  const unattributed = unattributedItems(deps, resolved, origins);
+  const unattributed = [...unattributedItems(deps, resolved, origins), ...sessionOnlyItems(deps, resolved, openEpisodes)];
   for (const item of unattributed) count(item.kind, item.state);
   items.push(...unattributed);
 
   const needsYou = needsYouOrder(items);
   const byId = new Map(items.map((i) => [i.taskId, i]));
   const dashboardOnly = needsYou.filter((id) => byId.get(id)?.pending?.dashboardOnly).length;
-  return { items, needsYou, counts, kindCounts, slots: slotsOf(deps), dashboardOnly };
+  return { items, needsYou, counts, kindCounts, slots: slotsOf(deps), dashboardOnly, sessions: sessionFiguresOf(deps, residents) };
 }
 
 /**
@@ -509,12 +826,12 @@ export const inboxHandler: HomeDispatchHandler = (deps): Handler => async (c) =>
   if (!query.success) return c.json({ error: "invalid query" }, 400);
   const outcome = await resolveCaller(deps, c, { sessionId: query.data.session, repo: query.data.repo });
   if (!outcome.ok) return c.json({ error: outcome.error }, outcome.status);
-  const inbox = buildInbox(deps, outcome.resolved);
+  const inbox = buildInbox(deps, outcome.resolved, undefined, undefined, outcome.resolved.sessionId ? query.data.fixContract : undefined);
   return c.json({
     ...inbox,
     global: globalOf(inbox),
     prefs: { idleBandHidden: getUiConfig().idleBandHidden },
     foreman: foremanPresence(),
-    keyboardShortcuts: featureEnabled(MODV2_KEYS_FLAG_ID),
+    keyboardShortcuts: featureEnabled(HEADLESS_MODE_FLAG_ID),
   });
 };

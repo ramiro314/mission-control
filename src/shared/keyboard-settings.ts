@@ -1,7 +1,7 @@
 import { isMacClient } from "./client-platform.ts";
 import { canonicalChord, formatChord, parseChord } from "./keyboard-chords.ts";
 import { CARD_SHORTCUT_CHORDS } from "./card-shortcut-chords.ts";
-import { COPILOT_FLAG_ID, EDITABLE_INTENT_FLAG_ID, INBOX_TITLE_BAR_FLAG_ID } from "./feature-flag-registry.ts";
+import { COPILOT_FLAG_ID, EDITABLE_INTENT_FLAG_ID, INBOX_TITLE_BAR_FLAG_ID, SCOUT_READER_LAYOUT_FLAG_ID } from "./feature-flag-registry.ts";
 import type { FeatureFlagId } from "./feature-flags.ts";
 
 export type ActionId =
@@ -49,7 +49,8 @@ export type ActionId =
   | "sessionRail"
   | "inbox"
   | "sessionIntent"
-  | "copilotConsole";
+  | "copilotConsole"
+  | "scoutReaderView";
 
 export interface ActionDef {
   id: ActionId;
@@ -179,6 +180,16 @@ export const ACTIONS: readonly ActionDef[] = [
     group: "global",
   },
   {
+    // `]`, the other half of the session rail's `[`: both are bare keys that give a reader more
+    // room, and the bracket edits no text. Heard on Scouts only, by the page itself.
+    id: "scoutReaderView",
+    label: "Scouts full reader",
+    description: "On Scouts, hide or show the report header.",
+    defaultBinding: "]",
+    group: "global",
+    featureFlag: SCOUT_READER_LAYOUT_FLAG_ID,
+  },
+  {
     id: "dispatch",
     label: "Dispatch an agent",
     description: "Open the form to launch or queue a new agent.",
@@ -235,7 +246,7 @@ export const ACTIONS: readonly ActionDef[] = [
   },
   {
     // Bare `i` for Inbox, free everywhere: the web app has no xterm, and Electron's DevTools is
-    // Alt+Cmd+I. A toggle, like the Sitrep's chord, and gated by the `inbox-title-bar` preview,
+    // Alt+Cmd+I. A toggle, like the Sitrep's chord, and gated by the `inbox-title-bar` flag,
     // whose title-bar Inbox mark it opens. `e` keeps its contextual behaviour beside it.
     id: "inbox",
     label: "Open Inbox",

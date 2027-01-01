@@ -32,6 +32,7 @@ const BASE: ForemanConfig = {
   trackMergeConflicts: true,
   keepShipTasksMoving: true,
   shipRecoveryMinutes: 20,
+  autoSubmitUnstartedWorkflows: true,
   autoBacklog: false,
   backlogRespectOpenPrs: true,
   backlogDefaultModel: { claude: null, codex: null, pi: null, gemini: null },

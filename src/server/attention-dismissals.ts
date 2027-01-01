@@ -1,4 +1,5 @@
-import type { AttentionDismissal, AttentionDismissalWrite } from "@shared/protocol.ts";
+import { stopRetries } from "./worktrees/cleanup-receipts.ts";
+import { CLEANUP_CASE_CLEARED, type AttentionDismissal, type AttentionDismissalWrite } from "@shared/protocol.ts";
 import { inTransaction, openDb } from "./db.ts";
 
 /**
@@ -71,17 +72,28 @@ export type AttentionDismissalWriteResult =
 export function dismissAttentionItems(
   items: readonly AttentionDismissalWrite[],
   now: number,
+  currentCase?: (itemId: string) => string | undefined,
 ): AttentionDismissalWriteResult {
   const d = openDb();
-  const current = d.prepare("SELECT revision FROM attention_dismissals WHERE item_id = ?");
+  const current = d.prepare("SELECT revision, occurrence FROM attention_dismissals WHERE item_id = ?");
   const remove = d.prepare("DELETE FROM attention_dismissals WHERE item_id = ?");
   const insert = d.prepare(
     `INSERT INTO attention_dismissals (item_id, occurrence, dismissed_at) VALUES (?, ?, ?)`,
   );
-  return inTransaction((): AttentionDismissalWriteResult => {
+  const store = (): AttentionDismissalWriteResult => {
+    const seen = new Set<string>();
     const superseded = items
       .filter((item) => {
-        const row = current.get(item.itemId) as { revision: number } | undefined;
+        const row = current.get(item.itemId) as { revision: number; occurrence: string } | undefined;
+        if (item.itemId.startsWith("cleanup-case:")) {
+          const occurrence = currentCase?.(item.itemId);
+          if (seen.has(item.itemId) || !occurrence || item.basis !== (row?.revision ?? 0)) return true;
+          seen.add(item.itemId);
+          return item.reopen !== undefined
+            ? item.reopen !== occurrence || row?.occurrence !== occurrence || item.occurrence !== CLEANUP_CASE_CLEARED
+            : item.occurrence !== occurrence;
+        }
+        if (item.reopen !== undefined) return true;
         return row !== undefined && Number(row.revision) > item.basis;
       })
       .map((item) => item.itemId);
@@ -91,6 +103,11 @@ export function dismissAttentionItems(
       const written = insert.run(item.itemId, item.occurrence, now);
       return { itemId: item.itemId, revision: Number(written.lastInsertRowid) };
     });
+    const cases = new Map(items.filter(item => item.itemId.startsWith("cleanup-case:") && !item.reopen)
+      .map(item => [item.itemId, item.occurrence]));
+    if (cases.size) stopRetries(row => cases.get("cleanup-case:" + row.target.caseId) === row.occurrence, "dismissed");
     return { stored: true, accepted };
-  });
+  };
+  // The initial cleanup projection and the decisions it imports share one commit.
+  return d.isTransaction ? store() : inTransaction(store);
 }

@@ -1,4 +1,6 @@
+import { X } from "lucide-react";
 import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
+import { Icon } from "../components/Icon.tsx";
 import type { Session } from "@shared/types.ts";
 import { repoAllowlisted } from "@shared/allowlist.ts";
 import { HARNESS_CAPABILITIES } from "@shared/harness-capabilities.ts";
@@ -20,6 +22,14 @@ import { Tooltip } from "../components/Tooltip.tsx";
 import { useTourTargetRef } from "../tour/target-context.tsx";
 import { api } from "../lib/api.ts";
 import { workflowCompletionStallReason } from "../lib/held.ts";
+import {
+  unstartedConfirmationText,
+  unstartedCountingDown,
+  unstartedExpected,
+  type UnstartedConfirmation,
+  useUnstartedWorkflow,
+  type UnstartedStallFacts,
+} from "../lib/workflow-unstarted.ts";
 import { WorkflowApiError, workflowRequest } from "./workflowApi.ts";
 import {
   WorkflowEvidenceComposer,
@@ -160,15 +170,19 @@ export function WorkflowCompletionStallNotice({
   hasObjective,
   reconciling,
   disabled,
+  unstarted = null,
 }: {
   sessionId: string;
   reason: string;
   hasObjective: boolean;
   reconciling: boolean;
   disabled: boolean;
+  /** The daemon's unstarted-workflow facts, which add Accept intent and start workflow for an unresolved intent. */
+  unstarted?: UnstartedStallFacts | null;
 }): React.JSX.Element {
   const [accepting, setAccepting] = useState(false);
   const [acceptError, setAcceptError] = useState<string | null>(null);
+  const [started, setStarted] = useState<UnstartedConfirmation | null>(null);
   async function accept(): Promise<void> {
     setAccepting(true);
     setAcceptError(null);
@@ -176,6 +190,37 @@ export function WorkflowCompletionStallNotice({
     setAccepting(false);
     if (!res.ok) setAcceptError(`The objective was not accepted: ${res.error.replace(/[.\s]+$/, "")}.`);
   }
+  async function acceptAndStart(facts: UnstartedStallFacts): Promise<void> {
+    setAccepting(true);
+    setAcceptError(null);
+    setStarted(null);
+    const res = await api.acceptAndStartUnstartedWorkflow(sessionId, unstartedExpected(facts));
+    setAccepting(false);
+    if (res.ok) {
+      setStarted({ text: `Accepted the intent and started ${facts.workflowName} v${facts.workflowVersion}.`, episodeKey: null });
+      return;
+    }
+    const error = (res.error ?? "The request failed").replace(/[.\s]+$/, "");
+    setAcceptError(res.accepted
+      ? `The intent was accepted, but the workflow did not start: ${error}.`
+      : `Nothing changed: ${error}.`);
+  }
+  async function hold(facts: UnstartedStallFacts): Promise<void> {
+    setAccepting(true);
+    setAcceptError(null);
+    setStarted(null);
+    const res = await api.holdUnstartedWorkflow(sessionId, unstartedExpected(facts));
+    setAccepting(false);
+    if (res.ok) {
+      // A Hold answers one instruction: a new one in the same session drops this line.
+      setStarted({ text: "Held auto-submit for this instruction. Submit bound version below still starts it.", episodeKey: facts.episodeKey });
+      return;
+    }
+    setAcceptError(`Nothing changed: ${(res.error ?? "The request failed").replace(/[.\s]+$/, "")}.`);
+  }
+  const offerAcceptAndStart = unstarted?.cause === "unresolved_intent" && hasObjective;
+  const offerHold = unstarted !== null && unstartedCountingDown(unstarted);
+  const confirmation = unstartedConfirmationText(started, unstarted);
   return (
     <section className="modal-bleed workflow-binding-stall" role="status" aria-label="Workflow waiting on the goal">
       <p>{reason}</p>
@@ -191,6 +236,30 @@ export function WorkflowCompletionStallNotice({
           </button>
         </Tooltip>
       )}
+      {offerAcceptAndStart && unstarted && (
+        <Tooltip label={`Accept the current objective as this session's intent, then start ${unstarted.workflowName} v${unstarted.workflowVersion} on it`}>
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={disabled || accepting}
+            onClick={() => void acceptAndStart(unstarted)}
+          >
+            Accept intent and start workflow
+          </button>
+        </Tooltip>
+      )}
+      {offerHold && unstarted && (
+        <Tooltip label={`Stop Foreman from starting ${unstarted.workflowName} v${unstarted.workflowVersion} on its own for this instruction`}>
+          <button
+            type="button"
+            className="btn"
+            disabled={disabled || accepting}
+            onClick={() => void hold(unstarted)}
+          >
+            Hold
+          </button>
+        </Tooltip>
+      )}
       <p className="workflow-binding-stall-alt">
         {hasObjective ? "Or use " : "Use "}
         <strong>Submit bound version</strong> below to run it now against the objective as it
@@ -199,6 +268,7 @@ export function WorkflowCompletionStallNotice({
           : "."}
       </p>
       {acceptError && <p className="wf-error" role="alert">{acceptError}</p>}
+      {confirmation && <p>{confirmation}</p>}
     </section>
   );
 }
@@ -220,16 +290,8 @@ export function workflowBindingSelection(
    */
   if (!versionId) return { existing: undefined, conflict: undefined };
   const compatible = bindings.filter((binding) =>
-    binding.state !== "archived"
-    && (
-      binding.sessionId === session.id
-      || (
-        binding.state !== "active"
-        && binding.sessionAgent === session.agent
-        && binding.sessionCwd === session.cwd
-        && binding.sessionRepoRoot === session.repoRoot
-      )
-    ));
+    binding.state === "active" ? binding.sessionId === session.id
+      : binding.state !== "archived" && binding.reattachSessionIds?.includes(session.id));
   const active = compatible.find((binding) => binding.state === "active");
   if (active) {
     return active.workflowVersionId === versionId
@@ -422,8 +484,11 @@ export function WorkflowBindingDialog({
    * different version selected here would turn it into a switch.
    */
   const armed = session ? workflowBindingBySession?.get(session.id) ?? null : null;
-  const stallReason = session && existing && armed?.id === existing.id
-    ? workflowCompletionStallReason(session, armed, workflowRunsBySession?.get(session.id))
+  // The daemon's unstarted-workflow facts (`foreman-workflow-auto-submit`), read from the same
+  // stall the inbox row and the chip draw, so the dialog names the same cause.
+  const unstarted = useUnstartedWorkflow(session?.id);
+  const stallReason = session && existing?.state === "active" && armed?.id === existing.id
+    ? workflowCompletionStallReason(session, armed, workflowRunsBySession?.get(session.id), unstarted)
     : null;
   const evidenceScopeSet = useMemo(() => workflowEvidenceScopes(session), [session]);
   const evidenceSubmission = workflowEvidenceSubmission(evidenceDraft, evidenceScopeSet.options);
@@ -583,6 +648,11 @@ export function WorkflowBindingDialog({
     try {
       const binding = await create();
       if (!binding) throw new Error("Choose a published version and live session");
+      if (existing?.reattachRunId) {
+        onClose();
+        onRun(existing.reattachRunId);
+        return;
+      }
       if (!preview) {
         onClose();
         return;
@@ -629,7 +699,9 @@ export function WorkflowBindingDialog({
       <header className="modal-head">
         <div><p className="workflow-eyebrow">Immutable version binding</p><h2>Bind workflow</h2></div>
         <Tooltip label="Close without binding (Escape)">
-          <button className="icon-btn" onClick={onClose} disabled={busy} aria-label="Close">×</button>
+          <button className="icon-btn" onClick={onClose} disabled={busy} aria-label="Close">
+            <Icon icon={X} size="sm" />
+          </button>
         </Tooltip>
       </header>
       <p>
@@ -759,6 +831,7 @@ export function WorkflowBindingDialog({
         <p className="workflow-binding-existing">
           {existing.state === "active" ? "Already bound" : `Ready to reattach (${existing.state})`}
           {" "}to {workflowVersionLabel(existing.workflowVersionId, workflows)}.
+          {existing.reattachRunId && " Reattach only opens the run. Submit fresh evidence there to restart checks and judges."}
         </p>
       )}
       {conflict && (
@@ -778,6 +851,7 @@ export function WorkflowBindingDialog({
           hasObjective={Boolean(session.goal?.text)}
           reconciling={stallRunUnreconciled(session)}
           disabled={busy}
+          unstarted={unstarted}
         />
       )}
       {session && (
@@ -793,11 +867,11 @@ export function WorkflowBindingDialog({
           </div>
         </dl>
       )}
-      <WorkflowEvidenceComposer
+      {!existing?.reattachRunId && <WorkflowEvidenceComposer
         controller={evidenceDraft}
         scopes={evidenceScopeSet.options}
         disabled={busy}
-      />
+      />}
       {error && (
         <div className="wf-error-row">
           <p className="wf-error" role="alert">{error}</p>
@@ -823,7 +897,7 @@ export function WorkflowBindingDialog({
             {conflict ? "Switch workflow" : existing?.state === "active" ? "Update binding" : existing ? "Reattach only" : "Bind only"}
           </button>
         </Tooltip>
-        <Tooltip label="Attach the workflow and take an evidence snapshot to review now">
+        {!existing?.reattachRunId && <Tooltip label="Attach the workflow and take an evidence snapshot to review now">
           <button
             data-dialog-default
             className="btn"
@@ -838,7 +912,7 @@ export function WorkflowBindingDialog({
               ? existing.state === "active" ? "Submit bound version" : "Reattach and submit"
               : "Bind and submit"}
           </button>
-        </Tooltip>
+        </Tooltip>}
       </footer>
     </Overlay>
   );

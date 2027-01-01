@@ -17,7 +17,11 @@ import { tempDir } from "./temp-root.mjs";
 
 const home = tempDir("mission-workflow-evidence-audit-http-");
 process.env.MISSION_HOME = home;
-after(() => rmSync(home, { recursive: true, force: true }));
+const { closeDb } = await import("../src/server/db.ts");
+after(() => {
+  closeDb();
+  rmSync(home, { recursive: true, force: true });
+});
 
 const { Registry } = await import("../src/server/registry.ts");
 const { ReviewManager } = await import("../src/server/reviews.ts");
@@ -111,9 +115,10 @@ function preflightPayload(over: {
   };
 }
 
-test("the aggregate route reads events across every run and reports its own window", async () => {
+test("the aggregate route reads events across every run and reports its own window", async t => {
   const registry = new Registry();
   const workflows = new WorkflowManager(registry, new PersonaManager(registry).store);
+  t.after(() => workflows.stop());
   const built = app(workflows);
 
   // Before anything has run: a real answer, with no readings rather than zero readings.
@@ -163,6 +168,10 @@ test("the aggregate route reads events across every run and reports its own wind
     readinessStatus: "overridden",
   }), 30);
 
+  const { readWorkflow } = await import("../src/server/workflows/read-query.ts");
+  for (const limit of [1, 2, 2000]) {
+    assert.deepEqual(await workflows.testEvidenceAudit(limit), readWorkflow(workflows.store, { kind: "audit", limit }));
+  }
   const answered = await get(built, "/api/workflows/test-evidence-audit");
   assert.equal(answered.status, 200);
   const body = await answered.json() as TestEvidenceAuditAggregate;

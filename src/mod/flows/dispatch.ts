@@ -1,5 +1,7 @@
 import type { DispatchIntent, HomeDispatchDraftSummary, HomeDispatchOptionsRequest, HomeDispatchOptionsResponse } from "@shared/home-dispatch.ts";
+import { LAUNCHER_COMMAND_NAME } from "@shared/home-dispatch-banner.ts";
 import type { TaskKind } from "@shared/types.ts";
+import { fetchLauncherChoices } from "../client.ts";
 import { DAEMON_DOWN_NOTICE, TOKEN_REFUSED_NOTICE } from "../core.ts";
 import type { ModHost } from "../host.ts";
 import { BACK, BACK_LABEL, askPages, askText, askTextWith, pagesOf } from "./dialogs.ts";
@@ -27,14 +29,8 @@ export interface FlowResult {
 }
 
 export const FLOW_OFF_NOTICE = "Mission Control headless mode is turned off.";
-export const EXPIRED_NOTICE = "That dispatch has expired or is unknown. Run /mission-dispatch again.";
+export const EXPIRED_NOTICE = `That dispatch has expired or is unknown. Run /${LAUNCHER_COMMAND_NAME} again.`;
 export const DESCRIBE_NOTICE = "Type what this task should do, then press Enter.";
-export const DROP_HINT = "Press Enter again with nothing typed to drop this draft and start over.";
-export const DROPPED_NOTICE = "Dropped the draft that was waiting for its description.";
-/** Said, before the reason, when a drop the person asked for did not reach the daemon; the draft still waits. */
-export const DROP_FAILED_NOTICE = "Could not drop the waiting draft, so it is still waiting. Press Enter again with nothing typed to retry.";
-/** Said when the description was for a draft that has expired: the text starts a new dispatch instead. */
-export const DRAFT_EXPIRED_RESTART_NOTICE = "That draft had expired, so this starts a new dispatch with what you typed.";
 export const CANCELLED_LINE = "cancelled";
 /** The one line shown when the pane cannot be placed (7.11); `command.ts` re-exports it. */
 export const PANE_WIDER_NOTICE = "the pane will open when the window is wider";
@@ -48,10 +44,8 @@ type Refused = Extract<Outcome<unknown>, { ok: false; kind: "refused" }>;
 
 export interface DispatchInput {
   /**
-   * `first-message` asks the Start page first: it is the launcher's entry, and the bare
-   * `/mission-dispatch` command uses it too. `command` (a brief, or a kind and its text) skips Start;
-   * `conversation` is the wire value for a dispatch made in conversation (the `start_dispatch` tool
-   * drafts directly and never asks the options route).
+   * `first-message` asks the Start page first: it is the launcher's entry. `command` (a brief, or a kind and its text) skips Start;
+   * `conversation` is the wire value for a dispatch made in conversation.
    */
   entry: HomeDispatchOptionsRequest["entry"];
   kind?: TaskKind;
@@ -186,57 +180,8 @@ export async function createDraftAsking(
   return retryRepository(host, session, attempt, { askFirst: false, ...(options.back ? { back: true } : {}), ...(fields.repo === undefined ? {} : { keep: fields.repo }) });
 }
 
-/** Fills the prompt box for the description (S12): the flow then waits, or `null` when it cannot be filled and a dialog must ask. */
-async function fillDescriptionPrompt(host: FlowHost, session: FlowSession, summary: HomeDispatchDraftSummary, quiet: boolean): Promise<FlowResult | null> {
-  // Never touch the prompt of a session other than the one that asked.
-  if (session.live && !session.live()) return ended();
-  let filled = true;
-  try {
-    filled = (await host.fillPrompt("/mission-dispatch ", session.live)) !== false;
-  } catch {
-    filled = false;
-  }
-  // The fill may have outlasted the session: an ended session must not leave its draft waiting in
-  // state the next session reads. (The draft itself expires at the daemon.)
-  if (session.live && !session.live()) return ended();
-  if (filled) {
-    // "Waiting" is only true if the next command can find the draft: the write is read back, because
-    // the host swallows a refused write and drops a stale session's. Anything else means a typed
-    // description would start a new brief, so the description is asked in a dialog instead.
-    let saved = false;
-    try {
-      await host.paneState.set("draftId", summary.draftId);
-      // The write may have outlasted the session: say nothing.
-      if (session.live && !session.live()) return ended();
-      saved = (await host.paneState.get("draftId")) === summary.draftId;
-    } catch {
-      saved = false;
-    }
-    // The read-back may have outlasted the session: it is waiting for nobody.
-    if (gone(session)) return ended();
-    if (saved) {
-      // The Confirm dialog comes from a later command: remember the launcher so Esc there stays silent.
-      if (quiet) session.launcherDrafts?.add(summary.draftId);
-      host.notice(DESCRIBE_NOTICE);
-      return { outcome: "waiting", line: DESCRIBE_NOTICE };
-    }
-    if (session.live && !session.live()) return ended();
-    // The marker did not save, so the "/mission-dispatch " left in the composer would start a new
-    // brief on submit, beside the dialog about to ask. Clear it; a refusal leaves nothing more to do.
-    try {
-      await host.fillPrompt("", session.live);
-    } catch {
-      // The dialog below still asks.
-    }
-    if (gone(session)) return ended();
-  }
-  return null;
-}
-
-/** The description for a draft that needs one: the prompt box when it can be filled, else a dialog (tool path, no Back). */
+/** The description for a draft that needs one, asked in a dialog (no Back). */
 async function requestDescription(host: FlowHost, session: FlowSession, summary: HomeDispatchDraftSummary, quiet: boolean): Promise<FlowResult> {
-  const filled = await fillDescriptionPrompt(host, session, summary, quiet);
-  if (filled !== null) return filled;
   const words = await askText(host, "Task", DESCRIPTION_QUESTION, session);
   if (words === undefined) return cancel(host, session, summary.draftId, quiet);
   const updated = await updateDraft(host, session, summary.draftId, { words });
@@ -272,33 +217,117 @@ function stop(host: FlowHost, session: FlowSession, quiet = false): FlowResult {
   return { outcome: "cancelled", line: CANCELLED_LINE };
 }
 
-/**
- * A description given while a draft waits for it (7.11): the text, word for word. `null` means
- * the draft is gone (expired, replaced, confirmed), and the caller treats the text as a new brief.
- */
-export async function describeDraft(host: FlowHost, session: FlowSession, draftId: string, words: string): Promise<FlowResult | null> {
-  const updated = await updateDraft(host, session, draftId, { words });
-  // The waiting marker goes only when the draft is spent or gone. A daemon that was briefly down,
-  // or any other refusal, leaves the draft (and its kind, after work and repo) waiting, so typing
-  // the description again reaches it instead of starting over.
-  const spent = updated.ok || isNoSuchDraft(updated);
-  const quiet = session.launcherDrafts?.has(draftId) === true;
-  if (spent) {
-    session.reminded?.delete(draftId);
-    session.launcherDrafts?.delete(draftId);
-    // Only this session's own marker is cleared: a replacement session may have its own by now.
-    if (!session.live || session.live()) await host.paneState.set("draftId", null);
-  }
-  if (updated.ok) return confirmLoop(host, session, updated.value, undefined, quiet);
-  if (isNoSuchDraft(updated)) return null;
-  return fail(host, updated);
-}
-
 const CONFIRM_START = { label: "Start now", description: "Create the task and start it" };
 const CONFIRM_BACKLOG = { label: "Save to backlog", description: "Create the task and leave it shelved" };
 const CONFIRM_CHANGE = { label: "Change something", description: "Go back to the kind and after work" };
 const CONFIRM_BACK = { label: BACK_LABEL, description: "Return to the previous question" };
 const CONFIRM_CANCEL = { label: "Cancel", description: "Create nothing" };
+
+const ARCHIVED_RECOVERY_PICK = { label: "Pick another open stream", description: "Choose an open work stream for this draft" };
+const ARCHIVED_RECOVERY_DEFAULT = { label: "Switch to Default", description: "File this task in Default (no work stream)" };
+const ARCHIVED_RECOVERY_CANCEL = { label: "Cancel", description: "Discard this draft" };
+
+/** Whether a confirm refusal says the draft's target work stream was archived before commit. */
+export function isArchivedWorkStreamRefusal(outcome: Outcome<unknown>): boolean {
+  return !outcome.ok && outcome.kind === "refused" && outcome.status === 409 && outcome.body.code === "work_stream_archived";
+}
+
+/**
+ * Recovery dialog when a draft's work stream was archived before confirmation: never silently
+ * redirects to Default. Returns the updated draft to re-confirm, or a terminal FlowResult.
+ */
+async function recoverArchivedWorkStream(
+  host: FlowHost,
+  session: FlowSession,
+  summary: HomeDispatchDraftSummary,
+  errorLine: string,
+  quiet: boolean,
+): Promise<{ ok: true; summary: HomeDispatchDraftSummary } | { ok: false; result: FlowResult }> {
+  if (gone(session)) return { ok: false, result: ended() };
+  host.notice(errorLine);
+  const pick = await host.ask({
+    header: "Work stream archived",
+    question: "How would you like to proceed?",
+    options: [ARCHIVED_RECOVERY_PICK, ARCHIVED_RECOVERY_DEFAULT, ARCHIVED_RECOVERY_CANCEL],
+  });
+  if (gone(session)) return { ok: false, result: ended() };
+  if (pick.kind !== "pick" || pick.label === ARCHIVED_RECOVERY_CANCEL.label) {
+    return { ok: false, result: await cancel(host, session, summary.draftId, quiet) };
+  }
+  if (pick.label === ARCHIVED_RECOVERY_DEFAULT.label) {
+    const updated = await updateDraft(host, session, summary.draftId, { workStream: "default" });
+    if (gone(session)) return { ok: false, result: ended() };
+    return updated.ok ? { ok: true, summary: updated.value } : { ok: false, result: fail(host, updated, session) };
+  }
+  const choices = await fetchLauncherChoices(host, { sessionId: session.sessionId, kind: summary.kind });
+  if (gone(session)) return { ok: false, result: ended() };
+  if (choices.kind !== "ok") {
+    const typed = await askText(host, "Work stream", "Which open work stream should this task use? Type its name or id under Other.", session);
+    if (gone(session)) return { ok: false, result: ended() };
+    if (typed === undefined) return { ok: false, result: await cancel(host, session, summary.draftId, quiet) };
+    const updated = await updateDraft(host, session, summary.draftId, { workStream: typed });
+    if (gone(session)) return { ok: false, result: ended() };
+    return updated.ok ? { ok: true, summary: updated.value } : { ok: false, result: fail(host, updated, session) };
+  }
+  const openStreams = choices.value.workStreams ?? [];
+  if (openStreams.length === 0) {
+    host.notice("No other open work streams are available.");
+    const fallback = await host.ask({
+      header: "No open work streams",
+      question: "No other open work streams are available. How would you like to proceed?",
+      options: [ARCHIVED_RECOVERY_DEFAULT, ARCHIVED_RECOVERY_CANCEL],
+    });
+    if (gone(session)) return { ok: false, result: ended() };
+    if (fallback.kind !== "pick" || fallback.label !== ARCHIVED_RECOVERY_DEFAULT.label) {
+      return { ok: false, result: await cancel(host, session, summary.draftId, quiet) };
+    }
+    const updated = await updateDraft(host, session, summary.draftId, { workStream: "default" });
+    if (gone(session)) return { ok: false, result: ended() };
+    return updated.ok ? { ok: true, summary: updated.value } : { ok: false, result: fail(host, updated, session) };
+  }
+  let offset = 0;
+  let chosenId: string | null = null;
+  while (chosenId === null) {
+    if (gone(session)) return { ok: false, result: ended() };
+    const remaining = openStreams.slice(offset);
+    const hasMore = remaining.length > 4;
+    const pageItems = remaining.slice(0, hasMore ? 3 : 4);
+    const pageLabels = new Set(pageItems.map((stream) => stream.name));
+    let moreLabel = "More streams…";
+    let suffix = 2;
+    while (pageLabels.has(moreLabel)) {
+      moreLabel = `More streams… (${suffix})`;
+      suffix += 1;
+    }
+    const options = [
+      ...pageItems.map((stream) => ({
+        label: stream.name,
+        description: `${stream.active} active${stream.needsYou > 0 ? ` · ${stream.needsYou} need you` : ""}`,
+      })),
+      ...(hasMore ? [{ label: moreLabel, description: "Show more open work streams" }] : []),
+    ];
+    const chosen = await host.ask({
+      header: "Work stream",
+      question: "Which open work stream should this task use?",
+      options,
+    });
+    if (gone(session)) return { ok: false, result: ended() };
+    if (chosen.kind !== "pick") return { ok: false, result: await cancel(host, session, summary.draftId, quiet) };
+    const matched = pageItems.find((stream) => stream.name === chosen.label);
+    if (matched) {
+      chosenId = matched.id;
+      break;
+    }
+    if (hasMore && chosen.label === moreLabel) {
+      offset += pageItems.length;
+      continue;
+    }
+    return { ok: false, result: await cancel(host, session, summary.draftId, quiet) };
+  }
+  const updated = await updateDraft(host, session, summary.draftId, { workStream: chosenId });
+  if (gone(session)) return { ok: false, result: ended() };
+  return updated.ok ? { ok: true, summary: updated.value } : { ok: false, result: fail(host, updated, session) };
+}
 
 /**
  * Shows the draft's summary and the confirm dialog, the intent's choice first (7.20), for a draft that
@@ -327,25 +356,35 @@ export function filedButNotStarted(outcome: Outcome<unknown>): string | null {
   return typeof taskId === "string" && taskId !== "" && started === false ? taskId : null;
 }
 
-/** Files the draft and tells the person the outcome (7.11). */
-async function file(host: FlowHost, session: FlowSession, summary: HomeDispatchDraftSummary, choice: "start" | "backlog"): Promise<FlowResult> {
+/** Files the draft and tells the person the outcome (7.11), or asks to recover if its work stream was archived. */
+async function file(
+  host: FlowHost,
+  session: FlowSession,
+  summary: HomeDispatchDraftSummary,
+  choice: "start" | "backlog",
+  quiet = false,
+): Promise<{ done: true; result: FlowResult } | { done: false; summary: HomeDispatchDraftSummary }> {
   const result = await confirmDraft(host, session, summary.draftId, choice);
   const where = `${summary.kindLabel}, after work ${summary.afterWork}, in ${baseName(summary.repoRoot)}`;
   if (result.ok) {
     const taskId = result.value.taskId ?? "the task";
     const line = result.value.started ? `Started ${taskId}: ${where}.` : `Saved ${taskId} to the backlog: ${where}.`;
     tell(host, session, line);
-    return { outcome: result.value.started ? "started" : "backlog", line, ...(result.value.taskId ? { taskId: result.value.taskId } : {}) };
+    return { done: true, result: { outcome: result.value.started ? "started" : "backlog", line, ...(result.value.taskId ? { taskId: result.value.taskId } : {}) } };
   }
   // A start the daemon refused after filing the task: the task exists, shelved.
   const filed = filedButNotStarted(result);
   if (filed !== null && result.kind === "refused") {
     const line = `Saved ${filed} to the backlog; it did not start: ${result.error}`;
     tell(host, session, line);
-    return { outcome: "backlog", line, taskId: filed };
+    return { done: true, result: { outcome: "backlog", line, taskId: filed } };
+  }
+  if (isArchivedWorkStreamRefusal(result) && result.kind === "refused") {
+    const recovered = await recoverArchivedWorkStream(host, session, summary, result.error, quiet);
+    return recovered.ok ? { done: false, summary: recovered.summary } : { done: true, result: recovered.result };
   }
   // A refusal to a confirm can arrive after the session ended (the reply is kept): the result carries it.
-  return fail(host, result, session);
+  return { done: true, result: fail(host, result, session) };
 }
 
 /**
@@ -373,12 +412,12 @@ export async function completeDraft(
 }
 
 /** The dialogs in the order they are asked. A step that does not apply is passed over, never asked. */
-const STEPS = ["start", "kind", "after", "repo", "repoText", "describe", "confirm"] as const;
+const STEPS = ["start", "kind", "after", "workStream", "repo", "repoText", "describe", "confirm"] as const;
 type Step = (typeof STEPS)[number];
 type Questions = HomeDispatchOptionsResponse["questions"];
 
 /**
- * The whole dispatch flow (7.11): Start (the launcher and a bare `/mission-dispatch`), Kind, After
+ * The whole dispatch flow (7.11): Start (the launcher), Kind, After
  * work, Repo, the draft, the description, the confirm. The pages come from the daemon; the description and repository
  * prompts and the Confirm dialog are the mod's own (see the file header).
  */
@@ -415,11 +454,25 @@ async function runSteps(
   }
 
   let draft = options.resume;
-  const answers: { kind: TaskKind | undefined; workflowId: string | undefined; repo: string | undefined; words: string | undefined } = {
+  let workStreamsEnabled = draft?.workStreamName !== undefined;
+  const answers: {
+    kind: TaskKind | undefined;
+    workflowId: string | undefined;
+    repo: string | undefined;
+    words: string | undefined;
+    workStream: string | undefined;
+  } = {
     kind: draft?.kind ?? input.kind,
     workflowId: undefined,
     repo: draft && draft.repoRoot !== "" ? draft.repoRoot : input.repo,
     words: draft?.words ?? input.words,
+    workStream: draft?.workStreamName !== undefined ? (draft.workStreamId ?? "default") : undefined,
+  };
+  const syncDraftStream = (nextDraft: HomeDispatchDraftSummary): void => {
+    if (nextDraft.workStreamName !== undefined) {
+      workStreamsEnabled = true;
+      answers.workStream = nextDraft.workStreamId ?? "default";
+    }
   };
   const context = input.context ?? draft?.context ?? undefined;
   const trail: Step[] = [];
@@ -432,7 +485,7 @@ async function runSteps(
   let kindShown = false;
   let step: Step = draft ? "confirm" : first && pagesOf(first, "start").length > 0 ? "start" : "kind";
 
-  const next = (from: Step): Step => (changing && from === "after" ? "confirm" : STEPS[STEPS.indexOf(from) + 1]!);
+  const next = (from: Step): Step => (changing && from === "workStream" ? "confirm" : STEPS[STEPS.indexOf(from) + 1]!);
   const canBack = (): boolean => trail.length > 0;
   const dropDraft = async (): Promise<void> => {
     if (!draft) return;
@@ -536,6 +589,88 @@ async function runSteps(
       continue;
     }
 
+    if (step === "workStream") {
+      if (!changing || !workStreamsEnabled) { step = next(step); continue; }
+      const choices = await fetchLauncherChoices(host, {
+        sessionId: session.sessionId,
+        kind: answers.kind ?? draft?.kind ?? "ship",
+      });
+      if (gone(session)) return ended();
+      if (choices.kind !== "ok" || choices.value.workStreams === undefined) {
+        step = next(step);
+        continue;
+      }
+      const currentStream = answers.workStream ?? "default";
+      const candidates: Array<{ id: string; label: string; description: string }> = [
+        {
+          id: "default",
+          label: "Default",
+          description: currentStream === "default" ? "Current · no work stream" : "No work stream",
+        },
+        ...choices.value.workStreams.map((stream) => ({
+          id: stream.id,
+          label: stream.name,
+          description: `${currentStream === stream.id ? "Current · " : ""}${stream.active} active${stream.needsYou > 0 ? ` · ${stream.needsYou} need you` : ""}`,
+        })),
+      ];
+      let offset = 0;
+      let pickedId: string | null = null;
+      let wentBack = false;
+      while (pickedId === null) {
+        if (gone(session)) return ended();
+        const remaining = candidates.slice(offset);
+        const allowBack = canBack();
+        const maxSlots = allowBack ? 3 : 4;
+        const hasMore = remaining.length > maxSlots;
+        const pageItems = remaining.slice(0, hasMore ? maxSlots - 1 : maxSlots);
+        const pageLabels = new Set(pageItems.map((item) => item.label));
+        let moreLabel = "More streams…";
+        let suffix = 2;
+        while (pageLabels.has(moreLabel)) {
+          moreLabel = `More streams… (${suffix})`;
+          suffix += 1;
+        }
+        let backLabel = CONFIRM_BACK.label;
+        let backSuffix = 2;
+        while (pageLabels.has(backLabel) || backLabel === moreLabel) {
+          backLabel = backSuffix === 2 ? "Back (previous step)" : `Back (previous step ${backSuffix})`;
+          backSuffix += 1;
+        }
+        const options = [
+          ...pageItems.map((item) => ({ label: item.label, description: item.description })),
+          ...(hasMore ? [{ label: moreLabel, description: "Show more open work streams" }] : []),
+          ...(allowBack ? [{ label: backLabel, description: CONFIRM_BACK.description }] : []),
+        ];
+        const chosen = await host.ask({
+          header: "Work stream",
+          question: "Which work stream should this task use?",
+          options,
+        });
+        if (gone(session)) return ended();
+        if (chosen.kind !== "pick") return end();
+        if (allowBack && chosen.label === backLabel) {
+          wentBack = true;
+          break;
+        }
+        const matched = pageItems.find((item) => item.label === chosen.label);
+        if (matched) {
+          pickedId = matched.id;
+          break;
+        }
+        if (hasMore && chosen.label === moreLabel) {
+          offset += pageItems.length;
+          continue;
+        }
+        return end();
+      }
+      if (wentBack) { await goBack(step); continue; }
+      answers.workStream = pickedId!;
+      stale = true;
+      trail.push("workStream");
+      step = next(step);
+      continue;
+    }
+
     if (step === "repo") {
       const questions = answers.kind === undefined ? undefined : await questionsFor(answers.kind);
       if (questions && !questions.ok) return fail(host, questions);
@@ -625,6 +760,7 @@ async function runSteps(
           ...(answers.workflowId === undefined ? {} : { workflowId: answers.workflowId }),
           ...(answers.repo === undefined ? {} : { repo: answers.repo }),
           ...(answers.words === undefined ? {} : { words: answers.words }),
+          ...(answers.workStream === undefined ? {} : { workStream: answers.workStream }),
           ...(context === undefined ? {} : { context }),
           ...(input.intent === undefined ? {} : { intent: input.intent }),
         },
@@ -639,6 +775,7 @@ async function runSteps(
         return created.kind === "cancelled" ? end() : fail(host, created);
       }
       draft = created.value;
+      syncDraftStream(draft);
       stale = false;
     }
     // What the draft still needs, in the order the person is asked: a repository, then the words.
@@ -648,8 +785,6 @@ async function runSteps(
       continue;
     }
     if (draft.needs.includes("description") && !needsDescDialog) {
-      const filled = await fillDescriptionPrompt(host, session, draft, quiet);
-      if (filled !== null) return filled;
       needsDescDialog = true;
       step = "describe";
       continue;
@@ -657,14 +792,28 @@ async function runSteps(
 
     const summary = draft;
     host.notice(summary.text);
-    const choices = input.intent === "backlog" ? [CONFIRM_BACKLOG, CONFIRM_START] : [CONFIRM_START, CONFIRM_BACKLOG];
+    const startOpt = summary.workStreamName
+      ? { label: CONFIRM_START.label, description: `Launch into ${summary.workStreamName}` }
+      : CONFIRM_START;
+    const backlogOpt = summary.workStreamName
+      ? { label: CONFIRM_BACKLOG.label, description: `Queue in ${summary.workStreamName}` }
+      : CONFIRM_BACKLOG;
+    const changeOpt = summary.workStreamName
+      ? { label: CONFIRM_CHANGE.label, description: "Edit repo, stream, kind, or description" }
+      : CONFIRM_CHANGE;
+    const choices = input.intent === "backlog" ? [backlogOpt, startOpt] : [startOpt, backlogOpt];
     // The dialog tool takes four options. Back takes the fourth, so Cancel is Esc there (it only ever means
     // leave the flow); with no Back to show, Cancel is the fourth option as before.
-    const options = canBack() ? [...choices, CONFIRM_CHANGE, CONFIRM_BACK] : [...choices, CONFIRM_CHANGE, CONFIRM_CANCEL];
+    const options = canBack() ? [...choices, changeOpt, CONFIRM_BACK] : [...choices, changeOpt, CONFIRM_CANCEL];
     const answer = await host.ask({ header: "Confirm", question: "Start this task?", options });
     if (answer.kind !== "pick" || answer.label === CONFIRM_CANCEL.label) return end();
-    if (answer.label === CONFIRM_START.label) return file(host, session, summary, "start");
-    if (answer.label === CONFIRM_BACKLOG.label) return file(host, session, summary, "backlog");
+    if (answer.label === CONFIRM_START.label || answer.label === CONFIRM_BACKLOG.label) {
+      const filed = await file(host, session, summary, answer.label === CONFIRM_START.label ? "start" : "backlog", quiet);
+      if (filed.done) return filed.result;
+      draft = filed.summary;
+      syncDraftStream(draft);
+      continue;
+    }
     // The answer may have arrived after the session ended: no notice or dialog follows it.
     if (gone(session)) return ended();
     if (answer.label === CONFIRM_BACK.label && canBack()) { await goBack("confirm"); continue; }
@@ -674,43 +823,4 @@ async function runSteps(
     trail.push("confirm");
     step = "kind";
   }
-}
-
-
-/**
- * A blank `/mission-dispatch` while a draft waits for its description. The first time it asks
- * again for the description (and fills the prompt box again); the second drops the draft, so a
- * person who changed their mind is not stuck. Returns null when the flow should start over.
- */
-export async function remindOrDropWaitingDraft(host: FlowHost, session: FlowSession, draftId: string): Promise<FlowResult | null> {
-  // The waiting-draft read that led here may have outlasted the session.
-  if (session.live && !session.live()) return { outcome: "cancelled", line: CANCELLED_LINE };
-  const reminded = session.reminded ?? new Set<string>();
-  if (!reminded.has(draftId)) {
-    reminded.add(draftId);
-    try {
-      await host.fillPrompt("/mission-dispatch ", session.live);
-    } catch {
-      // The notice below says what to type.
-    }
-    if (session.live && !session.live()) return { outcome: "cancelled", line: CANCELLED_LINE };
-    host.notice(`${DESCRIBE_NOTICE} ${DROP_HINT}`);
-    return { outcome: "waiting", line: DESCRIBE_NOTICE };
-  }
-  const dropped = await confirmDraft(host, session, draftId, "cancel");
-  if (session.live && !session.live()) return { outcome: "cancelled", line: CANCELLED_LINE };
-  // Only a cancel the daemon took, or its word that the draft is already gone, retires the marker.
-  // Anything else (a daemon that is down, a refusal) leaves the draft waiting and still reminded, so
-  // the next blank command tries the drop again instead of losing a draft that still exists.
-  if (!dropped.ok && !isNoSuchDraft(dropped)) {
-    const line = `${DROP_FAILED_NOTICE} ${unreachableLine(dropped)}`;
-    host.notice(line);
-    return { outcome: "refused", line };
-  }
-  reminded.delete(draftId);
-  await host.paneState.set("draftId", null);
-  // Clearing the marker may have outlasted the session: nothing is said and nothing starts over.
-  if (gone(session)) return ended();
-  host.notice(DROPPED_NOTICE);
-  return null;
 }

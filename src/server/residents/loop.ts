@@ -1,18 +1,18 @@
-import { RESIDENT_LOOP_OFF_REFUSAL, RESIDENT_NEEDS_YOU_PAUSE_REASON, RESIDENT_OPERATOR_PAUSE_REASON, ScheduleNextIterationSchema, residentLoops, residentCompactionFocus, residentRunSummary, type ResidentPacingRequest, type ResidentRun } from "@shared/residents.ts";
-import { reportBucket } from "@shared/session.ts";
-import type { Session } from "@shared/types.ts";
+import { liveRun as instanceRun, LiveRunDraining } from "../live-run.ts";
+import { RESIDENT_CONTEXT_OVERFLOW_PAUSE_REASON, RESIDENT_LOOP_OFF_REFUSAL, RESIDENT_NEEDS_YOU_PAUSE_REASON, RESIDENT_OPERATOR_PAUSE_REASON, ScheduleNextIterationSchema, isSystemResident, residentLoops, residentCompactionFocus, residentRunSummary, type ResidentPacingRequest, type ResidentRun } from "@shared/residents.ts";
+import { awaitsOperator } from "@shared/session.ts";
+import type { Session, TranscriptMessage } from "@shared/types.ts";
 import { sessionMessages, type SessionMessages } from "../harness/index.ts";
 import { recordInjection, reserveInjection, releaseInjection } from "../injections.ts";
 import type { Registry } from "../registry.ts";
-import { noteKeyFor } from "../registry.ts";
 import type { SdkSupervisor } from "../sdk/supervisor.ts";
-import { adoptResidentLaunch, getResidentRun, listOpenResidentRuns, residentRunForTask } from "./store.ts";
+import { residentOpeningHeld, RESIDENT_OPENING_PREFIX, adoptResidentLaunch, getResidentRun, listOpenResidentRuns, residentRunForTask, residentRunsWithScheduleRevision, residentWakeWithCadence } from "./store.ts";
 import { CompactionError } from "../harness/compaction.ts";
 import { residentStandingRestatement } from "./launch.ts";
 import { residentAwakeAt, residentSleepingUntil } from "@shared/resident-schedule.ts";
 import {
   ResidentLoopRefusal, beginResidentCompaction, claimResidentWake, claimedIteration, clearResidentRunRequest, completeResidentCompaction,
-  completeResidentGeneration, humanResidentTurn, liveRun, markResidentCompacted, paceResident, pauseResident, pruneResidentLoop,
+  completeResidentGeneration, findResidentWakeTurn, humanResidentTurn, liveRun, markResidentCompacted, paceResident, pauseResident, pruneResidentLoop,
   recordResidentCompactionFailure, requestResidentRun, residentCompactionRetryPending, residentClaims, residentGuardrail, residentRestatementOwed, residentWakeTextFor,
   releaseResidentReviewPause, residentOwedRestatementEpoch, resumeResident, retryResidentCompaction, settleIdleResidentCompaction,
   settleResidentClaim, settleResidentRestatement, type ResidentIteration,
@@ -23,7 +23,8 @@ const BUSY_BLOCKER = "A human message or active turn has priority.";
 export const RESIDENT_COMPACTION_RETRY_DELAYS_S = [60, 300, 900] as const;
 
 interface LoopDeps {
-  registry: Pick<Registry, "subscribe" | "getTask" | "getSession" | "upsertResidentRun" | "onTurnDelivered" | "onCompacted">;
+  registry: Pick<Registry, "subscribe" | "getTask" | "getSession" | "upsertResidentRun" | "onTurnDelivered" | "onCompacted">
+    & Partial<Pick<Registry, "onDriverTurnDone">>;
   sdk: Pick<SdkSupervisor, "sendWhenIdle" | "compact">;
   refreshSession: (session: Session) => void;
   now?: () => number;
@@ -70,8 +71,9 @@ export class ResidentLoop {
     for (const claim of residentClaims()) {
       const run = getResidentRun(claim.run_id)?.run;
       const session = run && this.session(run);
-      const landedAt = session && run ? this.findMarker(session, claim, run) : null;
-      settleResidentClaim(claim, landedAt === null ? "unconfirmed" : "sent", landedAt ?? this.now());
+      const turn = session && run ? this.findWakeTurn(session, claim, run) : null;
+      if (turn) settleResidentClaim(claim, "sent", turn.ts, { recoveredTurn: turn });
+      else settleResidentClaim(claim, "unconfirmed", this.now());
       this.publish(claim.run_id);
     }
     pruneResidentLoop(this.now());
@@ -86,10 +88,17 @@ export class ResidentLoop {
         if (run) this.enqueue(run.id);
       } else if (event.type === "resident_run_upsert") this.enqueue(event.run.id);
       else if (event.type === "resident_run_remove") this.cancelTimer(event.id);
+      else if (event.type === "resident_profile_upsert") {
+        for (const id of residentRunsWithScheduleRevision(event.profile.id, event.profile.revision)) {
+          this.publish(id);
+          this.rearm(id);
+        }
+      }
     }));
     this.subscriptions.push(this.deps.registry.onTurnDelivered(({ sessionId, turnId }) => {
       const session = this.deps.registry.getSession(sessionId);
       const run = session?.task && residentRunForTask(session.task.id)?.run;
+      if (turnId.startsWith(RESIDENT_OPENING_PREFIX)) return;
       const prefaced = this.prefaced.get(turnId);
       if (prefaced) { this.prefaced.delete(turnId); settleResidentRestatement(prefaced.runId, prefaced.epoch); }
       if (run && run.endedAt === null) {
@@ -100,6 +109,30 @@ export class ResidentLoop {
         this.enqueue(run.id);
       }
     }));
+    // A turn the provider refused as too long would be refused again on the next wake, since what
+    // is sent before the conversation is the same: pause the loop with the reason rather than wake
+    // it into the same refusal. A person's message still reaches it, and Resume wakes it again.
+    // The pause is its own: a later turn that fits (the operator's, once the cause is fixed)
+    // resumes the loop, so a resident that works again is not left paused on a stale reason.
+    const unsubscribeTurns = this.deps.registry.onDriverTurnDone?.(({ sessionId, failure }) => {
+      const session = this.deps.registry.getSession(sessionId);
+      const run = session?.task?.kind === "resident" ? residentRunForTask(session.task.id)?.run : undefined;
+      if (!run || run.endedAt !== null || !residentLoops(run.settings.loop)) return;
+      const pausedForIt = run.loopState === "paused" && run.pauseReason === RESIDENT_CONTEXT_OVERFLOW_PAUSE_REASON;
+      if (failure?.kind === "context_overflow") {
+        if (run.loopState !== "paused") this.pause(run.id, RESIDENT_CONTEXT_OVERFLOW_PAUSE_REASON);
+        return;
+      }
+      if (!failure && pausedForIt) {
+        try {
+          this.resume(run.id);
+        } catch (error) {
+          // A guardrail or an open request keeps it paused, with Resume for later.
+          console.warn(`[residents] run ${run.id} fits again but stays paused:`, error instanceof Error ? error.message : error);
+        }
+      }
+    });
+    if (unsubscribeTurns) this.subscriptions.push(unsubscribeTurns);
     // The one path that records a compaction: every one the driver observes, this loop's own
     // maintenance `/compact` included, as well as the harness's auto-compact, Codex's native
     // backstop, or a `/compact` the operator typed. Completion only settles loop state.
@@ -170,7 +203,8 @@ export class ResidentLoop {
     // Run now held by the pause re-woke itself here, through microtasks, without ever yielding.
     if (session.pause) { this.cancelTimer(id); return; }
     // A request holds delivery without discarding the durable wake or pacing intent.
-    if (reportBucket(session) === "needs-you") { this.cancelTimer(id); return; }
+    if (awaitsOperator(session)) { this.cancelTimer(id); return; }
+    if (residentOpeningHeld(run.taskId) || session.pendingTurns.some(turn => turn.id.startsWith(RESIDENT_OPENING_PREFIX))) { this.cancelTimer(id); return; }
     if (session.pendingTurns.length > 0) {
       if (run.nextWakeAt !== null) { humanResidentTurn(id, session.pendingTurns.every(turn => turn.id.startsWith("review-continuation:"))); this.publish(id); }
       this.cancelTimer(id);
@@ -180,10 +214,19 @@ export class ResidentLoop {
     const cycle = session.workCycle;
     if (cycle?.active || session.state !== "idle") {
       if (run.nextWakeAt !== null) { humanResidentTurn(id); this.cancelTimer(id); this.publish(id); }
+      // A turn Mission Control did not deliver, on a resident standing by on call, is a phone
+      // message over Remote Control: the operator's, handled like a dashboard message (D21). A
+      // system resident's unclassified turn is left alone, so its origin still fails closed.
+      else if (run.loopState === "waiting" && !residentLoops(run.settings.loop) && !isSystemResident(run)) {
+        this.idleCompactionChecked.delete(id);
+        humanResidentTurn(id);
+        this.publish(id);
+      }
       return;
     }
     if (cycle?.completedAt !== null && cycle?.completedAt !== undefined &&
         completeResidentGeneration(id, cycle.generation, cycle.completedAt)) this.publish(id);
+    if (!instanceRun.allowsStart()) { this.cancelTimer(id); return; }
     const current = getResidentRun(id)!.run;
     // Loop off: never armed. The one thing done while it stands by is compacting a conversation
     // that ended a turn above the threshold, so the operator's next message lands in it compacted.
@@ -201,7 +244,7 @@ export class ResidentLoop {
     // Outside its active hours the resident sleeps: the wake stays due, and fires when the next
     // window opens. Nothing durable changes, so turning the feature off sends it on time.
     const now = this.now();
-    // A compaction retry keeps its own backoff: only an ordinary wake moves to a chosen time.
+    // A compaction retry keeps its own backoff.
     const due = (residentCompactionRetryPending(id) ? undefined : this.deps.wakeAt?.(current, current.nextWakeAt, now)) ?? current.nextWakeAt;
     const fireAt = residentSleepingUntil(current.settings.schedule, due, now) ?? due;
     const timer = setTimeout(() => {
@@ -229,7 +272,7 @@ export class ResidentLoop {
     if (block) throw new ResidentLoopRefusal(block);
     const session = this.session(run);
     if (!session) throw new ResidentLoopRefusal("The resident session is unavailable.");
-    if (reportBucket(session) === "needs-you") throw new ResidentLoopRefusal("Resolve the resident's request for you before resuming.");
+    if (awaitsOperator(session)) throw new ResidentLoopRefusal("Resolve the resident's request for you before resuming.");
     this.cancelTimer(id);
     const working = session.workCycle?.active || session.state !== "idle";
     resumeResident(id, working, session.workCycle?.generation ?? null, this.now());
@@ -243,7 +286,7 @@ export class ResidentLoop {
     const parsed = ScheduleNextIterationSchema.safeParse(request);
     if (!parsed.success) throw new ResidentLoopRefusal(parsed.error.message);
     if (run.loopState === "paused" && run.pauseReason === RESIDENT_NEEDS_YOU_PAUSE_REASON) releaseResidentReviewPause(run.id);
-    const receipt = paceResident(run.id, parsed.data, session.workCycle?.generation ?? 0, this.now(), reportBucket(session) === "needs-you");
+    const receipt = paceResident(run.id, parsed.data, session.workCycle?.generation ?? 0, this.now(), awaitsOperator(session));
     this.cancelTimer(run.id);
     this.publish(run.id);
     this.enqueue(run.id);
@@ -258,10 +301,11 @@ export class ResidentLoop {
     const run = liveRun(id);
     if (!residentLoops(run.settings.loop)) throw new ResidentLoopRefusal("This resident's loop is off. Message it to have it act.");
     if (this.stopped) throw new ResidentLoopRefusal("The resident loop is restoring or shutting down.");
+    if (!instanceRun.allowsStart()) throw new ResidentLoopRefusal(new LiveRunDraining().message);
     const session = this.session(run);
     if (!session) throw new ResidentLoopRefusal("The resident session is unavailable.");
     const busy = session.state !== "idle" || !!session.workCycle?.active || session.pendingTurns.length > 0 ||
-      reportBucket(session) === "needs-you" || this.sending.has(id) || run.loopState === "compacting";
+      awaitsOperator(session) || this.sending.has(id) || run.loopState === "compacting";
     if (run.loopState === "paused") this.resume(id);
     if (busy) {
       requestResidentRun(id, this.now());
@@ -299,7 +343,7 @@ export class ResidentLoop {
     if (!target || target.id !== session.id || target.agentSessionId !== session.agentSessionId) return "Resident conversation changed.";
     // A session the operator paused is busy in exactly this sense: the wake waits, and the
     // `session_upsert` that lifts the pause is what lets observation send it.
-    if (target.pause || target.pendingTurns.length || reportBucket(target) === "needs-you" || target.state !== "idle" || target.workCycle?.active) return BUSY_BLOCKER;
+    if (target.pause || target.pendingTurns.length || awaitsOperator(target) || target.state !== "idle" || target.workCycle?.active) return BUSY_BLOCKER;
     return null;
   }
   /**
@@ -316,11 +360,26 @@ export class ResidentLoop {
     return blocked;
   }
   private async deliver(id: string, trigger: "loop" | "run_now"): Promise<void> {
+    if (!instanceRun.allowsStart()) {
+      const run = getResidentRun(id)?.run;
+      if (trigger === "run_now" && run?.endedAt === null && run.loopState !== "paused" && run.runRequestedAt === null) {
+        requestResidentRun(id, this.now());
+        this.publish(id);
+      }
+      return;
+    }
+    using _operation = instanceRun.track();
     let run = liveRun(id);
     if (run.loopState === "paused" || claimedIteration(id)) return;
     // A scheduled wake never goes out while the resident sleeps, compaction included: the
     // observation that follows re-arms it for the next window. Run now is the operator's own.
     if (trigger === "loop" && !residentAwakeAt(run.settings.schedule, this.now())) return;
+    const originalDue = run.nextWakeAt;
+    const scheduleHolds = (current: ResidentRun) => {
+      const now = this.now();
+      return !residentAwakeAt(current.settings.schedule, now)
+        || (current.nextWakeAt !== originalDue && current.nextWakeAt !== null && current.nextWakeAt > now);
+    };
     let session = this.session(run);
     if (!session || this.held(run, session, trigger)) return;
     // A restored overdue wake or Run now can precede the next passive poll.
@@ -336,17 +395,23 @@ export class ResidentLoop {
       const capped = residentGuardrail(run, this.now());
       if (capped) { this.pause(id, capped); return; }
       const current = session;
-      if (await this.deps.returnToPrimary(run, () => this.blocker(run, current) === null)) return;
+      if (await this.deps.returnToPrimary(run, () => this.blocker(run, current) === null && !scheduleHolds(liveRun(id)))) return;
       run = liveRun(id);
       session = this.session(run);
-      if (!session || this.held(run, session, trigger)) return;
+      if (!session || scheduleHolds(run) || this.held(run, session, trigger)) return;
     }
     // This delivery is the queued Run now. Spend it before anything that awaits, so a failed
     // compaction's backoff is not overtaken by the same request on the next observation.
     // A human turn that takes over during an await below gets priority, not the request: it
     // is put back, so the run still follows that turn. Pausing paths drop it, as a pause does.
     const queuedAt = getResidentRun(id)?.run.runRequestedAt ?? null;
-    const restore = () => { if (queuedAt !== null) { requestResidentRun(id, queuedAt); this.publish(id); } };
+    const restore = (forDrain = false) => {
+      const requestedAt = queuedAt ?? (forDrain && trigger === "run_now" ? this.now() : null);
+      const current = getResidentRun(id)?.run;
+      if (requestedAt === null || current?.endedAt !== null || current.loopState === "paused") return;
+      requestResidentRun(id, requestedAt);
+      this.publish(id);
+    };
     if (clearResidentRunRequest(id)) this.publish(id);
     const cap = residentGuardrail(run, this.now());
     if (cap) { this.pause(id, cap); return; }
@@ -361,6 +426,18 @@ export class ResidentLoop {
       try {
         compactedPct = await this.deps.sdk.compact(session.id, residentCompactionFocus(run.settings.loop.compactionFocus), () => this.blocker(run, session));
       } catch (error) {
+        if (error instanceof LiveRunDraining) {
+          // The driver took nothing. Keep the wake owed without spending a failure or
+          // leaving a compacting row that restart would have to pause as interrupted.
+          retryResidentCompaction(id, {
+            delaySeconds: 0, at: this.now(), reason: error.message,
+            generation: session.workCycle?.generation ?? null,
+            idle: session.state === "idle" && !session.workCycle?.active,
+          });
+          restore(true);
+          this.publish(id);
+          return;
+        }
         run = liveRun(id);
         // A delivered human turn moved the loop to working; its completion schedules the next wake.
         if (run.loopState !== "compacting") { if (run.loopState === "working") restore(); return; }
@@ -387,24 +464,34 @@ export class ResidentLoop {
       }
       completeResidentCompaction(id, current.workCycle?.generation ?? null);
     }
+    if (!instanceRun.allowsStart()) { restore(true); this.publish(id); return; }
     const blockedAfterCompaction = this.blocker(run, session);
     if (blockedAfterCompaction) { if (blockedAfterCompaction === BUSY_BLOCKER) restore(); return; }
     // The window can close while a compaction runs: recheck before the wake is claimed, so the
     // loop prompt never goes out after it. The next observation re-arms for the next opening.
     // Publish too: compaction published `compacting`, and nothing else would until the window opens.
-    if (trigger === "loop" && !residentAwakeAt(run.settings.schedule, this.now())) { restore(); this.publish(id); return; }
+    if (trigger === "loop" && scheduleHolds(run)) { restore(); this.publish(id); return; }
     // Compaction spends tokens too. Recheck the window after every awaited operation.
     const afterCompaction = residentGuardrail(liveRun(id), this.now());
     if (afterCompaction) { this.pause(id, afterCompaction); return; }
     let offset: number | null = null;
     try { const transcript = this.messages(session); offset = transcript?.read.size(transcript.path) ?? null; } catch { /* unknown evidence is explicit */ }
-    const claim = claimResidentWake(id, trigger, offset, this.now(), noteKeyFor(session), this.restatement(run));
+    const claim = claimResidentWake(id, trigger, offset, this.now(), session.agentSessionId, this.restatement(run));
     if (!claim) return;
     const text = residentWakeTextFor(claim, run);
     let crossed = false;
     // Released below only when this call's own reservation was made: a refused one recorded
     // nothing, and releasing would give back an earlier reservation of the same text.
     let reserved = false;
+    const deferredWake = (current: ResidentRun, now: number) => {
+      if (trigger !== "loop" || current.settings.loop.delaySeconds === run.settings.loop.delaySeconds) return undefined;
+      const due = residentWakeWithCadence(run, current.settings.loop.delaySeconds);
+      return due !== null && due > now ? due : undefined;
+    };
+    const retryAt = (now: number) => {
+      const current = getResidentRun(id)?.run;
+      return current && deferredWake(current, now);
+    };
     try {
       // Inside the try: a reservation refused because its attribution could not be stored
       // (`AutomatedAttributionError`) typed nothing, so the catch releases the wake's claim.
@@ -413,18 +500,28 @@ export class ResidentLoop {
       const accepted = await this.deps.sdk.sendWhenIdle(session.id, { text }, () => {
         // The window can close while this send waits its turn on the session chain. A refusal
         // releases the claim, and the next arming holds the wake until the window opens.
-        const blocked = trigger === "loop" && !residentAwakeAt(run.settings.schedule, this.now())
-          ? "Resident is outside its active hours."
-          : this.blocker(run, session);
-        if (!blocked) crossed = true;
-        return blocked;
+        const blocked = this.blocker(run, session);
+        if (blocked) return blocked;
+        if (trigger === "loop") {
+          const current = liveRun(id);
+          const now = this.now();
+          if (deferredWake(current, now) !== undefined) return "The resident's wake was rescheduled.";
+          if (!residentAwakeAt(current.settings.schedule, now)) return "Resident is outside its active hours.";
+        }
+        crossed = true;
+        return null;
       });
-      settleResidentClaim(claim, accepted === null ? "released" : "sent", this.now());
+      const at = this.now();
+      settleResidentClaim(claim, accepted === null ? "released" : "sent", at, { retryAt: accepted === null ? retryAt(at) : undefined });
       if (accepted) recordInjection(session.id, text, "resident");
       else releaseInjection(session.id, text);
-    } catch {
-      settleResidentClaim(claim, crossed ? "unconfirmed" : "released", this.now());
-      if (reserved && !crossed) releaseInjection(session.id, text);
+    } catch (error) {
+      const draining = error instanceof LiveRunDraining;
+      const unconfirmed = crossed && !draining;
+      const at = this.now();
+      settleResidentClaim(claim, unconfirmed ? "unconfirmed" : "released", at, { retryAt: unconfirmed ? undefined : retryAt(at) });
+      if (reserved && !unconfirmed) releaseInjection(session.id, text);
+      if (draining) restore(true);
     }
     this.publish(id);
   }
@@ -441,7 +538,7 @@ export class ResidentLoop {
     const epoch = residentOwedRestatementEpoch(run.id);
     if (epoch === null) return null;
     let restatement: string;
-    try { restatement = residentStandingRestatement(run, this.deps.registry.getTask(run.taskId)); }
+    try { restatement = this.composeRestatement(run); }
     catch (error) { console.error(`[residents] could not restate the standing task for run ${run.id}:`, error); return null; }
     this.prefaced.set(turnId, { runId: run.id, epoch });
     return `${restatement}\n\nThe operator's message follows.`;
@@ -512,23 +609,17 @@ export class ResidentLoop {
    */
   private restatement(run: ResidentRun): string | null {
     if (!residentRestatementOwed(run.id)) return null;
-    try { return residentStandingRestatement(run, this.deps.registry.getTask(run.taskId)); }
+    try { return this.composeRestatement(run); }
     catch (error) { console.error(`[residents] could not restate the standing task for run ${run.id}:`, error); return null; }
   }
-  private findMarker(session: Session, claim: ResidentIteration, run: ResidentRun): number | null {
-    if (claim.transcript_offset === null) return null;
-    try {
-      const transcript = this.messages(session);
-      if (!transcript) return null;
-      const expected = residentWakeTextFor(claim, run);
-      let offset = claim.transcript_offset;
-      for (;;) {
-        const page = transcript.read.after(transcript.path, offset, 50);
-        const turn = page.messages.find((m) => m.role === "user" && m.text === expected);
-        if (turn) return turn.ts || claim.claimed_at;
-        if (page.atEnd || page.end <= offset) return null;
-        offset = page.end;
-      }
-    } catch { return null; }
+  private composeRestatement(run: ResidentRun): string {
+    return residentStandingRestatement(run, this.deps.registry.getTask(run.taskId), getResidentRun(run.id)?.sharedInstructions);
+  }
+  private findWakeTurn(session: Session, claim: ResidentIteration, run: ResidentRun): TranscriptMessage | null {
+    // A restored task/session ID can point at a different native conversation. Its transcript
+    // offsets cannot confirm this claim, even if it contains an exact copy of the wake text.
+    if (!session.agentSessionId || claim.conversation_key !== session.agentSessionId || claim.transcript_offset === null) return null;
+    try { return findResidentWakeTurn(claim, residentWakeTextFor(claim, run), this.messages(session)); }
+    catch { return null; }
   }
 }

@@ -19,7 +19,7 @@ Open **Residents** from the ⌘K palette, with **Shift+A**, from **Manage reside
 
 | Section | What it decides | Default |
 |---|---|---|
-| Identity | The name (unique among live profiles), an optional description, and, with the **Voice addressing** preview on, an optional [reference name](voice.md#reference-names) and, with **Spoken inbox announcements** also on, the speaker voice | required |
+| Identity | The name (unique among live profiles), an optional description, and, with the **Voice addressing** flag on, an optional [reference name](voice.md#reference-names) and, with **Spoken inbox announcements** also on, the speaker voice | required |
 | Mode | **Keeps working on a loop** or **Wakes only when I talk to it**; see [On-call residents](#on-call-residents) | wakes only when you talk to it, for a new profile |
 | Persona | The Library Persona whose guidance becomes the resident's standing role | none |
 | Board presence | The marker color, its label, and **Pin to top of column** | first color, label from the name, pinned |
@@ -46,6 +46,8 @@ refused on save and at launch. Leave the Persona at **No Persona** to run a resi
 profile instructions alone. The Persona dropdown also ends in **Create a new Persona**, which
 opens a blank Persona in the Library.
 
+With the headless-mode preview on, `mctl resident create` writes a new profile from a terminal and takes the same defaults and checks; see [mctl resident create](cli.md#mctl-resident-create). `mctl resident start` launches one and `mctl resident ls` lists the roster with live status; see [mctl resident start](cli.md#mctl-resident-start) and [mctl resident ls](cli.md#mctl-resident-ls).
+
 Every save writes a new, immutable **revision**, compare-and-set on the revision the editor
 opened, so two windows cannot overwrite each other silently. **Archive** removes a profile from
 the list and from Dispatch and frees its name; nothing is deleted.
@@ -62,8 +64,8 @@ preview off, a saved reference name is kept but names nothing. Its field
 checks the name as you type, with the same warnings and meter as a session's call sign, and never
 blocks a save. Cleared, it is saved blank, which means none.
 
-The **speaker voice** (with the **Voice addressing** and **Spoken inbox announcements** previews
-on) is the voice the resident uses for direct answers, work acknowledgments and inbox announcements. Choose from the
+The **speaker voice** (with the **Voice addressing** and **Spoken inbox announcements** flags
+on, as they are by default) is the voice the resident uses for direct answers, work acknowledgments and inbox announcements. Choose from the
 ten built-in Mission Control voices F1 to F5 and M1 to M5. A change applies at the next launch.
 A running resident keeps the voice it launched with. A profile with no choice shows **Assigned**
 and uses a voice drawn once at random for that profile. The **Mute** box beside the voice picker
@@ -73,14 +75,18 @@ Messages are still delivered and inbox items are still filed while muted. For el
 [Spoken inbox announcements](voice.md#spoken-inbox-announcements-preview).
 
 Pi is not offered: residents run on Claude Code, Codex and, while the `gemini-integration`
-[preview feature flag](feature-flags.md) is on, Gemini CLI. A profile can only be saved for a
+[feature flag](feature-flags.md) (on by default) is on, Gemini (Antigravity). A profile can only be saved for a
 harness with an Agent SDK driver, and a Gemini profile cannot be saved or launched while the flag
 is off.
 
-A Gemini CLI resident runs on the embedded `gemini --acp` runtime. It has a
-[pinned MCP set](#what-a-run-starts) only, with no all-native-sources mode, and both compaction
-layers below. Its spend cap needs a priced model: Gemini's default is its `auto` router, whose
-model is unknown until it answers, so choose a model such as `gemini-2.5-pro` or clear the cap.
+A Gemini resident runs on Google's Antigravity CLI (`agy acp`), the only Gemini runtime. It has
+a [pinned MCP set](#what-a-run-starts) only, with no all-native-sources mode, and compaction
+before wakes (agy has no native backstop Mission Control can set). A dollar cap requires a model
+with a published Google Standard rate and a confirmed API-key or Vertex login. A model without
+a rate, such as Claude through Antigravity, cannot be saved with a cap. On a Google login,
+[turns use quota](sessions.md#what-a-managed-gemini-session-does-differently) and have no
+dollar estimate. Use an iteration cap instead. A primary loop with a dollar cap pauses when
+its spend cannot be measured.
 
 ## Built-in residents
 
@@ -88,9 +94,11 @@ Mission Control installs these optional profiles. Choose **Launch** to start one
 
 | Resident | What it does |
 |---|---|
-| Agent Shepherd | Watches the backlog and running tasks and unblocks stuck work. It removes dependencies on work that already shipped and grants repair rounds while a workflow still finds real bugs. It keeps reviewers within the task's original intent. Decisions only a human can make go to you through `request_input`. Its default voice reference name is **Shepherd**. It runs Claude Code with Sonnet 5.5 at extra-high effort, and **Control other sessions** is on |
-| Bug Fix Inspector | Helps improve Mission Control over time by checking recent logs, sessions, and workflows for bugs affecting users. Its default voice reference name is **Bugfix**. It runs Claude Sonnet 5.5 at extra-high effort, waits 45 minutes between automatic passes, and has a $20 spend cap per rolling 24 hours. A desktop Launch click grants read-only access to other sessions and workflows. The grant cannot steer sessions or change their workflows. It resumes inspection from a separate checkpoint for each source after an outage. |
-| Sidekick | The project manager on call. Its role is the built-in **Sidekick** Persona, and its own profile instructions ship empty. It knows what work is in progress and what is in the backlog, answers questions about their status, and helps the operator plan and schedule new work. It may run scouts and sub-agents through Mission Control and schedule work when an outcome the operator set needs it. Before it communicates with anyone else on the operator's behalf it asks the operator through `request_input`, and it asks again for ongoing authorization unless that is saved in its notes. Its default voice reference name is **Sidekick**. It runs Claude Code with Sonnet 5.5 at extra-high effort on [all native sources](#all-native-sources), so it sees Claude Code's own MCP servers and claude.ai connectors, runs [on call](#on-call-residents), and **Control other sessions** is on |
+| Agent Shepherd | Watches the backlog, running tasks, and open pull requests, and unblocks stuck work. It removes dependencies on work that already shipped, grants repair rounds while a workflow still finds real bugs, and keeps reviewers within the task's original intent. On each iteration it checks open pull requests for merge conflicts and unresolved comments, prompts the responsible sessions without repeating prompts for work already underway, and tells you through `request_input` when a pull request has no session to prompt. Decisions only a human can make go to you through `request_input`. Its default voice reference name is **Shepherd**. It runs Claude Code on the latest Sonnet (`sonnet`) at extra-high effort, uses [all native sources](#all-native-sources) by default, and **Control other sessions** is on |
+| Bug Fix Inspector | Helps improve Mission Control over time by checking recent logs, sessions, and workflows for bugs affecting users. Its default voice reference name is **Bugfix**. It runs Claude Code on the latest Sonnet (`sonnet`) at extra-high effort, waits 45 minutes between automatic passes, and has a $20 spend cap per rolling 24 hours. A desktop Launch click grants read-only access to other sessions and workflows. The grant cannot steer sessions or change their workflows. It resumes inspection from a separate checkpoint for each source after an outage. |
+| Sidekick | The project manager on call. Its role is the built-in **Sidekick** Persona, and its own profile instructions ship empty. It knows what work is in progress and what is in the backlog, answers questions about their status, and helps the operator plan and schedule new work. It may run scouts and sub-agents through Mission Control and schedule work when an outcome the operator set needs it. Before it communicates with anyone else on the operator's behalf it asks the operator through `request_input`, and it asks again for ongoing authorization unless that is saved in its notes. Its default voice reference name is **Sidekick**. It runs Claude Code on the latest Sonnet (`sonnet`) at extra-high effort, uses [all native sources](#all-native-sources) by default, runs [on call](#on-call-residents), and **Control other sessions** is on |
+
+Claude profiles can pick a family alias (`fable`, `opus`, `sonnet`, `haiku`, shown as **Sonnet (latest)**, etc.) to follow the latest release automatically, or pin an exact version; built-in Claude residents ship on `sonnet`.
 
 Enable **Settings → Feature flags → Bug Fix Inspector** to list and launch the built-in. Switching the preview off hides it from the catalog and prevents new launches. Existing runs keep their pinned revision. The inspector records missed history that its tools can no longer retrieve, including sessions that ended between snapshots. For known live sessions it pages back through the retained transcript to recover older turns. A desktop Launch grant can return after restart with the same run and conversation. Choose **Off** in the session control menu to revoke it. It checks the configured issue destination for duplicates and repeats the search if the destination changes.
 
@@ -104,6 +112,30 @@ Archive are absent, every field is locked, and a line says why. **Duplicate to e
 unsaved profile named `<name> copy` with the same settings. Your copy is an ordinary profile:
 editable, archivable, and never touched by an upgrade. Every saved profile also offers
 **Duplicate**.
+
+With **Resident model fallback** on, as it is by default, Sidekick, Agent Shepherd,
+Bug Fix Inspector, and [Copilot](copilot.md#model-fallback) can switch to **GPT-6.1 Terra on Codex
+at extra-high effort** when Claude reports an account usage or spend limit during a turn. The move
+happens only when Codex is installed and signed in and stays within the loop's caps; otherwise the
+run stays on Claude and shows "Fallback blocked", as [Model fallback](#model-fallback) describes.
+Sidekick, Agent Shepherd, and Bug Fix Inspector require Claude Code
+for their initial launch.
+
+Sidekick, Agent Shepherd and Copilot default to [all native sources](#all-native-sources)
+whether the fallback flag is on or off. Sidekick and Agent Shepherd load each harness's
+own sources and logins. [Copilot's fallback](copilot.md#connectors) is Mission Control only.
+Bug Fix Inspector keeps its pinned set. Upgrades leave existing runs on their launch revision
+and leave duplicates untouched. Use **Restart on new profile** to adopt updated defaults.
+Copilot keeps explicit overrides. If an older server selection or inheritance change omitted
+the source mode, Mission Control preserves the mode from the saved profile revision.
+Resetting its overrides restores the shipped defaults.
+See [Model fallback](#model-fallback) for the sandbox and MCP requirements and how the
+resident returns to Claude.
+
+Fresh installs include these defaults. On upgrade, Mission Control adds a new revision to each
+built-in whose settings changed. Use **Restart on new profile** to adopt the new revision in an
+already running resident. Your own profiles, including saved copies of built-ins, keep their
+settings.
 
 Agent Shepherd and Sidekick each ship with a **$40 spend cap per rolling 24 hours**; Sidekick's
 applies only to a copy you put on a loop, because an on-call resident has no caps. New custom
@@ -140,7 +172,9 @@ resident already running keeps the revision it launched with. Use **Restart on n
 pick up the update. In the desktop app, that Restart click authorizes session control for the
 new run when the new profile revision has **Control other sessions** on.
 
-The daemon refuses edits and archives of a built-in even when they do not come from the editor.
+The daemon refuses full profile edits and archives of a built-in.
+[Resident loop settings](#resident-loop-settings) (on by default) lets a built-in resident save
+its own active hours and wake cadence as overrides on its shipped defaults.
 New profiles and renames cannot take a built-in's name. A profile you authored under that name
 before it shipped keeps the name and everything in it. Both stay listed: yours under **Yours**,
 the built-in under **Built-in**. The dock and Dispatch tag the built-in, and its Launch button
@@ -158,10 +192,11 @@ See [guided tours](ui.md#meet-your-residents).
 
 ### Copilot, the system resident
 
-Copilot, Mission Control's built-in guide, is the one **system resident**. With **Settings →
-Feature flags → Copilot** on, Mission Control starts it, relaunches it when its run ends and
-restarts it on new settings. You never launch it: it is not in the Residents drawer, the dock,
-Dispatch, the palette or the Board. Its lifecycle and cost are in
+Copilot, Mission Control's built-in guide, is the one **system resident**. It is on by default:
+unless **Settings → Feature flags → Advanced → Copilot** is switched off, Mission Control starts
+it, relaunches it when its run ends and restarts it on new settings. You never launch it: it is
+not in the Residents drawer, the dock, Dispatch, the palette, the Board or the headless pane's
+Residents tab. Its lifecycle and cost are in
 [Copilot](copilot.md#lifecycle-and-cost).
 
 It has a section of its own, **Copilot**, at the top of the Residents rail. Opening it shows its
@@ -172,14 +207,16 @@ change some of its settings:
 - **Customizable:** its name, reference name and voice, its instructions, its harness (one that
   can withhold its built-in tools, Claude Code today), model and effort, its mode, cadence, iterations, spend cap and compaction, its active hours, and its MCP
   servers.
-- **Fixed:** its Persona and knowledge, its workspace, board presence and authority. Their cards
-  are shown read-only.
+- **Fixed:** its Persona and knowledge, its workspace, board presence and authority, and its
+  [model fallback](copilot.md#model-fallback). Their cards are shown read-only, and the fallback
+  has no row.
 
 **Save** stores only the fields you changed, as overrides on the settings it ships with, and each
 changed field is marked **Overridden** on its card. An upgrade updates every field you have not
 changed, so a new default model reaches it unless you chose one. Setting a field back to its
-shipped value removes that override. **Reset to defaults** removes them all. Each save restarts
-Copilot when it is next idle.
+shipped value removes that override. **Reset to defaults** removes them all. With
+[Resident loop settings](#resident-loop-settings) on, schedule-only saves apply
+to Copilot's running session. Other saves that change the profile restart Copilot when it is next idle.
 
 **View state** reads its durable notes like any resident's. Its run is always live while the flag
 is on, so **Reset state** does not wait for you to close it: it ends Copilot's current
@@ -216,13 +253,18 @@ A launch is a task of kind `resident`:
   not apply, because the profile already answers them.
 - Its opening turn is "Begin your standing task." An [on-call](#on-call-residents) resident's
   opening turn adds that its loop is off. The Persona's guidance (when the profile names
-  one), the profile instructions and the run instructions travel as **standing instructions**, appended after any
-  [repository standing instructions](skills-and-settings.md), on the harness's own channel:
+  one), the profile instructions and the run instructions travel as **standing instructions**.
+  Mission Control sends [repository standing instructions](skills-and-settings.md) first,
+  the preview's **Every Resident** text next (including in residents without a repository),
+  and then the resident's role. These sections use the harness's own channel:
   `systemPrompt.append` for Claude Code and developer instructions for Codex. They are recorded
   once at launch, shown under the session's **See standing instructions** control, and replayed on
-  resume, so compaction or a daemon restart never loses who the agent is. After a compaction the
-  next wake also restates them in the conversation; see
+  resume, so compaction or a daemon restart never loses who the agent is. After a compaction, the
+  next wake restates the shared resident instructions and the role in the conversation. On-call
+  residents restate them with the next operator message. See
   [Keeping the mission through compaction](#keeping-the-mission-through-compaction).
+  To pick up an edit to **Every Resident**, use **Restart resident** in **Resident controls**.
+  **Restart on new profile** also picks up the edit when a newer revision is available.
 - It has no backlog, dependencies, schedule, autopilot, after-work Workflow or task-kind contract.
   Single agent Dispatch, MCP `create_task`, recurring missions and task sources do not offer it.
 
@@ -264,6 +306,139 @@ to. Attached repositories are recognized the same way: each by its path as typed
 spelling by the repository it resolves to. If a profile is archived while one of its launches is still
 unanswered, Dispatch keeps that one launch available to retry exactly.
 
+### When a launch would not fit
+
+Before a resident starts, and again at every resume, Mission Control measures the request it is
+about to send against its model's context window: the harness's system prompt, the standing
+instructions, the tool definitions sent on every request and the MCP servers' instructions. A
+request whose fixed part leaves no room for a conversation would be refused on every turn, so the
+resident is not started into that loop.
+
+How it is measured depends on the harness:
+
+| Harness | Source | How accurate |
+| --- | --- | --- |
+| Claude Code | Claude Code's own breakdown of its request (`getContextUsage`, summary detail), per MCP server, after waiting up to 30 seconds for native servers and claude.ai connectors that are still connecting | An estimate Claude Code counts locally from each part's length, without calling the token-count API, of exactly what it would send. Tool definitions it defers behind tool search are not counted, because they are not sent. A server still connecting after 30 seconds is not in the breakdown, so the start is not taken to fit (see below). When Claude Code cannot report its breakdown, as an older CLI cannot, Mission Control reads it a second time, then falls back to the documented estimate below, with about 13,000 tokens for Claude Code's own system prompt, built-in tools and bundled skills, measured from Claude Code 2.1.346's own breakdown. That fallback counts only what is known to be sent: each named server's 100-token entry, and the names of every connected server's tools from Claude Code's MCP status, its own configuration's included. It does not guess at the rest. The status lists tools without their schemas, and neither it nor the tool list Claude Code reports at start says which tools tool search defers, so the size of any server besides Mission Control's is unknown. A start whose known part is already past the window is refused, or falls back, as any other. Otherwise, if any server besides Mission Control's is connected or still connecting with tools to send, the start is not taken to fit (see below). Only a start with Mission Control's server alone is decided by the estimate |
+| Codex | Mission Control's estimate: about 8,000 tokens for Codex's own system prompt and built-in tools, measured from the first turns of local Codex rollouts, plus the standing instructions at three bytes a token, plus 100 tokens for each MCP server the launch names, against the model's known window | A rough estimate. Codex sends no MCP tool definitions up front, only each server's name, so connectors cannot overflow a Codex start. A server Codex loads from its own configuration is not counted, and adds only its entry |
+| Gemini | The same estimate, with about 17,500 tokens for agy's own system prompt and built-in tools, measured from a recorded agy 1.5.28 first turn | A rough estimate. agy reaches every MCP tool through its one `call_mcp_tool` tool, so it sends no per-tool definitions either |
+
+On a fresh start, the opening message the first request sends is part of it too, counted at
+three bytes a token; Claude Code holds it until the check passes, so a start refused for it never
+sends it. On a resume, the resumed conversation is part of the request, and so is the continuation a restore of an interrupted turn sends next. Claude Code's breakdown counts it
+directly. For Codex and Gemini, and for Claude Code when it cannot report its breakdown, Mission Control reads the size of the conversation's last request
+from the harness's own transcript, which records the tokens it occupied. Whatever that request held
+beyond the fixed part it was sent with is the conversation, and today's request is that conversation
+beside today's fixed part, so connectors or instructions added since are counted.
+
+The recorded fixed part is a floor. Until a start's turn is answered, the transcript's last request
+may have been sent with that start's fixed part or with the one before, and nothing tells which, so
+before sending anything a start lowers the record to its own figure when that is smaller and never
+raises it. A record with no figure yet stays without one until a turn is answered: the last request
+may have been sent with a smaller fixed part than this start's, and a resume with no figure takes
+nothing off it. Once a turn it sent is answered, with usage, the record is set to the start's figure
+exactly. A turn that failed for any reason, its size, capacity or another error, or one that ended with no usage, sets nothing.
+Taking the smaller figure off the last request counts the conversation in full or more, never less:
+a restore that sends no turn, or a daemon that stops between sending a request and that turn ending,
+can make a resume read high, never low enough to admit one past the window. A session whose start
+recorded no fixed part, as before this version, takes nothing off: today's fixed part may be
+larger than the one that request was sent with, so the whole request counts as conversation,
+which reads high rather than low. The size Mission Control reads is that request plus the
+response to it, which the next request carries too: Codex's reading includes it, and for agy and
+Claude Code the response's own output tokens are added.
+
+A conversation the transcript records no request for is empty only if it never had a turn
+answered. Mission Control marks a session the first time one of its turns is answered with usage.
+A resume of a marked session whose transcript cannot be found or read, or gives no size, has an
+unknown conversation, not an empty one, and does not resume: its message says so and says to end
+the run and launch it again, which starts a new conversation. Copilot is refused the same way,
+since dropping its connectors would not shrink the conversation. A refusal for size that also
+finds the conversation unreadable says both, since a smaller request alone would not let it
+resume. A session never answered, or one from before this version, still counts a missing record
+as empty.
+
+The three-bytes-a-token rate is the one Copilot's knowledge pack is budgeted in, measured at 3.02
+bytes a token against Claude's tokenizer on dense Markdown. A request fits when the whole of it,
+the fixed part and the opening message or resumed conversation, is below the window. The room
+Claude Code keeps free for compaction is not counted: a request the model takes is never refused
+for it, though one that leaves little room compacts often. Claude Code reports two windows,
+the model's and the one its compaction policy uses, and the preflight measures against the larger,
+so it never refuses a request the model would take. The one exception is a Claude Code request
+it could not measure that carries MCP servers besides Mission Control's: it is treated as not
+fitting, so a resident is never let into a loop of refused turns on a guess. Its message states no
+size. It says Claude Code did not report the size of the request, names the servers it could not
+size with their tool counts, and gives the fix: update Claude Code so it reports the size of its
+request, or pin only the servers the resident needs. The cost is that, on a Claude Code too old to
+report its breakdown, an ordinary resident with such servers does not start, and Copilot starts
+with Mission Control's tools only, until Claude Code is updated or the servers are pinned away.
+A server still connecting after the 30-second wait is treated the same way, whatever the
+breakdown says, since its tools arrive after the measurement: its message names the server as
+still connecting and says to launch again once it has connected, or to pin it away. So is a start
+whose MCP status Claude Code did not report when the preflight read it, though the start may carry
+servers besides Mission Control's: no server is then known to be connected, so none can be known
+to be counted. Its message says the status was not reported and to launch again, or pin the servers.
+
+When it would not fit:
+
+- **Copilot**, the system resident, starts again with Mission Control's tools only, for that start
+  and any relaunch the same start makes, such as after a login recovery: no native server, no
+  claude.ai connector and no custom server. A restore after Mission Control restarts is a new
+  start, measured with the full set again. On Codex
+  and Gemini it starts that way from the outset, when the estimate says it fits that way. This is
+  tried only when the connectors are what does not fit; a resumed conversation too large on its own
+  is refused as it is. Its
+  console shows a **Connectors off** banner and header chip, and its section of the Residents page
+  says it is running with Mission Control's tools only, both with the cause and the fix, for
+  example "Copilot started with Mission Control's tools only: its connectors would not fit in the
+  context window (about 1,357,000 tokens against Sonnet 5.5's limit of 1,000,000). Its connectors'
+  tool definitions take about 1,350,000 tokens: claude.ai Datadog, claude.ai Vercel and claude.ai
+  Slack are the largest." The notice stays for that whole start, beside the explanation of any turn
+  a provider later refuses. The next launch, a **Restart** or a relaunch measures the full set again,
+  so fixing the configuration is enough. Copilot is how you learn Mission Control and ask what went
+  wrong, so it is never left stopped by a connector set it was given by default. It does not count
+  as a failed launch. If it does not fit even with Mission Control's tools alone, it does not start
+  and that counts as a failure.
+- **Any other resident** does not start. Its launch stays on the board as a
+  [Did not start](#launching-a-resident) tile whose reason names the same facts, for example
+  "Sidekick did not start: its first request would not fit in the context window (...). Its
+  connectors' tool definitions take ...: ... are the largest. Under the Sidekick profile's MCP
+  servers card, choose Pinned at launch and select only the servers it needs, or turn off
+  alwaysLoad in those servers' own configuration so their tools load on demand, then launch it
+  again." It is not started without its connectors, because it was launched to do work they may be
+  essential to. A resume is refused the same way, with the same reason, rather than reopened into
+  the loop.
+- **Neither moves to the [model fallback](#model-fallback).** An over-long request is not an
+  unavailable or exhausted provider, and the same profile carries the same connectors on the other
+  harness.
+
+The fix depends on what is large. Connectors are large when a server sends its tools on every
+request: one whose configuration sets `alwaysLoad: true`, or any server while tool search is off
+for the harness. Instructions are large when the profile or run instructions are. A resumed
+conversation that has itself grown past the window is refused with "Compact the conversation or
+start a new one": launching the resident again starts a new conversation.
+
+**After a turn is refused.** If a provider still refuses a turn as too long, in whatever words its
+harness uses (Claude Code's `prompt_too_long` and "Prompt is too long", Codex's
+`contextWindowExceeded` and "Codex ran out of room in the model's context window", Gemini's "The
+input token count ... exceeds the maximum number of tokens allowed", or Pi's own overflow detector),
+Mission Control replaces it with a plain explanation on every such turn, not only the first. Claude
+Code explains only the first refusal of a conversation and says just "Prompt is too long" after
+it, so Mission Control keeps the figures that first refusal gave and the latest measurement, and
+names what is large and what to do each time. The explanation is drawn:
+
+- on the session's Board card, under a **Did not fit** label;
+- beside the conversation's message box;
+- in the inbox, as one [Did not fit](attention-and-alerts.md) row per session, Copilot's included
+  (its row opens the Copilot console), replaced by each
+  refused turn and removed by the next turn that ends cleanly. A turn that fails for another
+  reason, such as the provider being at capacity or any other provider error, shows nothing about
+  the size and leaves it, on every harness.
+
+A resident whose turn was refused has its loop paused with the reason "Paused: its last turn did
+not fit the model's context window", so a wake is not refused the same way. A message from you
+still reaches it, and the first turn that ends cleanly resumes the loop by itself, as the
+explanation clears with it; **Resume** does
+the same once the cause is fixed.
+
 ## Finding a resident
 
 **Settings → Display → Residents → Where residents live** decides where running residents are
@@ -304,10 +479,10 @@ is already running.
 - **Hiding the marker.** **Settings → Display → Session display → Resident marker** takes the
   glow and chip off cards and rail rows. The pin still applies, and the Console band and the
   dock still name the resident.
-- **Resident name beside the call sign (preview).** While voice can hear you (Always-on listening,
+- **Resident name beside the call sign.** While voice can hear you (Always-on listening,
   or Push-to-talk waiting for the shortcut or held), a resident with a
   [reference name](voice.md#reference-names) is titled on its Board card by that call sign in
-  double quotes. With the **Resident names on cards** preview (`resident-card-names`) on,
+  double quotes. With **Resident names on cards** (`resident-card-names`) on, as it is by default,
   **Settings → Display → Board card → Resident name with call sign** offers two checkboxes
   that also show the profile name on that card. Turn on either, or both. **Subtitle** puts it on a
   muted line under the call sign and makes the card one short line taller. **Expanding chip**
@@ -316,7 +491,7 @@ is already running.
   marker** on to have a chip to expand. Both start unchecked, which shows the call sign alone. A
   card titled by its session name, and one whose call sign is the profile name, show one name
   whatever is checked, so while voice is not listening neither style adds anything; the setting
-  says so and its preview card keeps its own title too. Turning the preview off hides the checkboxes and the extra name; what was
+  says so and its preview card keeps its own title too. Turning the flag off under **Settings → Feature flags → Advanced** hides the checkboxes and the extra name; what was
   checked is kept for when it comes back.
 
 In **Drawer** placement there is no card or rail row for the marker or the pin to act on, so
@@ -495,6 +670,10 @@ control for one conversation, as it can for any session, and that grant ends at 
   restarts first, that launch is not granted and needs a new Launch click.
 - **Until you turn it off.** Choose **Off** in the session control menu to revoke it. A restart
   does not bring it back.
+- **From the terminal, with the flag.** `mctl resident start <profile> --control-sessions` is the
+  command-line equivalent of the Launch click. It grants control only when the profile allows it
+  and the flag is passed; without the flag the resident starts without control. The run records
+  that the CLI granted it. See [mctl resident start](cli.md#mctl-resident-start).
 - **Launched anywhere else, it starts without control.** Before you launch from the browser
   dashboard, Dispatch says the launch will not carry control. A desktop app attached to a daemon
   it did not start cannot pass the click on either. Dispatch still closes as soon as that launch
@@ -504,6 +683,48 @@ control for one conversation, as it can for any session, and that grant ends at 
   can for any session; that grant ends at the next restart.
 
 The exact rule, and what cannot create a grant, is in [security](security.md#resident-launch-grants).
+
+### Remote Control
+
+**Remote Control on while running**, under **Authority**, is off by default. It is a preview
+behind the `remote-control` [feature flag](feature-flags.md). Turned on, every run of the profile
+turns on [Remote Control](sessions.md#remote-control) as it starts, so you can reach the resident
+from [claude.ai/code](https://claude.ai/code) and the Claude app on your phone. The remote session
+is named `<resident name> · <profile>`: the resident's reference name, when it has one, then the
+profile's name.
+
+- **Only you turn it on.** Saving a profile with it newly on opens a confirmation, even for a new
+  or duplicated profile: anyone signed in to your claude.ai account can open and steer each run,
+  and the dialog shows the permission mode runs start in and what a phone user can do in it. With
+  live runs it offers **Save only** or **Save and restart**. A live run keeps the revision it
+  launched with. The profile routes refuse to turn it on for any caller that is not the
+  dashboard's own page, such as an agent, a tool or `mctl`. An edit that keeps it on, or turns it
+  off, is an ordinary save. Sessions read it through `mission_settings` as
+  `residents.remoteControl.onWhileRunning` and can never change it.
+- **Claude Code residents only.** A Codex profile shows it unavailable: "Remote Control is
+  available for Claude Code residents only." A run that falls back to a harness without Remote
+  Control starts without it. Copilot never offers it.
+- **No confirmation per run.** Each run turns it on at launch with no question; the profile save
+  was the confirmation.
+- **The per-run switch.** Any running resident's session has the same **Remote Control** switch
+  as a task session, in its header. Turning it on for one run asks for the usual confirmation.
+  Turning it off for a run whose profile turns it on lasts until that run ends; the next run
+  follows the profile again.
+- **Across restarts.** A daemon restart, a wake or a reopen of the same run reattaches the same
+  remote session. **Restart on new profile** and a [model fallback](#model-fallback) move or
+  return start a new run in a new conversation. The new run turns Remote Control on when its
+  profile does, or when the run it replaces had it on, and first tries to reattach that run's
+  remote session so the phone keeps the same link. Once the new run is back on that remote
+  session, the replaced session lets go of it without closing it. From the moment the new run
+  starts launching until its enable answers, including after that enable times out and may still
+  answer late, completing the replaced session leaves the remote session open for the new run. If the CLI refuses to
+  reattach, the new run starts a new remote session and shows the "Remote Control moved to a new
+  link" notice, and the replaced session keeps its own until it ends.
+- **Phone messages.** A message from the phone runs a turn now and is handled exactly like a
+  message from the dashboard. On a looping resident it takes precedence over the scheduled wake,
+  which waits for the turn and then counts a fresh cadence from its end. A message is never an
+  iteration. An on-call resident answers it and stands by again, compacting first if the turn
+  ended above the threshold.
 
 ### Blocked sessions
 
@@ -574,34 +795,35 @@ with its reason and is never relaunched; launch the profile again.
 
 ### After an unexpected exit
 
-With the **Managed session completion** preview on, an unexpected exit would normally leave a
-session in **Session history** for you to resume or complete. Unexpected exits include a Mission
-Control crash, a reboot, or macOS ending the resident's agent process while Mission Control keeps
-running. A resident ships nothing, so Mission Control handles its exit itself:
+A resident ships nothing, so Mission Control handles its unexpected exit itself and never asks you
+to resume or complete it. This needs **Managed session completion**, on by default. Unexpected
+exits include a Mission Control crash, a reboot, macOS ending the agent process, and a restart or
+upgrade that could not resume the conversation:
 
 1. **It reopens in place.** Once Mission Control has verified that the old agent process is gone,
    it reopens the same session and conversation. The resident carries on as it does after a clean
-   restart. If the old process cannot be verified gone, Mission Control keeps checking for one
-   minute from the first check, however many other sessions come and go meanwhile.
-2. **Otherwise it relaunches.** If the conversation cannot be reopened, or the old process is
-   still unverified, Mission Control launches the profile again. The new run uses the profile's
-   current revision with the same repositories and run instructions, as
+   restart. If the old process cannot be verified gone, it keeps checking for one minute.
+   A resume held up by something temporary is retried, for up to three starts of Mission Control.
+2. **Otherwise it relaunches.** Mission Control launches the profile again, on its current revision
+   with the same repositories and run instructions, as
    [Restart on new profile](#the-persistent-loop) does. The old session is completed as
    **Ended without shipping**. A relaunch happens at most once per run. If the new launch fails,
    for example because an MCP server needs you to sign in again, it shows a launch failure with
    **Launch again**.
+3. **Otherwise it ends.** If the launch is refused, for example because the profile was archived,
+   or the resident exits again after three reopens in ten minutes, its task is completed as
+   **Ended without shipping** with the reason. Launch the profile again when you want it back.
 
-Mission Control remembers an unexpected end across restarts, so a resident it could not recover
-before quitting is recovered at the next start. Residents that an earlier version left in Session
-history as **Unexpected exit**, with their task still running, are recovered the same way the
-first time this version starts.
+Nothing is completed while a reopen or relaunch is pending. A resident that owns a checkout stays
+in **Session history** as **Recovering automatically**, so its held checkout and any saved recovery
+diff remain visible.
 
-Only an end nobody asked for is recovered. **Kill**, **Complete & close**, hibernating, a terminal
-handoff, **Restart on new profile** and a clean quit are never undone. A relaunched run starts
-without the desktop session-control grant, because only your Launch click can give one. A
-reopened run keeps the grant it had. If the profile was archived, or a launch is refused before
-it starts, the session stays in Session history. So does a resident that has been reopened three
-times in ten minutes and goes away again: a fourth reopen or a relaunch would only repeat it.
+An unexpected end is remembered across restarts. Residents an earlier version left in Session
+history with their task still running are recovered, or completed, the first time this version starts.
+
+Only an end nobody asked for is undone. **Kill**, **Complete & close**, hibernating, a terminal
+handoff, **Restart on new profile** and a clean quit never are. A relaunched run starts without the
+desktop session-control grant, because only your Launch click can give one. A reopened run keeps it.
 
 A run without a repository has no Git worktree, diff, pull request, repository reset or repository group.
 The Files panel browses its working directory directly, without Git or managed repository plans.
@@ -631,8 +853,8 @@ A profile's **Mode** card chooses how the resident works:
 
 A new profile starts on call: the editor's **New** and a profile created through the API that
 does not set `loop.enabled` are on call. A settings restore keeps what each profile had. To
-change the mode of a profile, choose the other option in its **Mode** card. Like every profile
-setting it is pinned at launch, so a running resident keeps the mode it launched with. Saving a
+change the mode of a profile, choose the other option in its **Mode** card. The mode is pinned
+at launch, so a running resident keeps its current mode until it restarts. Saving a
 mode change asks first: with no live run the dialog says it applies at the next launch; with live
 runs it offers **Save only** or **Save and restart N runs**, which restarts each live run on the
 new revision as [Restart on new profile](#the-persistent-loop) does.
@@ -723,7 +945,10 @@ you, or a compaction - Run now queues the iteration instead of refusing. The sta
 first; the queued iteration then runs once, on the next idle moment, without waiting for the
 cadence. The request is durable across reloads and daemon restarts. Pausing drops it, and Run
 now on a paused, busy resident resumes the loop and queues.
-After a profile edit, **Restart on new profile** ends the old run, so its session stops waking,
+With [Resident loop settings](#resident-loop-settings) on, edits to active
+hours and the default wake cadence apply to the running resident's next scheduled wake. Launch
+settings, such as instructions and permissions, take effect on the next launch.
+To apply those settings now, **Restart on new profile** ends the old run, so its session stops waking,
 and launches the latest revision in a new conversation. The old task and session stay open, and
 Restart ends by opening the Complete dialog for the old session, wherever you clicked it: complete
 it there, or cancel to keep it. The old session's Console band also says it was restarted on the
@@ -777,11 +1002,46 @@ On a daylight-saving night that skips the chosen start time, the window opens wh
 jumps past it, never before: a 02:30 start on a spring-forward night opens at 03:00. A start
 time the clocks repeat in autumn opens at its first occurrence.
 
-Like every profile setting, a running resident keeps the hours its launch pinned; **Restart on
-new profile** adopts edited ones. A draft whose active hours cannot be saved, such as one with no
+With [Resident loop settings](#resident-loop-settings) off, a running resident
+adopts edited hours on **Restart on new profile**. A draft whose active hours cannot be saved, such as one with no
 day chosen, keeps the card on screen with the reason under the editor, and **Save** stays disabled
 until a day is chosen or active hours are turned off, so the problem stays reachable and the draft
 can still be fixed and saved.
+
+#### Resident loop settings
+
+**Resident loop settings** (`resident-loop-settings`) is on by default (turn it off under **Settings > Feature flags > Advanced**). Grant session settings
+access in the desktop app's **Settings > Trust** to let sessions read and edit schedules. In `mission_settings`, use `find` with the
+profile name. The label names the profile, and the key `residents.<profile-id>.loopSchedule`
+survives renames. Registered sessions can read each available profile. A live resident can write
+its own schedule, including on a built-in profile. The tool follows the existing convention that
+writes are made at the operator's request after granting desktop Trust consent. No separate
+per-write confirmation is required. Built-in self-edits are limited to schedule fields and
+survive updates to the shipped defaults. Copilot keeps its existing human-turn restriction and
+shipped cadence bounds.
+
+Use `get`, then pass its `version` as `expectedVersion` to `set` with the complete schedule
+object. A dashboard edit can make that version stale. If `set` reports a version conflict, call
+`get` again.
+The value contains `enabled` (whether to sleep outside the window), `days` (Sunday is 0 and
+Saturday is 6), `start` and `end` (HH:MM), `timeZone` (an IANA name, or `null` for the daemon's
+zone), and `delaySeconds` (60 to 604800). Use an end later than the start for same-day windows,
+or matching times for a 24-hour window. The tool can read a saved overnight window. Use the
+dashboard to edit one.
+To schedule all seven days at four-hour intervals, use `days: [0,1,2,3,4,5,6]` and
+`delaySeconds: 14400` with the intended hours. Use `enabled: false` for unrestricted hours.
+
+Saving a custom profile through the dashboard or the tool creates a new profile revision.
+Built-in profiles get a new revision when their effective settings change. Active hours and
+default cadence apply to running residents when saved. The scheduler recalculates the default
+wake from the same turn completion. Explicit pacing and compaction retry deadlines keep their
+timing, subject to the current active hours. The loop's on-call switch, guardrails, launch
+instructions and permissions keep their launch behavior. Turning the flag off stops new live
+edits and keeps schedules already applied to a running resident.
+
+To apply a schedule saved while the flag was off, re-enable it and set the saved
+schedule through `mission_settings`. On a built-in profile, reapplying unchanged settings can
+catch up a running resident at the existing profile revision.
 
 ### Compaction and guardrails
 
@@ -812,14 +1072,13 @@ The editor and every live-run surface name the active compaction layers:
   and replayed on resume, so a later catalog refresh cannot remove the configured backstop.
   Older sessions without a saved limit must resolve it from the catalog once.
   Codex's compact operation does not accept a focus instruction;
-  the focus field is used by Claude and Gemini CLI.
-- **Gemini CLI:** compaction before wakes and the native backstop are active. Gemini CLI's
-  Agent Client Protocol has no compaction request, so before a wake the resident is asked for a
-  summary (with the focus field), a new `gemini --acp` process opens a new conversation seeded
-  with that summary, and the old process stops with every MCP server it started. The
-  conversation id changes, and the resident's note, queue, goal and spend follow it. The native
-  backstop is Gemini CLI's own chat compression at the profile's threshold
-  (`model.compressionThreshold` in the run's private settings).
+  the focus field is used by Claude and Gemini.
+- **Gemini (Antigravity):** compaction before wakes is active; there is no native backstop,
+  because agy offers no threshold setting Mission Control may write. The Agent Client Protocol
+  has no compaction request, so before a wake the resident is asked for a summary (with the
+  focus field), a new `agy acp` process opens a new conversation seeded with that summary, and
+  the old process stops with every MCP server it started. The conversation id changes, and the
+  resident's note, queue, goal and spend follow it.
 
 #### Keeping the mission through compaction
 
@@ -837,8 +1096,8 @@ instead of its role. Two things keep it on its role:
   Claude Code uses the focus; Codex compacts without one.
 - **A restated wake.** The first wake after any compaction opens with **Your standing task,
   restated after compaction**: a line saying the summary is context rather than the mission,
-  then the run's resident section exactly as its launch composed it (Persona guidance, profile
-  instructions, run instructions and the durable-state note), then, for a resident with
+  then the run's resident section as its launch composed it (shared resident instructions,
+  Persona guidance, profile instructions, run instructions and the durable-state note), then, for a resident with
   [attached repositories](#attaching-more-than-one-repository), the repository manifest, then the
   loop prompt. That covers
   compactions the daemon did not start too: Claude Code's own auto-compact, Codex's native
@@ -870,11 +1129,18 @@ verified Standard API rates, including cached input, 30-minute cache writes and 
 rates ([Sol model reference](https://developers.openai.com/api/docs/models/gpt-6.2-sol),
 [Astra model reference](https://developers.openai.com/api/docs/models/gpt-6.2-astra)). These are
 Standard API-equivalent estimates, not subscription charges or Fast/Ultrafast billing.
+GPT-6.3 Astra has verified rates too ([model reference](https://developers.openai.com/api/docs/models/gpt-6.3-astra)).
 GPT-6.1 Sol and Terra also have verified Standard API pricing, including cached input,
 cache writes and long-context rates ([Sol model reference](https://developers.openai.com/api/docs/models/gpt-6.1-sol),
 [Terra model reference](https://developers.openai.com/api/docs/models/gpt-6.1-terra)).
-Claude uses harness-reported costs, including for Fable 5.1, Opus 5.5, Sonnet 5.5 and Haiku 5.5;
-its spend-cap availability is independent of the smaller shipped model picker list.
+Claude uses harness-reported costs, including for Opus 5.6 and Sonnet 5.6. Its spend-cap
+availability includes published models outside the shipped picker list. The standard API rates
+below were verified on 2026-12-22 and are in USD per million tokens. [Claude Platform pricing](https://platform.claude.com/docs/en/about-claude/pricing)
+
+| Model | Input | Output | 5-minute cache write | 1-hour cache write | Cache hit |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Opus 5.6 | $4 | $20 | $5 | $8 | $0.20 |
+| Sonnet 5.6 | $2 | $10 | $2.50 | $4 | $0.10 |
 
 Reaching a cap pauses and appears in the attention inbox. Resume is refused until the rolling
 window has room; the refusal names the earliest release time. Editing the profile cannot lift
@@ -884,59 +1150,230 @@ a live run's pinned cap. Restart on new profile is the explicit way to adopt dif
 
 The next wake, consumed completion generation, pacing requests and cumulative counters are
 durable. A missed wake is rearmed once after SDK restoration. Each delivery is claimed before
-sending, with a unique sequence and transcript offset. Only its own marker after that offset
-confirms delivery after a crash. Missing or unreadable evidence becomes **wake delivery
-unconfirmed**, counts conservatively, and pauses for you; it is never silently resent.
+sending, with a unique sequence, the native conversation ID when known, and the transcript
+offset. After a crash, only a matching full wake turn after that offset in the same native
+conversation confirms delivery. The confirming turn is bound when the claim settles, so a
+later copy is not labeled as a resident wake. Missing, unreadable or mismatched evidence becomes
+**wake delivery unconfirmed**, counts conservatively, and pauses for you; it is never silently resent.
 
 Sent and released delivery rows are retained for seven days. Unresolved claims are reconciled
 before pruning, and uncertain deliveries stay until the run ends. Pruning never decreases the
 cumulative iteration or reuses a sequence. Pacing receipts remain for the run's lifetime.
 
-## Model fallback (preview)
+## Model fallback
 
-Behind the **Resident model fallback** preview flag (`resident-model-fallback`), a profile can
+Behind the **Resident model fallback** flag (`resident-model-fallback`), on by default, a profile can
 name a second harness, model and effort for its resident to run on when its primary cannot. The
 profile editor offers it with the profile's harness, model and effort. The fallback must use a
-different harness from the primary. A profile saved before the preview reads as having no
-fallback, and the profile keeps a saved fallback while the flag is off.
+different harness from the primary. If you switch the primary to the fallback's harness, saving
+clears that fallback. A profile saved before fallbacks existed starts without one, and a saved
+fallback stays configured while the flag is off. Because the flag is on by default, every saved
+fallback applies without a further choice, including the GPT-6.1 Terra on Codex fallback that the
+[built-in residents](#built-in-residents) ship with, so a built-in whose Claude account runs out of
+usage can continue on your Codex account, when Codex is installed and signed in and the move stays
+within the loop's caps. Which residents move, when, and how a move is announced are described in
+the [upgrade note](feature-flags.md#five-previews-on-by-default). Turn the flag off
+under **Settings → Feature flags → Advanced**; what that does to a run already on its fallback is
+described below, after **Returning**.
 
 Two things move a resident to its fallback, and the profile can turn off either:
 
 - **The primary harness is unavailable at launch.** Its executable is not installed, or, for
-  Claude Code, `claude auth status` reports it signed out. The launch starts on the fallback
-  instead and says why.
+  Claude Code, `claude auth status` reports it signed out. When the profile's fallback answers
+  this trigger, Mission Control launches directly on the fallback harness using its native
+  sandbox, permissions and autonomous dispatch mode (with **Auto mode on dispatch** on), and
+  posts an informational report in the Inbox noting that command and tool rules (and, in
+  **All native sources** mode, connectors, tools, logins and access) may differ from the
+  primary. Incompatible MCP selections block launch. Copilot can start on its separately
+  enforced read-only fallback.
 - **The primary runs out of usage mid-run.** A turn that ends because the account hit its usage
-  or spend limit (Claude's usage limit, including a `blocking_limit` turn whatever its wording,
-  and Codex's `usageLimitExceeded` and spend limits) ends the run and launches the same profile
-  revision on the fallback. A prompt that outgrew the model's context window is not a usage
-  limit and moves nothing, even when Claude Code closes it as `blocking_limit`. The message you
+  or spend limit ends the run and launches the same profile revision on the fallback. This includes
+  Claude's weekly limit when only its tagged assistant error carries the details, Claude's
+  `blocking_limit` for account usage, and Codex's `usageLimitExceeded` and spend limits.
+  A prompt that outgrew the model's context window is not a usage
+  limit and moves nothing, even when Claude Code closes it as `blocking_limit`; nor does a launch
+  the start preflight finds would not fit (see [When a launch would not fit](#when-a-launch-would-not-fit)). The message you
   sent that the exhausted turn never answered is sent again, once, to the new conversation,
-  including when that turn ended before the message's delivery was recorded. If the new
-  conversation refuses it, the daemon logs why and keeps it as that conversation's unanswered
-  message rather than marking it sent.
+  including when that turn ended before the message's delivery was recorded. A late
+  delivery must match the outbox turn already sending at exhaustion and the same
+  source session, conversation, working directory and work episode. If delivery
+  is uncertain after restart, takeover waits for resolution. Marking the message
+  sent confirms the original request. Retrying starts a new delivery attempt.
+  If a newer request on the original session also exhausts during launch, it
+  replaces the earlier request on the pending handoff. If launch or takeover
+  fails, the original session keeps the newer unanswered request.
+  If the new outbox refuses it, the daemon logs why and keeps the text on the handoff. After
+  the initial attempts, it retries in one minute or at the next move check, whichever
+  comes first. Each retry verifies the destination again. The resident stays on the
+  current harness until the message clears and a later move is eligible.
+  As soon as the outbox accepts a newer operator
+  message for the replacement, it cancels the pending resend. This applies as soon as
+  the task can receive input, even before the daemon finishes recording the replacement
+  session and work episode. The cancellation survives a daemon restart. If takeover
+  fails, the original session keeps its own unanswered message.
 
 A move ends the run it replaces only once the replacement has launched. The launch path's own
 checks run first, then whether the target's harness is installed and signed in, then the loop's
 iteration and spend caps for a move to the fallback. When any refuses, the run stays as it was, still waking, with your message in its conversation, and the
-daemon logs why. Otherwise the run is paused while its replacement launches. If that launch
+daemon logs why. Before checking availability, the daemon saves the unanswered text
+on the original run with its conversation, directory and work episode. Reserving the
+replacement moves that text in one transaction. A restart before reservation restores
+the unanswered state on the original conversation without sending another copy.
+If delivery is confirmed after the source changes conversations, directories
+or work episodes, the daemon retains the exhausted request with its original
+identity. It does not forward that text or replace a newer request.
+The run pauses while its replacement launches. If that launch
 fails, for example because its task cannot be dispatched, the move resumes the run, its task
 stays open, a run whose resume is refused (by its caps, most often) is paused for that reason
-as a wake would pause it, and a return that fails lets the wake go ahead on the fallback. A daemon restart in
-the middle of a move finishes it at the next start: the paused run ends if its replacement
-launched and resumes if it did not.
+as a wake would pause it, and a return that fails lets the wake go ahead on the fallback.
+If you pause or resume the original run while the replacement starts, the daemon
+cancels takeover and keeps your decision, including across a restart. Both sessions
+stay open. The original run keeps its access and its unanswered request for a later
+eligible attempt. Only the attempted replacement stops running as a resident.
+After a restart, the daemon ends the paused run only after it verifies takeover.
+If an older reservation lacks a handoff record, the daemon attempts to resume the
+original run under the usual guardrails. It leaves both sessions and their queued
+input in place. A later eligible exhaustion or return check can start a fresh
+attempt with the original run's current permissions. The older reservation
+stays unverified and cannot take over. If it launched, its opening turn and
+recorded usage count once toward the chain's rolling limits, even while its
+session remains open. If a reserved launch fails or the replacement ends before
+takeover, the daemon records that outcome and returns the unanswered request to
+the original run in one transaction. A newer pause or resume decision stays in
+effect. Startup also recovers requests left on ended attempts by older versions,
+without sending another copy. If a new conversation on the original run also
+exhausts during launch, a failed or cancelled move keeps the earlier request in
+history. Only the newer request can follow a retry after the daemon verifies
+the current conversation, working directory and work episode.
+If the original run ends independently before takeover, the daemon retires the
+attempted residency, including on restart. Its task and session stay open, the
+handoff keeps any held text, and no grant transfers.
+If a fallback launch fails or takeover is refused, the next eligible exhaustion
+can start a fresh attempt. Replaying the old request preserves its result.
+Concurrent triggers share one attempt, and each retry checks current access
+and the original chain's limits. A replacement that launched but could not
+take over still counts toward the chain's iteration and spend caps. Replaying
+the same launch does not charge it twice.
 
 A conversation cannot move between harnesses, so a fallback run always starts a new
 conversation, as [Restart on new profile](#resident-profiles) does. Its new run pins the replaced run's
 revision, keeps its repositories and run instructions, and the replaced task is completed with
-the reason. The fallback run's MCP servers are those its harness can launch: the primary
-harness's own global servers are dropped, and a custom server is kept only when it applies to the
-fallback harness.
+the reason. The Persona snapshot travels with it. A fresh task gets its own session, checkout
+or private workspace and opening turn. Uncommitted edits, transcript history, per-session
+settings and local files do not travel. Use the resident's persistent state for shared notes.
+Completion waits for an idle predecessor with no queued work, unanswered reviews (including
+snoozed ones) or control request. It records the old session's closure alongside task completion,
+even without a worktree. The daemon retries outstanding closures after restart. A pending
+handoff keeps the unanswered message until the replacement outbox accepts it.
+If a newer request on the same source conversation, directory and work episode
+exhausts during launch, takeover carries that request once in place of the
+earlier one. Newer input on the replacement still takes precedence.
+The queued request stays linked to the handoff across restart. The daemon
+checks its destination again before sending and at SDK acceptance.
+A scheduled wake while the primary is unavailable does not count as an answer
+to a held human request. While the task has no session binding, delivery waits.
+If the task switches sessions or the replacement's conversation, working directory
+or work episode changes before delivery,
+the daemon retains the unsent text on the original handoff. Newer operator
+input can proceed without sending the old request to the changed destination.
+After restart, the daemon also checks the previous conversation's queue, even
+when no live session owns it. A conversation change must be confirmed by the
+live session, task binding, work episode and saved SDK session.
+The retained text does not block a return to the primary.
+If residency ends while the session stays open, the daemon keeps any queued
+opening and unanswered request on the original handoff. The session can
+continue processing newer operator input. An uncertain delivery still needs
+operator confirmation.
+If the fallback itself has an unanswered request and its conversation or working
+directory changes within the same work episode, the fallback run keeps the
+earlier request under its original identity, even if a new request arrives
+before the SDK records the change. Return waits for the stored and live
+identities to agree. Only the current unanswered request follows the return.
+
+**Fallback blocked.** If a usage limit triggers a move and the move is refused (for example
+because **Auto mode on dispatch** is off, the running session was manually switched out of its
+autonomous dispatch mode, the fallback harness is not installed or signed in, or the fallback
+harness does not support the profile's MCP mode), the resident stays on its primary. Look for
+**Fallback blocked** in the dock, drawer or Board. The cause appears when you hover the label,
+and an expanded Residents drawer card and the resident's Console band print it directly. The
+notice survives a reload and clears when the primary answers an operator turn
+or the run ends. The daemon log also records the refusal. A later eligible exhaustion checks
+the policy again. A newer request replaces the saved request.
+
+**Access during a move.** When the predecessor has session access, the replacement
+starts its driver and checks its identity and permissions before sending any opening
+work. Pending reviews or queued work keep the opening on hold. Successful takeover
+queues it once ahead of the unanswered request. A cancelled attempt never sends it.
+If the replacement task switches sessions, changes working directories or
+starts a new work episode in the same conversation before delivery, the daemon
+keeps the unsent opening on the original handoff and lets newer messages
+proceed once the change is confirmed. Revocation during launch prevents
+access from following the move.
+
+A desktop Launch click is consumed only after the launch-time MCP checks pass.
+A move in either direction can continue an existing [grant](security.md#resident-launch-grants)
+at exactly its live scope. Read-only stays read-only. Menu grants still expire on daemon restart.
+Turning access off during the availability check or launch cancels the transfer.
+Turning it back on, even at the same scope, cannot authorize that pending move.
+A profile alone never authorizes it.
+For ordinary moves, enable **Auto mode on dispatch**. Each harness runs under its own native
+sandbox, tool rules and autonomous dispatch mode: Claude Code **Auto**, Codex **Approve for me**,
+and Gemini **Auto**. A session manually switched out of its autonomous dispatch mode (for example
+to `plan` or `readOnly`) is not moved automatically until that mode is restored. After a
+successful switch, including launch directly on the fallback or return to the primary, Mission
+Control posts an informational report in the Inbox explaining that the resident is using the
+destination harness's native sandbox and permissions (and native MCP sources when **All native
+sources** is selected) and that command and tool rules may differ from the previous harness. The
+report requires no response. If a scheduled wake or availability check cannot return a resident
+to its primary because of permissions, the daemon log names the resident, the blocking policy and
+how to correct it. The fallback remains available for work and can return at a later eligible
+check.
+
+If a replacement changes conversations or work episodes before takeover, its resident
+run ends. Its changed conversation stays open and receives neither the predecessor's
+authority nor its message. The original resident resumes with its unanswered message,
+subject to its normal pause and spend limits. The daemon saves that message on the original
+run before resuming it. After restart it recognizes the message only in the same conversation,
+directory and work episode. It does not send another copy. An answer or a newer message
+retires the saved text.
+
+**MCP compatibility.** With **All native sources (not pinned)**, the fallback and returning
+primary each load their own native configuration and saved logins (harnesses without
+all-native-sources support, such as Gemini, cannot run an all-native profile and report that
+reason if targeted). The Inbox switch report notes that connectors, tools, logins and access
+may differ alongside command rules.
+
+With **Pinned at launch**, the daemon resolves selections and inherited global servers
+against the primary harness. Later moves in either direction use the running snapshot, even if a
+catalog changes. The target gets fresh per-start tickets for the same stdio, HTTP and SSE
+servers. A same-named target default cannot replace a server. A pinned server that depends on
+a native login or harness-specific options such as tool filters blocks the move.
+
+In either mode, selected custom servers must authorize the destination harness and keep their
+scoped credentials. A missing secret or a conflicting name can prevent takeover. The launch
+error or daemon log names the problem and the existing run stays available. [Copilot](copilot.md#model-fallback)
+uses a connector-free Codex fallback. Its custom or pinned servers are available only on return to
+Claude Code, so custom servers used exclusively there need only authorize Claude Code.
+
+If a move to the fallback or a return to the primary leaves the resident without access, open the replacement
+conversation's **Session control** menu in the desktop app. Choose **On** for Agent Shepherd or
+Sidekick to restore session control, or **Read-only** for Bug Fix Inspector to restore inspection
+of sessions and workflows. See [Resident launch grants](security.md#resident-launch-grants) for
+when a fresh click is required and when access expires.
 
 A run on its fallback wears an amber chip on its Board card, its Console band, the Residents
 drawer and the dock, such as "On fallback: GPT-5.6 Terra, Claude Code usage limit".
 
 **Returning.** A fallback run returns to its primary at a later wake, never in the middle of a
-turn and never because you sent a message:
+turn and never because you sent a message. If the fallback also runs out of usage
+while answering you, the daemon saves the unanswered message for the next eligible
+return. The verified primary receives it once unless newer input supersedes it.
+A failed launch or refused takeover leaves the message with the verified fallback.
+A later eligible wake or availability check can try again. Concurrent checks share
+one attempt, and replay of the old request preserves its failure or refusal. If
+the fallback has entered a new work episode, the daemon retains the earlier
+episode’s text on the fallback run and returns without forwarding that text. A restart during a retry resumes
+the reserved attempt. The fallback closes only after successful takeover.
 
 - At each scheduled wake, the daemon first asks whether the primary is available again: it is
   installed, signed in, and no usage window it used up is still to reset. When it is, the
@@ -994,7 +1431,7 @@ Text in **Other** goes back to the resident as guidance and is never applied.
 **Dismiss** or **Chat about it** writes nothing.
 
 - **Only your answer applies a proposal.** Foreman and sessions with session control cannot
-  approve one, and no tool lets a resident write its profile or Persona directly (see
+  approve one, and a resident cannot write its profile instructions or Persona directly (see
   [security](security.md#resident-instruction-changes)). The answer applies when you give it, even
   if the resident's tool call timed out first.
 - **Every selection applies.** A proposal is checked against the current text before you see it:
@@ -1006,11 +1443,11 @@ Text in **Other** goes back to the resident as guidance and is never applied.
   longer names, the answer applies none of it and the resident is told to read the text again. A
   selection that would leave the resident with no role, or exceed the instruction limits, also
   writes nothing.
-- **Built-ins stay read-only.** A built-in resident's profile and a built-in Persona cannot be
-  edited. Duplicate the resident to shape its instructions.
+- **Built-in instructions stay read-only.** Duplicate the resident to shape its instructions.
 
-The running resident keeps the revision it launched with. Its band shows **Profile changed since
-launch (now revision N)**; choose **Restart on new profile** when you want it to run on the change.
+A running resident keeps the instructions from its launch revision. After a profile instruction
+edit, its band shows **Profile changed since launch (now revision N)**. Choose **Restart on new
+profile** to run with the updated instructions.
 
 ### Retro before completing
 
@@ -1032,17 +1469,17 @@ resident's card does not offer the memory retro.
 Mission Control's own, which every resident always has.
 
 - **Server set** defaults to [All native sources (not pinned)](#all-native-sources) for new
-  Claude Code and Codex profiles, and to **Pinned at launch** for Gemini CLI, which offers only
+  Claude Code and Codex profiles, and to **Pinned at launch** for Gemini, which offers only
   the pinned set. Choose **Pinned at launch** to fix the server set across
   starts and resumes. Saved profiles keep their source mode, including older revisions that
   predate this choice and use the pinned set.
 - In pinned mode, **Inherit harness defaults** (on by default) adds every global server the harness configures
   when the resident launches: the user-scope `mcpServers` in Claude Code's `~/.claude.json` (or
   `$CLAUDE_CONFIG_DIR/.claude.json`), the `mcp_servers` in Codex's own `config.toml`, or the
-  `mcpServers` in Gemini CLI's `~/.gemini/settings.json` (or `$GEMINI_CLI_HOME/.gemini`). A Gemini
-  server that filters its tools, signs in through Google, sets its own `cwd`, skips approvals
-  (`trust`) or reads a `$VAR` from the environment is listed as unavailable to residents, naming
-  the field.
+  `mcpServers` in agy's `~/.gemini/config/mcp_config.json` (`serverUrl`, like `httpUrl`, is
+  streamable HTTP). A Gemini server that filters its tools, signs in through Google, sets its own
+  `cwd`, skips approvals (`trust`), sets more than one URL field or reads a `$VAR` from the
+  environment is listed as unavailable to residents, naming the field.
 - **Add an MCP server** adds one of those global servers, or a [custom server](#custom-mcp-servers)
   that applies to the profile's harness. With inheritance off, the resident starts with only the
   selection. A selected server that is also inherited starts once.
@@ -1060,6 +1497,17 @@ Mission Control's server and any custom server the profile selects.
   configuration, and enabled plugins. Codex presents its saved OAuth login to servers such as
   Vercel. For a previously pinned profile, select **All native sources (not pinned)** under
   **MCP servers**, confirm, save and launch. If a login has expired, sign in again through Codex.
+
+Native sources can bring thousands of tools. By default both harnesses send their definitions on
+demand rather than on every request: Claude Code lists connector tools by name and loads one
+through tool search (`ToolSearch`) when the resident needs it, and Codex sends no connector
+definitions up front, only each server's name.
+A system resident whose other built-in tools are removed keeps tool search for this reason
+([Copilot](copilot.md#connectors)). Two kinds of tool are sent whole on every request instead, and
+Mission Control honors both: every tool of a server whose configuration explicitly sets
+`alwaysLoad: true`, and any tool a server marks always-load itself, as some claude.ai connectors do
+for their search tool. A start whose always-load tools would not fit the model's window is caught
+before its first turn; see [When a launch would not fit](#when-a-launch-would-not-fit).
 
 Switching a pinned profile to native sources asks for confirmation. Native configuration is read again at each start or
 resume, and the resident can use the permissions of the harness's saved logins. Mission Control
@@ -1120,19 +1568,14 @@ below apply to them and to Mission Control's server:
   cannot reintroduce the global configuration that the run's overlay replaced. This applies
   with and without a repository, at launch and on resume. A server that only the workspace's
   trusted `.codex/config.toml` (or a system or managed configuration) defines is switched off
-  for the run. On Gemini CLI the run's private `GEMINI_CLI_HOME` has a copy of your settings
-  without `mcpServers` or `mcp` and no extensions, the set arrives in the Agent Client Protocol
-  session, and `--allowed-mcp-server-names` names exactly Mission's server and the set, so a
-  workspace, system or extension server under any other name does not start. Every process start
+  for the run. On Gemini the run starts from a private `--gemini-dir` whose `config` folder leaves
+  out your `mcp_config.json`, and the set arrives in the Agent Client Protocol session, so none of
+  your own agy servers start beside it. Every process start
   mints its own credentials, including the new process a compaction or a clear starts.
 - A launch is refused, with the reason, when the set cannot be pinned: an inherited or selected
   global server residents cannot use, a custom server named like a global server of that harness,
   a selected server that no longer exists, a custom secret that is not set, or, on Codex, another
   configuration layer that changes one of the run's servers or forces a server on itself. On
-  Gemini CLI a start is refused when the workspace's `.gemini/settings.json`, Gemini's system
-  settings or its system defaults declare a server under one of the run's names, which Gemini
-  CLI would start beside the pinned copy, or when a remote server's transport is one the
-  installed Gemini CLI does not accept. On
   Claude Code a start is also refused when a server in the set does not connect, is switched off or
   waits on a login once Claude has started it, or when Claude cannot confirm the set within 60
   seconds; this applies equally to the relaunch Claude makes to recover from a lost login.

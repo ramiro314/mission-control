@@ -38,13 +38,15 @@ test("Agent Shepherd ships read-only, duplicates into an editable profile, and l
   // The tag, not the name: the copy saved below starts with the same words.
   const builtinRow = rail.getByRole("button").filter({ hasText: BUILTIN }).filter({ hasText: "built-in" });
   await expect(builtinRow).toHaveCount(1);
-  await expect(builtinRow).toContainText("no Persona · Claude Code · claude-sonnet-5-5");
+  await expect(builtinRow).toContainText("no Persona · Claude Code · Sonnet (latest)");
   await expect(rail).toContainText("No profiles of your own yet. Duplicate a built-in, or choose New to author one.");
 
   await builtinRow.click();
   const shipped = page.getByRole("region", { name: `Resident profile ${BUILTIN}` });
-  await expect(shipped).toContainText("Built-in · revision 1. Updated with Mission Control.");
-  await expect(shipped).toContainText(`${BUILTIN} ships with Mission Control and is read-only.`);
+  await expect(shipped).toContainText("Built-in · revision 1.");
+  await expect(shipped).toContainText(
+    "This editor is read-only. A running resident can update its own active hours and wake cadence through mission_settings. Duplicate this profile to edit a copy.",
+  );
   await expect(shipped.getByRole("button", { name: "Save" })).toHaveCount(0);
   await expect(shipped.getByRole("button", { name: "Archive" })).toHaveCount(0);
   await expect(shipped.getByLabel("Name")).toBeDisabled();
@@ -225,7 +227,7 @@ test("an Agent Shepherd profile that predates the built-in keeps its data, and b
   // The built-in is reachable beside it, read-only.
   await builtinRow.click();
   const shipped = page.getByRole("region", { name: `Resident profile ${BUILTIN}` });
-  await expect(shipped).toContainText("Built-in · revision 1. Updated with Mission Control.");
+  await expect(shipped).toContainText("Built-in · revision 1.");
   await expect(shipped.getByLabel("Profile instructions")).toHaveValue(/## Unblock stuck work/);
   await capture(page.locator("main.residents-page"), "07-both-listed-rail");
 

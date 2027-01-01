@@ -1,13 +1,21 @@
-import { repositoryCredentialKeys, type ReviewCredentialRequest } from "./credentials.ts";
+import { repositoryCredentialKeys, ReviewCredentialMemory, type ReviewCredentialRequest } from "./credentials.ts";
+import {
+  geminiSdkCredentialDigest,
+  recordGeminiAuthFailure,
+  recordGeminiAuthVerified,
+  type GeminiAuthFailureKind,
+} from "../../llm/gemini-auth-state.ts";
+import { geminiGenAiAuth } from "../../llm/gemini-sdk.ts";
 import { ProviderFailure } from "../../llm/provider-failure.ts";
+import { LiveRunDraining } from "../../live-run.ts";
 import { FIXED_OS_EXECUTABLES } from "../../executables/catalog.ts";
 import { openRepositoryAuditJournal } from "./audit-journal.ts";
 import { mkdtemp, mkdir, writeFile, rm, symlink } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import {
-  REPOSITORY_EVIDENCE_CAPABILITY,
+  REPOSITORY_EVIDENCE_CAPABILITY, INSPECTOR_UNIT_CAPABILITY,
   PersonaWorkloadRequestSchema,
   PersonaWorkloadResultSchema,
   parseRepositoryWorkloadVerdict,
@@ -16,6 +24,8 @@ import {
   type PersonaWorkloadRequest,
   type PersonaWorkloadResult,
   type PersonaWorkloadReconciliation,
+  type WorkloadBilling,
+  type WorkloadProvider,
 } from "@shared/repository-access.ts";
 import type {
   PersonaWorkloadExecutor,
@@ -45,17 +55,21 @@ export interface LocalPersonaWorkloadExecutorOptions {
   /** Variables `nodeBinary` needs to run as Node.js, such as `ELECTRON_RUN_AS_NODE`. */
   nodeEnvironment?: Readonly<Record<string, string>>;
   gitBinary: string;
-  providerBinary: (provider: "claude" | "codex") => Promise<string>;
+  providerBinary: (
+    provider: WorkloadProvider,
+    transport?: PersonaWorkloadRequest["execution"]["transport"],
+  ) => Promise<string>;
   /** After registration the durable owner removes this home once its process group is empty. */
   ownWorkspace?: (workloadId: string, path: string) => void;
   /** Explicit provider authentication only. Never pass the daemon environment or Mission credentials. */
   providerEnvironment: (
-    provider: "claude" | "codex", privateHome: string, review?: ReviewCredentialRequest,
+    provider: WorkloadProvider, privateHome: string, review?: ReviewCredentialRequest,
   ) => Promise<Record<string, string>>;
-  providers?: Record<"claude" | "codex", RepositoryProvider>;
+  providers?: Partial<Record<WorkloadProvider, RepositoryProvider>>;
 }
 /** Unwired reference executor. Durable dispatch and reconciliation belong to Phase 3. */
 export class LocalPersonaWorkloadExecutor implements PersonaWorkloadExecutor {
+  readonly inspectorUnitCapability = INSPECTOR_UNIT_CAPABILITY;
   readonly repositoryEvidenceCapability = REPOSITORY_EVIDENCE_CAPABILITY;
   private readonly jobs = new Map<string, Job>();
   private readonly cancelled = new Map<string, number>();
@@ -174,7 +188,10 @@ export class LocalPersonaWorkloadExecutor implements PersonaWorkloadExecutor {
     let auditFailed = false;
     let usage: Record<string, number> | undefined;
     let providerRunId: string | undefined;
+    let actualModel: string | undefined;
+    let billing: WorkloadBilling | undefined;
     let providerLaunched = false;
+    let sdkCredentialDigest: string | undefined;
     let result: PersonaWorkloadResult = {
       status: "failed",
       code: "artifact_unavailable",
@@ -201,11 +218,24 @@ export class LocalPersonaWorkloadExecutor implements PersonaWorkloadExecutor {
       await mkdir(privateHome, { mode: 0o700 });
       result = { status: "failed", code: "provider_unavailable" };
       const auth = await this.options.providerEnvironment(
-        request.execution.provider, privateHome, { credentials: job.sinks?.credentials, deadline: request.deadline },
+        request.execution.provider,
+        privateHome,
+        {
+          credentials: job.sinks?.credentials,
+          signal: job.controller.signal,
+          deadline: request.deadline,
+          transport: request.execution.transport,
+        },
       );
-      const allowed = new Set(repositoryCredentialKeys(request.execution.provider));
+      const allowed = new Set(
+        repositoryCredentialKeys(request.execution.provider, request.execution.transport),
+      );
       if (Object.keys(auth).some((k) => !allowed.has(k)))
         throw Error("Unexpected provider credential family");
+      if (request.execution.provider === "gemini" && request.execution.transport === "sdk") {
+        const sdkAuth = geminiGenAiAuth(auth);
+        if (sdkAuth) sdkCredentialDigest = geminiSdkCredentialDigest(sdkAuth, auth);
+      }
       job.controller.signal.throwIfAborted();
       result = { status: "failed", code: "artifact_unavailable" };
       lease = await this.options.materializer.materialize(
@@ -237,7 +267,9 @@ export class LocalPersonaWorkloadExecutor implements PersonaWorkloadExecutor {
           budgets: request.budgets,
           auditPath,
           deadline: request.deadline,
-          ...(request.accounting.purpose === "inspector_review" ? { verifyWorktreeAbsenceByDefault: true } : {}),
+          inspectorUnit: request.inspectorUnit,
+          ...(request.accounting.purpose === "inspector_review" && !request.inspectorUnit
+            ? { verifyWorktreeAbsenceByDefault: true } : {}),
         }),
         { mode: 0o600 },
       );
@@ -259,10 +291,21 @@ export class LocalPersonaWorkloadExecutor implements PersonaWorkloadExecutor {
         await symlink(this.options.nodeBinary, join(bin, "node"));
         providerPath = bin + ":" + providerPath;
       }
+      const isGeminiHeadless =
+        request.execution.provider === "gemini" && request.execution.transport === "headless";
+      let agyGeminiDir: string | undefined;
+      if (isGeminiHeadless) {
+        agyGeminiDir = join(root, "agy-gemini-dir");
+        await mkdir(agyGeminiDir, { mode: 0o700 });
+      }
       const env = {
         ...auth,
         ...nodeEnvironment,
-        HOME: cwd,
+        // Phase 1 spike: `agy acp` 1.6.1 reads `$HOME/.gemini/antigravity-cli/antigravity-oauth-token`
+        // for Google OAuth, so headless preserves real `HOME` while isolating `--gemini-dir` inside
+        // `<workloadRoot>/agy-gemini-dir` (mode 0700).
+        HOME: isGeminiHeadless ? (process.env.HOME || homedir()) : cwd,
+        ...(agyGeminiDir ? { MISSION_AGY_GEMINI_DIR: agyGeminiDir } : {}),
         CODEX_HOME: privateHome,
         CLAUDE_CONFIG_DIR: cwd,
         PATH: providerPath,
@@ -271,11 +314,14 @@ export class LocalPersonaWorkloadExecutor implements PersonaWorkloadExecutor {
       result = { status: "failed", code: "provider_unavailable" };
       emit({ type: "persona_started" });
       providerLaunched = true;
-      const output = await (this.options.providers ?? REPOSITORY_PROVIDERS)[
-        request.execution.provider
-      ]({
+      const runProvider = this.options.providers?.[request.execution.provider]
+        ?? REPOSITORY_PROVIDERS[request.execution.provider];
+      const output = await runProvider({
         request,
-        binary: await this.options.providerBinary(request.execution.provider),
+        binary: await this.options.providerBinary(
+          request.execution.provider,
+          request.execution.transport,
+        ),
         cwd,
         env,
         mcp: {
@@ -295,7 +341,8 @@ export class LocalPersonaWorkloadExecutor implements PersonaWorkloadExecutor {
       // Before anything judges the reply: a returned response has spent its execution even if
       // its usage, audit seal or verdict is rejected below. The supervisor's sink records it
       // durably in this same tick, before the stream can carry it, so it survives the daemon.
-      const returned = stamp({ type: "persona_returned" }) as Extract<PersonaWorkloadEvent, { type: "persona_returned" }>;
+      const known = request.inspectorUnit && PersonaWorkloadResultSchema.options[0].shape.usage.safeParse(output.usage);
+      const returned = stamp({ type: "persona_returned", ...(known?.success ? { usage: known.data } : {}) }) as Extract<PersonaWorkloadEvent, { type: "persona_returned" }>;
       try {
         job.sinks?.returned?.(structuredClone(returned), structuredClone(job.events));
       } catch {
@@ -306,13 +353,15 @@ export class LocalPersonaWorkloadExecutor implements PersonaWorkloadExecutor {
         output.usage,
       );
       providerRunId = output.providerRunId;
+      actualModel = output.actualModel;
+      billing = output.billing;
       // The provider owns the MCP child and closes it before returning. Drain only complete records.
       result = { status: "failed", code: "audit_unavailable" };
       clearInterval(auditTimer);
       auditTimer = undefined;
       await journal.finish(job.controller.signal);
       result = { status: "failed", code: "invalid_verdict" };
-      const parsed = parseRepositoryWorkloadVerdict(request.accounting.purpose, output.verdict);
+      const parsed = parseRepositoryWorkloadVerdict(request, output.verdict);
       if (!parsed.success) throw parsed.error;
       const verdict = parsed.data.kind === "persona_verdict" ? parsed.data.verdict : null;
       const evidence = !verdict ? [] : verdict.verdict === "pass"
@@ -334,15 +383,26 @@ export class LocalPersonaWorkloadExecutor implements PersonaWorkloadExecutor {
         result: parsed.data,
         usage,
         ...(providerRunId ? { providerRunId } : {}),
+        ...(actualModel ? { actualModel } : {}),
+        ...(billing ? { billing } : {}),
       });
     } catch (error) {
-      if (error instanceof ProviderFailure || (result.status === "failed" && result.code === "provider_unavailable"))
+      if (error instanceof LiveRunDraining) result = { status: "failed", code: "live_run_draining" };
+      else if (error instanceof ProviderFailure || (result.status === "failed" && result.code === "provider_unavailable"))
         result = repositoryProviderError(error);
-      if (providerLaunched && result.status === "failed" && result.providerFailure === "authentication")
-        job.sinks?.credentials?.reject(result.diagnostic ?? result.code);
+      if (providerLaunched && result.status === "failed" && result.providerFailure === "authentication") {
+        const credentials = job.sinks?.credentials;
+        credentials?.reject(result.diagnostic ?? result.code);
+        if (credentials instanceof ReviewCredentialMemory && credentials.keychainRejected) delete result.diagnostic;
+      }
     } finally {
       clearTimeout(timer);
       clearInterval(auditTimer);
+      // Capture any failure telemetry before teardown (lease release, workspace removal,
+      // abort/deadline, or audit drain) can replace `result` with an infrastructure failure.
+      const priorUsage = result.status === "failed" ? result.usage : undefined;
+      const priorActualModel = result.status === "failed" ? result.actualModel : undefined;
+      const priorBilling = result.status === "failed" ? result.billing : undefined;
       await journal?.drain().catch(() => {
         auditFailed = true;
       });
@@ -373,7 +433,43 @@ export class LocalPersonaWorkloadExecutor implements PersonaWorkloadExecutor {
         };
       }
       if (auditFailed) result = { status: "failed", code: "audit_unavailable" };
-      if (result.status === "failed" && usage) result = { ...result, usage, ...(providerRunId ? { providerRunId } : {}) };
+      const finalUsage = usage ?? priorUsage;
+      const finalActualModel = actualModel ?? priorActualModel;
+      const finalBilling = billing ?? priorBilling;
+      if (result.status === "failed" && (finalUsage || finalActualModel || finalBilling)) {
+        result = {
+          ...result,
+          ...(finalUsage ? { usage: finalUsage } : {}),
+          ...(providerRunId ? { providerRunId } : {}),
+          ...(finalActualModel ? { actualModel: finalActualModel } : {}),
+          ...(finalBilling ? { billing: finalBilling } : {}),
+        };
+      }
+      if (
+        request.execution.provider === "gemini" &&
+        request.execution.transport === "sdk" &&
+        providerLaunched &&
+        sdkCredentialDigest
+      ) {
+        if (result.status === "completed") {
+          recordGeminiAuthVerified("sdk", sdkCredentialDigest);
+        } else if (result.status === "failed" && result.providerFailure === "authentication") {
+          recordGeminiAuthFailure("sdk", "authentication", result.diagnostic ?? result.code, sdkCredentialDigest);
+        }
+      }
+      if (
+        request.execution.provider === "gemini" &&
+        request.execution.transport === "headless" &&
+        providerLaunched
+      ) {
+        if (result.status === "completed") {
+          recordGeminiAuthVerified("headless");
+        } else if (result.status === "failed" && result.providerFailure === "authentication") {
+          const diagnostic = result.diagnostic ?? result.code;
+          const kind: GeminiAuthFailureKind = result.providerAuthFailure ?? "signed-out";
+          recordGeminiAuthFailure("headless", kind, diagnostic);
+        }
+      }
       emit({ type: "terminal", capability: request.requiredCapability, result });
       job.terminal = true;
     }

@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { FEATURE_FLAGS_DEFAULTS, resolveFeatureFlag } from "../src/shared/feature-flags.ts";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { LlmSettingsPanel } from "../src/web/components/LlmSettingsPanel.tsx";
@@ -115,7 +116,7 @@ const INSPECTOR: InspectorState = {
   error: null,
 };
 
-const defaultJobs = liveLlmJobIds(() => false);
+const defaultJobs = liveLlmJobIds(flag => resolveFeatureFlag(flag, FEATURE_FLAGS_DEFAULTS));
 
 function render(over: Partial<LlmState> = {}, harnessesOver: Partial<HarnessesState> = {}): string {
   const state: LlmState = {
@@ -183,14 +184,14 @@ test("every blurb is still PRINTED, once per row, not left to a tooltip", () => 
   );
 });
 
-test("every background job gets its own PROVIDER control, named for the job", () => {
-  // The whole point of the phase: five jobs, five providers. A default selector with five
-  // model boxes under it renders almost identically and does not customize any one job.
+test("every background job gets its own PROVIDER and MODEL control, named for the job", () => {
   const html = decoded(render());
   for (const job of defaultJobs) {
-    assert.ok(
+    // An original-provider job runs on each conversation's own provider, so it offers no pick.
+    assert.equal(
       html.includes(`aria-label="${LLM_JOB_SPECS[job].label} provider"`),
-      `${job} has no provider of its own`,
+      !LLM_JOB_SPECS[job].originalProviderOnly,
+      `${job}: a provider control exactly when the job can pick one`,
     );
     assert.ok(
       html.includes(`aria-label="${LLM_JOB_SPECS[job].label} model"`),
@@ -206,7 +207,7 @@ test("an inheriting row says WHAT it inherits, not just that it inherits", () =>
 });
 
 test("a job pinned to its own provider shows that provider selected, and its neighbours do not", () => {
-  const html = render({
+  const html = decoded(render({
     config: { ...CONFIG, runners: { goal: "codex" } },
     status: status({
       jobRunners: {
@@ -214,12 +215,12 @@ test("a job pinned to its own provider shows that provider selected, and its nei
         goal: { id: "codex", source: "config", unknown: null },
       },
     }),
-  });
+  }));
   const goal = sliceSelect(html, "Goal provider");
   assert.match(goal, /<option value="codex" selected="">/, "the Goal row must show its own pick");
-  // The other four are untouched by a write that named one job - the failure that made the
+  // The other rows are untouched by a write that named one job - the failure that made the
   // old blanket clear-on-change unusable, asserted from the panel this time.
-  for (const job of defaultJobs.filter((j) => j !== "goal")) {
+  for (const job of defaultJobs.filter((j) => j !== "goal" && !LLM_JOB_SPECS[j].originalProviderOnly)) {
     const at = html.indexOf(`aria-label="${LLM_JOB_SPECS[job].label} provider"`);
     assert.ok(at > 0, `${job} lost its provider control`);
   }

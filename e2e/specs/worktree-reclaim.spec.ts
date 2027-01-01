@@ -26,10 +26,9 @@ import { mkSession } from "../../test/helpers/session-fixture.ts";
  * tree holding work for its 30-day window, listed in Storage only. The task, its native slot,
  * the uncommitted file, the Kill and the restart are all real, through the fake agents.
  *
- * Recover: a slot quarantined by a stale `index.lock` reaches Storage as a problem whose link
- * lands on that slot's card, and the card's Recover runs through the preview the daemon builds
- * (naming the lock and the work it discards) to a real reset on disk, after which the slot
- * reads available and the problem is gone. An ignored file the remote default keeps ignored and
+ * Recover: a slot quarantined by a stale `index.lock` shows as quarantined on its card, and the
+ * card's Recover runs through the preview the daemon builds (naming the lock and the work it
+ * discards) to a real reset on disk, after which the slot reads available. An ignored file the remote default keeps ignored and
  * untracked is not work: a slot holding only a warm install recovers without acknowledgement,
  * and one the default would overwrite is named by its path.
  *
@@ -65,7 +64,7 @@ import { mkSession } from "../../test/helpers/session-fixture.ts";
  *
  * Unowned trees: a folder under `worktrees/` that no task, check or slot names has no slot card,
  * so its fixes live in Worktrees > Unowned trees. A process holding one is reported and killed
- * from its row; the sweep then keeps the folder for its work, and Discard and remove previews the
+ * from its row; the inventory then keeps the folder for its work, and Discard and remove previews the
  * path and the work before it deletes the folder for real. Removing a folder takes the delete
  * rule, so an ignored regenerable directory such as `node_modules/` is never work there.
  */
@@ -317,7 +316,7 @@ function indexLockOf(slotPath: string): string {
   return join(resolve(slotPath, gitDirectory), "index.lock");
 }
 
-test("a Storage problem link opens the quarantined slot, whose Recover previews and resets it", async ({
+test("a quarantined slot's Recover previews and resets it from its card", async ({
   dashboard,
   daemon,
 }) => {
@@ -335,7 +334,7 @@ test("a Storage problem link opens the quarantined slot, whose Recover previews 
 
   // Then the audited incident: a Git command died holding `index.lock`, and the next reset
   // was refused with Git's own text. The lock is planted for real; the refusal is recorded
-  // exactly as the manager records it, at a fixed entry time the problem id is built from.
+  // exactly as the manager records it, at a fixed entry time.
   const lock = indexLockOf(lease.path);
   writeFileSync(lock, "");
   const scratch = join(lease.path, "scratch-notes.md");
@@ -356,21 +355,9 @@ test("a Storage problem link opens the quarantined slot, whose Recover previews 
     expect(Number(changed.changes)).toBe(1);
   });
 
-  await dashboard.goto(`${daemon.baseURL}/#/settings/storage`);
-  // The dashboard banner raised by this problem, read from the `storage_health` stream.
-  const banner = dashboard.getByRole("status", { name: "Storage warning" })
-    .filter({ hasText: "is quarantined: a stale index.lock blocked its reset" });
-  await expect(banner).toBeVisible();
-  const problems = dashboard.getByRole("list", { name: "Storage problems" });
-  const problem = problems.getByRole("listitem").filter({ hasText: "Quarantined slot" });
-  await expect(problem).toContainText("is quarantined: a stale index.lock blocked its reset");
-  await shoot(dashboard, "01-storage-quarantined-slot");
-  await problem.getByRole("button", { name: "Open slot" }).click();
-
-  await expect(dashboard.getByRole("tab", { name: "Worktrees" })).toHaveAttribute("aria-selected", "true");
+  await dashboard.goto(`${daemon.baseURL}/#/settings/worktrees`);
   const slot = dashboard.locator(".wt-slot", { hasText: lease.path });
   await expect(slot.getByText("quarantined", { exact: true })).toBeVisible();
-  await expect(slot).toBeInViewport();
   await shoot(dashboard, "02-slot-card-recover");
   await slot.getByRole("button", { name: "Recover", exact: true }).click();
 
@@ -400,15 +387,7 @@ test("a Storage problem link opens the quarantined slot, whose Recover previews 
   await expect(slot.getByRole("button", { name: "Recover", exact: true })).toHaveCount(0);
   expect(existsSync(scratch)).toBe(false);
   expect(execFileSync("git", ["-C", lease.path, "status", "--porcelain"]).toString()).toBe("");
-  // Still on Worktrees, before Storage reads the aggregate itself: the recovery's own
-  // `storage_health` event is what clears the banner.
-  await expect(banner).toHaveCount(0);
   await shoot(dashboard, "04-slot-recovered");
-
-  await dashboard.getByRole("tab", { name: "Storage" }).click();
-  await expect(dashboard.getByText("No storage problems.")).toBeVisible();
-  await expect(banner).toHaveCount(0);
-  await shoot(dashboard, "05-storage-cleared");
 });
 
 test("Repair runs Git's own fix from the slot card through its preview, and a slot holding work stays quarantined for Recover", async ({
@@ -1495,7 +1474,7 @@ async function connectSnapshot(daemon: DaemonHandle): Promise<Record<string, unk
 }
 
 /**
- * A real unowned tree needs a restart for its sweep, and a restart ends the session this needs
+ * A real unowned tree needs a restart for its inspection, and a restart ends the session this needs
  * alive inside it, so the row comes from a fixture snapshot. Two sessions, with the other one
  * selected first, so only the row's own session id can bring this one up.
  */
@@ -1541,10 +1520,10 @@ test("an unowned tree: Kill its process from its row, then Discard and remove it
   dashboard,
   daemon,
 }) => {
-  // Two sweeps, a kill, a restart and a real `git worktree remove`.
+  // Two inspections, a kill, a restart and a real `git worktree remove`.
   test.setTimeout(180_000);
   // An overflow tree a crash left behind: a real worktree of the seeded repository, holding work
-  // no row names, and older than the sweep's 30-minute creation grace.
+  // no row names, and older than the inventory's 30-minute creation grace.
   const tree = join(daemon.home, "worktrees", "left-behind");
   mkdirSync(join(daemon.home, "worktrees"), { recursive: true });
   execFileSync("git", ["-C", daemon.repo, "worktree", "add", "-q", "-b", "harness/left-behind", tree]);
@@ -1561,8 +1540,8 @@ test("an unowned tree: Kill its process from its row, then Discard and remove it
   holder.once("exit", () => { holder = null; });
 
   try {
-    // The startup sweep finds the folder occupied and leaves it; the scan after it reports the
-    // process. The fixture switches maintenance off, which skips the startup sweep too, so this
+    // The startup inspection finds the folder occupied and leaves it; the scan after it reports the
+    // process. The fixture switches maintenance off, which skips the startup inspection too, so this
     // daemon comes back with an hour's interval: the startup pass runs, and no other does here.
     await daemon.crash();
     await daemon.restart({ MISSION_WORKTREE_SWEEP_MS: String(60 * 60_000) });
@@ -1590,21 +1569,19 @@ test("an unowned tree: Kill its process from its row, then Discard and remove it
     await expect(confirm).toHaveCount(0);
     await expect.poll(() => alive(pid)).toBe(false);
 
-    // The kill sweeps the folder again: free of its process, it is kept for its work.
+    // The kill inspects the folder again: free of its process, it is kept for its work.
     const discard = row.getByRole("button", { name: "Discard and remove" });
     await expect(discard).toBeVisible({ timeout: 30_000 });
     await expect(orphans).toHaveCount(0);
-    await expect(row).toContainText(`Unowned tree ${tree} was kept: checkout has uncommitted, untracked or ignored work`);
-
-    // Storage lists it too, raising the banner, and its link lands on the same row.
-    await dashboard.getByRole("tab", { name: "Storage" }).click();
-    const keptProblem = problems.getByRole("listitem").filter({ hasText: "Dirty unowned tree" });
-    await expect(keptProblem).toContainText(tree);
-    await expect(dashboard.getByRole("status", { name: "Storage warning" })).toBeVisible();
-    await shoot(dashboard, "09-dirty-unowned-tree-problem");
-    await keptProblem.getByRole("button", { name: "Open tree" }).click();
-    await expect(row).toBeInViewport();
+    await expect(row).toContainText("Kept: checkout has uncommitted, untracked or ignored work");
     await shoot(dashboard, "10-unowned-row-kept");
+
+    // Storage no longer lists a kept tree: with its process gone it has no problems and no banner.
+    await dashboard.getByRole("tab", { name: "Storage" }).click();
+    await expect(dashboard.getByText("No storage problems.")).toBeVisible();
+    await expect(dashboard.getByRole("status", { name: "Storage warning" })).toHaveCount(0);
+    await dashboard.getByRole("tab", { name: "Worktrees" }).click();
+    await expect(row).toBeVisible();
 
     // The preview names the path and the work it discards.
     await discard.click();
@@ -1622,7 +1599,7 @@ test("an unowned tree: Kill its process from its row, then Discard and remove it
     await expect(row).toBeVisible();
     expect(existsSync(draft)).toBe(true);
 
-    // Confirm removes the folder, and the row and the problem leave with the next storage_health event.
+    // Confirm removes the folder, and the row leaves with the next worktrees_changed event.
     await discard.click();
     await preview.getByLabel(/I understand: Uncommitted, untracked, unpushed or ignored work will be discarded/).check();
     await preview.getByRole("button", { name: "Execute" }).click();
@@ -1631,9 +1608,6 @@ test("an unowned tree: Kill its process from its row, then Discard and remove it
     await expect(row).toHaveCount(0);
     await expect(dashboard.getByText("No unowned trees.", { exact: false })).toBeVisible();
     await shoot(dashboard, "12-unowned-tree-removed");
-    await dashboard.getByRole("tab", { name: "Storage" }).click();
-    await expect(dashboard.getByText("No storage problems.")).toBeVisible();
-    await expect(dashboard.getByRole("status", { name: "Storage warning" })).toHaveCount(0);
   } finally {
     holder?.kill("SIGKILL");
   }
@@ -1643,7 +1617,7 @@ test("an unowned tree's discard preview treats a regenerable directory as regene
   dashboard,
   daemon,
 }) => {
-  // A restart and a real sweep of the tree.
+  // A restart and a real inspection of the tree.
   test.setTimeout(120_000);
   const commonDirectory = realpathSync(execFileSync(
     "git", ["-C", daemon.repo, "rev-parse", "--path-format=absolute", "--git-common-dir"], { encoding: "utf8" },
@@ -1665,14 +1639,14 @@ test("an unowned tree's discard preview treats a regenerable directory as regene
   utimesSync(tree, hoursAgo, hoursAgo);
   utimesSync(join(tree, ".git"), hoursAgo, hoursAgo);
 
-  // The fixture switches maintenance off, which skips the startup sweep too, so this daemon
+  // The fixture switches maintenance off, which skips the startup inspection too, so this daemon
   // comes back with an hour's interval: the startup pass runs, and no other does here.
   await daemon.crash();
   await daemon.restart({ MISSION_WORKTREE_SWEEP_MS: String(60 * 60_000) });
   await dashboard.goto(`${daemon.baseURL}/#/settings/worktrees`);
   const row = dashboard.getByRole("article", { name: `Unowned tree ${tree}` });
   // Kept for the commit alone: the installed dependencies are not the work that kept it.
-  await expect(row).toContainText(`Unowned tree ${tree} was kept: checkout has unpublished commits`, { timeout: 60_000 });
+  await expect(row).toContainText("Kept: checkout has unpublished commits", { timeout: 60_000 });
 
   await row.getByRole("button", { name: "Discard and remove" }).click();
   const preview = dashboard.getByRole("dialog", { name: "removeUnowned worktree preview" });

@@ -15,7 +15,7 @@
 // oxlint-disable-next-line no-restricted-imports -- Native harness provisioning shared with hook and install entry points.
 import { createHash, randomBytes } from "node:crypto";
 // oxlint-disable-next-line no-restricted-imports -- Native harness provisioning shared with hook and install entry points.
-import { readFileSync, existsSync, lstatSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { readFileSync, existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
 // oxlint-disable-next-line no-restricted-imports -- Native harness provisioning shared with hook and install entry points.
 import { homedir, tmpdir } from "node:os";
 // oxlint-disable-next-line no-restricted-imports -- Native harness provisioning shared with hook and install entry points.
@@ -90,6 +90,25 @@ export function resolveStateDir(env, home) {
   return join(home, STATE_DIRS[0]);
 }
 
+/**
+ * Persistent per-daemon runtime scratch under the daemon's state directory, outside the
+ * OS temp directory so macOS `dirhelper` (3-day cleanup) never deletes active session
+ * credentials, wrappers, or resume leases.
+ */
+export function runtimeDir(home = stateDir()) {
+  return join(home, "runtime");
+}
+
+/** Where active launches keep their private `session-*` homes. */
+export function agentStateRoot(home = stateDir()) {
+  return join(runtimeDir(home), "agent-state");
+}
+
+/** Previous temp-dir location for `session-*` homes, retained for upgrade recognition and cleanup. */
+export function legacyAgentStateRoot() {
+  return join(tmpdir(), "mission-control-agent-state");
+}
+
 /** Public TLS identity published by the daemon that owns this state home and API port. */
 export function desktopVoiceEndpointPath(home = stateDir(), port = PORT) {
   return join(home, `desktop-voice-${port}.json`);
@@ -150,19 +169,54 @@ export function readToken() {
   }
 }
 
-/** Read a client credential supplied directly to an isolated child, then the normal file. */
-export function readClientToken() {
-  const supplied = process.env[MISSION_API_TOKEN_ENV]?.trim();
-  if (supplied) return supplied;
-  const suppliedFile = process.env[MISSION_API_TOKEN_FILE_ENV]?.trim();
+/**
+ * Resolve the client credential with an explicit error when an isolated launch's supplied
+ * token file (`MISSION_API_TOKEN_FILE`) is missing, unreadable, or empty.
+ */
+export function resolveClientToken(env = process.env) {
+  const supplied = env[MISSION_API_TOKEN_ENV]?.trim();
+  if (supplied) return { ok: true, token: supplied, source: "env" };
+  const suppliedFile = env[MISSION_API_TOKEN_FILE_ENV]?.trim();
   if (suppliedFile) {
     try {
-      return readFileSync(suppliedFile, "utf8").trim();
-    } catch {
-      return "";
+      const token = readFileSync(suppliedFile, "utf8").trim();
+      if (!token) {
+        return {
+          ok: false,
+          token: "",
+          source: "file",
+          path: suppliedFile,
+          code: "EMPTY",
+          message: `Mission Control cannot authenticate: session token file is empty (${suppliedFile}).`,
+        };
+      }
+      return { ok: true, token, source: "file", path: suppliedFile };
+    } catch (error) {
+      const code =
+        error && typeof error === "object" && "code" in error && typeof error.code === "string"
+          ? error.code
+          : "ERR";
+      const detail =
+        code === "ENOENT"
+          ? `session token file is missing (${suppliedFile}). Mission Control restores missing token files automatically for live sessions; retry shortly, or restart the session or Mission Control if this persists.`
+          : `session token file could not be read (${suppliedFile}: ${code}).`;
+      return {
+        ok: false,
+        token: "",
+        source: "file",
+        path: suppliedFile,
+        code,
+        message: `Mission Control cannot authenticate: ${detail}`,
+      };
     }
   }
-  return readToken();
+  return { ok: true, token: readToken(), source: "state" };
+}
+
+/** Read a client credential supplied directly to an isolated child, then the normal file. */
+export function readClientToken() {
+  const resolved = resolveClientToken();
+  return resolved.ok ? resolved.token : "";
 }
 
 /**
@@ -207,119 +261,6 @@ export const MISSION_PI_DISPATCH_INSTRUCTIONS_ENV = "MISSION_PI_DISPATCH_INSTRUC
 export const MISSION_AGENT_SESSION_ID_ENV = "MISSION_AGENT_SESSION_ID";
 
 /**
- * The base the daemon resolved for its private agent runtime roots. The daemon sets it in
- * every launch env and in the env of the MCP config it hands an agent, so a child never
- * re-derives a different root from its own environment.
- */
-export const AGENT_RUNTIME_DIR_ENV = "MISSION_AGENT_RUNTIME_DIR";
-
-/** Disposable agent state homes, including each terminal launch wrapper. */
-export const AGENT_STATE_ROOT = "mission-control-agent-state";
-
-/** Scout capability files an MCP child reads at call time. */
-export const AGENT_CAPABILITIES_ROOT = "mission-control-agent-capabilities";
-
-/** The base and, when it came from there, the `$XDG_RUNTIME_DIR` it sits in. */
-function resolveAgentRuntimeBase(env, platform) {
-  const override = env[AGENT_RUNTIME_DIR_ENV]?.trim();
-  if (override) return { base: resolve(override), xdg: null };
-  const runtime = platform === "linux" ? env.XDG_RUNTIME_DIR?.trim() : undefined;
-  if (runtime) return { base: join(runtime, "mission-control"), xdg: runtime };
-  return { base: tmpdir(), xdg: null };
-}
-
-/**
- * Where the private agent runtime roots live: the daemon's override, then on Linux the
- * per-user `$XDG_RUNTIME_DIR/mission-control` instead of the shared, aged-out `/tmp`, then the
- * temp dir. macOS's temp dir is already per-user, so macOS resolves exactly as before.
- *
- * `$XDG_RUNTIME_DIR` has its own lifetime: logind removes it when the user's last login
- * session ends, unless lingering is enabled, and only logind can create it again.
- */
-export function agentRuntimeBase(env = process.env, platform = process.platform) {
-  return resolveAgentRuntimeBase(env, platform).base;
-}
-
-/** A private agent runtime root that cannot be used; `path` names the root. */
-export class AgentRuntimeRootError extends Error {
-  constructor(message, path) {
-    super(message);
-    this.name = new.target.name;
-    this.path = path;
-  }
-}
-
-/** A private root that another user could have planted or can read. */
-export class AgentRuntimeRootRefusedError extends AgentRuntimeRootError {
-  constructor(path, info) {
-    const mode = (info.mode & 0o7777).toString(8).padStart(4, "0");
-    const kind = info.isSymbolicLink() ? "a symlink " : info.isDirectory() ? "" : "not a directory, ";
-    super(`Mission Control refused ${path}: ${kind}owned by uid ${info.uid} with mode ${mode}; remove it and retry`, path);
-  }
-}
-
-/** Throw unless `path` is a real directory owned by this uid with no group or other bits. */
-export function assertPrivateAgentRuntimeRoot(path) {
-  const info = lstatSync(path);
-  if (!info.isDirectory() || info.uid !== process.getuid?.() || (info.mode & 0o077) !== 0) {
-    throw new AgentRuntimeRootRefusedError(path, info);
-  }
-}
-
-/**
- * The one resolver for a private agent runtime root, shared by the daemon and its children.
- *
- * A writer passes `create` so the check runs after the directory exists, closing the window in
- * which another user could plant it. A reader gets the path of a root that does not exist yet,
- * which holds nothing to read. An existing root that fails the ownership check is refused, and
- * never replaced by another directory, so a planted root cannot steer the choice.
- */
-export function agentRuntimeRoot(name, { create = false } = {}) {
-  const { base, xdg } = resolveAgentRuntimeBase(process.env, process.platform);
-  const root = join(base, name);
-  if (create) {
-    // Never create `$XDG_RUNTIME_DIR` itself: it is logind's, and missing means the user's
-    // last login session ended without lingering, not that it was never made.
-    if (xdg && !existsSync(xdg)) {
-      throw new AgentRuntimeRootError(
-        `Mission Control cannot create ${root}: XDG_RUNTIME_DIR (${xdg}) does not exist. `
-          + "logind removes it when your last login session ends; run `loginctl enable-linger` "
-          + `so it persists, or set ${AGENT_RUNTIME_DIR_ENV} to a private directory, then restart Mission Control`,
-        root,
-      );
-    }
-    try {
-      mkdirSync(root, { recursive: true, mode: 0o700 });
-    } catch (error) {
-      throw new AgentRuntimeRootError(`Mission Control cannot create ${root}: ${error?.message ?? String(error)}`, root);
-    }
-  }
-  try {
-    assertPrivateAgentRuntimeRoot(root);
-  } catch (error) {
-    if (create || error?.code !== "ENOENT") throw error;
-  }
-  return root;
-}
-
-/**
- * On Linux, the temp-dir root a daemon from before `$XDG_RUNTIME_DIR` used, while it exists
- * and passes the ownership check, so an in-flight child keeps working across the upgrade.
- * Null everywhere else, including when it is the current root.
- */
-export function legacyAgentRuntimeRoot(name, platform = process.platform) {
-  if (platform !== "linux") return null;
-  const legacy = join(tmpdir(), name);
-  if (legacy === join(agentRuntimeBase(), name)) return null;
-  try {
-    assertPrivateAgentRuntimeRoot(legacy);
-    return legacy;
-  } catch {
-    return null;
-  }
-}
-
-/**
  * Where the daemon leaves the opaque credential for the one checkout an MCP process is in.
  *
  * The digest is a filename, never authentication. It keeps an absolute checkout path out of
@@ -330,16 +271,32 @@ export function scoutSubmissionCredentialPath(cwd) {
   return join(stateDir(), "scout-submission-credentials", key);
 }
 
+/** Capabilities root passed to isolated children whose `MISSION_HOME` is a private `session-*` dir. */
+export const AGENT_CAPABILITIES_DIR_ENV = "MISSION_AGENT_CAPABILITIES_DIR";
+
+/** Daemon-owned agent capabilities directory under the daemon's state home (never reads the child env override). */
+export function daemonAgentCapabilitiesRoot(home = stateDir()) {
+  return join(runtimeDir(home), "agent-capabilities");
+}
+
+/** Client-side agent capabilities root: explicit launch override for isolated children, else state home. */
+export function clientAgentCapabilitiesRoot() {
+  const supplied = process.env[AGENT_CAPABILITIES_DIR_ENV]?.trim();
+  if (supplied) return supplied;
+  return daemonAgentCapabilitiesRoot();
+}
+
 /**
- * State-independent capability path handed to isolated MCP children.
+ * Capability path handed to isolated MCP children, stored under `<state>/runtime/agent-capabilities`
+ * so OS temp cleanup never deletes credentials of long-running sessions.
  *
  * A running MCP child can outlive several task assignments. The daemon replaces this file
- * at each assignment so the child reads the current credential without learning the
- * operator's state directory or inheriting any of its home overrides.
+ * at each assignment so the child reads the current credential without touching the daemon's
+ * database or state files directly.
  */
-export function isolatedScoutSubmissionCredentialPath(cwd) {
+export function isolatedScoutSubmissionCredentialPath(cwd, home = stateDir()) {
   const key = createHash("sha256").update(resolve(cwd)).digest("hex");
-  return join(agentRuntimeRoot(AGENT_CAPABILITIES_ROOT), key);
+  return join(daemonAgentCapabilitiesRoot(home), key);
 }
 
 /** Read this checkout's daemon-issued credential, or "" when none was provisioned. */
@@ -361,14 +318,25 @@ export function readScoutSubmissionCredential(cwd) {
   }
 }
 
-/** Session capabilities live outside the isolated child state home, namespaced by daemon port. */
-export function sessionScoutCredentialDirectory(capabilitiesRoot = agentRuntimeRoot(AGENT_CAPABILITIES_ROOT)) {
-  return join(capabilitiesRoot, `scouts-${PORT}`);
+/** Session capabilities live under `<state>/runtime/agent-capabilities`, namespaced by daemon port. */
+export function sessionScoutCredentialDirectory(home) {
+  const root = home === undefined ? clientAgentCapabilitiesRoot() : daemonAgentCapabilitiesRoot(home);
+  return join(root, `scouts-${PORT}`);
 }
 
-export function sessionScoutCredentialPath(identity) {
+/** Previous temp-dir location for session capabilities, kept so pre-upgrade MCP processes keep working. */
+export function legacySessionScoutCredentialDirectory() {
+  return join(tmpdir(), "mission-control-agent-capabilities", `scouts-${PORT}`);
+}
+
+export function sessionScoutCredentialPath(identity, home) {
   const key = createHash("sha256").update(identity).digest("hex");
-  return join(sessionScoutCredentialDirectory(), key);
+  return join(sessionScoutCredentialDirectory(home), key);
+}
+
+export function legacySessionScoutCredentialPath(identity) {
+  const key = createHash("sha256").update(identity).digest("hex");
+  return join(legacySessionScoutCredentialDirectory(), key);
 }
 
 /** OS parent identity or a private SDK launch locator; public session ids grant nothing. */
@@ -378,16 +346,32 @@ export function readSessionScoutSubmissionCredential(_cwd) {
   const identity = locator ? `session:${locator}` : `pid:${process.ppid}`;
   try {
     return readFileSync(sessionScoutCredentialPath(identity), "utf8").trim();
-  } catch { return ""; /* The Registry may not have observed the process yet. */ }
+  } catch {
+    // A pre-upgrade launch whose MCP child restarted keeps its old MISSION_HOME without
+    // MISSION_AGENT_CAPABILITIES_DIR, so fall back to the legacy temp capability path.
+    if (!process.env[AGENT_CAPABILITIES_DIR_ENV]?.trim()) {
+      try {
+        return readFileSync(legacySessionScoutCredentialPath(identity), "utf8").trim();
+      } catch { /* The Registry may not have observed the process yet. */ }
+    }
+    return ""; /* The Registry may not have observed the process yet. */
+  }
 }
 
 /**
  * Capture the terminal env the daemon uses to bind an event to a discovered
- * session (tmux/wezterm pane ids). Values are `undefined` when unset so they
- * drop out of JSON rather than serializing as empty strings.
+ * session (tmux/wezterm pane ids, then the pid it started from for hosts with no pane
+ * env). Values are `undefined` when unset so they drop out of JSON rather than
+ * serializing as empty strings.
+ *
+ * `agentPid` is only where the walk to the agent starts: the hook's parent, or this process
+ * for a caller running inside the agent (`inProcess`, the Pi extension). The ancestry is
+ * resolved by the daemon, and only when no pane key or conversation id already identified the
+ * session, so a one-shot hook never waits on a process-table read.
  */
-export function captureTerminalEnv() {
+export function captureTerminalEnv({ inProcess = false } = {}) {
   return {
+    agentPid: inProcess ? process.pid : process.ppid,
     tmuxPane: process.env.TMUX_PANE || undefined,
     weztermPane: process.env.WEZTERM_PANE || undefined,
     itermSession: process.env.ITERM_SESSION_ID || undefined,

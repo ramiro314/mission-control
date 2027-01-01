@@ -11,10 +11,11 @@ import type { DaemonHandle } from "../fixtures/daemon.ts";
  * Foreman drafts answers onto a plan-decisions form, and only the human sends them.
  *
  * In a session Foreman is invited into, its note for a `plan-decisions` review may carry a
- * draft: changed selections and a suggestion in "Other". The form opens on that draft, says
- * it is Foreman's, and offers a one-click revert to the agent's recommendation. Submitting
- * with Foreman's Other text still in place marks it "Foreman draft, accepted" in the answer
- * the agent reads and in the conversation record.
+ * draft: changed selections and its own words in the question's text box. The form opens on
+ * that draft, says it is Foreman's, and offers a one-click revert to the agent's
+ * recommendation. Submitting with Foreman's text still in place marks it "Foreman draft,
+ * accepted" in the answer the agent reads and in the conversation record. Beside a pick the
+ * text is context for it, so a plan-decisions form sends it as the note.
  *
  * The note is SEEDED through `PUT /api/sessions/:id/note`, the route the worker's `putNote`
  * uses, rather than produced by a real Foreman pass - that would spend a model call. The
@@ -51,6 +52,11 @@ const DRAFT = [
   { decisionId: "store", selected: ["redis"], other: null },
   { decisionId: "providers", selected: ["google"], other: FOREMAN_OTHER },
 ];
+
+/** The providers question's text box: context for its pick, which it always has here. */
+function providersBox(modal: Locator): Locator {
+  return modal.getByRole("textbox", { name: "Optional context: Which providers ship first?" });
+}
 
 async function shoot(page: Page, name: string, target: Locator): Promise<void> {
   if (!process.env.MC_E2E_EVIDENCE) return;
@@ -178,20 +184,20 @@ test("Foreman's draft is shown on the form and reverts to the agent's recommenda
   await setup(dashboard, daemon);
   const modal = await openReview(dashboard);
 
-  // The draft, named as Foreman's: its selections and its Other text, not the preselection.
+  // The draft, named as Foreman's: its selections and its text, not the preselection.
   const banner = modal.getByRole("status", { name: "Foreman's draft" });
   await expect(banner).toBeVisible();
   await expect(modal.getByRole("radio", { name: /Use Redis/ })).toBeChecked();
   await expect(modal.getByRole("radio", { name: /Postgres table/ })).not.toBeChecked();
-  const other = modal.getByPlaceholder("Other…");
+  const other = providersBox(modal);
   await expect(other).toHaveValue(FOREMAN_OTHER);
   await expect(modal.locator(".decision-other-draft")).toHaveText("◆ Foreman's draft");
-  await expect(modal.getByText(`Selected: Use Redis · Google, Other: ${FOREMAN_OTHER} (Foreman's draft)`)).toBeVisible();
+  await expect(modal.getByText(`Selected: Use Redis · Google, Note: ${FOREMAN_OTHER} (Foreman's draft)`)).toBeVisible();
   // A draft is never sent by itself: the form is still waiting on Submit.
   await expect(modal.getByRole("button", { name: "Submit" })).toBeEnabled();
   await shoot(dashboard, "draft-on-the-form", modal);
 
-  // One click back to the agent's recommendation, and Foreman's Other text is gone.
+  // One click back to the agent's recommendation, and Foreman's text is gone.
   await banner.getByRole("button", { name: "Revert to recommendation" }).click();
   await expect(banner).toHaveCount(0);
   await expect(modal.getByRole("radio", { name: /Postgres table/ })).toBeChecked();
@@ -203,13 +209,13 @@ test("Foreman's draft is shown on the form and reverts to the agent's recommenda
   await shoot(dashboard, "draft-reverted", modal);
 });
 
-test("submitting Foreman's Other text marks it as an accepted Foreman draft", async ({
+test("submitting Foreman's text marks it as an accepted Foreman draft", async ({
   dashboard,
   daemon,
 }) => {
   const { reviewId } = await setup(dashboard, daemon);
   const modal = await openReview(dashboard);
-  await expect(modal.getByPlaceholder("Other…")).toHaveValue(FOREMAN_OTHER);
+  await expect(providersBox(modal)).toHaveValue(FOREMAN_OTHER);
   await modal.getByRole("button", { name: "Submit" }).click();
   await expect(modal).toBeHidden();
 
@@ -218,31 +224,31 @@ test("submitting Foreman's Other text marks it as an accepted Foreman draft", as
   expect(review.status).toBe("answered");
   expect(review.selections).toEqual([
     { decisionId: "store", selected: ["redis"], other: null },
-    { decisionId: "providers", selected: ["google"], other: FOREMAN_OTHER, foremanDraftAccepted: true },
+    { decisionId: "providers", selected: ["google"], other: null, note: FOREMAN_OTHER, foremanDraftAccepted: true },
   ]);
   expect(review.response).toBe(
     "Plan decisions submitted:\n\n" +
       "• Where should sessions live?\n  → Use Redis\n\n" +
-      `• Which providers ship first?\n  → Google\n  Other: ${FOREMAN_OTHER} (Foreman draft, accepted)`,
+      `• Which providers ship first?\n  → Google\n  Note: ${FOREMAN_OTHER} (Foreman draft, accepted)`,
   );
 
   // And the conversation's record of your answer.
   const record = dashboard.locator(".console-detail .review-answer");
-  await expect(record.locator(".review-answer-other")).toContainText(FOREMAN_OTHER);
+  await expect(record.locator(".review-answer-note")).toContainText(FOREMAN_OTHER);
   await expect(record.locator(".review-answer-foreman-draft")).toHaveText("Foreman draft, accepted");
   await shoot(dashboard, "accepted-in-the-record", record);
 });
 
-test("editing Foreman's Other text makes it yours, with no Foreman mark", async ({ dashboard, daemon }) => {
+test("editing Foreman's text makes it yours, with no Foreman mark", async ({ dashboard, daemon }) => {
   const { reviewId } = await setup(dashboard, daemon);
   const modal = await openReview(dashboard);
-  await modal.getByPlaceholder("Other…").fill("Okta via OIDC");
+  await providersBox(modal).fill("Okta via OIDC");
   await expect(modal.locator(".decision-other-draft")).toHaveCount(0);
   await modal.getByRole("button", { name: "Submit" }).click();
   await expect(modal).toBeHidden();
 
   const review = await answerFor(daemon, reviewId);
-  expect(review.response).toContain("Other: Okta via OIDC");
+  expect(review.response).toContain("Note: Okta via OIDC");
   expect(review.response).not.toContain("Foreman draft, accepted");
 });
 
@@ -258,7 +264,7 @@ test("a withdrawn invite takes the draft off the form", async ({ dashboard, daem
   const modal = await openReview(dashboard);
   await expect(modal.getByRole("status", { name: "Foreman's draft" })).toHaveCount(0);
   await expect(modal.getByRole("radio", { name: /Postgres table/ })).toBeChecked();
-  await expect(modal.getByPlaceholder("Other…")).toHaveValue("");
+  await expect(providersBox(modal)).toHaveValue("");
 });
 
 /** Dispatch and ask, with no draft yet: the form is opened before Foreman has spoken. */
@@ -281,7 +287,7 @@ test("a draft landing on an open, untouched form is applied live", async ({ dash
   expect(await pinDraft(daemon, sessionId, reviewId)).toBe(200);
   await expect(modal.getByRole("status", { name: "Foreman's draft" })).toBeVisible();
   await expect(modal.getByRole("radio", { name: /Use Redis/ })).toBeChecked();
-  await expect(modal.getByPlaceholder("Other…")).toHaveValue(FOREMAN_OTHER);
+  await expect(providersBox(modal)).toHaveValue(FOREMAN_OTHER);
 });
 
 test("a draft never overwrites a form you already touched", async ({ dashboard, daemon }) => {
@@ -297,7 +303,7 @@ test("a draft never overwrites a form you already touched", async ({ dashboard, 
   await expect(modal.getByRole("status", { name: "Foreman's draft" })).toHaveCount(0);
   await expect(modal.getByRole("radio", { name: /Postgres table/ })).toBeChecked();
   await expect(modal.getByRole("checkbox", { name: /GitHub/ })).toBeChecked();
-  await expect(modal.getByPlaceholder("Other…")).toHaveValue("");
+  await expect(providersBox(modal)).toHaveValue("");
 });
 
 test("a draft withdrawn from an open, untouched form falls back to the recommendation", async ({
@@ -307,7 +313,7 @@ test("a draft withdrawn from an open, untouched form falls back to the recommend
   const { sessionId } = await setup(dashboard, daemon);
   const modal = await openReview(dashboard);
   await expect(modal.getByRole("radio", { name: /Use Redis/ })).toBeChecked();
-  await expect(modal.getByPlaceholder("Other…")).toHaveValue(FOREMAN_OTHER);
+  await expect(providersBox(modal)).toHaveValue(FOREMAN_OTHER);
 
   const res = await fetch(`${daemon.baseURL}/api/sessions/${encodeURIComponent(sessionId)}/foreman-invite`, {
     method: "DELETE",
@@ -316,7 +322,7 @@ test("a draft withdrawn from an open, untouched form falls back to the recommend
   await expect(modal.getByRole("status", { name: "Foreman's draft" })).toHaveCount(0);
   await expect(modal.getByRole("radio", { name: /Postgres table/ })).toBeChecked();
   await expect(modal.getByRole("radio", { name: /Use Redis/ })).not.toBeChecked();
-  await expect(modal.getByPlaceholder("Other…")).toHaveValue("");
+  await expect(providersBox(modal)).toHaveValue("");
 });
 
 test("revert leaves your answer to a question Foreman did not draft", async ({ dashboard, daemon }) => {
@@ -338,7 +344,7 @@ test("revert leaves your answer to a question Foreman did not draft", async ({ d
   // Foreman's change is undone...
   await expect(modal.getByRole("checkbox", { name: /Google/ })).toBeChecked();
   await expect(modal.getByRole("checkbox", { name: /GitHub/ })).not.toBeChecked();
-  await expect(modal.getByPlaceholder("Other…")).toHaveValue("");
+  await expect(providersBox(modal)).toHaveValue("");
   // ...and yours is not.
   await expect(modal.getByRole("radio", { name: /Use Redis/ })).toBeChecked();
   await expect(modal.getByText("Selected: Use Redis · Google")).toBeVisible();

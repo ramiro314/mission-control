@@ -1,3 +1,4 @@
+import { ladderDetail } from "./helpers/workflow-ladder.ts";
 // What is at stake: one inbox fold and one Board ordering, in shared code the dashboard and the
 // daemon can both load.
 //
@@ -286,11 +287,21 @@ function everyKind(): AttentionInput {
         task: mkTaskSummary({ id: "pipeline-task", kind: "pipeline" }),
       }),
       mkSession({ id: "s-stuck", name: "Stuck", state: "awaiting_input" }),
+      mkSession({
+        id: "s-overflow", name: "Overflow", state: "idle",
+        contextNotice: { kind: "turn_overflow", message: "This turn stopped: the request was too long.", at: 3 },
+      }),
     ],
     reviews: [
       review({ id: "q-1", sessionId: "s-ask" }),
       review({ id: "q-2", sessionId: "s-ask", createdAt: 1100 }),
+      // A workflow library approval card whose requesting session has gone keeps its own row.
+      review({ id: "card-1", sessionId: "s-gone", decisions: [{ id: "workflow-authoring", question: "Publish version 1?", options: [
+        { id: "apply", label: "Publish v1" }, { id: "decline", label: "Don't publish" },
+      ] }] }),
     ],
+    workflowRuns: [{ ...ladderDetail("changes").summary, id: "wf", sessionId: "s-ask",
+      attention: { need: "owed", cause: "waiting", since: 1000, stopKey: "wf:owed:review:2" } }],
     stalls: [stall("s-stuck")],
     ensembles: [
       mkEnsembleSummary({ id: "run-stuck", status: "finalizing", error: "ref vanished" }),
@@ -313,6 +324,56 @@ function everyKind(): AttentionInput {
       id: "p1", repoRoot: "/repos/monorepo", proposedAt: 2_000, taskId: "task-1", taskTitle: "Configure the monorepo",
       document: { version: 1, commands: { lint: [{ path: "", argv: ["yarn", "lint"] }] }, testing: [] },
       sessionId: null, sessionName: null,
+    }],
+    worktreeCleanupAttention: {
+      issues: [
+        {
+          id: "task:t-dirty",
+          targetKind: "task-checkout",
+          sweepClass: "task-checkout",
+          ownership: {
+            kind: "task",
+            taskId: "t-dirty",
+            taskTitle: "Dirty task",
+            taskStatus: "done",
+            completed: true,
+            active: false,
+            terminal: true,
+            sessionId: null,
+            prUrl: null,
+            prNumber: null,
+            prState: null,
+          },
+          label: "Dirty task",
+          repoName: "app",
+          repoRoot: "/repo/app",
+          branch: "feat/dirty",
+          path: "/tmp/wt/t-dirty",
+          slotOrdinal: null,
+          checkoutCount: 1,
+          diskBytes: 4096,
+          reason: "checkout has uncommitted changes",
+          risks: ["local-changes"],
+          blockingFiles: [],
+          blockingFilesTotal: 0,
+          unpushedCommits: [],
+          unpushedCommitsTotal: 0,
+          cleanable: true,
+          defaultSelected: true,
+          detectedAt: 1000,
+        },
+      ],
+      pendingQuestion: null,
+      qaHistory: [],
+      savedSelectedIds: null,
+      resurfaceRevision: 0,
+      lastSweepAt: 1000,
+    },
+    systemNotifications: [{
+      id: "database-backup:scheduled", source: "database-backup", key: "scheduled", sourceLabel: "Database backup",
+      title: "Scheduled database backup failed", summary: "The backup folder is not writable.", details: null,
+      fingerprint: "EACCES", occurrenceRevision: 1, occurrenceCount: 1, firstSeenAt: 1000, lastSeenAt: 1000,
+      settingsLink: null, canFix: true, canRetry: false, remediationTaskId: null, remediationSessionId: null,
     }],
   });
 }
@@ -353,8 +414,11 @@ const OWNED_ROWS: Record<InboxCategory, { kinds: AttentionItem["kind"][]; ids: s
   parkedMenus: { kinds: ["session_dialog"], ids: ["dialog:s-menu"] },
   ensembleGates: { kinds: ["ensemble_decision", "parked_finalization"], ids: ["ensemble-decision:run-decide", "finalization:run-stuck"] },
   pipelines: { kinds: ["pipeline_commission", "pipeline_halt"], ids: ["pipeline-commission:commission-1", `pipeline-halt:${pipelineRunKeyOf(haltedRun("halted", 5))}`] },
+  workflowRuns: { kinds: ["workflow_run"], ids: ["workflow-run:wf"] },
   stuck: { kinds: ["session_stuck"], ids: ["stuck:s-stuck"] },
   waitingOnYou: { kinds: ["session_blocked"], ids: ["blocked:s-amber"] },
+  worktreeCleanup: { kinds: ["worktree_cleanup"], ids: ["worktree-cleanup"] },
+  systemAlerts: { kinds: ["system_alert"], ids: ["system-alert:database-backup:scheduled"] },
   replies: { kinds: ["voice_replies"], ids: ["voice-replies:session:s-amber"] },
   reports: { kinds: ["agent_reports"], ids: ["agent-reports:session:s-amber"] },
 };
@@ -364,6 +428,7 @@ test("the category of every row kind is the one the plan names", () => {
     for (const kind of OWNED_ROWS[category].kinds) assert.equal(INBOX_CATEGORY_OF_KIND[kind], category, kind);
   }
   assert.equal(INBOX_CATEGORY_OF_KIND.session_reviews, null);
+  assert.equal(INBOX_CATEGORY_OF_KIND.authoring_card, null);
 });
 
 for (const category of INBOX_CATEGORIES) {
@@ -396,24 +461,28 @@ test("each session-owned ask is held by its own session", () => {
   const figures = inboxFigures(fold);
   assertSplit(figures, fold);
   assert.deepEqual(Object.fromEntries(figures.bySession), {
-    "s-ask": { blocking: 2, stillWorking: 0 },
+    "s-ask": { blocking: 3, stillWorking: 0 },
     "s-control": { blocking: 1, stillWorking: 0 },
     "s-menu": { blocking: 1, stillWorking: 0 },
     "s-pipe": { blocking: 1, stillWorking: 0 },
     "s-amber": { blocking: 1, stillWorking: 0 },
     "s-stuck": { blocking: 1, stillWorking: 0 },
+    // A turn that did not fit blocks its session until someone changes what it sends.
+    "s-overflow": { blocking: 1, stillWorking: 0 },
   });
-  // The ensemble gates and the halt are counted, but belong to no session. Fork: so are the
-  // blocked PR and the command document proposal.
-  assert.equal(figures.asks, 12);
+  // The ensemble gates, the halt, worktree cleanup, a system alert, and a card whose requester has gone are counted,
+  // but belong to no session. Fork: so are the blocked PR and the command document proposal.
+  assert.equal(figures.asks, 17);
 });
 
-test("agents' questions and Did not start rows are never filtered, even with every category off", () => {
+test("agents' questions, workflow library approvals, Did not fit and Did not start rows are never filtered, even with every category off", () => {
   const none = Object.fromEntries(INBOX_CATEGORIES.map((category) => [category, false]));
   const fold = foldAttention({ ...everyKind(), categories: none });
   // Fork: a blocked PR and a command document proposal have no category either.
-  assert.deepEqual(fold.items.map((item) => item.kind), ["session_reviews", "blocked_pr", "command_document_proposal", "launch_failure"]);
-  assert.equal(fold.total, 4);
+  assert.deepEqual(fold.items.map((item) => item.kind), [
+    "session_reviews", "authoring_card", "blocked_pr", "command_document_proposal", "session_context", "launch_failure",
+  ]);
+  assert.equal(fold.total, 6);
   assert.equal(fold.toRead, 0);
   assert.equal(INBOX_CATEGORY_OF_KIND.session_reviews, null);
 });
@@ -685,4 +754,74 @@ test("Did not start rows are listed while the inbox dismissals are unknown, and 
   assert.equal(held.total, 0);
   const rules = foldWhileDismissalsUnknown(undefined, [], undefined, { inboxRules: true, launchFailureTasks: tasks });
   assert.deepEqual(rules.items.map((item) => item.kind), ["launch_failure"]);
+});
+
+test("a refused Copilot turn has its own Did not fit row, though the fleet rows leave system residents out", () => {
+  const copilot = mkSession({
+    id: "s-copilot", name: "Copilot", state: "idle",
+    contextNotice: { kind: "turn_overflow", message: "This turn stopped: the request was too long.", at: 4 },
+  });
+  // The App's fleet sessions omit system residents; its live lookup keeps them.
+  const fold = foldAttention(base({ sessions: [], reviewSessions: [copilot] }));
+  assert.deepEqual(fold.items.map((item) => item.kind), ["session_context"]);
+  assert.equal(fold.items[0]!.kind === "session_context" && fold.items[0]!.session.id, "s-copilot");
+  assert.equal(fold.total, 1);
+});
+
+test("cleanup filters each material occurrence before counting one ask, across peer and answer revisions", () => {
+  const state = everyKind().worktreeCleanupAttention!;
+  const make = (caseId: string, occurrence = caseId.repeat(64)) => ({
+    ...state.issues[0]!, id: caseId, recovery: {
+      caseId, generation: caseId, occurrence, sourceId: "task:" + caseId, presence: "missing" as const,
+      blocker: "archive" as const, actionability: "recover" as const, previewKnown: false,
+      physical: null, repository: null, resource: caseId,
+    },
+  });
+  const dismissed = new Map<string, string>();
+  const fold = (...issues: ReturnType<typeof make>[]) => foldAttention(base({
+    dismissed, worktreeCleanupAttention: { ...state, issues, capability: "inspect", resurfaceRevision: dismissed.size },
+  }));
+  const first = fold(make("a"), make("b"));
+  assert.equal(first.total, 1);
+  for (const key of attentionDismissalKeys(first.items[0]!)) dismissed.set(key.itemId, key.occurrence);
+  assert.equal(dismissed.size, 2);
+  assert.equal(fold(make("a")).total, 0);
+  assert.equal(fold(make("b"), { ...make("a"), reason: "detail refreshed" }).total, 0);
+  for (const issue of [make("a", "x".repeat(64)), make("c")]) {
+    const next = fold(make("b"), issue);
+    assert.equal(next.total, 1);
+    const item = next.items[0]!;
+    assert.ok(item.kind === "worktree_cleanup");
+    assert.deepEqual(item.state.issues, [issue]);
+  }
+});
+
+test("cleanup dismissed for a period stays away through any change, and only for that period", () => {
+  const state = everyKind().worktreeCleanupAttention!;
+  const make = (caseId: string, occurrence = caseId.repeat(64)) => ({
+    ...state.issues[0]!, id: caseId, recovery: {
+      caseId, generation: caseId, occurrence, sourceId: "task:" + caseId, presence: "missing" as const,
+      blocker: "archive" as const, actionability: "recover" as const, previewKnown: false,
+      physical: null, repository: null, resource: caseId,
+    },
+  });
+  const NOW = 1_800_000_000_000;
+  const until = NOW + 60_000;
+  const listed = (hidden: string[], now: number, capability: "inspect" | undefined, ...issues: ReturnType<typeof make>[]) => {
+    const item = foldAttention(base({
+      now, snoozes: new Map(hidden.map(id => [id, { rule: "worktree-cleanup", until }])),
+      worktreeCleanupAttention: { ...state, issues, capability },
+    })).items[0];
+    return item?.kind === "worktree_cleanup" ? item.state.issues.map(issue => issue.id) : null;
+  };
+  // The card: neither a changed worktree nor a new one brings it back before its time.
+  assert.equal(listed(["worktree-cleanup"], NOW, "inspect", make("a")), null);
+  assert.equal(listed(["worktree-cleanup"], until - 1, "inspect", make("a", "x".repeat(64)), make("b")), null);
+  assert.deepEqual(listed(["worktree-cleanup"], until, "inspect", make("a")), ["a"]);
+  // One case: the rest stay listed, and a material change does not bring it back either.
+  assert.deepEqual(listed(["cleanup-case:a"], NOW, "inspect", make("a", "x".repeat(64)), make("b")), ["b"]);
+  assert.equal(listed(["cleanup-case:a"], NOW, "inspect", make("a")), null);
+  assert.deepEqual(listed(["cleanup-case:a"], until, "inspect", make("a"), make("b")), ["a", "b"]);
+  // With the recovery preview off nothing can end one early, so none applies.
+  assert.deepEqual(listed(["worktree-cleanup", "cleanup-case:a"], NOW, undefined, make("a")), ["a"]);
 });

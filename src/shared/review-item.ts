@@ -112,6 +112,15 @@ export function isHomeDispatchResolvedReview(review: ReviewItem): boolean {
 }
 
 /**
+ * Whether the person at a home session's pane answered or dismissed this review themselves
+ * (`home-approval:`), which is how they answer a form of several decisions in place. The outcome
+ * ledger accepts it beside the dashboard's own `human` answer.
+ */
+export function isHomeApprovedReview(review: ReviewItem): boolean {
+  return review.resolvedBy?.startsWith("home-approval:") === true && HUMAN_REVIEW_STATUSES.has(review.status);
+}
+
+/**
  * The one list of who counts as a home-session or command-line actor: an exact name (`mctl`) or a
  * prefix (`home:{sessionId}`, `home-approval:{sessionId}`). The predicate below and the SQL in
  * `db.ts` both read it, so a new actor is added here and nowhere else.
@@ -263,7 +272,7 @@ export function selectedOptions(
   return decision.options.filter((o) => answer.selected.includes(o.id));
 }
 
-/** How an accepted Foreman "Other" draft is marked, in the answer and in the record. */
+/** How an accepted Foreman draft is marked, in the answer and in the record. */
 export const FOREMAN_DRAFT_ACCEPTED = "Foreman draft, accepted";
 
 /**
@@ -303,25 +312,30 @@ export function formatResponse(
     const answer = byId.get(d.id);
     const note = answer?.note?.trim() ?? "";
     const lines = [`• ${d.question}`];
+    const other = answer?.other?.trim() ?? "";
+    // Fork: provenance rides in the text the agent reads, not only in the record beside it.
+    // The drafted words travel as `other` alone, or as `note` beside a pick, so the mark goes
+    // after the last line that carries them.
+    const mark = answer?.foremanDraftAccepted ? ` (${FOREMAN_DRAFT_ACCEPTED})` : "";
+    const otherMark = note ? "" : mark;
     if (answer?.chat) {
       // Moved to the conversation: whatever was picked before the move is not an answer.
       lines.push(`  → ${CHAT_ABOUT_IT}`);
+      if (d.allowOther && other) lines.push(`  Context: ${other}${otherMark}`);
     } else {
       const labels = selectedOptions(d, answer).map((o) => o.label);
-      const other = answer?.other?.trim() ?? "";
       if (labels.length) lines.push(`  → ${labels.join(", ")}`);
-      // Provenance rides in the text the agent reads, not only in the record beside it: the
-      // agent should know these words were drafted by Foreman and accepted by the human.
-      if (d.allowOther && other) {
-        lines.push(`  Other: ${other}${answer?.foremanDraftAccepted ? ` (${FOREMAN_DRAFT_ACCEPTED})` : ""}`);
-      }
+      // The same box is an answer of its own when nothing is picked, and context for the
+      // pick when something is - so the agent is told which, rather than reading "Other"
+      // beside a single choice as a second, competing answer.
+      if (d.allowOther && other) lines.push(`  ${labels.length ? "Context" : "Other"}: ${other}${otherMark}`);
       if (!labels.length && !(d.allowOther && other)) lines.push("  → (no selection)");
     }
     // Not gated on `allowOther`: the note box is drawn on every decision of the forms that
     // offer it, so dropping a typed note here would discard what the human sent. Beside a
     // question moved to chat it says what is unclear, which the agent's explanation should
     // start from.
-    if (note) lines.push(`  Note: ${note}`);
+    if (note) lines.push(`  Note: ${note}${mark}`);
     return lines.join("\n");
   });
   const moved = decisions.filter((d) => byId.get(d.id)?.chat);

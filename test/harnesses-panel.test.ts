@@ -26,6 +26,7 @@ import { AGENT_IDENTITY } from "../src/shared/agent.ts";
 import {
   HARNESS_CAPABILITIES,
   autoModeAgents,
+  visibleAgentTypes,
   autoModeUnsupportedWhy,
   sdkRuntimeUnsupportedWhy,
 } from "../src/shared/harness-capabilities.ts";
@@ -33,7 +34,8 @@ import { hasTooltip } from "./helpers/markup.ts";
 
 /** Who the switch reaches, from the same declaration the panel reads. */
 const AUTO = autoModeAgents();
-const EXCLUDED = AGENT_TYPES.filter((a) => !AUTO.includes(a));
+const WITH_GEMINI = visibleAgentTypes(true);
+const EXCLUDED = visibleAgentTypes(false).filter((a) => !AUTO.includes(a));
 
 // The Harnesses settings panel, rendered. Static markup rather than a driven browser:
 // the dashboard's SSE stream hangs headless automation, and these are questions about
@@ -92,14 +94,17 @@ function render(
   config: Parameters<typeof mkConfig>[0] | null,
   over: Partial<HarnessesState> = {},
   setup: SetupChecksView | null = null,
-  geminiEnabled = false,
+  geminiEnabled = true,
 ): string {
   const state = mkState(config ? mkConfig(config) : null, over);
   const flags = geminiEnabled
-    ? { ...FEATURE_FLAGS_DEFAULTS, overrides: { [GEMINI_INTEGRATION_FLAG_ID]: true } }
-    : FEATURE_FLAGS_DEFAULTS;
+    ? FEATURE_FLAGS_DEFAULTS
+    : { ...FEATURE_FLAGS_DEFAULTS, overrides: { [GEMINI_INTEGRATION_FLAG_ID]: false } };
   return renderToStaticMarkup(
-    createElement(FeatureFlagsContext.Provider, { value: flags }, createElement(HarnessesPanel, { state, setup })),
+    createElement(FeatureFlagsContext.Provider, { value: flags }, createElement(HarnessesPanel, {
+      state,
+      setup: { view: setup && { ...setup, snapshotToken: "t" }, loading: false, error: null, refresh: async () => {} },
+    })),
   );
 }
 
@@ -130,6 +135,8 @@ test("the panel scopes the toggle to dispatched sessions before you click anythi
   assert.match(html, /never touch/i);
 });
 
+const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
 test("the auto-mode row names exactly the harnesses it reaches", () => {
   // A toggle that silently no-ops on half the fleet is the failure the badge exists to
   // prevent - and the scope is read off `permissionModes.onDispatch`, not written out,
@@ -139,19 +146,21 @@ test("the auto-mode row names exactly the harnesses it reaches", () => {
   for (const a of AUTO) {
     assert.match(
       html,
-      new RegExp(`When enabled, every[^<]*${AGENT_IDENTITY[a].label}`, "i"),
+      new RegExp(`When enabled, every[^<]*${escapeRegExp(AGENT_IDENTITY[a].label)}`, "i"),
     );
   }
   for (const a of EXCLUDED) {
     // Never named in the sentence describing what the switch does.
     assert.doesNotMatch(
       html,
-      new RegExp(`When enabled, every[^<]*${AGENT_IDENTITY[a].label}`, "i"),
+      new RegExp(`When enabled, every[^<]*${escapeRegExp(AGENT_IDENTITY[a].label)}`, "i"),
     );
   }
-  // With the preview flag off, Gemini is omitted from the auto-mode copy as well.
-  const htmlOff = render({ autoModeOnDispatch: false });
-  assert.doesNotMatch(htmlOff, /Gemini CLI/);
+  // With the flag explicitly off, Gemini is omitted from the auto-mode copy as well.
+  const htmlOff = render({ autoModeOnDispatch: false }, {}, null, false);
+  assert.doesNotMatch(htmlOff, /Gemini/);
+  // Gemini runs on agy acp only, so its sentence names no terminal dispatches.
+  assert.doesNotMatch(html, /For Gemini \(Antigravity\)[^<]*terminal dispatches/);
 });
 
 test("the auto-mode row makes no promise about harnesses it doesn't reach", () => {
@@ -205,16 +214,17 @@ test("a rejected edit says so", () => {
 
 // ---- one card per harness ----
 
-test("there is exactly one card per harness, gated by preview flags", () => {
-  // Flag off: preview-gated Gemini is hidden.
-  const htmlOff = render({});
+test("there is exactly one card per harness, gated by feature flags", () => {
+  // Flag explicitly off: Gemini is hidden.
+  const htmlOff = render({}, {}, null, false);
   assert.doesNotMatch(htmlOff, /data-anchor="harnesses\/gemini"/);
 
-  // Flag on: every AGENT_TYPES entry renders its own card with no panel edits.
+  // Default on: Gemini joins the settings cards, but a Dispatch-only harness does not.
   const html = render({}, {}, null, true);
   const cards = html.match(/class="harness-card"/g) ?? [];
-  assert.equal(cards.length, AGENT_TYPES.length);
-  for (const a of AGENT_TYPES) {
+  assert.equal(cards.length, WITH_GEMINI.length);
+  assert.doesNotMatch(html, /data-anchor="harnesses\/factory"/);
+  for (const a of WITH_GEMINI) {
     assert.match(html, new RegExp(`data-anchor="harnesses/${a}"`), `${a} has no card`);
     assert.match(html, new RegExp(`>${reEscape(AGENT_IDENTITY[a].label)}</b>`), `${a} card is unlabelled`);
   }
@@ -225,7 +235,7 @@ test("each card wears its harness's accent inline, never a per-agent class", () 
   // coloured without a stylesheet rule. `agent-accent.test.ts` pins the other half - that
   // no harness id ever appears in `styles.css`.
   const html = render({}, {}, null, true);
-  for (const a of AGENT_TYPES) {
+  for (const a of WITH_GEMINI) {
     assert.ok(
       html.includes(`--agent-accent:${AGENT_IDENTITY[a].accent}`),
       `${a} card sets no accent`,
@@ -261,7 +271,7 @@ test("every harness card carries its own model picker", () => {
   // shared picker would offer Codex models to Claude.
   const html = render({}, {}, null, true);
   assert.match(html, /Per harness/);
-  for (const a of AGENT_TYPES) {
+  for (const a of WITH_GEMINI) {
     assert.match(
       html,
       new RegExp(`aria-label="Default model for dispatched ${reEscape(AGENT_IDENTITY[a].label)} sessions"`),
@@ -322,7 +332,7 @@ test("the model pickers are disabled until the first config read lands", () => {
 
 test("every effort-capable harness card carries a configurable default effort", () => {
   const html = render({ defaultEffort: { claude: "high", codex: "xhigh" } }, {}, null, true);
-  for (const a of AGENT_TYPES) {
+  for (const a of WITH_GEMINI) {
     const pattern = new RegExp(
       `aria-label="Default effort for dispatched ${reEscape(AGENT_IDENTITY[a].label)} sessions"`,
     );
@@ -345,13 +355,19 @@ test("the card sentence restates both the model and the effort a dispatch will u
 
 // ---- session runtime on the card ----
 
-test("the runtime control renders only for a harness that declares a driver", () => {
+test("the runtime control renders only for a harness with a driver and a choice to make", () => {
   const html = render({}, {}, null, true);
   // Claude declares `sdk`, so the operator gets the choice. A harness that does not is not
   // given a toggle that changes nothing - the absence is a sentence, not a greyed-out row.
-  for (const a of AGENT_TYPES) {
+  // Nor is one whose driver is its only runtime (Gemini on agy acp): there is nothing to choose.
+  for (const a of WITH_GEMINI) {
     const label = `aria-label="Session runtime for dispatched ${reEscape(AGENT_IDENTITY[a].label)} sessions"`;
-    const declares = HARNESS_CAPABILITIES[a].runtimes.includes("sdk");
+    const runtimes = HARNESS_CAPABILITIES[a].runtimes;
+    const declares = runtimes.includes("sdk");
+    if (declares && runtimes.length === 1) {
+      assert.doesNotMatch(html, new RegExp(label), `${a}: a single runtime offers no choice`);
+      continue;
+    }
     assert.equal(
       new RegExp(label).test(html),
       declares,
@@ -363,23 +379,26 @@ test("the runtime control renders only for a harness that declares a driver", ()
   }
 });
 
-test("Pi's Agent SDK option stays disabled until both Pi and its extension are ready", () => {
-  for (const setup of [setupView(false, false), setupView(true, false), setupView(false, true)]) {
-    const html = render({}, {}, setup);
-    assert.match(
-      html,
-      /<option value="sdk" disabled="">Agent SDK \(recommended\)<\/option>/,
-    );
-    assert.match(html, /Install Pi and the Mission Control Pi extension in/);
+test("Pi SDK stays disabled and names what blocks it until Pi and its extension are ready", () => {
+  const disabled = /<option value="sdk" disabled="">Pi SDK<\/option>/;
+  for (const [cli, extension] of [[false, false], [true, false], [false, true]] as const) {
+    const html = render({}, {}, setupView(cli, extension));
+    assert.match(html, disabled);
+    assert.equal(html.includes("Setup did not find the Pi CLI."), !cli);
+    assert.equal(html.includes("The Mission Control Pi extension is not installed."), !extension);
     assert.match(html, /href="#\/settings\/setup"/);
+    assert.match(html, />Re-check<\/button>/);
   }
 
   const ready = render({}, {}, setupView(true, true));
-  assert.doesNotMatch(
-    ready,
-    /<option value="sdk" disabled="">Agent SDK \(recommended\)<\/option>/,
-  );
-  assert.doesNotMatch(ready, /Install Pi and the Mission Control Pi extension in/);
+  assert.match(ready, /<option value="sdk">Pi SDK<\/option>/);
+  assert.doesNotMatch(ready, /Pi SDK is unavailable|>Re-check<\/button>/);
+});
+
+test("a chosen Pi SDK is named as Pi's own, not as the Agent SDK", () => {
+  const html = render({ sessionRuntime: { pi: "sdk" } }, {}, setupView(true, true));
+  assert.match(html, /<option value="sdk" selected="">Pi SDK<\/option>/);
+  assert.match(html, /They run inside Mission Control on the Pi SDK/);
 });
 
 test("a fresh card shows the shipped runtime defaults", () => {
@@ -462,7 +481,7 @@ function cardOf(html: string, agent: AgentType): string {
 
 test("only a harness that declares an advisor gets the Advisor rows", () => {
   const html = render({}, {}, null, true);
-  for (const agent of AGENT_TYPES) {
+  for (const agent of WITH_GEMINI) {
     const card = cardOf(html, agent);
     const label = AGENT_IDENTITY[agent].label;
     const declared = HARNESS_CAPABILITIES[agent].advisor !== null;

@@ -5,6 +5,9 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import type { TaskRepoRef } from "@shared/task-repos.ts";
 import { envVar } from "../config.ts";
+import { featureEnabled } from "../feature-flags/index.ts";
+import { AUTOMATIC_WORKTREE_CLEANUP_FLAG_ID } from "@shared/feature-flag-registry.ts";
+import { getWorktreesConfig } from "./config.ts";
 import { isolatedGitEnvironment } from "../git/worktree-tree.ts";
 import { run, type RunResult } from "../util/exec.ts";
 import { removeTree } from "../util/remove-tree.ts";
@@ -34,9 +37,9 @@ import { observeWorktreeLink } from "./orphan.ts";
 //     status column 1 would compare it with a HEAD that means nothing here. Only the work-tree
 //     column and untracked files say how the checkout differs from the commit.
 
-/** Ignored directories an orphan may carry without holding: every one of them is rebuilt. */
+/** Ignored directories cleanup may drop without keeping a copy: every one of them is rebuilt. */
 export const REGENERABLE_IGNORED_DIRECTORIES: readonly string[] = [
-  "node_modules", "dist", "test-results", ".evidence", ".pipeline",
+  "node_modules", "dist", ".build", "test-results", ".evidence", ".pipeline",
 ];
 /** Directory names starting with this are scratch output and are regenerable too. */
 export const REGENERABLE_IGNORED_PREFIX = ".tmp";
@@ -46,9 +49,10 @@ const GIT_OUTPUT_LIMIT = 64 * 1024 * 1024;
 const FILE_READ_LIMIT = 1024 * 1024 * 1024;
 const OBJECT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
-/** Read on every call so a changed daemon environment applies to the next decision. */
+/** Read live before returns. Report-only holds returns while retention keeps observing. */
 export function worktreeCleanupReportOnly(value = envVar("WORKTREE_CLEANUP_PREVIEW")): boolean {
-  return Boolean(value && value !== "enforce");
+  return Boolean(value && value !== "enforce") || (featureEnabled(AUTOMATIC_WORKTREE_CLEANUP_FLAG_ID)
+    && getWorktreesConfig().automaticCleanup.pauseRetention === true);
 }
 
 /**
@@ -242,13 +246,25 @@ async function commitPresent(scratch: Scratch, commit: string): Promise<boolean 
   return result.code === 0;
 }
 
-/** An ignored path is tolerated only inside a regenerable directory. */
-export function regenerableIgnoredPath(path: string): boolean {
-  const directory = path.endsWith("/");
+/** Whether one directory name is regenerable output's. The one matcher every cleanup path uses. */
+export function isRegenerableIgnoredSegment(name: string): boolean {
+  return REGENERABLE_IGNORED_DIRECTORIES.includes(name) || name.startsWith(REGENERABLE_IGNORED_PREFIX);
+}
+
+/**
+ * The nearest regenerable directory an ignored path is in, or is, relative to the checkout. As
+ * in Git's own listing, a trailing `/` says the path is a directory, so a plain file that
+ * happens to be named `dist` is not one. Null when no directory on the path is regenerable.
+ */
+export function regenerableIgnoredDirectory(path: string): string | null {
   const parts = path.replace(/\/+$/, "").split("/");
-  const directories = directory ? parts : parts.slice(0, -1);
-  return directories.some((part) =>
-    REGENERABLE_IGNORED_DIRECTORIES.includes(part) || part.startsWith(REGENERABLE_IGNORED_PREFIX));
+  const last = (path.endsWith("/") ? parts : parts.slice(0, -1)).findLastIndex(isRegenerableIgnoredSegment);
+  return last < 0 ? null : parts.slice(0, last + 1).join("/");
+}
+
+/** An ignored path is regenerable only inside a regenerable directory. */
+export function isRegenerableIgnoredPath(path: string): boolean {
+  return regenerableIgnoredDirectory(path) !== null;
 }
 
 export async function hashFile(path: string): Promise<{ sha256: string; bytes: number }> {
@@ -298,7 +314,7 @@ async function compareWith(scratch: Scratch, worktreePath: string, commit: strin
       return unknown("orphaned checkout holds a path that is not representable as text");
     }
     if (code === "!!") {
-      if (!regenerableIgnoredPath(path)) ignoredBlocker = "orphaned checkout holds ignored files outside regenerable directories";
+      if (!isRegenerableIgnoredPath(path)) ignoredBlocker = "orphaned checkout holds ignored files outside regenerable directories";
       else if (path.endsWith("/")) regenerableDirectories.push(path);
       continue;
     }
@@ -437,9 +453,13 @@ export function looksLikeBareRepository(names: ReadonlySet<string>): boolean {
 
 /**
  * Whether a directory holds a repository at any depth - a `.git` entry, or a bare repository
- * whose metadata sits at its root - or null when the walk cannot finish.
+ * whose metadata sits at its root - or null when the walk cannot finish. `tolerated` names
+ * directories that may be a repository themselves, told whether it is a bare one; one nested
+ * further inside still counts.
  */
-export async function containsNestedRepository(directory: string): Promise<boolean | null> {
+export async function containsNestedRepository(
+  directory: string, tolerated: (directory: string, bare: boolean) => boolean = () => false,
+): Promise<boolean | null> {
   const pending = [directory];
   let visited = 0;
   try {
@@ -453,12 +473,15 @@ export async function containsNestedRepository(directory: string): Promise<boole
       const names = new Set<string>();
       for await (const entry of await opendir(current)) {
         if (++visited > NESTED_WALK_LIMIT) return null;
-        if (entry.name === ".git") return true;
+        if (entry.name === ".git") {
+          if (tolerated(current, false)) continue;
+          return true;
+        }
         names.add(entry.name);
         // Dirent types come from the directory itself and never follow a link.
         if (entry.isDirectory()) pending.push(join(current, entry.name));
       }
-      if (looksLikeBareRepository(names)) return true;
+      if (looksLikeBareRepository(names) && !tolerated(current, true)) return true;
     }
     return false;
   } catch {
@@ -663,7 +686,7 @@ export async function removeOrphanedTaskCheckout(
    * `removeTree`, never `fs.rm`, which under Electron cannot delete the `default_app.asar` a
    * checkout with dependencies installed holds.
    */
-  remove: (path: string) => Promise<void> = (path) => removeTree(path, { allowMissing: false }),
+  remove: (path: string, beforeMove?: () => Promise<string | null>) => Promise<void> = (path) => removeTree(path, { allowMissing: false }),
 ): Promise<"removed" | "absent"> {
   const changed = "orphaned checkout changed before its removal";
   const before = await classifyTaskCheckout(ref, slotPath);
@@ -721,16 +744,20 @@ export async function removeOrphanedTaskCheckout(
       // The guard's own work (its proof, the archive lock) took time. Sample occupancy, re-read
       // the content - tracked, untracked and the ignored-file rule - so nothing written in the
       // meantime is deleted unseen, and sample occupancy once more as the last step.
-      const inside = await occupied(aside);
-      if (inside) throw new Error(inside);
-      const content = unchanged(await compareOrphanedCheckout(aside, before.commonDir, ref.baseSha ?? ""));
-      if (content) throw new Error(content);
-      const last = await occupied(aside);
-      if (last) throw new Error(last);
+      const lastChecks = async (): Promise<string | null> => {
+        const inside = await occupied(aside);
+        if (inside) return inside;
+        const content = unchanged(await compareOrphanedCheckout(aside, before.commonDir, ref.baseSha ?? ""));
+        if (content) return content;
+        return await occupied(aside);
+      };
+      const blocked = await lastChecks();
+      if (blocked) throw new Error(blocked);
       try {
-        await remove(aside);
-      } catch {
-        throw new Error("orphaned checkout removal failed");
+        // A remover that holds instead of deleting runs the same checks at the move itself.
+        await remove(aside, lastChecks);
+      } catch (error) {
+        throw new Error(error instanceof Error && error.message ? `orphaned checkout removal failed: ${error.message.slice(0, 160)}` : "orphaned checkout removal failed");
       }
     });
   } catch (error) {

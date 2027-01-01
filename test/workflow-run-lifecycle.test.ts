@@ -19,6 +19,7 @@ import {
   withInspectorGate,
   workflowCaptureFailure,
   workflowCheckCleanupBlock,
+  workflowInfrastructureFailure,
   workflowInspectorGate,
   workflowRoundLimitBudget,
   workflowRoundLimitParkedPhase,
@@ -124,6 +125,10 @@ const VALID_STATES: Record<WorkflowRunPhase, { detail: WorkflowJson | null; kind
   round_limit: {
     detail: asJson({ maxRepairRounds: 5, parkedPhase: "pr_handoff" }),
     kind: "round_limit",
+  },
+  judge_repair_limit: {
+    detail: asJson({ nodeId: "review", persona: "Review judge", maxRounds: 7 }),
+    kind: "judge_repair_limit",
   },
   inspector_round_limit: {
     detail: asJson({ maxRepairRounds: 5 }),
@@ -238,6 +243,22 @@ const VALID_STATES: Record<WorkflowRunPhase, { detail: WorkflowJson | null; kind
     detail: asJson({ submissionId: "s1", round: 1, refinements: 2 }),
     kind: "opaque",
   },
+  pull_request_draft_preflight: {
+    detail: asJson({ submissionId: "s1", round: 1, attempts: 1, limit: 3, summary: "Add migration note.", findings: [], repoSlot: "repo-01" }),
+    kind: "opaque",
+  },
+  pull_request_draft_preflight_exhausted: {
+    detail: asJson({ submissionId: "s1", round: 1, attempts: 3, limit: 3, summary: "Add migration note.", findings: [], repoSlot: "repo-01" }),
+    kind: "opaque",
+  },
+  pull_request_draft_capture: {
+    detail: asJson({
+      error: "Prepare and stage the pull request draft for repo-01 before review using get_pull_request_writing and stage_pull_request_draft.",
+      code: "pull_request_draft_missing",
+      repoSlot: "repo-01",
+    }),
+    kind: "capture_failure",
+  },
   unchanged_evidence: {
     detail: asJson({ evidenceFingerprint: "fp", unchangedRefusals: 1 }),
     kind: "opaque",
@@ -252,15 +273,19 @@ const VALID_STATES: Record<WorkflowRunPhase, { detail: WorkflowJson | null; kind
   },
 };
 
-// The store section's setup, and the position is load-bearing: every top-level `await` in this
-// file must come before the first `test()`. node:test runs a root `after` hook as soon as the
-// tests registered so far have finished, so a test queued above an `await` lets the hook below
-// run while the module is still importing. It used to sit between the model tests and the store
-// tests, and the hook removed this home before a single store test ran, so the connection quietly
-// kept writing to an unlinked file. The first store test below pins that the home is still there.
+// ---------------------------------------------------------------------------
+// The two defects the lifecycle model below exists to close, through the real store. This
+// setup sits above every test so all of them are registered before the first top-level await:
+// the runner starts tests at that await, and root `after` hooks would otherwise run before the
+// tests registered after it.
+// ---------------------------------------------------------------------------
+
 const home = tempDir("mission-workflow-lifecycle-");
 process.env.MISSION_HOME = home;
-after(() => rmSync(home, { recursive: true, force: true }));
+after(() => {
+  closeDb();
+  rmSync(home, { recursive: true, force: true });
+});
 
 /**
  * A run stranded in the phase the gate's old string interpolation invented, written into the
@@ -302,13 +327,13 @@ const STRANDED_GATE: WorkflowInspectorGateState = { ...gate, waitReason: "inspec
   raw.close();
 }
 
-const { openDb } = await import("../src/server/db.ts");
+const { closeDb, openDb } = await import("../src/server/db.ts");
 const { WorkflowStore, clearWorkflowTables } = await import("../src/server/workflows/store.ts");
 const db = openDb();
 const store = new WorkflowStore(db);
-// Read immediately after the daemon's own open has migrated the seeded row, before any test
-// can write to `workflow_runs`, and before the manager and registry modules below are imported:
-// importing those two BEFORE this read leaves `workflow_runs` empty, so the capture must come
+// Read HERE, and the position is load-bearing: immediately after the daemon's own open has
+// migrated the seeded row, and before the manager and registry modules below are imported.
+// Importing those two BEFORE this read leaves `workflow_runs` empty, so the capture must come
 // first for this test to be measuring the migration at all rather than an empty table.
 const migratedStrandedRun = store.getRun("stranded");
 
@@ -379,6 +404,14 @@ test("the same three keys are a withheld retry or an exhausted node, by phase al
     workflowCheckCleanupBlock(record("blocked", WORKFLOW_CHECK_CLEANUP_UNRESOLVED_PHASE, detail)),
     { nodeId: "check-1", attempts: 3, error: "lease unresolved", attention: null },
   );
+});
+
+test("a manual infrastructure target can name its failure while only classified transport arms a deadline", () => {
+  const failure = { nodeId: "reviewer", failedAttemptId: "current-attempt", error: "Provider configuration is missing" };
+  const detail = record("blocked", "infrastructure_error", { ...failure, retryAt: 300_000 });
+  assert.deepEqual(workflowInfrastructureFailure(detail), failure);
+  const scheduled = { ...failure, transport: "connection", retryAt: 300_000 };
+  assert.deepEqual(workflowInfrastructureFailure(record("blocked", "infrastructure_error", scheduled)), scheduled);
 });
 
 test("a cleanup block carries what a person must do once the reclamation pass cannot finish", () => {
@@ -710,10 +743,6 @@ test("the sticky gate rides beside a phase detail without becoming it", () => {
   );
 });
 
-// ---------------------------------------------------------------------------
-// The two defects the model above exists to close, through the real store.
-// ---------------------------------------------------------------------------
-
 function seedRun(id: string, status: string, phase: string, gateState: unknown): void {
   db.prepare(
     `INSERT INTO workflow_runs (
@@ -727,9 +756,9 @@ test("the store tests still have the home this file opened its database in", () 
   assert.ok(existsSync(join(home, "harness.db")), `${home} was removed before the store tests ran`);
 });
 
-test("repeated round-limit refusals preserve only a known low-space capture remedy", () => {
+test("repeated round-limit refusals preserve only known retryable capture remedies", () => {
   clearWorkflowTables(db);
-  for (const code of ["artifact_storage_space", "ENOSPC", "repository_capture_unavailable"]) {
+  for (const code of ["artifact_storage_space", "ENOSPC", "repository_capture_changed", "repository_capture_unavailable"]) {
     seedRun(code, "blocked", "capture_error", { code, error: "capture failed" });
     const first = store.blockForRoundLimit(store.getRun(code)!, 10);
     const second = store.blockForRoundLimit(first, 20);
@@ -1194,7 +1223,8 @@ test("every blocked-capable phase has a clause that beats the fallback", () => {
   // from the registry cannot quietly shrink what this test walks.
   const blockedCapable = WORKFLOW_RUN_PHASES
     .filter((phase) => WORKFLOW_RUN_PHASE_STATUSES[phase].includes("blocked"));
-  assert.equal(blockedCapable.length, 37);
+  // Base 31, plus the fork's six Wait for CI block codes and upstream's three new phases.
+  assert.equal(blockedCapable.length, 40);
 
   // One-directional, and deliberately so. The map also serves the triage column's PARKED rows,
   // which are `waiting_for_session`, so it legitimately holds keys that are not blocked-capable.

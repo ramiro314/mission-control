@@ -10,6 +10,10 @@ import { withDaemonDb } from "../fixtures/daemon-db.ts";
 import { expectContentClearsBorder } from "../fixtures/modal-inset.ts";
 import { artifactsDir } from "../fixtures/artifacts.ts";
 import type { DaemonHandle } from "../fixtures/daemon.ts";
+import { configureFixtureGitHubOrigin, writeGhPullRequests } from "../fixtures/fake-agents.ts";
+import { argvValue, recordsIn } from "../fixtures/records.ts";
+import type { WorkflowRunDetail } from "../../src/shared/workflow.ts";
+import { tempDir } from "../../test/temp-root.mjs";
 
 /**
  * A real Pull Request action run, read in the browser: the PR is durably adopted before its
@@ -28,8 +32,7 @@ import type { DaemonHandle } from "../fixtures/daemon.ts";
  * signals that prove Mission Control opened a pull request), the adapter's decision, and the
  * dashboard reading it back over SSE.
  *
- * No Inspector poll is fabricated. That absence is the point: durable creation adoption is
- * sufficient, and the later GitHub comparison fields are optional diagnostics.
+ * The fake GitHub read proves the reviewed tree even before Inspector polls the adoption.
  */
 
 const NODE = { session: "session-node", action: "action-node", end: "end-node" };
@@ -109,9 +112,13 @@ async function dispatch(page: Page, daemon: DaemonHandle, unchanged = false): Pr
     }, { message: "the dispatched session should settle to idle before evidence capture" })
     .toBe("idle");
 
-  if (unchanged) return session!.id;
+  if (unchanged) {
+    // A task starts on its own branch, so model the checkout a refused branch or a rebase leaves.
+    execFileSync("git", ["-C", session!.cwd, "switch", "-q", "--detach"]);
+    return session!.id;
+  }
 
-  // Native acquisition is detached. Model the branch the working agent creates, then send
+  // Model the branch the working agent creates, then send
   // the same live hook that lets the daemon observe it without enabling host process scans
   // in the isolated browser fixture.
   execFileSync("git", ["-C", session!.cwd, "switch", "-q", "-c", "e2e/pr-mismatch"]);
@@ -180,7 +187,27 @@ async function queueSiblingFeedback(daemon: DaemonHandle, runId: string): Promis
   return peer.id;
 }
 
-for (const scenario of ["unobserved", "merged", "operator", "no_change", "missing_base", "missing_tree", "retry_adoption", "detached_ahead", "tree_retry_adoption", "returned_to_base", "changed_missing_tree", "no_change_inspector", "existing_pr_inspector"]) test(scenario === "existing_pr_inspector" ? "Inspector finds a previously adopted pull request after the session loses its PR metadata" : scenario === "no_change_inspector" ? "an unchanged repository completes an Inspector-policy run without a PR" : scenario === "changed_missing_tree" ? "known changed work without accepted-tree proof waits for PR adoption" : scenario === "returned_to_base" ? "a clean checkout returned to base waits for late PR adoption" : scenario === "tree_retry_adoption" ? "missing accepted-tree proof allows a late PR adoption before recovery" : scenario === "detached_ahead" ? "a detached checkout with commits ahead waits for late PR adoption" : scenario === "retry_adoption" ? "a delayed PR adoption completes during a transient proof-read retry" : scenario.startsWith("missing_") ? `${scenario} proof blocks with a recovery action and releases sibling feedback` : scenario === "no_change" ? "an unchanged detached repository completes without a PR and explains why in Runs" : scenario === "merged"
+for (const scenario of [
+  "unobserved", "merged", "operator", "no_change", "missing_base", "missing_tree", "retry_adoption",
+  "detached_ahead", "tree_retry_adoption", "returned_to_base", "changed_missing_tree", "no_change_inspector",
+  "existing_pr_inspector", "external_pr", "external_pr_other_checkout", "external_pr_manual", "external_pr_followup", "gated_followup", "gated_opening",
+]) test(
+  scenario === "gated_opening" ? "Runs keeps unreviewed opening changes and merge counts after main advances beyond the last fetch and a later push restores the reviewed files"
+  : scenario === "gated_followup" ? "Runs shows the reviewed publication and unreviewed push while GitHub Inspector is pending"
+  : scenario === "external_pr_followup" ? "Runs completes on the reviewed publication when another checkout pushes before discovery"
+  : scenario === "external_pr_manual" ? "Recheck pull request in Runs completes the original attempt in round 1 without a poller candidate"
+  : scenario === "external_pr_other_checkout" ? "automatically binds a PR from another checkout on the reviewed tree without a poller candidate"
+  : scenario === "external_pr" ? "rechecks and binds an externally opened pull request on its reviewed tree"
+  : scenario === "existing_pr_inspector" ? "Inspector finds a previously adopted pull request after the session loses its PR metadata"
+  : scenario === "no_change_inspector" ? "an unchanged repository completes an Inspector-policy run without a PR"
+  : scenario === "changed_missing_tree" ? "known changed work without accepted-tree proof waits for PR adoption"
+  : scenario === "returned_to_base" ? "a clean checkout returned to base waits for late PR adoption"
+  : scenario === "tree_retry_adoption" ? "a late URL cannot publish an unchanged checkout during a tree proof retry"
+  : scenario === "detached_ahead" ? "a detached checkout with commits ahead waits for late PR adoption"
+  : scenario === "retry_adoption" ? "a late URL cannot publish an unchanged checkout during a base proof retry"
+  : scenario.startsWith("missing_") ? `${scenario} proof blocks with a recovery action and releases sibling feedback`
+  : scenario === "no_change" ? "an unchanged detached repository completes without a PR and explains why in Runs"
+  : scenario === "merged"
   ? "an earlier merged PR completes the action and names the publication in Runs"
   : scenario === "operator" ? "Fleet and Runs identify the operator when an action needs an answer"
   : "a durably adopted pull request completes before provider metadata arrives", async ({
@@ -190,11 +217,24 @@ for (const scenario of ["unobserved", "merged", "operator", "no_change", "missin
   test.setTimeout(360_000);
   const alreadyMerged = scenario === "merged";
   const noChange = scenario === "no_change" || scenario === "no_change_inspector";
+  const changedOpening = scenario === "gated_opening";
+  const gated = changedOpening || scenario === "gated_followup";
   const existingPrInspector = scenario === "existing_pr_inspector";
   await api(daemon, "/api/workflows/config", { liveEnabled: true, repoAllowlist: [daemon.repo] }, "PUT");
   await dashboard.goto(`${daemon.baseURL}/#/fleet`);
   const detached = noChange || scenario.startsWith("missing_") || scenario === "retry_adoption" || scenario === "detached_ahead" || scenario === "tree_retry_adoption" || scenario === "returned_to_base" || scenario === "changed_missing_tree";
   const sessionId = await dispatch(dashboard, daemon, detached);
+  if (detached) writeFileSync(join(daemon.recordDir, "e2e-hold-no-change"), "");
+  const publish = async (number: number, state: "OPEN" | "MERGED") => {
+    const session = (await api<Array<{ id: string; cwd: string }>>(daemon, "/api/sessions")).find(s => s.id === sessionId)!;
+    const cwd = session.cwd;
+    configureFixtureGitHubOrigin(daemon.repo, cwd, "owner/repo");
+    const rev = (ref: string) => execFileSync("git", ["-C", cwd, "rev-parse", ref], { encoding: "utf8" }).trim();
+    const createdAt = new Date().toISOString();
+    writeGhPullRequests(daemon.home, [{ cwd, number, url: `https://github.com/owner/repo/pull/${number}`,
+      headRefName: "e2e/pr-mismatch", headRefOid: rev("HEAD"), headTreeOid: rev("HEAD^{tree}"),
+      headRepository: "owner/repo", state, createdAt, mergedAt: state === "MERGED" ? createdAt : null }]);
+  };
   if (scenario === "returned_to_base") {
     const session = (await api<Array<{ id: string; cwd: string }>>(daemon, "/api/sessions")).find(s => s.id === sessionId)!;
     writeFileSync(join(session.cwd, "published-plan.md"), "Plan content prepared for publication.\n");
@@ -219,8 +259,8 @@ for (const scenario of ["unobserved", "merged", "operator", "no_change", "missin
   });
   const workflow = await api<{ workflow: { id: string } }>(daemon, "/api/workflows", {
     name: "E2E pull request run",
-    ...(scenario === "no_change_inspector" || existingPrInspector
-      ? { completionPolicy: { kind: "inspector", onFindings: "restart_workflow", missingPrAction: "wait" } } : {}),
+    ...(gated || scenario === "no_change_inspector" || existingPrInspector
+      ? { completionPolicy: { kind: "inspector", onFindings: gated ? "inspector_only" : "restart_workflow", missingPrAction: "wait" } } : {}),
     draft: {
       nodes: [
         { id: NODE.session, kind: "session", position: { x: 0, y: 0 } },
@@ -244,6 +284,7 @@ for (const scenario of ["unobserved", "merged", "operator", "no_change", "missin
     deliveryMode: "live",
   });
   if (alreadyMerged) {
+    await publish(77, "MERGED");
     await announcePullRequest(daemon, sessionId, "https://github.com/owner/repo/pull/77");
     const session = (await api<Array<{ id: string; cwd: string }>>(daemon, "/api/sessions"))
       .find(item => item.id === sessionId)!;
@@ -258,6 +299,7 @@ for (const scenario of ["unobserved", "merged", "operator", "no_change", "missin
     });
   }
   if (existingPrInspector) {
+    await publish(1539, "OPEN");
     await api(daemon, "/api/inspector/config", { enabled: true, mode: "dry-run", repoAllowlist: [] }, "PUT");
     const session = (await api<Array<{ id: string; cwd: string; prUrl?: string }>>(daemon, "/api/sessions"))
       .find(item => item.id === sessionId)!;
@@ -269,7 +311,7 @@ for (const scenario of ["unobserved", "merged", "operator", "no_change", "missin
       (key, url, owner, repo, number, repo_root, cwd, session_id, source, state, observed_head_sha,
        observed_state, observed_at, head_ref_name, base_ref_name, adopted_at, updated_at)
       VALUES (?, ?, 'owner', 'repo', 1539, ?, ?, NULL, 'hook', 'open', ?, 'OPEN', ?,
-              'e2e/pr-mismatch', 'stack-parent', ?, ?)`)
+              'e2e/pr-mismatch', 'main', ?, ?)`)
       .run(EXISTING_PR_KEY, EXISTING_PR_URL, daemon.repo, session.cwd, head, observedAt, observedAt, observedAt));
   }
   const submitted = await api<{ run: { id: string } }>(
@@ -278,6 +320,174 @@ for (const scenario of ["unobserved", "merged", "operator", "no_change", "missin
     { requestId: "e2e-pr-mismatch" },
   );
   const runId = submitted.run.id;
+
+  if (gated || scenario === "external_pr" || scenario === "external_pr_other_checkout" || scenario === "external_pr_manual" || scenario === "external_pr_followup") {
+    const otherCheckout = scenario === "external_pr_other_checkout";
+    const followup = gated || scenario === "external_pr_followup";
+    const manualRecheck = scenario === "external_pr_manual" || followup;
+    const detail = () => api<WorkflowRunDetail>(daemon, `/api/workflow-runs/${runId}`);
+    const session = (await api<Array<{ id: string; cwd: string; prUrl: string | null }>>(daemon, "/api/sessions"))
+      .find(item => item.id === sessionId)!;
+    const git = (...args: string[]) => execFileSync("git", ["-C", session.cwd, ...args], { encoding: "utf8" }).trim();
+    await expect.poll(() => actionWait(daemon, runId), { timeout: 45_000 }).toBe("awaiting_pull_request");
+    const repository = "mc-e2e-fixture/demo-repo";
+    configureFixtureGitHubOrigin(daemon.repo, session.cwd, repository);
+    if (otherCheckout) {
+      git("remote", "add", "upstream", "https://github.com/mc-e2e-fixture/pinned-repo.git");
+      git("config", "remote.upstream.gh-resolved", "base");
+    }
+    const reviewedHead = git("rev-parse", "HEAD");
+    const reviewedTree = git("rev-parse", "HEAD^{tree}");
+    const publisher = otherCheckout ? tempDir("e2e-pr-publisher-") : session.cwd;
+    if (otherCheckout) git("clone", "--quiet", "--no-local", session.cwd, publisher);
+    const publishGit = (...args: string[]) => execFileSync("git", ["-C", publisher, ...args], { encoding: "utf8" }).trim();
+    const baseRefOid = "ba5e".repeat(10);
+    if (changedOpening) {
+      const author = ["-c", "user.name=Test", "-c", "user.email=test@example.com"];
+      publishGit("switch", "-qc", "fixture-main", "HEAD^");
+      writeFileSync(join(publisher, "opening.txt"), "From main");
+      publishGit("add", "opening.txt");
+      publishGit(...author, "commit", "-m", "Advance main");
+      // The PR reports a newer main tip than the one fetched and merged in this checkout.
+      publishGit("update-ref", "refs/remotes/origin/main", "HEAD");
+      publishGit("switch", "-q", "e2e/pr-mismatch");
+      publishGit(...author, "merge", "--no-ff", "--no-edit", "origin/main");
+      writeFileSync(join(publisher, "after-merge.txt"), "Another change before opening");
+      publishGit("add", "after-merge.txt");
+      publishGit(...author, "commit", "-m", "Edit after the merge");
+    } else {
+      // An amended commit would remove the reviewed commit from the gated opening's history.
+      publishGit("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit",
+        ...(gated ? [] : ["--amend"]), "--allow-empty", "-m", "Package the reviewed work");
+    }
+    const head = publishGit("rev-parse", "HEAD");
+    expect(head).not.toBe(reviewedHead);
+    const openingTree = publishGit("rev-parse", "HEAD^{tree}");
+    expect(openingTree !== reviewedTree).toBe(changedOpening);
+    const pr = { cwd: session.cwd, url: `https://github.com/${repository}/pull/2126`, number: 2126,
+      state: "OPEN" as const, createdAt: new Date().toISOString(), mergedAt: null, headRefOid: head,
+      headRefName: "e2e/pr-mismatch", headRepository: repository, baseRefName: "main", baseRefOid,
+      ...(otherCheckout ? { headTreeOid: reviewedTree } : {}) };
+    const branchLookups = (state: "all" | "open") => recordsIn<{ argv: string[]; cwd: string }>(daemon.recordDir,
+      name => name.startsWith("gh-") && !name.startsWith("gh-patch-"))
+      .filter(({ argv, cwd }) => cwd === session.cwd && argv[0] === "pr" && argv[1] === "list"
+        && argvValue(argv, "--head") === pr.headRefName && argvValue(argv, "--state") === state);
+    const sessionPrUrl = async () =>
+      (await api<Array<typeof session>>(daemon, "/api/sessions")).find(item => item.id === sessionId)?.prUrl ?? null;
+    await dashboard.goto(`${daemon.baseURL}/#/runs/${runId}`);
+    const card = dashboard.locator("article.wf-run-action");
+    const recheck = dashboard.getByRole("button", { name: "Recheck pull request" });
+    await expect(recheck).toBeVisible();
+    await expect(card).toContainText("Next: Mission Control verifies the pull request.");
+    const waiting = await detail();
+    const attempt = waiting.attempts.find(item => item.sessionAction);
+    expect(attempt).toMatchObject({ state: "waiting" });
+    expect(waiting.summary.round).toBe(1);
+    expect(waiting.run.status).toBe("waiting_for_action");
+    expect(await api(daemon, "/api/inspector/prs")).toEqual([]);
+    const expectRecheckRequest = async () => {
+      await expect.poll(async () => (await detail()).events.filter(event => event.kind === "pull_request_recheck_requested"))
+        .toMatchObject([{ payload: { attemptId: attempt!.id } }]);
+    };
+    let laterHead = "";
+    let lookupsBeforeClick = 0;
+    if (manualRecheck) {
+      await expect(recheck).toBeInViewport();
+      await shoot(dashboard, "31-manual-recheck-waiting", true);
+      // Publish after a completed negative lookup. Recheck can discover the PR before the
+      // next automatic lookup is due, with the daemon still sweeping at its usual cadence.
+      const recordedLookups = branchLookups("open").length;
+      await expect.poll(() => branchLookups("open").length, { timeout: 45_000 }).toBeGreaterThan(recordedLookups);
+      const attemptUpdatedAt = async () => (await detail()).attempts.find(item => item.id === attempt!.id)?.updatedAt ?? 0;
+      const updatedAt = await attemptUpdatedAt();
+      await expect.poll(attemptUpdatedAt).toBeGreaterThan(updatedAt);
+      lookupsBeforeClick = branchLookups("open").length;
+      if (followup) {
+        const remote = tempDir("e2e-pr-followup-");
+        git("clone", "--quiet", "--no-local", session.cwd, remote);
+        if (changedOpening) {
+          git("-C", remote, "restore", "--source", reviewedHead, "--staged", "--worktree", ".");
+          expect(git("-C", remote, "write-tree")).toBe(reviewedTree);
+        } else {
+          writeFileSync(join(remote, "reply.txt"), "Follow-up after CI passed");
+          git("-C", remote, "add", "reply.txt");
+        }
+        git("-C", remote, "-c", "user.name=Other", "-c", "user.email=other@example.com", "commit", "-m", "Address review");
+        laterHead = git("-C", remote, "rev-parse", "HEAD");
+        writeGhPullRequests(daemon.home, [{ ...pr, openListOnly: true, checkRollupState: "SUCCESS",
+          openingCommit: { sha: head, tree: openingTree, ...(gated ? { baseSha: "a".repeat(40) } : {}) },
+          headRefOid: laterHead, headTreeOid: git("-C", remote, "rev-parse", "HEAD^{tree}") }]);
+      } else {
+        writeGhPullRequests(daemon.home, [{ ...pr, openListOnly: true }]);
+      }
+      await recheck.click();
+      await expectRecheckRequest();
+    } else if (otherCheckout) {
+      writeGhPullRequests(daemon.home, [{ ...pr, openListOnly: true }]);
+      await expect.poll(() => branchLookups("all").some(({ argv }) =>
+        argvValue(argv, "--repo") === "mc-e2e-fixture/pinned-repo"), { timeout: 45_000 }).toBe(true);
+    } else {
+      writeGhPullRequests(daemon.home, [{ ...pr, reviewError: true }]);
+      await expect.poll(sessionPrUrl, { timeout: 45_000 }).toBe(pr.url);
+      await shoot(dashboard, "28-recheck-external-pr");
+      await recheck.click();
+      await expectRecheckRequest();
+      expect((await detail()).run.status).toBe("waiting_for_action");
+      expect(await api(daemon, "/api/inspector/prs")).toEqual([]);
+      // GitHub recovers. The existing observer picks up the PR without another click or a hook.
+      writeGhPullRequests(daemon.home, [pr]);
+    }
+    await expect.poll(async () => (await detail()).run.status, { timeout: 45_000 })
+      .toBe(gated ? "waiting_for_inspector" : "completed");
+    if (gated) {
+      await expect(dashboard.locator("header.wf-run-head").getByText("Waiting for GitHub Inspector", { exact: true })).toBeVisible();
+      expect((await detail()).events.some(e => e.kind === "inspector_gate_entered")).toBe(true);
+    }
+    await expect(card.getByRole("link", { name: "#2126" })).toHaveAttribute("href", pr.url);
+    if (changedOpening) {
+      const notice = card.getByRole("status").filter({ hasText: "unreviewed by Personas" });
+      await expect(notice).toBeVisible();
+      await expect(notice).toContainText(`The opening push ${head.slice(0, 12)} included changes after ${reviewedHead.slice(0, 12)}`);
+      await expect(notice).toContainText("merge of main included 1 file changed by main and 0 files with conflict resolutions");
+      await expect(notice).toContainText(laterHead.slice(0, 12));
+      await expect(card).not.toContainText("published the reviewed content");
+      if (process.env.MC_E2E_EVIDENCE) await card.screenshot({ path: EVIDENCE + "35-opening-card.png" });
+    } else if (followup) {
+      await expect(card).toContainText("Mission Control verified that the pull request published the reviewed content.");
+      await expect(card).toContainText(`Changes after ${head.slice(0, 12)} through ${laterHead.slice(0, 12)} are unreviewed by Personas.`);
+      await card.scrollIntoViewIfNeeded();
+    }
+    if (otherCheckout) {
+      expect(git("rev-parse", "HEAD")).toBe(reviewedHead);
+      await expect(card).toContainText("PR opened with warning");
+    } else {
+      await expect(card).not.toContainText("PR opened with warning");
+    }
+    await expect(recheck).toBeHidden();
+    const final = await detail();
+    expect(final.summary.round).toBe(waiting.summary.round);
+    expect(final.attempts.filter(item => item.sessionAction)).toMatchObject([{
+      id: attempt!.id, submissionId: attempt!.submissionId, state: "completed", output: {
+        expectation: { pullRequestUrl: pr.url, expectedHeadOid: head, acceptedContentTreeOid: reviewedTree,
+          ...(followup ? { unreviewedHeadOid: laterHead } : {}),
+          ...(gated ? { verifiedBaseSha: baseRefOid } : {}) },
+        ...(!otherCheckout ? { warnings: [] } : {}),
+      },
+    }]);
+    expect(final.deliveries.filter(delivery => delivery.kind === "session_action")).toHaveLength(1);
+    if (manualRecheck || otherCheckout) expect(await sessionPrUrl()).toBeNull();
+    if (manualRecheck) {
+      expect(branchLookups("open").slice(lookupsBeforeClick).map(({ argv }) => argvValue(argv, "--json"))).toEqual(["url,state"]);
+      await shoot(dashboard, changedOpening ? "35-gated-opening" : gated ? "34-gated-followup" : followup ? "33-completed-after-followup" : "32-manual-recheck-completed", true);
+    } else {
+      if (otherCheckout) {
+        expect(branchLookups("open").some(({ argv }) => argvValue(argv, "--repo") === repository)).toBe(true);
+        expect(final.events.some(event => event.kind === "pull_request_recheck_requested")).toBe(false);
+      }
+      await shoot(dashboard, otherCheckout ? "30-external-pr-other-checkout-completed" : "29-external-pr-completed");
+    }
+    return;
+  }
 
   if (existingPrInspector) {
     await dashboard.goto(`${daemon.baseURL}/#/runs/${runId}`);
@@ -313,7 +523,9 @@ for (const scenario of ["unobserved", "merged", "operator", "no_change", "missin
       .find(session => session.id === sessionId)?.state, { timeout: 60_000 }).toBe("working");
     if (scenario === "missing_base" || scenario === "retry_adoption") {
       const session = (await api<Array<{ id: string; cwd: string }>>(daemon, "/api/sessions")).find(s => s.id === sessionId)!;
-      // Remove only base refs in this disposable fixture; HEAD remains a real detached commit.
+      // Hide the default at origin as well as locally. The detached HEAD still names a real commit.
+      const origin = join(daemon.repo, "..", "..", "origins", "demo-repo.git");
+      execFileSync("git", ["-C", origin, "symbolic-ref", "HEAD", "refs/heads/unavailable-for-proof"]);
       for (const ref of ["refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/heads/main"]) {
         execFileSync("git", ["-C", session.cwd, "update-ref", "--no-deref", "-d", ref]);
       }
@@ -346,10 +558,14 @@ for (const scenario of ["unobserved", "merged", "operator", "no_change", "missin
       await announcePullRequest(daemon, sessionId, "https://github.com/owner/repo/pull/77");
       await expect.poll(async () =>
         (await api<{ run: { status: string } }>(daemon, `/api/workflow-runs/${runId}`)).run.status,
-      { timeout: 30_000 }).toBe("completed");
+      { timeout: 30_000 }).toBe("blocked");
       await expect.poll(async () => (await api<{ deliveries: Array<{ state: string }> }>(daemon,
         `/api/workflow-runs/${siblingId}`)).deliveries[0]?.state).toBe("delivered");
-      await expect(dashboard.locator("article.wf-run-action")).toContainText("PR opened with warning");
+      await expect(dashboard.locator("article.wf-run-action")).toContainText(
+        scenario === "retry_adoption" || scenario === "tree_retry_adoption"
+          ? "reviewed checkout had no changes to publish"
+          : "reviewed repository or pushed head",
+      );
       await shoot(dashboard, scenario === "changed_missing_tree" ? "25-changed-missing-tree-adopted" : scenario === "returned_to_base" ? "24-returned-to-base-adopted" : scenario === "tree_retry_adoption" ? "23-missing-tree-adopted" : scenario === "detached_ahead" ? "21-detached-ahead-adopted" : "19-proof-retry-adopted");
       return;
     }
@@ -417,8 +633,8 @@ for (const scenario of ["unobserved", "merged", "operator", "no_change", "missin
   await expect(card).toBeVisible();
   await expect(card).toContainText("Awaiting PR");
 
-  let expectedOwner = "Next: the session must open or identify the pull request.";
-  let expectedReason = "Waiting for a pull request";
+  let expectedOwner = "Next: Mission Control verifies the pull request.";
+  let expectedReason = "Waiting for an open pull request";
   if (scenario === "operator") {
     const token = readFileSync(join(daemon.home, "token"), "utf8").trim();
     const asked = await fetch(`${daemon.baseURL}/mcp/reviews`, {
@@ -459,7 +675,8 @@ for (const scenario of ["unobserved", "merged", "operator", "no_change", "missin
   await dashboard.goto(`${daemon.baseURL}/#/runs/${runId}`);
 
   // The turn opened a pull request through the daemon's own adoption path. Do not fabricate a
-  // provider poll: the newly adopted row deliberately still has null comparison metadata.
+  // provider poll. The direct read verifies the tree while ledger metadata is pending.
+  await publish(77, "OPEN");
   await announcePullRequest(daemon, sessionId, "https://github.com/owner/repo/pull/77");
   await expect.poll(async () =>
     (await api<Array<{ key: string }>>(daemon, "/api/inspector/prs")).length,
@@ -479,7 +696,7 @@ for (const scenario of ["unobserved", "merged", "operator", "no_change", "missin
   const link = card.getByRole("link", { name: "#77" });
   await expect(link).toBeVisible();
   await expect(link).toHaveAttribute("href", "https://github.com/owner/repo/pull/77");
-  await expect(card).toContainText("on a branch not yet observed, pushed ref not yet observed");
+  await expect(card).toContainText("on a branch not yet observed");
   await expect(dashboard.getByRole("button", { name: "Run this review again" })).toBeVisible();
   await shoot(dashboard, "11-pr-mismatch-warning");
   if (process.env.MC_E2E_EVIDENCE) {

@@ -5,7 +5,7 @@ import test from "node:test";
 
 import { PLAN_PAGE_FILENAME, PLAN_SOURCE_PATH_SHAPE } from "../src/shared/plans.ts";
 import { skillCommand } from "../src/shared/harness-capabilities.ts";
-import type { SkillsConfig } from "../src/shared/protocol.ts";
+import type { SkillsConfig } from "../src/shared/skills-config.ts";
 import type { Task } from "../src/shared/types.ts";
 import { MISSION_MCP_TOOLS, kindMissionMcpRequirement } from "../src/server/mission-mcp.ts";
 import { PLAN_APPENDIX_MARKER, PLAN_HTML_SKILL_ID } from "../src/server/plans/prompt.ts";
@@ -98,6 +98,7 @@ const config: SkillsConfig = {
   generationAt: 100,
   commitPlanHtml: false,
   alwaysDraftPr: false,
+  pullRequestSkillMarkdown: null,
   planStorage: "repository",
   grillFirstKinds: [],
 };

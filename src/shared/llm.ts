@@ -20,7 +20,7 @@
 // called"; a role answers "which model". Two questions, and only the first one is this
 // file's.
 
-import type { LlmSpendModelUsage, LlmSpendPrice, LlmSpendRole } from "./llm-spend.ts";
+import type { LlmSpendContext, LlmSpendModelUsage, LlmSpendPrice, LlmSpendRole } from "./llm-spend.ts";
 import type { ModelSource } from "./model-choice.ts";
 import type { ThinkingLevel } from "./types.ts";
 import { harnessAvailable, launchEffortLevels } from "./harness-capabilities.ts";
@@ -485,8 +485,9 @@ export interface LlmRunOptions {
    *
    * This guarantees the reply's input shape only. Callers must still run their own Zod
    * parse because transforms, preprocessing and cross-field refinements are not JSON
-   * Schema constraints. A runner without structured-output support ignores this option:
-   * losing the guarantee costs a retry, unlike silently weakening a tool grant.
+   * Schema constraints. A runner without structured-output support states the schema in
+   * the prompt instead (Gemini's headless ACP transport has no schema slot): losing the
+   * guarantee costs a retry, unlike silently weakening a tool grant.
    */
   schema?: Record<string, unknown>;
   /**
@@ -501,6 +502,18 @@ export interface LlmRunOptions {
    * from, so "we forgot to account for that one" stops being reachable.
    */
   role?: LlmSpendRole;
+  /**
+   * What the run is for: its task, pull request, workflow and judge. Recorded beside the
+   * spend and ignored without a `role`. The runner adds `effort` itself.
+   */
+  spendContext?: LlmSpendContext;
+  /**
+   * Require a strictly isolated, fresh, tool-free, connector-free, non-persistent call with
+   * content-free failure diagnostics (`focused-inbox` Phase 5). Refused if `grant`,
+   * `reviewConversation`, or `images` are supplied, or if the runner's active transport
+   * cannot prove isolation (`isolatedCallSupported !== true`).
+   */
+  isolated?: boolean;
 }
 
 /**
@@ -580,6 +593,18 @@ export interface LlmStructuredOutputSpec {
  * from. That is not hypothetical - it had fused two different real cards onto one headless
  * run's uuid before `headlessEnv()` existed. Test: `claude-cli-headless-env.test.ts`.
  */
+/** Prepared, subscription-only, tool-free turn transport. Context is supplied by the form owner. */
+export interface LlmFormConversation {
+  credential: string;
+  run(prompt: string, options: {
+    model: string;
+    systemPrompt: string;
+    schema: Record<string, unknown>;
+    signal: AbortSignal;
+    timeoutMs: number;
+  }): Promise<{ text: string; model: string }>;
+}
+
 export interface LlmRunner {
   id: LlmRunnerId;
   /** Human-facing name, for the settings panel. */
@@ -605,6 +630,9 @@ export interface LlmRunner {
    * before sending the turn. If start throws, the transport must not launch.
    */
   withReviewResumeStart?(start: () => void): LlmRunner["run"];
+
+  /** No-utterance account probe. Only qualified transports expose a prepared form call. */
+  prepareFormConversation?(signal: AbortSignal): Promise<LlmFormConversation | "signed-out" | null>;
 
   /**
    * Optional: continue ONE conversation, keyed by `threadKey`.
@@ -635,6 +663,14 @@ export interface LlmRunner {
 
   /** Whether `LlmRunOptions.schema` is enforced by the provider. `null` means ignored. */
   structuredOutput: LlmStructuredOutputSpec | null;
+
+  /**
+   * Whether this runner's active transport can execute a strictly isolated call
+   * (`LlmRunOptions.isolated`): no tools, no connectors/MCP, no hooks, no repo/filesystem
+   * context, no local session/prompt persistence, and content-free failure diagnostics.
+   * Absent or false fails closed.
+   */
+  readonly isolatedCallSupported?: boolean;
 
   /** What this runner will accept in `LlmRunOptions.grant`, or `null` if it accepts none. */
   sandbox: LlmSandboxSpec | null;

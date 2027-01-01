@@ -83,7 +83,7 @@ const roomToGrowPool: WorktreeRepositoryView = {
 };
 
 const inventory: WorktreeInventory = {
-  config: { taskRetentionDays: 30, recoveryDiffRetentionDays: 14, enabled: true, maxSlots: 16, staleLeaseDays: 7, repositories: { "/repo/mission-control/.git": { maxSlots: 16, setupArgv: ["npm", "install"] } } },
+  config: { taskRetentionDays: 30, recoveryDiffRetentionDays: 14, automaticCleanup: { mode: "on", holdDays: 3, pauseRetention: false }, enabled: true, maxSlots: 16, staleLeaseDays: 7, repositories: { "/repo/mission-control/.git": { maxSlots: 16, setupArgv: ["npm", "install"] } } },
   observedAt: 1,
   revision: "a".repeat(64),
   repositories: [overCapacityPool, roomToGrowPool],
@@ -118,7 +118,7 @@ const state: WorktreesState = {
   busy: false,
   operations: [],
   refresh: noop,
-  updateConfig: async () => ({ ok: true }),
+  updateConfig: async () => ({ ok: true as const }),
   requestPreview: noop,
   executePreview: async () => true,
   discardPreview: () => {},
@@ -139,7 +139,7 @@ test("the panel renders policy and native lifecycle with exact path actions, and
   assert.match(html, /Destroy fixed pool set/);
   assert.match(html, /Terminal backend for slot 1/);
   assert.match(html, /Use global defaults/);
-  assert.match(html, /Setup argv for new and swept slots/);
+  assert.match(html, /Setup argv for new slots and layer rebuilds/);
   assert.doesNotMatch(html, /sweep is paused/);
   assert.doesNotMatch(html, /Treehouse/);
   assert.doesNotMatch(html, /Return legacy lease/);
@@ -981,5 +981,5 @@ test("a refresh adds what is newer to an open list and keeps its older rows and 
 test("the retention window input accepts a window under seven days", () => {
   const html = render({});
   assert.match(html, /id="task-retention-days"[^>]*min="1"[^>]*max="90"/);
-  assert.match(html, /allowed: (<!-- -->)?1(<!-- -->)?–(<!-- -->)?90(<!-- -->)? days/);
+  assert.match(html, /Allowed: (<!-- -->)?1(<!-- -->)?-(<!-- -->)?90(<!-- -->)? days/);
 });

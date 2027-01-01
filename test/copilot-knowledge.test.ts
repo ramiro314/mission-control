@@ -45,6 +45,11 @@ test("the committed module is exactly what `npm run copilot-knowledge` produces"
   assert.equal(COPILOT_DIGEST, knowledge.digest);
   assert.equal(COPILOT_DIGEST_HASH, knowledge.hash);
   assert.match(COPILOT_DIGEST_HASH, /^[0-9a-f]{64}$/);
+  // Keep COPILOT_DIGEST multi-line so doc/registry edits produce small line diffs instead of
+  // replacing a single ~135 KB line.
+  const lines = knowledge.module.split("\n");
+  assert.ok(lines.length > 100, `expected multi-line module, got ${lines.length} lines`);
+  assert.ok(lines.every((line) => Buffer.byteLength(line) < 4_000), "no single line in knowledge.generated.ts exceeds 4 KB");
 });
 
 test("the digest sits between 30,000 and 45,000 estimated tokens, every section inside its budget", () => {
@@ -144,8 +149,8 @@ test("a section over its budget fails, naming the section", () => {
   );
 });
 
-// Fork: the cap is 46,000 (src/shared/copilot.ts says why).
-test("a digest over the 46,000-token cap fails even when every section keeps its budget", () => {
+// Fork: the cap is 50,000 (src/shared/copilot.ts says why).
+test("a digest over the 50,000-token cap fails even when every section keeps its budget", () => {
   // Two sections of about 25,000 estimated tokens each, each under a 30,000 budget.
   const body = "Every word of this sentence is filler for the cap test. ".repeat(1_600);
   const dir = fixtureRoot({ "docs/big.md": `# Big\n\n## First\n\n${body}\n\n## Second\n\n${body}\n` });
@@ -158,7 +163,7 @@ test("a digest over the 46,000-token cap fails even when every section keeps its
   assert.throws(
     () => renderCopilotKnowledge({ root: dir, manifest }),
     (error: unknown) => error instanceof CopilotKnowledgeError
-      && error.problems.length === 1 && /^the digest is \d+ estimated tokens, over the cap of 46000$/.test(error.problems[0]!),
+      && error.problems.length === 1 && /^the digest is \d+ estimated tokens, over the cap of 50000$/.test(error.problems[0]!),
   );
 });
 

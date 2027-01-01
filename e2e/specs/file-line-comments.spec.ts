@@ -3,6 +3,7 @@ import { dirname, join } from "node:path";
 
 import type { Locator, Page } from "@playwright/test";
 
+import { waitForDashboardReady } from "../fixtures/dashboard-ready.ts";
 import { expect, test } from "../fixtures/test.ts";
 import { artifactsDir } from "../fixtures/artifacts.ts";
 import { withDaemonDb } from "../fixtures/daemon-db.ts";
@@ -90,6 +91,7 @@ async function agentAnswers(daemon: DaemonHandle, cwd: string, commentId: string
 const SENT_STATUSES = ["queued", "sending", "awaiting", "unanswered"];
 
 async function dispatch(page: Page, daemon: DaemonHandle): Promise<void> {
+  await waitForDashboardReady(page);
   await page.getByRole("button", { name: "Dispatch" }).click();
   const dialog = page.getByRole("dialog", { name: "Dispatch an agent" });
   await expect(dialog).toBeVisible();

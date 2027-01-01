@@ -22,6 +22,7 @@ const { resolve } = require("node:path");
 
 // A packaged app is a macOS `.app`: off macOS the entry point derives no running bundle at all
 // (`runningBundlePath`), so present the host as macOS for every case to reach the hand-over.
+const hostPlatform = process.platform;
 Object.defineProperty(process, "platform", { value: "darwin" });
 
 const launchRegistration = process.env.HARNESS_LAUNCH_REGISTRATION;
@@ -228,3 +229,9 @@ try {
   observed.loadError = error instanceof Error ? error.message : String(error);
   finish();
 }
+
+// Fork: the running bundle is derived while the bundle loads, so that is all the forced platform
+// is for here. Startup after `whenReady` runs on the host's own platform, as it does upstream: a
+// forced macOS would send the desktop background through launchd's service checks, which this
+// fixture does not simulate, instead of to the daemon refusal it is about.
+if (process.env.HARNESS_BACKGROUND_FAILURE === "1") Object.defineProperty(process, "platform", { value: hostPlatform });

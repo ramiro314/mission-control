@@ -538,6 +538,11 @@ test("dropping a card where it already is sends nothing", async ({ dashboard, da
 test.describe("dropped on an idle agent", () => {
   /** Discovery, on and brisk - this block's daemon only. See the header for why that is safe. */
   test.use(PANE_AGENT_DAEMON);
+  // Fork: one worker, one test at a time. Both tests hand "Hand me over" to a pane agent on the
+  // machine-wide tmux server with discovery on, so run side by side each daemon cards the other
+  // test's renamed agent and the final title locator finds two tiles. Upstream's shard split
+  // happens to keep them apart; the fork's larger spec list deals both to one shard.
+  test.describe.configure({ mode: "default" });
 
   /**
    * Skipped rather than failed when tmux is absent, so a contributor without it is not

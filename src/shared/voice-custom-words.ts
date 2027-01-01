@@ -15,6 +15,7 @@ import { z } from "zod";
 import type { SpokenName } from "./voice-names.ts";
 import { VOICE_COMMON_WORDS } from "./voice-common-words.ts";
 import { VOICE_FOCUS_VERB_WORDS } from "./voice-focus-verbs.ts";
+import { matchesVoiceInboxCommand } from "./voice-inbox-command.ts";
 
 /** The preview flag for custom words. */
 export const VOICE_CUSTOM_WORDS_FLAG = "voice-custom-words" as const;
@@ -29,6 +30,20 @@ export type VoiceCustomWordBoost = (typeof VOICE_CUSTOM_WORD_BOOSTS)[number];
 export const VOICE_CUSTOM_WORD_BOOST_LABEL: Record<VoiceCustomWordBoost, string> = {
   gentle: "Gentle", normal: "Normal", strong: "Strong",
 };
+
+/**
+ * Shipped default custom words: speech-to-text often splits the built-in Sidekick resident's name.
+ * New installs start with this list, and existing installs receive it once on upgrade if they do
+ * not already have a Sidekick entry.
+ */
+export const DEFAULT_VOICE_CUSTOM_WORDS = [
+  { word: "Sidekick", heardAs: ["Side Kick"], boost: "strong" },
+] as const satisfies readonly { readonly word: string; readonly heardAs: readonly string[]; readonly boost: VoiceCustomWordBoost }[];
+
+/** Fresh mutable copies of the shipped default custom words. */
+export function defaultVoiceCustomWords(): VoiceCustomWord[] {
+  return DEFAULT_VOICE_CUSTOM_WORDS.map(({ word, heardAs, boost }) => ({ word, heardAs: [...heardAs], boost }));
+}
 
 /**
  * Words a custom word never rewrites, and is never written as: "cancel" and the focus command's
@@ -129,7 +144,8 @@ export const VoiceCustomWordListSchema = z.array(VoiceCustomWordSchema).max(VOIC
 
 /**
  * The list as stored. Tolerant, like the rest of the voice config: an entry a later build would
- * refuse is dropped on its own, so one bad word never costs the others.
+ * refuse is dropped on its own, so one bad word never costs the others. An absent field inherits
+ * the shipped defaults; an explicit empty array stays empty.
  */
 export const StoredVoiceCustomWordsSchema = z.array(z.unknown()).catch([]).transform((items) => {
   const kept: VoiceCustomWord[] = [];
@@ -140,7 +156,7 @@ export const StoredVoiceCustomWordsSchema = z.array(z.unknown()).catch([]).trans
     if (kept.length === VOICE_CUSTOM_WORDS_MAX) break;
   }
   return kept;
-}).default([]);
+}).default(defaultVoiceCustomWords);
 
 /**
  * The custom words as a listener directive carries them, to a listener whose hello sets
@@ -235,7 +251,9 @@ function replacements(tokens: readonly Token[], forms: Map<string, Form[]>): Rep
 }
 
 /** Rewrite every heard-as form in `text` with its word. Spacing outside a replaced form is kept. */
-export function applyCustomWords(text: string, list: readonly VoiceCustomWord[]): string {
+export function applyCustomWords(
+  text: string, list: readonly VoiceCustomWord[], isInboxCommand = matchesVoiceInboxCommand,
+): string {
   if (!list.length) return text;
   const pieces = Array.from(text.matchAll(/\S+/gu));
   const found = replacements(pieces.map(piece => token(piece[0])), compile(list));
@@ -248,7 +266,9 @@ export function applyCustomWords(text: string, list: readonly VoiceCustomWord[])
     result += text.slice(from, start) + replaced;
     from = last.index + last[0].length;
   }
-  return result + text.slice(from);
+  const corrected = result + text.slice(from);
+  // A rewrite of just the lead-in can create or erase the command without touching "inbox".
+  return isInboxCommand(corrected) === isInboxCommand(text) ? corrected : text;
 }
 
 export interface CustomWordTiming { text: string; startMs: number; endMs: number }
@@ -284,10 +304,10 @@ export function applyCustomWordsToTimings<W extends CustomWordTiming>(words: rea
 
 /** A transcript with its text and timings corrected together. */
 export function applyCustomWordsToTranscript<T extends { text: string; words: readonly CustomWordTiming[] }>(
-  transcript: T, list: readonly VoiceCustomWord[],
+  transcript: T, list: readonly VoiceCustomWord[], isInboxCommand = matchesVoiceInboxCommand,
 ): T {
   if (!list.length) return transcript;
-  const text = applyCustomWords(transcript.text, list);
+  const text = applyCustomWords(transcript.text, list, isInboxCommand);
   if (text === transcript.text) return transcript;
   return { ...transcript, text, words: applyCustomWordsToTimings(transcript.words, list) };
 }

@@ -1,3 +1,4 @@
+import type { LlmSpendContext } from "@shared/llm-spend.ts";
 import { buildReviewPrompt } from "./prompt.ts";
 import type { ReviewInput } from "./prompt.ts";
 import { llmRunner, DEFAULT_LLM_RUNNER_ID } from "../llm/index.ts";
@@ -29,7 +30,7 @@ export type ReviewResult =
 export const DEFAULT_REVIEW_MODEL = FOREMAN_MODEL_SPECS.review.fallback;
 
 /**
- * Review one session with fresh context; never throws (returns `failed` instead).
+ * Review one session with fresh context. A timed drain defers the review.
  *
  * `model` is REQUIRED, and passed rather than resolved here, for the same reason
  * `planBacklog` takes one: this module is the prompt-and-parse half, and the config that
@@ -42,12 +43,15 @@ export async function reviewSession(
   model: string,
   runnerId: LlmRunnerId = DEFAULT_LLM_RUNNER_ID,
   effort?: ThinkingLevel,
+  spendContext?: LlmSpendContext,
 ): Promise<ReviewResult> {
   const r = await runStructured<typeof VerdictSchema>(
-    (p) => llmRunner(runnerId).run(p, { model, effort, role: "foreman:review" }),
+    (p) => llmRunner(runnerId).run(p, { model, effort, role: "foreman:review", spendContext }),
     buildReviewPrompt(input),
     (raw) => parseModelReply(raw, VerdictSchema),
     "Foreman review",
+    undefined,
+    { deferOnDrain: true },
   );
   return r.kind === "ok" ? { kind: "verdict", verdict: r.value } : { kind: "failed", reason: r.reason };
 }

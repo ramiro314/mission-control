@@ -23,6 +23,7 @@ export const MISSION_MCP_CALLER_HEADER = "x-mission-mcp-caller";
  */
 export const MISSION_MCP_PER_ACTION_TOOLS: Readonly<Record<string, string>> = {
   mission_settings: "operation",
+  workflow_library: "operation",
 };
 
 /** The tag a call is made under: the tool name, or `<tool>:<action>` for a per-action tool. */
@@ -48,12 +49,23 @@ export function parseMissionMcpAllowedCalls(raw: string | undefined): readonly s
 
 /**
  * Tools only a restricted server that names them offers: Copilot's own memory and progress tools
- * (Phase 4 of `docs/plans/copilot/`). An ordinary session's server never lists them, so no other
- * agent sees their names or descriptions, and the daemon refuses any caller but Copilot anyway.
+ * (Phase 4 of `docs/plans/copilot/`), its self-edit and its schedule edit (Phase 5). An ordinary
+ * session's server never lists them, so no other agent sees their names or descriptions. The daemon
+ * refuses any caller but Copilot for the memory and self-edit tools; `update_schedule` shares the
+ * Missions page's own update route.
  * The one declaration: `COPILOT_MISSION_MCP_TOOLS` spreads it, and a test refuses a new `copilot_*`
  * tool missing from it.
  */
-export const MISSION_MCP_RESTRICTED_ONLY_TOOLS = ["copilot_get_learner", "copilot_record_learning", "copilot_get_achievements"] as const;
+export const MISSION_MCP_RESTRICTED_ONLY_TOOLS = [
+  "copilot_get_learner",
+  "copilot_record_learning",
+  "copilot_get_achievements",
+  // Phase 5: Copilot changing its own settings.
+  "update_copilot_settings",
+  // Phase 5: editing a recurring mission's definition, which Copilot's Act group needs. Other agents
+  // edit missions on the Missions page, as before, so their servers keep not offering it.
+  "update_schedule",
+] as const;
 
 /**
  * Set to `1` only by the daemon's own probe of a bundle (`publishedTools` in

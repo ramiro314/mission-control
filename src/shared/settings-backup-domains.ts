@@ -51,12 +51,14 @@ export const SETTINGS_BACKUP_DOMAINS = [
   // Task shaping's registered shapers and settings, edited in Settings > Task shaping. It was
   // `runtime` until that panel landed; the id never changes.
   { id: "shaping", surface: "settings" },
-  // Voice settings, edited in Settings > Voice. `muted` is operational and never restored.
+  // Voice settings, edited in Settings > Voice. Mute state and conversation routing consent stay on this machine.
   { id: "voice", surface: "settings" },
   // Settings > Reports' guidance for when an agent posts a report. Added after
   // format v1 shipped, so a snapshot without it leaves the guidance alone.
   { id: "reports", surface: "settings" },
   { id: "agent-environment", surface: "settings" },
+  // The cost dashboard's pull request sizes and the files it does not count.
+  { id: "cost-dashboard", surface: "settings" },
 ] as const;
 
 export type SettingsBackupDomainId = (typeof SETTINGS_BACKUP_DOMAINS)[number]["id"];
@@ -69,7 +71,7 @@ export type SettingsBackupCoverage =
   | { kind: "domain"; domains: readonly SettingsBackupDomainId[] }
   | {
       kind: "not-applicable";
-      reason: "read-only" | "operational-action" | "derived-status";
+      reason: "read-only" | "operational-action" | "derived-status" | "machine-local";
     };
 
 export function backupDomains(

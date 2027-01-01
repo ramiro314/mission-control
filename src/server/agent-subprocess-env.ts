@@ -1,11 +1,24 @@
-import { LAUNCH_PID_FILE, LAUNCH_SCRIPT_FILE, disposableStateRoots, turnOneOutcomePath } from "./terminal/launch-process.ts";
+import {
+  disposableStateRoot,
+  isKnownLaunchStateHome,
+  isLegacyDisposableHome,
+  LAUNCH_PID_FILE,
+  LAUNCH_SCRIPT_FILE,
+  legacyDisposableStateRoot,
+  missionLaunchMarkers,
+  turnOneOutcomePath,
+  type MissionLaunchMarkers,
+} from "./terminal/launch-process.ts";
+import { randomBytes } from "node:crypto";
 import {
   existsSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
   statSync,
   unlinkSync,
@@ -14,22 +27,19 @@ import {
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import {
-  AGENT_RUNTIME_DIR_ENV,
-  AGENT_STATE_ROOT,
-  AgentRuntimeRootError,
+  AGENT_CAPABILITIES_DIR_ENV,
   MISSION_API_TOKEN_ENV,
   MISSION_API_TOKEN_FILE_ENV,
   PORT,
   SCOUT_SUBMISSION_CREDENTIAL_ENV,
   SCOUT_SUBMISSION_CREDENTIAL_FILE_ENV,
   SCOUT_SESSION_LOCATOR_ENV,
-  agentRuntimeBase,
-  agentRuntimeRoot,
+  daemonAgentCapabilitiesRoot,
   isolatedScoutSubmissionCredentialPath,
-  legacyAgentRuntimeRoot,
   readToken,
+  runtimeDir,
+  stateDir,
 } from "../shared/harness-runtime.mjs";
-import { TerminalLaunchError } from "./terminal/launch-error.ts";
 import { WORK_UNIT_ENV_VAR } from "../shared/work-unit.ts";
 import { executableChildEnv } from "./executables/locator.ts";
 import { FIXED_OS_EXECUTABLES } from "./executables/catalog.ts";
@@ -71,12 +81,6 @@ function sharedGoBuildCache(): string {
   return SHARED_GO_BUILD_CACHE;
 }
 
-
-/** An unusable private root fails the launch that needed it, before any command is delivered. */
-function asLaunchError(error: unknown): unknown {
-  return error instanceof AgentRuntimeRootError ? new TerminalLaunchError(error.message, false) : error;
-}
-
 /**
  * How long a turn-one outcome is kept after its wrapper wrote it, whoever owns it. A dispatch reads
  * its outcome seconds after the launch, so this outlasts any in-flight dispatch of another daemon
@@ -92,26 +96,7 @@ function outcomeIsStale(path: string, now: number): boolean {
   }
 }
 
-/**
- * Remove only expired Pipeline caller files left by a previous daemon crash, and turn-one outcome
- * entries (`turnOneOutcomePath`) whose launch is over: their wrapper has removed its state home,
- * and the dispatch that would have read and removed them died with that daemon. On Linux this also
- * sweeps the pre-upgrade temp-dir root while it is still private.
- */
-export function reconcileDisposableAgentStateHomes(now = Date.now()): void {
-  let roots: string[];
-  try {
-    roots = [agentRuntimeRoot(AGENT_STATE_ROOT)];
-  } catch (error) {
-    console.error(`[agent-state] ${error instanceof Error ? error.message : String(error)}`);
-    roots = [];
-  }
-  const legacy = legacyAgentRuntimeRoot(AGENT_STATE_ROOT);
-  if (legacy) roots.push(legacy);
-  for (const root of roots) reconcileDisposableStateRoot(root, now);
-}
-
-function reconcileDisposableStateRoot(root: string, now: number): void {
+function reconcileDisposableRoot(root: string, now: number): void {
   let entries: string[];
   try {
     entries = readdirSync(root);
@@ -162,6 +147,19 @@ function reconcileDisposableStateRoot(root: string, now: number): void {
   }
 }
 
+/**
+ * Remove only expired Pipeline caller files left by a previous daemon crash, and turn-one outcome
+ * entries (`turnOneOutcomePath`) whose launch is over: their wrapper has removed its state home,
+ * and the dispatch that would have read and removed them died with that daemon.
+ * Reconciles both the current `<state>/runtime/agent-state` root and the legacy temp-dir root.
+ */
+export function reconcileDisposableAgentStateHomes(now = Date.now()): void {
+  const current = disposableStateRoot();
+  reconcileDisposableRoot(current, now);
+  const legacy = legacyDisposableStateRoot();
+  if (legacy !== current) reconcileDisposableRoot(legacy, now);
+}
+
 function hookProcessCleanup(): void {
   if (cleanupHooked) return;
   cleanupHooked = true;
@@ -176,12 +174,10 @@ function hookProcessCleanup(): void {
 
 /** Make one private state home for one agent-controlled launch. */
 export function createDisposableAgentStateHome(): string {
-  let root: string;
-  try {
-    root = agentRuntimeRoot(AGENT_STATE_ROOT, { create: true });
-  } catch (error) {
-    throw asLaunchError(error);
-  }
+  const home = stateDir();
+  mkdirSync(runtimeDir(home), { recursive: true, mode: 0o700 });
+  const root = disposableStateRoot(home);
+  mkdirSync(root, { recursive: true, mode: 0o700 });
   // Terminal wrappers remove their own homes in the child, so discard those completed
   // entries before tracking another launch in the parent daemon.
   for (const stateHome of liveDisposableStateHomes) {
@@ -196,13 +192,121 @@ export function createDisposableAgentStateHome(): string {
 /** Remove only a home minted by this module. Safe to repeat after another owner cleaned it. */
 export function cleanupDisposableAgentStateHome(stateHome: string | undefined): void {
   if (!stateHome) return;
-  const minted = disposableStateRoots().some((root) => {
+  const roots = [disposableStateRoot(), legacyDisposableStateRoot()];
+  const matches = roots.some((root) => {
     const prefix = `${root}/session-`;
     return stateHome.startsWith(prefix) && !stateHome.slice(prefix.length).includes("/");
   });
-  if (!minted) return;
+  if (!matches && !liveDisposableStateHomes.has(stateHome)) return;
   rmSync(stateHome, { recursive: true, force: true });
   liveDisposableStateHomes.delete(stateHome);
+}
+
+const MAX_WRAPPER_SCRIPT_BYTES = 512 * 1024;
+
+/** Read `MISSION_PORT` from a legacy launch wrapper, or null when missing/unreadable/unsafe. */
+function readLegacyWrapperPort(stateHome: string, uid: number | undefined): number | null {
+  const scriptPath = join(stateHome, LAUNCH_SCRIPT_FILE);
+  try {
+    const info = lstatSync(scriptPath);
+    if (!info.isFile() || info.isSymbolicLink() || info.size > MAX_WRAPPER_SCRIPT_BYTES) return null;
+    if (uid !== undefined && info.uid !== uid) return null;
+    const text = readFileSync(scriptPath, "utf8");
+    const match = /^export MISSION_PORT='?(\d+)'?$/m.exec(text);
+    return match ? Number(match[1]) : null;
+  } catch {
+    return null;
+  }
+}
+
+export interface RestoreLoopbackTokenOptions {
+  markers?: MissionLaunchMarkers;
+  /**
+   * Positive ownership proof from this daemon's state (e.g. a task bound in its DB or a checkout
+   * under `STATE_DIR`) when restoring a home under the unpartitioned legacy
+   * `$TMPDIR/mission-control-agent-state` root whose wrapper script is no longer on disk.
+   */
+  legacyOwned?: boolean;
+}
+
+/**
+ * Restore a missing `loopback-token` file for a live session's known private state home
+ * without restarting the session. Refuses unknown paths, symlinks, non-directories, or
+ * directories not privately owned by this user, and never recreates a removed state home
+ * (which would race with a finishing wrapper's EXIT cleanup).
+ *
+ * For the unpartitioned legacy `$TMPDIR/mission-control-agent-state` root (which can be shared
+ * by multiple daemons), refuses any home whose wrapper targets another `MISSION_PORT` and
+ * requires positive ownership by this daemon before writing its bearer.
+ */
+export function restoreMissingLoopbackToken(
+  stateHome: string,
+  token: string = readToken(),
+  options: RestoreLoopbackTokenOptions = {},
+): boolean {
+  const trimmed = token.trim();
+  const markers = options.markers ?? missionLaunchMarkers();
+  if (!trimmed || !isKnownLaunchStateHome(stateHome, markers)) return false;
+  const uid = process.getuid?.();
+  let homeInfo;
+  try {
+    homeInfo = lstatSync(stateHome);
+  } catch {
+    return false;
+  }
+  if (!homeInfo.isDirectory() || homeInfo.isSymbolicLink()) return false;
+  if (uid !== undefined && homeInfo.uid !== uid) return false;
+  if ((homeInfo.mode & 0o077) !== 0) return false;
+
+  if (isLegacyDisposableHome(stateHome, markers)) {
+    const wrapperPort = readLegacyWrapperPort(stateHome, uid);
+    if (wrapperPort !== null) {
+      if (wrapperPort !== PORT) return false;
+    } else if (!liveDisposableStateHomes.has(stateHome) && !options.legacyOwned) {
+      return false;
+    }
+  }
+
+  const tokenFile = join(stateHome, LOOPBACK_TOKEN_FILE);
+  try {
+    const existing = lstatSync(tokenFile);
+    if (!existing.isFile() || existing.isSymbolicLink()) return false;
+    if (uid !== undefined && existing.uid !== uid) return false;
+    if (existing.size > 0) return false;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
+  }
+
+  const tmp = join(stateHome, `.${LOOPBACK_TOKEN_FILE}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`);
+  try {
+    writeFileSync(tmp, `${trimmed}\n`, { mode: 0o600, flag: "wx" });
+    try {
+      linkSync(tmp, tokenFile);
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+        try {
+          const current = lstatSync(tokenFile);
+          if (
+            current.isFile() &&
+            !current.isSymbolicLink() &&
+            (uid === undefined || current.uid === uid) &&
+            current.size === 0
+          ) {
+            renameSync(tmp, tokenFile);
+            return true;
+          }
+        } catch {
+          return false;
+        }
+      }
+      return false;
+    }
+  } catch {
+    return false;
+  } finally {
+    rmSync(tmp, { force: true });
+  }
 }
 
 /** While the backend can still start the wrapper, restart recovery owns a journaled home.
@@ -262,7 +366,7 @@ export function dropTerminalIdentityEnv(env: Record<string, string | undefined>)
 export interface AgentSubprocessEnvOptions {
   /** Reuse one home across the cooperating processes that make up a session launch. */
   stateHome?: string;
-  /** Supply the daemon's loopback coordinate and bearer without exposing its state path. */
+  /** Supply the daemon's loopback coordinate, token file, and capabilities root while keeping child MISSION_HOME isolated from the daemon's database and token files. */
   loopbackAccess?: boolean;
   /** Checkout whose already-provisioned scoped scout capability should follow the launch. */
   cwd?: string;
@@ -294,15 +398,16 @@ export function agentSubprocessEnv(
   for (const name of STATE_HOME_ENV_NAMES) delete env[name];
   const stateHome = options.stateHome ?? createDisposableAgentStateHome();
   env.MISSION_HOME = stateHome;
-  env[AGENT_RUNTIME_DIR_ENV] = agentRuntimeBase();
   delete env[MISSION_API_TOKEN_ENV];
   delete env[MISSION_API_TOKEN_FILE_ENV];
+  delete env[AGENT_CAPABILITIES_DIR_ENV];
   // Only the SDK supervisor may issue a report locator for this particular launch.
   delete env[SCOUT_SESSION_LOCATOR_ENV];
 
   try {
     if (options.loopbackAccess) {
       env.MISSION_PORT = String(PORT);
+      env[AGENT_CAPABILITIES_DIR_ENV] = daemonAgentCapabilitiesRoot();
       const token = readToken();
       if (token) {
         const tokenFile = join(stateHome, LOOPBACK_TOKEN_FILE);
@@ -315,13 +420,14 @@ export function agentSubprocessEnv(
     } else {
       delete env[MISSION_API_TOKEN_ENV];
       delete env[MISSION_API_TOKEN_FILE_ENV];
+      delete env[AGENT_CAPABILITIES_DIR_ENV];
       delete env[SCOUT_SUBMISSION_CREDENTIAL_ENV];
       delete env[SCOUT_SUBMISSION_CREDENTIAL_FILE_ENV];
     }
     return env;
   } catch (error) {
     if (options.stateHome === undefined) cleanupDisposableAgentStateHome(stateHome);
-    throw asLaunchError(error);
+    throw error;
   }
 }
 

@@ -286,7 +286,7 @@ test("Gemini model defaults and the provider guard keep the three catalogs apart
   }
   assert.deepEqual(guardProviderModel("gemini", "claude-opus-5-5", "deep"), { id: "gemini-2.5-pro", unsupported: "claude-opus-5-5" });
   assert.deepEqual(guardProviderModel("gemini", "gpt-6-luna"), { id: "gemini-2.5-flash-lite", unsupported: "gpt-6-luna" });
-  assert.deepEqual(guardProviderModel("claude", "gemini-2.5-flash"), { id: "claude-haiku-4-5", unsupported: "gemini-2.5-flash" });
+  assert.deepEqual(guardProviderModel("claude", "gemini-2.5-flash"), { id: "claude-haiku-5-5", unsupported: "gemini-2.5-flash" });
   assert.deepEqual(guardProviderModel("codex", "gemini-2.5-pro", "deep"), { id: "gpt-6.2-sol", unsupported: "gemini-2.5-pro" });
   assert.deepEqual(guardProviderModel("gemini", "gemini-3-flash-preview"), { id: "gemini-3-flash-preview", unsupported: null });
   assert.equal(providerOwningModel("gemini-2.5-flash"), "gemini");
@@ -302,8 +302,12 @@ test("voice routing on Gemini ships off, and the roster sentence is unchanged", 
   assert.doesNotMatch(voiceRoutingWithoutProvider(), /Gemini/);
 });
 
-test("only Claude Code and Codex can run a repository-reading review", () => {
+test("only Claude Code and Codex can run a repository-reading Persona review, while Local Inspector allows Gemini", () => {
   assert.equal(isRepositoryReviewProvider("claude"), true);
   assert.equal(isRepositoryReviewProvider("codex"), true);
   assert.equal(isRepositoryReviewProvider("gemini"), false);
+  assert.equal(isRepositoryReviewProvider("gemini", "persona_review"), false);
+  assert.equal(isRepositoryReviewProvider("gemini", "inspector_review"), true);
+  assert.equal(isRepositoryReviewProvider("claude", "inspector_review"), true);
+  assert.equal(isRepositoryReviewProvider("codex", "inspector_review"), true);
 });

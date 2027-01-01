@@ -36,11 +36,14 @@ async function shoot(page: Page, name: string): Promise<void> {
   console.log(`CAPTURED e2e/.artifacts/trust-testing-setup/${name}.png`);
 }
 
-/** Add one repository through the Add pane's typed path, as upstream's batch add takes it. */
+/**
+ * Add one repository through the Add pane's typed path, as upstream's batch add takes it. The
+ * trusted-folders preview renames the box and its button, so both names are accepted.
+ */
 async function addByPath(page: Page, repo: string): Promise<void> {
   const addPane = page.getByRole("group", { name: "Add repositories" });
-  await addPane.getByRole("textbox", { name: "Repository path" }).fill(repo);
-  await addPane.getByRole("button", { name: "Add 1 repository" }).click();
+  await addPane.getByRole("textbox", { name: /^Repository (or folder )?path$/ }).fill(repo);
+  await addPane.getByRole("button", { name: /^Add (1 repository|path)$/ }).click();
 }
 
 async function openTrustWith(page: Page, repo: string): Promise<void> {

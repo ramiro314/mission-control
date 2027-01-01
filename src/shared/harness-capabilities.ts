@@ -12,8 +12,8 @@ import type {
 // `AGENT_IDENTITY`'s job - a second register on a capability object is the exact defect
 // Phase 0 collapsed.
 import { AGENT_IDENTITY } from "./agent.ts";
-import { GEMINI_INTEGRATION_FLAG_ID } from "./feature-flag-registry.ts";
-import { GEMINI_UNSUPPORTED_ACCOUNT_REMEDY } from "./gemini-sign-in.ts";
+import { FACTORY_DROID_PREVIEW_FLAG_ID, GEMINI_INTEGRATION_FLAG_ID } from "./feature-flag-registry.ts";
+import { splitAgyModelId } from "./model.ts";
 import type { FeatureFlagId } from "./feature-flags.ts";
 import type { StandingInstructionsMechanism } from "./standing-instructions.ts";
 
@@ -119,16 +119,15 @@ export interface SkillSelectionSpec {
  *   user, local, project or plugin configuration is read for the run.
  * - `codex-home-overlay`: a per-run `CODEX_HOME` whose generated `config.toml` holds only the
  *   snapshot, verified before every thread start against every other configuration layer.
- * - `gemini-home-overlay`: a launch-private `GEMINI_CLI_HOME` whose settings copy declares no
- *   MCP server and links no extension, the snapshot in ACP `session/new`, and
- *   `--allowed-mcp-server-names` naming exactly Mission's server and the snapshot. A launch
- *   where the workspace or system settings declare one of those names is refused.
+ * - `agy-gemini-dir`: a launch-private `--gemini-dir` for `agy acp` whose `config` folder holds
+ *   no `mcp_config.json`, so none of the operator's own agy servers start, and the snapshot in
+ *   ACP `session/new` `mcpServers` beside Mission's server (`spike-findings.md` answer 18).
  *
  * `secrets` is how a secret-bearing or global server reaches only its own process: Mission's
  * scoped launcher, which redeems a single-use ticket for that one server's definition.
  */
 export interface McpSelectionSpec {
-  mechanism: "strict-mcp-config" | "codex-home-overlay" | "gemini-home-overlay";
+  mechanism: "strict-mcp-config" | "codex-home-overlay" | "agy-gemini-dir";
   secrets: "scoped-launcher";
   /**
    * Whether a profile may give the pinned set up for everything the harness loads natively
@@ -187,6 +186,12 @@ export interface SkillsSpec {
    * runtime that does not know it, would arrive as a prompt for the model to read.
    */
   reloadRuntimes?: readonly SessionRuntime[];
+  /**
+   * Set when the harness neither takes a reload command nor watches its directory: a change
+   * reaches a running session only when it next launches or resumes. The skills panel says
+   * so rather than counting the harness among those that pick changes up by themselves.
+   */
+  loadsAtLaunchOnly?: true;
   /**
    * How a skill's NAME becomes the ONE line typed into this harness's composer to run
    * it, or null when the harness loads skills but offers no typed invocation at all.
@@ -301,11 +306,11 @@ export type SessionSkillsDelivery =
        * folder: a link to each of the operator's own entries plus the bundle's skills. `overlay`
        * names the home (`src/server/skills/delivery.ts` resolves it). `codex-home` is the bundle
        * root itself, linking back to every entry of the operator's Codex home and holding the
-       * copies in its skills folder; `gemini-cli-home` is refreshed by a skills change for every
-       * running session it can reach.
+       * copies in its skills folder; `agy-gemini-dir` is the private `--gemini-dir` an `agy acp`
+       * launch runs from, whose `skills` folder links the operator's own and the bundle's skills.
        */
       kind: "home-overlay";
-      overlay: "codex-home" | "gemini-cli-home";
+      overlay: "codex-home" | "agy-gemini-dir";
       liveReload: boolean;
     };
 
@@ -452,6 +457,16 @@ export interface EffortSpec {
    * projection" is a fact about the harness rather than a branch on an agent name.
    */
   driverApplies: "now" | "next-turn" | null;
+  /** The SDK driver owns the live level and accepts an absolute choice even before reporting one. */
+  driverOwnsEffort?: boolean;
+  /**
+   * Split a legacy effort-suffixed model id into its base model id and separate effort when
+   * this harness's older builds stored effort inside the model id.
+   */
+  normalizeModelSelection?: (
+    model: string,
+    effort: ThinkingLevel | null,
+  ) => { model: string; effort: ThinkingLevel | null };
   /** The harness's own session-scoped effort control, or null when it has none. */
   sessionPicker:
     | {
@@ -569,6 +584,16 @@ export type MultiRepoDispatchSpec =
       /** Measured reason no directory grant is needed. */
       why: string;
       sdk: boolean;
+    }
+  | {
+      /**
+       * The embedded driver grants every directory through a protocol field when it opens the
+       * session (ACP `session/new` `additionalDirectories`), with no launch argv. Only an
+       * embedded runtime carries it, so `sdk` is always true.
+       */
+      kind: "session-field";
+      field: "additionalDirectories";
+      sdk: true;
     };
 
 /**
@@ -595,6 +620,22 @@ export type MultiRepoDispatchSpec =
 export interface InterruptSpec {
   /** Runtimes on which this harness's current turn can be stopped. */
   runtimes: readonly SessionRuntime[];
+}
+
+/**
+ * How the operator reaches this harness's sessions from claude.ai/code and the phone (Remote
+ * Control), per runtime. Behind the `remote-control` preview flag.
+ *
+ * - `sdk`: the Agent SDK driver can turn Remote Control on and off on its own live query
+ *   (`SdkSessionHandle.setRemoteControl`). The live handle still decides: a driver whose installed
+ *   SDK lacks the method is refused with `REMOTE_CONTROL_SDK_MISSING`.
+ * - `terminalCommand`: the slash command a terminal session takes to start Remote Control itself,
+ *   typed by Send /remote-control only while the terminal is at its prompt. Mission Control does
+ *   not track a terminal session's Remote Control state.
+ */
+export interface RemoteControlSpec {
+  sdk: boolean;
+  terminalCommand: string | null;
 }
 
 /**
@@ -713,28 +754,72 @@ interface HarnessCapabilitiesBase {
    * Whether an Agent SDK launch can be limited to a named list of the harness's own built-in
    * tools (shell, file edits and the rest), with every other built-in removed from the model.
    * A system resident (Copilot) runs only on a harness that declares it, because its read-only
-   * boundary covers those tools as well as Mission MCP calls (`residentBuiltinToolsForTask`).
+   * boundary covers those tools as well as Mission MCP calls (`residentSystemBoundaryForTask`).
    * Null for a harness whose native tools cannot be withheld at launch.
+   *
+   * `toolSearch` names the built-in that loads MCP tool definitions on demand. Every limited
+   * launch keeps it, because without it the harness sends every connector's full definition on
+   * every request: a resident with the operator's native connectors then overflows its context
+   * window before its first word. It is a search over tool schemas, not a way to act.
    */
-  builtinToolAllowlist: { mechanism: "sdk-tools-option" } | null;
+  builtinToolAllowlist: { mechanism: "sdk-tools-option"; toolSearch: string } | null;
+  /**
+   * Whether an Agent SDK launch can hold the harness's own built-in tools inside a read-only
+   * sandbox with no network, and report the sandbox it applied so the launch can check it. The
+   * tools stay offered: a shell can read files, but cannot write or reach the daemon. Only a
+   * system resident's fallback may run on such a harness, by the operator's choice for Copilot
+   * (Phase 5): its primary runs where `builtinToolAllowlist` removes the tools instead.
+   */
+  systemResidentSandbox: { mechanism: "app-server-read-only" } | null;
+  /**
+   * How a resident's start preflight measures its first request against the model's context
+   * window (`docs/residents.md#when-a-launch-would-not-fit`).
+   *
+   * - `harness`: the harness reports its own request before any turn (`sdk-context-usage`: Claude
+   *   Code's `getContextUsage`), per MCP server, so the preflight can name what is large. When it
+   *   cannot (an older CLI, a transport without the control, a failed read), the preflight falls
+   *   back to the same estimate an `estimate` harness uses, from this entry's numbers.
+   * - `estimate`: nothing is reported before a turn, so Mission Control estimates the request:
+   *   `baseTokens` for the harness's own system prompt and built-in tool definitions, measured
+   *   from its first turns; the standing instructions at three bytes a token; and
+   *   `perServerTokens` for each MCP server the launch names, the entry a harness that sends no
+   *   tool definitions up front still lists. Neither estimating harness sends per-tool MCP
+   *   definitions before a tool is used: Codex lists each server's name, and agy reaches every MCP
+   *   tool through its one `call_mcp_tool` tool.
+   *
+   * `alwaysLoad`: whether the harness's MCP configuration has an `alwaysLoad` setting that sends a
+   * server's tools on every request, so the fix a message gives may say to turn it off.
+   *
+   * Null for a harness that runs no resident.
+   */
+  contextReport:
+    | { source: "harness"; mechanism: "sdk-context-usage"; baseTokens: number; perServerTokens: number; alwaysLoad: boolean }
+    | { source: "estimate"; baseTokens: number; perServerTokens: number; alwaysLoad: boolean }
+    | null;
   /** Matches this entry's key in `HARNESS_CAPABILITIES`. */
   id: AgentType;
   /** Preview flag gating visibility and new dispatches for this harness, or null when generally available. */
   previewFlag: FeatureFlagId | null;
+  /** Outside the ordinary harness pickers: supports only a plain-text interactive launch. */
+  interactiveDispatchOnly?: true;
+  /**
+   * Mission MCP calls registered for this harness's own launch and resume, and only those. Distinct
+   * from `missionTools`: a harness that declares this carries no Mission tool vocabulary, so task
+   * kinds, ensembles, pipelines and residents that require `missionTools` stay unavailable on it.
+   */
+  scopedMissionMcp?: { calls: readonly string[] };
   /**
    * The runtimes this harness can be driven over, in preference order.
    *
    * Pure data, and here rather than beside the driver, because the BROWSER asks it: the
-   * Harnesses panel draws a runtime control only for a harness that offers more than
-   * `terminal`, and it cannot import a spec that spawns a subprocess. `terminal` is on
-   * every entry - a harness we cannot type at is not a harness (`ControlSpec` is not
-   * nullable for the same reason).
+   * Harnesses panel uses this list to describe runtime availability. The first runtime
+   * is the fallback for missing or unusable stored choices.
    *
    * `"sdk"` here and `HARNESSES[a].sdk !== null` are ONE FACT IN TWO FILES, the treatment
    * `GOAL_UNSUPPORTED` gets: `harness-sdk.test.ts` fails until they agree, so a capability
    * cannot advertise a driver that does not exist and a driver cannot ship invisible.
    */
-  runtimes: readonly SessionRuntime[];
+  runtimes: readonly [SessionRuntime, ...SessionRuntime[]];
   /**
    * Can this harness's CLI reopen a conversation it already holds?
    *
@@ -748,10 +833,10 @@ interface HarnessCapabilitiesBase {
    * `sdk` gets: `harness-resume.test.ts` fails until they agree, so a capability cannot
    * advertise a resume that does not exist and a spec cannot ship unreachable.
    *
-   * Every harness shipped today answers `true`, each measured against a real install
-   * rather than assumed. That is not a reason to drop the flag: it is the difference
-   * between "no harness needs this yet" and "no harness will", and only the second would
-   * justify a boolean nobody can set.
+   * Gemini answers `false`: agy reopens a conversation only through its own ACP
+   * `session/resume`, which the embedded driver uses on restart and on a hibernated task's
+   * Resume, and has no command line to hand one to. The others answer `true`, each measured
+   * against a real install rather than assumed.
    */
   resumes: boolean;
   /**
@@ -787,6 +872,8 @@ interface HarnessCapabilitiesBase {
   interrupt: InterruptSpec | null;
   /** Verified mid-turn delivery, distinct from typing into a terminal composer. */
   steering: InterruptSpec | null;
+  /** Null for a harness with no Remote Control on any runtime. See `RemoteControlSpec`. */
+  remoteControl: RemoteControlSpec | null;
   /**
    * Which channel carries repository standing instructions, per runtime. Never null: a
    * harness with no out-of-band channel declares an empty record and is prefixed instead.
@@ -796,7 +883,7 @@ interface HarnessCapabilitiesBase {
   artifactPublishing: ArtifactPublishingSpec;
 }
 
-const CODEX_EFFORT_LEVELS = THINKING_LEVELS.filter((level) => level !== "max");
+const EFFORT_LEVELS_THROUGH_XHIGH = THINKING_LEVELS.filter((level) => level !== "max");
 
 /**
  * Claude Code's skills capability, named so `claudeSkillsDir` can reach it without a
@@ -820,6 +907,10 @@ export type HarnessCapabilities = HarnessCapabilitiesBase & ModelDiscoverySpec;
 export const CLAUDE_SKILLS: SkillsSpec & { reloadCommand: string } = {
   reloadCommand: "/reload-skills",
   reloadIdleSource: "hooks",
+  // Terminal sessions take `/reload-skills` via the pane reloader. Embedded SDK sessions watch
+  // their `--add-dir` / skills folders live (measured on Claude Code 2.1.341+) and never receive
+  // keystroke or turn-injected `/reload-skills` commands.
+  reloadRuntimes: ["terminal"],
   // The shipped spelling, unchanged: a skill is a slash command, and the bare command
   // submits. Claude also verifies its own submits (`pastePlaceholder` is non-null here),
   // so this line does not have to survive a single unverified Enter the way Codex's does.
@@ -906,7 +997,13 @@ export const HARNESS_CAPABILITIES: Record<AgentType, HarnessCapabilities> = {
     clearContext: { command: "/clear" },
     residentCompaction: { betweenIterations: true, nativeBackstop: false },
     // The Agent SDK `tools` option (`--tools`): a list names every built-in the session keeps.
-    builtinToolAllowlist: { mechanism: "sdk-tools-option" },
+    // An empty list also removes ToolSearch, which turns Claude Code's tool search off.
+    builtinToolAllowlist: { mechanism: "sdk-tools-option", toolSearch: "ToolSearch" },
+    systemResidentSandbox: null,
+    // Its fallback base: Claude Code 2.1.346's own breakdown of a resident's preset system prompt
+    // with every built-in tool and its bundled skills, about 13,000 tokens (3,200 with tool search
+    // alone, as Copilot launches).
+    contextReport: { source: "harness", mechanism: "sdk-context-usage", baseTokens: 13_000, perServerTokens: 100, alwaysLoad: true },
     mcp: { cli: "claude", scope: "user", envFlag: "-e", serverName: "mission-control", migration: { kind: "jsonc", homeFile: ".claude.json", key: "mcpServers" } },
     missionTools: { mechanism: "mcp-client", scope: "launch" },
     effort: {
@@ -971,6 +1068,9 @@ export const HARNESS_CAPABILITIES: Record<AgentType, HarnessCapabilities> = {
     // streaming turn stops and the session takes a next prompt.
     interrupt: { runtimes: ["terminal", "sdk"] },
     steering: { runtimes: ["sdk"] },
+    // `Query.enableRemoteControl` on the SDK runtime; Claude Code's own `/remote-control` slash
+    // command in a terminal. Behind the `remote-control` preview flag.
+    remoteControl: { sdk: true, terminalCommand: "/remote-control" },
     // Claude carries operator text that is not a turn on BOTH runtimes, by two different
     // spellings. `--append-system-prompt` is single-valued and the CLI carries no guard
     // against the flag being repeated against itself, so a second flag silently discards
@@ -983,14 +1083,22 @@ export const HARNESS_CAPABILITIES: Record<AgentType, HarnessCapabilities> = {
         sdk: "claude-sdk-system-prompt-append",
       },
     },
-    // Claude Code's `Artifact` tool publishes a local file to a private claude.ai page. Its
-    // content comes only from `file_path` - the vendor schema has no inline-content
-    // parameter (`ArtifactInput`, `sdk-tools.d.ts`) - so naming the file and forbidding a
-    // copy is what keeps the shared page byte-for-byte the file on disk. The extensions are
-    // the tool's documented source types. The SDK driver lifts the CLI's SDK default-off
-    // (`withArtifactTool`, `claude/sdk.ts`); past that, whether the tool is enabled is the
-    // account's and settings' decision, which a session can only find out by asking, hence
-    // the stop rule.
+    // A Claude session can create a Claude artifact from a local file through more than one
+    // tool: Claude Code's built-in `Artifact` tool, or an artifacts MCP server's publish-from-
+    // file tool. The prompt therefore names none of them. It asks for the capability, so a
+    // session with an equivalent tool under another name does not read "no tool called
+    // Artifact" as "cannot publish" and stop (2026-12-18, a delivery-statistics report.html).
+    //
+    // The byte-for-byte guarantee lives in the prompt, not in a tool schema. The built-in
+    // tool takes its content only from `file_path` (the vendor schema has no inline-content
+    // parameter, `ArtifactInput`, `sdk-tools.d.ts`), but an artifacts MCP server also exposes
+    // a tool that takes the page's text as an argument, which would route the file through
+    // the model. So the prompt names the file, asks for a tool that reads it from its path,
+    // and forbids pasting or copying it. The stop rule fires only for a session with no way
+    // at all to create a Claude artifact. The extensions are the built-in tool's documented
+    // source types. The SDK driver lifts the CLI's SDK default-off for that tool
+    // (`withArtifactTool`, `claude/sdk.ts`); past that, whether it is enabled is the
+    // account's and settings' decision, which a session can only find out by asking.
     artifactPublishing: {
       publishes: true,
       label: "Claude artifact",
@@ -998,10 +1106,14 @@ export const HARNESS_CAPABILITIES: Record<AgentType, HarnessCapabilities> = {
       prompt: (path) => [
         `Publish ${path} as a Claude artifact.`,
         "",
-        "Call the Artifact tool with file_path set to exactly that file. Publish it as it is: " +
-          "do not edit, rewrite, reformat, regenerate or copy it first, and do not add or " +
-          "change any content. If the Artifact tool is not available in this session, say so " +
-          "and stop without publishing anything else.",
+        "Create the Claude artifact from the file at exactly that path, using whichever of " +
+          "your available tools creates a Claude artifact from a local file. Choose a tool " +
+          "that reads the file from its path, not one that takes the page's text as an " +
+          "argument, and never create the artifact by pasting, retyping or copying the " +
+          "file's content. Publish it as it is: do not edit, rewrite, reformat, regenerate " +
+          "or copy it first, and do not add or change any content. If this session has no " +
+          "way at all to create a Claude artifact, say so and stop without publishing " +
+          "anything else.",
         "",
         "Reply with the artifact's claude.ai link.",
       ].join("\n"),
@@ -1122,6 +1234,13 @@ export const HARNESS_CAPABILITIES: Record<AgentType, HarnessCapabilities> = {
     clearContext: { command: "/clear" },
     residentCompaction: { betweenIterations: true, nativeBackstop: true },
     builtinToolAllowlist: null,
+    // A system resident's thread starts `read-only` with approvals `never`, and the launch refuses
+    // a thread that reports any sandbox but `{ type: "readOnly", networkAccess: false }`.
+    systemResidentSandbox: { mechanism: "app-server-read-only" },
+    // Codex sends each MCP server's name up front and loads a tool's definition when it is used.
+    // Its base: the first-turn input of 15 local Codex rollouts, fitted against the size of their
+    // messages, comes to about 8,000 tokens before any message.
+    contextReport: { source: "estimate", baseTokens: 8_000, perServerTokens: 100, alwaysLoad: false },
     // `codex mcp add <name> --env K=V -- <cmd>`: a different CLI and a different config
     // file from Claude's, which is what `cli` and `envFlag` carry. `scope: null` is the
     // real difference - Codex writes one registration and has no `-s user|project` to
@@ -1129,7 +1248,7 @@ export const HARNESS_CAPABILITIES: Record<AgentType, HarnessCapabilities> = {
     mcp: { cli: "codex", scope: null, envFlag: "--env", serverName: "mission-control", migration: { kind: "cli-json", homeFile: ".codex/config.toml", homeVariable: "CODEX_HOME" } },
     missionTools: { mechanism: "mcp-client", scope: "launch" },
     effort: {
-      levels: CODEX_EFFORT_LEVELS,
+      levels: EFFORT_LEVELS_THROUGH_XHIGH,
       levelsFor: (modelId) => {
         const id = modelId?.toLowerCase() ?? "";
         return id.startsWith("gpt-6.2-astra") ||
@@ -1140,7 +1259,7 @@ export const HARNESS_CAPABILITIES: Record<AgentType, HarnessCapabilities> = {
           id.startsWith("gpt-5.6-sol") ||
           id.startsWith("gpt-5.6-terra")
           ? THINKING_LEVELS
-          : CODEX_EFFORT_LEVELS;
+          : EFFORT_LEVELS_THROUGH_XHIGH;
       },
       // `-c` parses its value as TOML, falling back to a raw string. The level is a
       // closed enum, so every value rendered here is valid for that parser.
@@ -1188,6 +1307,7 @@ export const HARNESS_CAPABILITIES: Record<AgentType, HarnessCapabilities> = {
     // "Conversation interrupted" while the session stays open.
     interrupt: { runtimes: ["terminal", "sdk"] },
     steering: { runtimes: ["sdk"] },
+    remoteControl: null,
     // Only the embedded driver. `thread/start` takes `developerInstructions`; a terminal
     // Codex has no equivalent, so that pair is prefixed into turn one instead.
     standingInstructions: { outOfBand: { sdk: "codex-developer-instructions" } },
@@ -1258,6 +1378,9 @@ export const HARNESS_CAPABILITIES: Record<AgentType, HarnessCapabilities> = {
     skills: {
       reloadCommand: "/reload",
       reloadIdleSource: "transcript",
+      // Embedded Pi's SDK `prompt()` runs only extension commands, not `/reload`, so only
+      // terminal Pi sessions receive the reload nudge (`sessionSkills.delivery.sdk.liveReload: false`).
+      reloadRuntimes: ["terminal"],
       // Verified against pi 0.81.0: a skill is a NAMESPACED slash command, `/skill:<name>`
       // (its own completion menu offers `skill:probe-echo` for a skill named
       // `probe-echo`), and the bare command submits - pi's completion menu opens on typed
@@ -1290,6 +1413,8 @@ export const HARNESS_CAPABILITIES: Record<AgentType, HarnessCapabilities> = {
     clearContext: { command: "/new" },
     residentCompaction: null,
     builtinToolAllowlist: null,
+    systemResidentSandbox: null,
+    contextReport: null,
     // Null: pi has no MCP client at all - it extends via in-process TS extensions, not MCP - so
     // the installer says so rather than shelling out to a registration CLI that does not exist.
     mcp: null,
@@ -1337,6 +1462,7 @@ export const HARNESS_CAPABILITIES: Record<AgentType, HarnessCapabilities> = {
     // real-null-declarer list; the slot's null path is a named fixture there now.
     interrupt: { runtimes: ["terminal", "sdk"] },
     steering: { runtimes: ["sdk"] },
+    remoteControl: null,
     // BOTH runtimes, by the same mechanism, because it is the same mechanism: `pi
     // --append-system-prompt <value>` is the CLI spelling of the resource loader's
     // `appendSystemPrompt`, which the managed driver hands to `createAgentSessionServices`
@@ -1356,155 +1482,195 @@ export const HARNESS_CAPABILITIES: Record<AgentType, HarnessCapabilities> = {
   gemini: {
     id: "gemini",
     previewFlag: GEMINI_INTEGRATION_FLAG_ID,
-    // The embedded driver is `gemini --acp`, a daemon-owned child process.
+    // The embedded driver is `agy acp --disable-telemetry`, a daemon-owned child process.
     sdkDriverStoppable: true,
     // ACP has no compaction request, so between iterations the driver asks for a summary and
-    // continues in a new process seeded with it (`GeminiSdkSession.compact`). The backstop is
-    // Gemini CLI's own compression, `model.compressionThreshold` in the launch's private home.
-    residentCompaction: { betweenIterations: true, nativeBackstop: true },
+    // continues in a new session seeded with it (`GeminiSdkSession.compact`). No native backstop:
+    // agy's own threshold lives in its settings, which Mission Control never writes (D4).
+    residentCompaction: { betweenIterations: true, nativeBackstop: false },
     builtinToolAllowlist: null,
-    // `sdk` is `geminiSdk` (`HARNESSES.gemini.sdk`), the Agent Client Protocol over stdio.
-    runtimes: ["terminal", "sdk"],
-    // `gemini --resume <sessionId>` reopens a saved conversation in a terminal.
-    resumes: true,
+    systemResidentSandbox: null,
+    // agy reaches MCP tools through its own `call_mcp_tool` (spike answer 19). Its base: the first
+    // turn of the recorded agy 1.5.28 probe, a one-line prompt, used about 17,500 input tokens.
+    contextReport: { source: "estimate", baseTokens: 17_500, perServerTokens: 100, alwaysLoad: false },
+    // SDK only (D5, D12): `geminiSdk` (`HARNESSES.gemini.sdk`), the Agent Client Protocol over
+    // stdio. A saved `terminal` runtime choice is read as `sdk` (`resolveSessionRuntime`).
+    runtimes: ["sdk"],
+    // No command-line resume (`HARNESSES.gemini.resume` is null): agy acp reopens a saved
+    // conversation itself (`session/resume`, or `session/load`) on a restart, but there is no
+    // terminal to hand one to, so Continue in terminal is unavailable.
+    resumes: false,
     // Session History reads only Claude's transcripts today (`HARNESSES.gemini.history` is null).
     readsHistory: false,
     discoversModels: true,
-    // Never "run gemini to sign in": Google refuses every personal account in the Gemini CLI,
-    // so that advice cannot work (`unsupported-account` in `auth-diagnosis.ts`).
+    // Never "run gemini to sign in": Google refuses every personal account in the Gemini CLI.
+    // agy accepts one, through its own login.
     modelProviderSignIn:
-      `Gemini CLI only lists models available to your Gemini API key or Vertex AI environment. Set GEMINI_API_KEY and try again. ${GEMINI_UNSUPPORTED_ACCOUNT_REMEDY}.`,
+      `The Antigravity CLI lists the models your agy sign-in can use. Run ${"`agy acp --login`"} in a terminal, then try again.`,
     permissionModes: {
-      pickable: ["default", "acceptEdits", "plan", "bypassPermissions"],
-      // No verified live terminal TUI mode control (`geminiTui` is null): a terminal session
-      // keeps its launch-time `--approval-mode`. An embedded session changes mode live through
-      // ACP's `session/set_mode`, which the picker reaches through the driver, not this field.
+      // agy 1.5.28 advertises default, accept-edits, plan and auto (`spike-findings.md`).
+      // Bypass is the launch-time `--dangerously-skip-permissions` flag, not an ACP mode.
+      pickable: ["default", "acceptEdits", "plan", "auto", "bypassPermissions"],
+      // An embedded session changes mode live through ACP's `session/set_mode`, which the
+      // picker reaches through the driver, not this field.
       liveControl: null,
-      onDispatch: "acceptEdits",
-      launchArgs: (mode) => {
-        switch (mode) {
-          case "acceptEdits":
-            return ["--approval-mode", "auto_edit"];
-          case "plan":
-            return ["--approval-mode", "plan"];
-          case "bypassPermissions":
-            return ["--approval-mode", "yolo"];
-          default:
-            return ["--approval-mode", "default"];
-        }
-      },
+      onDispatch: "auto",
+      // No terminal launch: the driver renders the mode itself.
+      launchArgs: null,
     },
-    // Measured against Gemini CLI 0.72.1 (`scripts/probe-gemini-harness.ts --phase3`): a
-    // directory symlinked into `~/.gemini/skills` is listed by `gemini skills list` and loaded
-    // at startup, and `/skills reload` re-reads it in a running terminal session. Gemini has no
-    // typed command that runs a skill - the model activates one with its `activate_skill` tool
-    // from the names and descriptions already in its prompt - so `invoke` is a plain sentence
-    // naming the skill, and `reference` the bare name. Gemini also reads `~/.agents/skills`,
-    // Codex's directory, and lets that alias win a name clash, so a skill installed for both
-    // loads once.
+    // agy's user skills directory is `~/.gemini/skills` (`spike-findings.md` answer 20), the same
+    // folder Gemini CLI read, and agy lists the owned links there. Gemini has no typed command
+    // that runs a skill - the model activates one from the names and descriptions already in its
+    // prompt - so `invoke` is a plain sentence naming the skill, and `reference` the bare name.
     //
-    // Session skills ride the launch's private `GEMINI_CLI_HOME` (`home-overlay.ts`), which both
-    // runtimes already run from when they carry anything else of Mission's. Gemini reads skills
-    // one level deep (`SKILL.md` and `*/SKILL.md`) from `<home>/.gemini/skills` and
-    // `<home>/.agents/skills`, so the overlay's `.gemini/skills` becomes a real folder: a link to
-    // each of the operator's entries and one to each of the bundle's skills, refreshed on every
-    // skills change. `.agents` stays linked to the operator's own. The terminal re-reads it on
-    // `/skills reload`; ACP has no such command and reads it at its next launch.
+    // Session skills ride the launch's private `--gemini-dir` (`agy-home.ts`), whose `skills`
+    // folder is a real folder: a link to each of the operator's entries and one to each of the
+    // bundle's skills. ACP has no reload command, so a session reads it at its next launch.
     sessionSkills: {
       delivery: {
-        terminal: { kind: "home-overlay", overlay: "gemini-cli-home", liveReload: true },
-        sdk: { kind: "home-overlay", overlay: "gemini-cli-home", liveReload: false },
+        sdk: { kind: "home-overlay", overlay: "agy-gemini-dir", liveReload: false },
       },
       layout: { root: ["gemini"], skills: [] },
       readsGlobalSkillsOf: ["gemini", "codex"],
     },
     skills: {
-      reloadCommand: "/skills reload",
-      // Terminal only: `gemini --acp` 0.72.1 advertises no `/skills` command (its
-      // `available_commands_update` lists about, extensions, help, init, memory and restore), so
-      // an embedded session would receive the line as a prompt. It reads the directory at launch.
-      reloadRuntimes: ["terminal"],
-      // The transcript, not hooks: Gemini CLI 0.72.1 ignores the launch-scoped settings file
-      // the hook bridge is written into unless root owns its directory, so `hooksSeen` is not
-      // evidence a Gemini terminal session can be relied on to produce.
-      reloadIdleSource: "transcript",
+      // No reload command: agy acp has none, and reads the directory only when a session
+      // opens, so a change reaches a running session at its next launch or resume.
+      reloadCommand: null,
+      reloadIdleSource: null,
+      loadsAtLaunchOnly: true,
       invoke: (name) => `Activate the ${name} skill and follow it now.`,
       reference: (name) => name,
       dirEnvVar: "GEMINI_SKILLS_DIR",
       homeDir: [".gemini", "skills"],
-      // Gemini CLI reads `.gemini` under `GEMINI_CLI_HOME` when it is set (`geminiCliHome`).
       homeVariable: "GEMINI_CLI_HOME",
       isolatedDirName: "gemini-skills",
     },
     skillSelection: null,
-    // Measured against 0.72.1 (`scripts/probe-resident-mcp.ts`): `--allowed-mcp-server-names`
-    // filters by NAME, so a settings server sharing a pinned name would start beside the pinned
-    // copy. The private home removes the user layer and extensions, and every start refuses a
-    // workspace or system layer that declares an allowed name. Pinned only: no measured
-    // all-native-sources form.
-    mcpSelection: { mechanism: "gemini-home-overlay", secrets: "scoped-launcher", allNativeSources: null },
+    // agy loads the operator's own `~/.gemini/config/mcp_config.json` servers into every ACP
+    // session, and only a private `--gemini-dir` keeps them out (`spike-findings.md` answer 18):
+    // a Resident launch runs from one whose `config` holds no server file. Pinned only.
+    mcpSelection: { mechanism: "agy-gemini-dir", secrets: "scoped-launcher", allNativeSources: null },
     extensions: null,
-    // Both runtimes: an embedded session reports turn ends and approvals through its driver,
-    // and a terminal one through the launch-scoped hooks Mission Control attaches.
+    // The embedded driver reports turn ends and approvals itself.
     workQueue: {
       uninstrumentedWhy:
-        "This Gemini CLI session has not reported any hooks, so Foreman cannot tell when work starts or finishes. Start Gemini CLI through Mission Control so its launch-scoped hooks are attached, then queue work here.",
+        "This Gemini session has not reported its turns, so Foreman cannot tell when work starts or finishes. Start Gemini through Mission Control, then queue work here.",
     },
     clearContext: { command: "/clear" },
-    // `gemini mcp add -s user mission-control -e K=V <command> -- <args>` writes
-    // `mcpServers["mission-control"]` into `~/.gemini/settings.json` (measured, 0.72.1).
-    mcp: {
-      cli: "gemini",
-      scope: "user",
-      envFlag: "-e",
-      serverName: "mission-control",
-      migration: { kind: "jsonc", homeFile: ".gemini/settings.json", key: "mcpServers", homeVariable: "GEMINI_CLI_HOME" },
-      commandSeparator: "after-command",
-    },
-    // Per launch on both runtimes (measured, 0.72.1, `probe-gemini-harness.ts --phase3`).
-    // EMBEDDED: ACP `session/new` and `session/load` take `mcpServers`, merged over the settings
-    // servers, so the driver registers Mission's server for that one session. TERMINAL: there is
-    // no CLI flag for a server, and a launch-scoped system settings file is skipped unless root
-    // owns its directory, so the server is written into a copy of the operator's settings in the
-    // launch's private `GEMINI_CLI_HOME` (`gemini/home-overlay.ts`), replacing a same-name machine
-    // registration for that launch only. It starts under the launch's `--skip-trust`, receives
-    // the explicit environment it is declared with (which a machine registration loses to
-    // Gemini's redaction of credential-named variables), and the launch's `--policy` lets the
-    // operator-input tools run without a confirmation.
+    // No machine-wide registration: agy takes Mission's server per session in `session/new`,
+    // and Mission Control never writes agy's config (D4). An existing `mission-control` entry
+    // in `~/.gemini/settings.json`, from the Gemini CLI era, is left untouched.
+    mcp: null,
+    // Per session: ACP `session/new` and `session/resume` take `mcpServers`, so the driver
+    // registers Mission's server for that one session, beside a Resident's pinned servers.
     missionTools: { mechanism: "mcp-client", scope: "launch" },
-    effort: null,
-    advisor: null,
-    // `--include-directories` adds each directory to Gemini CLI's workspace, the set its file
-    // tools are allowed to write. ACP has no per-session field for it, but `gemini --acp` builds
-    // every session's workspace from its own argv, so the embedded driver passes the same flags
-    // to the agent process it starts.
-    multiRepoDispatch: {
-      kind: "flags",
-      launchArgs: (dirs) => dirs.flatMap((dir) => ["--include-directories", dir]),
-      sdk: true,
+    // agy acp has no --effort flag. Select the model first, then set thought_level over ACP.
+    effort: {
+      levels: EFFORT_LEVELS_THROUGH_XHIGH,
+      levelsFor: (model) => {
+        if (model && /^gemini-pro-orchestrator(?:-|$)/.test(model)) return [];
+        return /^gemini-4-(?:neon|hydrogen)(?:-|$)/.test(model ?? "")
+          ? EFFORT_LEVELS_THROUGH_XHIGH : ["low", "medium", "high"];
+      },
+      launchArgs: () => [],
+      driverApplies: "now",
+      driverOwnsEffort: true,
+      normalizeModelSelection: (model, effort) => {
+        const { baseId, effort: suffixEffort } = splitAgyModelId(model);
+        if (!suffixEffort) return { model, effort };
+        const offered = HARNESS_CAPABILITIES.gemini.effort?.levelsFor(baseId) ?? [];
+        return {
+          model: baseId,
+          effort: effort ?? (offered.includes(suffixEffort) ? suffixEffort : null),
+        };
+      },
+      sessionPicker: null,
     },
-    // Terminal: Escape in the pane. Embedded: ACP's `session/cancel`.
-    interrupt: { runtimes: ["terminal", "sdk"] },
+    advisor: null,
+    // ACP `session/new` `additionalDirectories`, advertised by agy 1.5.28's session capabilities.
+    multiRepoDispatch: { kind: "session-field", field: "additionalDirectories", sdk: true },
+    // ACP's `session/cancel`.
+    interrupt: { runtimes: ["sdk"] },
     steering: null,
-    // Both runtimes. Neither ACP nor the CLI has a field for system text, so the launch runs
-    // under a private `GEMINI_CLI_HOME` overlay whose global `GEMINI.md` is the operator's own
-    // followed by the block (`gemini/home-overlay.ts`); a repository's `GEMINI.md` is read from
-    // the workspace and is untouched. Measured against 0.72.1 with a loopback model stub: the
-    // request carried both, and the chat was written under the operator's own `~/.gemini/tmp`,
-    // where a later resume finds it.
-    standingInstructions: { outOfBand: { sdk: "gemini-home-memory", terminal: "gemini-home-memory" } },
+    remoteControl: null,
+    // `_meta.antigravity.systemPrompt.append` on `session/new`, which agy 1.5.28 advertises in
+    // `initialize`. A build that stops advertising it falls back to the prompt prefix.
+    standingInstructions: { outOfBand: { sdk: "agy-system-prompt-append" } },
     artifactPublishing: {
       publishes: false,
-      unavailable: "Gemini CLI has no tool for publishing a file as a shareable page.",
+      unavailable: "Gemini has no tool for publishing a file as a shareable page.",
     },
+  },
+  factory: {
+    id: "factory",
+    previewFlag: FACTORY_DROID_PREVIEW_FLAG_ID,
+    interactiveDispatchOnly: true,
+    // Attributed reporting only: none of these reads another session or changes a task, and Document
+    // dispatch needs none of them. Droid asks the operator before each call (autonomy "off").
+    scopedMissionMcp: { calls: ["report_status", "report_blocker", "clear_blocker"] },
+    sdkDriverStoppable: true,
+    residentCompaction: null,
+    builtinToolAllowlist: null,
+    systemResidentSandbox: null,
+    contextReport: null,
+    runtimes: ["sdk"],
+    resumes: false,
+    // Session History reads only Claude's transcripts today (`HARNESSES.factory.history` is null).
+    readsHistory: false,
+    discoversModels: true,
+    modelProviderSignIn: "Factory Droid uses the daemon's private FACTORY_API_KEY file.",
+    permissionModes: null,
+    sessionSkills: null,
+    skills: null,
+    skillSelection: null,
+    mcpSelection: null,
+    extensions: null,
+    workQueue: null,
+    clearContext: null,
+    mcp: null,
+    missionTools: null,
+    effort: {
+      levels: THINKING_LEVELS,
+      // The account catalog, not the model's spelling, narrows launch choices.
+      levelsFor: () => THINKING_LEVELS,
+      launchArgs: () => [],
+      driverApplies: "now",
+      driverOwnsEffort: true,
+      sessionPicker: null,
+    },
+    advisor: null,
+    multiRepoDispatch: null,
+    interrupt: { runtimes: ["sdk"] },
+    steering: null,
+    remoteControl: null,
+    standingInstructions: { outOfBand: {} },
+    artifactPublishing: { publishes: false, unavailable: "Factory Droid does not publish shareable pages." },
   },
 };
 
-/** Whether this harness is available for new selections and launches under the current flag state. */
-export function harnessAvailable(agent: AgentType, geminiEnabled: boolean): boolean {
-  const flag = HARNESS_CAPABILITIES[agent].previewFlag;
-  if (!flag) return true;
-  return flag === GEMINI_INTEGRATION_FLAG_ID ? geminiEnabled : true;
+/** Chat requires scheduling and dispatch tools; Document can run without orchestration. */
+export function plainInteractiveDispatch(input: {
+  kind: string;
+  repoRoot: string;
+  extraCount: number;
+  requiresLaunchOptions: boolean;
+}): boolean {
+  return input.kind === "document" && !!input.repoRoot.trim() && input.extraCount === 0 && !input.requiresLaunchOptions;
+}
+
+type HarnessFlags = (flag: FeatureFlagId) => boolean;
+
+/** A preview is positively enabled by its own flag; scoped harnesses need an explicit surface. */
+export function harnessAvailable(
+  agent: AgentType, flags: HarnessFlags | boolean, interactiveDispatchReady = false,
+): boolean {
+  const { previewFlag, interactiveDispatchOnly } = HARNESS_CAPABILITIES[agent];
+  if (interactiveDispatchOnly && !interactiveDispatchReady) return false;
+  // Older callers supply only Gemini's value. It cannot activate another preview.
+  return previewFlag === null || (typeof flags === "function"
+    ? flags(previewFlag)
+    : previewFlag === GEMINI_INTEGRATION_FLAG_ID && flags);
 }
 
 /** Harnesses offered for fresh selection, hiding preview harnesses while their flag is off. */
@@ -1521,12 +1687,16 @@ export function pickableAgentTypes(
   geminiEnabled: boolean,
   current?: AgentType | null,
 ): readonly AgentType[] {
-  return AGENT_TYPES.filter((agent) => harnessAvailable(agent, geminiEnabled) || agent === current);
+  return AGENT_TYPES.filter((agent) => harnessAvailable(agent, geminiEnabled) ||
+    (agent === current && !HARNESS_CAPABILITIES[agent].interactiveDispatchOnly));
 }
 
 /** Refusal sentence when a preview harness is requested while its feature flag is off, or null. */
-export function harnessUnavailableWhy(agent: AgentType, geminiEnabled: boolean): string | null {
-  if (harnessAvailable(agent, geminiEnabled)) return null;
+export function harnessUnavailableWhy(agent: AgentType, flags: HarnessFlags | boolean, interactiveDispatchReady = false): string | null {
+  if (harnessAvailable(agent, flags, interactiveDispatchReady)) return null;
+  if (HARNESS_CAPABILITIES[agent].interactiveDispatchOnly && !interactiveDispatchReady) {
+    return `${AGENT_IDENTITY[agent].label} is unavailable for this launch. Its preview is limited to verified plain-text Document sessions.`;
+  }
   const flag = HARNESS_CAPABILITIES[agent].previewFlag;
   return `${AGENT_IDENTITY[agent].label} is currently behind the ${flag} preview feature flag. Enable it in Settings > Feature flags first.`;
 }
@@ -1561,6 +1731,26 @@ export function launchEffortLevels(
   modelId: string | null,
 ): readonly ThinkingLevel[] {
   return HARNESS_CAPABILITIES[agent].effort?.levelsFor(modelId) ?? [];
+}
+
+/** A driver with model-specific effort controls can only confirm a level offered by that model. */
+export function effortPickerLevels(agent: AgentType, model: string | null): readonly ThinkingLevel[] {
+  const effort = HARNESS_CAPABILITIES[agent].effort;
+  return effort?.driverOwnsEffort ? effort.levelsFor(model) : effort?.levels ?? [];
+}
+
+/**
+ * Normalize a harness's stored or requested `(model, effort)` pair so legacy effort-suffixed
+ * Gemini (Antigravity) model ids become a base model plus a separate effort.
+ */
+export function normalizeHarnessModelSelection(
+  agent: AgentType,
+  model: string | null,
+  effort: ThinkingLevel | null,
+): { model: string | null; effort: ThinkingLevel | null } {
+  if (!model) return { model: null, effort };
+  const normalize = HARNESS_CAPABILITIES[agent].effort?.normalizeModelSelection;
+  return normalize ? normalize(model, effort) : { model, effort };
 }
 
 /**
@@ -1609,6 +1799,7 @@ export function sessionEffortLevels(
 ): readonly ThinkingLevel[] {
   const effort = HARNESS_CAPABILITIES[agent].effort;
   const picker = effort?.sessionPicker;
+  if (effort?.driverOwnsEffort) return effort.levelsFor(modelId);
   if (!effort || !picker || !current) return [];
   const levels = effort.levelsFor(modelId);
   const currentIndex = levels.indexOf(current);
@@ -1677,6 +1868,22 @@ export function canInterrupt(agent: AgentType, runtime: SessionRuntime): boolean
 }
 
 /**
+ * Whether this harness's Agent SDK driver can turn Remote Control on for a running session. The
+ * one gate the header switch and `POST /api/sessions/:id/remote-control` both ask.
+ */
+export function offersSdkRemoteControl(agent: AgentType, runtime: SessionRuntime): boolean {
+  return runtime === "sdk" && HARNESS_CAPABILITIES[agent].remoteControl?.sdk === true;
+}
+
+/**
+ * The slash command Send /remote-control types into this terminal session, or null when the
+ * harness has none or the session is not a terminal one.
+ */
+export function remoteControlTerminalCommand(agent: AgentType, runtime: SessionRuntime): string | null {
+  return runtime === "terminal" ? HARNESS_CAPABILITIES[agent].remoteControl?.terminalCommand ?? null : null;
+}
+
+/**
  * Why this harness/runtime pair cannot be interrupted, or null when it can.
  *
  * Two absences, worded differently because they are different facts and lead different
@@ -1710,24 +1917,20 @@ export function interruptUnsupportedWhy(
  *
  * The ONE narrowing gate for the persisted choice, shared by the dispatcher and the
  * settings panel so the daemon and the card cannot disagree about which runtime is in
- * force. Falls back to `"terminal"` in both failure cases, which is the safe direction by
- * construction: it is the runtime every harness declares and the path this app shipped on.
- *
- * The unsupported case is not hypothetical bookkeeping. A toggle stored while a harness had
- * a driver, read back by a build where that driver was removed, must dispatch into a
- * terminal and SAY it did - silently launching the other runtime is a session that behaves
- * nothing like the operator's last instruction.
+ * force. A missing, unknown, or unsupported choice falls back to the first runtime the
+ * harness supports. Retain unknown and unsupported choices so callers can explain the fallback.
  */
 export function resolveSessionRuntime(
   agent: AgentType,
   stored: string | null | undefined,
 ): ResolvedSessionRuntime {
+  const fallback = HARNESS_CAPABILITIES[agent].runtimes[0];
   const known = SESSION_RUNTIMES.find((r) => r === stored);
   if (!known) {
-    return { runtime: "terminal", unknown: stored ? stored : null, unsupported: null };
+    return { runtime: fallback, unknown: stored ? stored : null, unsupported: null };
   }
   if (!harnessOffersRuntime(agent, known)) {
-    return { runtime: "terminal", unknown: null, unsupported: known };
+    return { runtime: fallback, unknown: null, unsupported: known };
   }
   return { runtime: known, unknown: null, unsupported: null };
 }
@@ -1835,6 +2038,18 @@ export function skillReference(agent: AgentType, name: string): string | null {
  * A non-null command alone is not enough for a managed launch: the host must also offer
  * the SDK runtime that delivers the invocation.
  */
+/**
+ * Whether a session of this harness can call Mission Control's MCP tools as an MCP client, which
+ * is what an Ensemble member's submission tool and a Pipeline host's adoption tools need.
+ *
+ * Read from `missionTools`, never from `mcp`: `mcp` is the machine-wide registration Setup
+ * installs, and a harness can carry Mission's server per launch with no such registration at all
+ * (Gemini on `agy acp` passes it in `session/new`, decision D4).
+ */
+export function carriesMissionMcp(agent: AgentType): boolean {
+  return capabilitiesFor(agent).missionTools?.mechanism === "mcp-client";
+}
+
 export function supportsSdkSkillInvocation(agent: AgentType, name: string): boolean {
   return capabilitiesFor(agent).runtimes.includes("sdk") && skillCommand(agent, name) !== null;
 }
@@ -1851,6 +2066,40 @@ export function supportsSdkSkillInvocation(agent: AgentType, name: string): bool
  */
 export function skillsAgents(): AgentType[] {
   return AGENT_TYPES.filter((a) => !!HARNESS_CAPABILITIES[a].skills?.reloadCommand);
+}
+
+/**
+ * The reload command owed to a live session on `(agent, runtime)`, or null when this runtime
+ * watches its skills directory itself (Codex; Claude Code SDK) or loads skills only at launch
+ * (Gemini; Pi SDK).
+ *
+ * The single reader of `SkillsSpec.reloadCommand` and `SkillsSpec.reloadRuntimes`, shared by
+ * the reload loop (`src/server/skills/reload.ts`) and the required-skill gate
+ * (`src/server/skills/invoke.ts`) so the gate never waits on a reload the loop will not send.
+ */
+export function skillReloadCommand(agent: AgentType, runtime: SessionRuntime): string | null {
+  const skills = HARNESS_CAPABILITIES[agent].skills;
+  if (!skills?.reloadCommand) return null;
+  if (skills.reloadRuntimes && !skills.reloadRuntimes.includes(runtime)) return null;
+  return skills.reloadCommand;
+}
+
+/**
+ * Whether a live session on `(agent, runtime)` loads skills only at launch (neither watches
+ * its skill folder live nor accepts a reload command).
+ *
+ * Read from `sessionSkills.delivery[runtime].liveReload` when declared, falling back to
+ * `skills.loadsAtLaunchOnly`. The reload loop never targets these sessions, and if skills
+ * change after the session started, `requiredSkillCommand` asks for a session restart instead
+ * of waiting for a reload command that cannot run or sending an unloaded skill.
+ */
+export function skillLoadsAtLaunchOnly(agent: AgentType, runtime: SessionRuntime): boolean {
+  const caps = HARNESS_CAPABILITIES[agent];
+  if (!caps.skills) return false;
+  if (skillReloadCommand(agent, runtime) !== null) return false;
+  const delivery = caps.sessionSkills?.delivery[runtime];
+  if (delivery) return !delivery.liveReload;
+  return caps.skills.loadsAtLaunchOnly === true;
 }
 
 /**

@@ -48,8 +48,10 @@ export const LAUNCHER_SESSION_ENV: readonly RegExp[] = [
  * root (`MISSION_TEST_TEMP_ROOT`, `MISSION_TEST_SYSTEM_TMPDIR`, test/temp-root.mjs) just before
  * global setup runs; scrubbing those would hand every worker a fresh root and put the host lease
  * inside the run's private directory, where it no longer blocks a second run on the machine.
+ * `playwright.config.ts` also pins `MISSION_LAUNCHCTL_BIN` to a failing fake before global setup,
+ * so nothing the suite starts reaches the real launchd; scrubbing it would undo that pin.
  */
-const SUITE_SETTINGS = /^MISSION_(?:PLAYWRIGHT_|TEST_TEMP_ROOT$|TEST_SYSTEM_TMPDIR$)/;
+const SUITE_SETTINGS = /^MISSION_(?:PLAYWRIGHT_|TEST_TEMP_ROOT$|TEST_SYSTEM_TMPDIR$|LAUNCHCTL_BIN$)/;
 
 /** Whether `name` belongs to the launching session rather than to the suite. */
 export function isLauncherSessionVariable(name: string): boolean {

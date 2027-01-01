@@ -69,17 +69,17 @@ workflows, personas, and session actions.
 The Line is the pipeline strip above the fleet that summarizes work moving from intake
 through review and shipping, with drawers for its stages.
 
-## [Intent](sessions.md#the-intent-tab-preview)
+## [Intent](sessions.md#the-intent-tab)
 
 A session's intent is its Goal's objective: the completion contract Foreman and workflows judge
-the work against. Every change to it is logged with who or what made it, and with the
-`editable-intent` preview the operator reads, edits and reverts it in the session's Intent tab.
+the work against. Every change to it is logged with who or what made it, and the operator can
+read, edit and revert it in the session's Intent tab. Editable intent is on by default.
 
 A **judged session** is one something decides is done: Foreman is invited, or a workflow is bound
 to its conversation. A **clicked change** to an intent is one the operator made, by an edit, a
 revert or an answer to an intent card, from the desktop app, the browser dashboard or `mctl`;
 every other change is unclicked and tagged **no click** in History. An
-[intent card](sessions.md#intent-cards-preview) is the inbox card that asks the operator before a
+[intent card](sessions.md#intent-cards) is the inbox card that asks the operator before a
 judged session's intent is replaced.
 
 ## [Mission / recurring mission](recurring-missions.md)
@@ -143,7 +143,13 @@ of them have merged.
 A workflow is a versioned, durable process composed from persona, check, and session-action
 nodes, with recovery and a visible run history.
 
+## [Work stream](feature-flags.md#work-streams)
+
+A named, colour-coded (18 palette colours) group of tasks and sessions across repositories,
+with durable membership (`tasks.work_stream_id`), Default fallback (`NULL`), and
+archive/reopen lifecycle behind `work-streams`.
+
 ## [Worktree](worktrees-and-checks.md#isolated-worktrees)
 
-A worktree is the isolated Git checkout assigned to a task, check, or manual session. Mission
-Control owns native, durable pools and can fall back to disposable Git worktrees.
+A worktree is the isolated Git checkout of a task, check, or manual session. Mission Control
+reuses them through native pools, or falls back to disposable ones.

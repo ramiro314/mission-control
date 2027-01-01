@@ -1,5 +1,4 @@
-import { LEASE_OWNED_SLOT_STATE_FLAG_ID, LEFTOVER_CHECKOUTS_FLAG_ID, POOLED_SWEEP_FLAG_ID } from "@shared/feature-flag-registry.ts";
-import { WorktreePreservePathsSchema } from "@shared/protocol.ts";
+import { AUTOMATIC_WORKTREE_CLEANUP_FLAG_ID, LEFTOVER_CHECKOUTS_FLAG_ID } from "@shared/feature-flag-registry.ts";
 import { useFeatureFlag } from "../useFeatureFlag.ts";
 import { RECOVERY_DIFF_RETENTION_MAX_DAYS, RECOVERY_DIFF_RETENTION_MIN_DAYS, TASK_RETENTION_MIN_DAYS, TASK_RETENTION_MAX_DAYS } from "@shared/worktree-retention.ts";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -17,6 +16,7 @@ import type {
   EmptyPoolOrdinalView,
   LeftoverCheckoutKind,
   NativeWorktreeSlotView,
+  UnownedTreeView,
   WorktreeActionPreview,
   WorktreeActionRequest,
   WorktreeClaimVariableSource,
@@ -32,14 +32,14 @@ import type {
   WorktreeWarmTargetOutcome,
 } from "@shared/worktrees.ts";
 import { leftoverRootsComplete, worktreeOperationPending, worktreeRetryRequest } from "@shared/worktrees.ts";
-import type { WorktreesConfigUpdate, WorktreesState } from "../useWorktrees.ts";
+import { useSavedDaysDraft, type WorktreesConfigUpdate, type WorktreesState } from "../useWorktrees.ts";
 import { COPY_FEEDBACK_LABEL, useCopyFeedback } from "../lib/clipboard.ts";
 import { relativeTime } from "../lib/format.ts";
 import { api, fetchWorktreeSlotHistory, openWorktreeTerminal, worktreeWarmLogUrl } from "../lib/api.ts";
 import { useTerminalTargets } from "../lib/terminalTargets.ts";
 import { capacityGeometry, type CapacityGeometry } from "../lib/worktree-capacity.ts";
 import { poolTimingSummary, refreshedSlotHistory, timingHeadline, timingSummary } from "../lib/worktree-history.ts";
-import { BULK_SELECTION_LIMIT, changeSelection } from "../lib/worktree-selection.ts";
+import { BULK_SELECTION_LIMIT } from "../lib/worktree-selection.ts";
 import {
   claimErrorsFrom,
   claimFromDraft,
@@ -55,8 +55,14 @@ import {
   type ClaimStepDraft,
 } from "../lib/worktree-claim-draft.ts";
 import { ClaimStopButton, formatElapsed, useNow } from "./ClaimProgress.tsx";
+import { useActionDialog } from "../useActionDialog.ts";
+import { useRepositoryPolicyDraft } from "../useRepositoryPolicyDraft.ts";
+import { useWorktreeActions } from "../useWorktreeActions.ts";
 import { Overlay, OVERLAY_IDS } from "./Overlay.tsx";
 import { Tooltip } from "./Tooltip.tsx";
+import { CleanupHistoryPanel } from "./CleanupResults.tsx";
+import { CleanupCases } from "./CleanupCases.tsx";
+import { AutomaticCleanupPending, AutomaticCleanupSettings } from "./AutomaticCleanupSettings.tsx";
 
 export function bytes(value: number | null): string {
   if (value === null) return "size unknown";
@@ -392,7 +398,7 @@ function WarmOperations({
  * right-size preview below. The cap is a fixed width because it marks that there IS spill,
  * not how much - the count says how much.
  */
-function CapacityBar({ geometry }: { geometry: CapacityGeometry }): React.JSX.Element {
+export function CapacityBar({ geometry }: { geometry: CapacityGeometry }): React.JSX.Element {
   return (
     <div className="wt-bar" role="img" aria-label={geometry.label}>
       {geometry.segments.map((segment) => (
@@ -641,22 +647,25 @@ function OrphanList({
   );
 }
 
-/** A tree outside the pools, under `worktrees/` or `check-worktrees/`, as Storage reports it. */
+/** A tree outside the pools, under `worktrees/` or `check-worktrees/`. */
 export interface UnownedTreeEntry {
   path: string;
-  /** The `dirty-orphan-folder` problem when the sweep kept this tree for its work. */
-  kept: StorageProblem | null;
+  /** Why the inventory kept this tree, when it holds work; null for a tree only a process holds. */
+  kept: string | null;
   orphans: OrphanProcess[];
 }
 
-/** Every tree a Storage problem links to as an unowned tree, in the order Storage lists them. */
-export function unownedTreeEntries(health: StorageHealth | null): UnownedTreeEntry[] {
+/**
+ * Every tree the Worktrees inventory keeps for its work, then every other tree a Storage problem
+ * links to as an unowned tree, in the order Storage lists them.
+ */
+export function unownedTreeEntries(kept: readonly UnownedTreeView[] | undefined, health: StorageHealth | null): UnownedTreeEntry[] {
   const byPath = new Map<string, UnownedTreeEntry>();
+  for (const tree of kept ?? []) byPath.set(tree.path, { path: tree.path, kept: tree.reason, orphans: [] });
   for (const problem of health?.problems ?? []) {
     if (problem.link.target !== "unowned-tree") continue;
     const path = problem.link.path;
     const entry = byPath.get(path) ?? { path, kept: null, orphans: [] };
-    if (problem.kind === "dirty-orphan-folder") entry.kept = problem;
     if (problem.kind === "orphan-process" && problem.process) entry.orphans.push(problem.process);
     byPath.set(path, entry);
   }
@@ -684,11 +693,11 @@ function UnownedTreeRow({
         {entry.kept && <StateChip label="kept" tone="attention" />}
         {pending && <StateChip label="queued" />}
       </div>
-      {entry.kept && <p className="wt-diagnostic">{entry.kept.message}</p>}
+      {entry.kept && <p className="wt-diagnostic">Kept: {entry.kept}</p>}
       <OrphanList
         label={`Orphan processes in ${entry.path}`}
         orphans={entry.orphans}
-        killHint="Confirm stopping this process, which keeps the unowned tree from being swept"
+        killHint="Confirm stopping this process, which holds the unowned tree"
         onKill={onKill}
         onOpenSession={onOpenSession}
       />
@@ -721,17 +730,16 @@ function UnownedTreeRow({
  * rebuilt in the background, or waits for its task's archive. A manual lease is the exception:
  * its operator returns it before anything is rebuilt.
  */
-function QuarantineDetail({ slot, leaseOwned }: {
+function QuarantineDetail({ slot }: {
   slot: NativeWorktreeSlotView;
-  leaseOwned: boolean;
 }): React.JSX.Element {
   const at = slot.quarantinedAt;
   const outlook = slot.quarantineRecoverable === null
     ? null
     : slot.quarantineRecoverable
       ? "Reconcile returns it once re-proven"
-      : leaseOwned && slot.rebuildOutlook === "rebuild" ? "Rebuilt automatically in the background"
-        : leaseOwned && slot.rebuildOutlook === "task" ? "Rebuilt once its task ends and its archive is saved"
+      : slot.rebuildOutlook === "rebuild" ? "Rebuilt automatically in the background"
+        : slot.rebuildOutlook === "task" ? "Rebuilt once its task ends and its archive is saved"
           : "Needs operator action";
   return (
     <div className="wt-quarantine">
@@ -809,7 +817,6 @@ function SlotCard({
 }): React.JSX.Element {
   const copy = useCopyFeedback({ resetOn: slot.path });
   const terminals = useTerminalTargets();
-  const leaseOwned = useFeatureFlag(LEASE_OWNED_SLOT_STATE_FLAG_ID);
   const [openError, setOpenError] = useState<string | null>(null);
   const [terminalId, setTerminalId] = useState<TerminalBackendId | null>(null);
   const terminal = terminals.targets?.find((target) => target.id === terminalId && target.unavailable === null)
@@ -894,13 +901,14 @@ function SlotCard({
         </p>
       )}
       {slot.owner && <p className="wt-owner"><span>{slot.owner.kind}</span> {slot.owner.label}</p>}
-      {leaseOwned && <PreparedLayer slot={slot} />}
+      <PreparedLayer slot={slot} />
       {slot.owner?.cleanupDueAt != null && <p className="wt-diagnostic">Automatic cleanup due: <time dateTime={new Date(slot.owner.cleanupDueAt).toISOString()}>{new Date(slot.owner.cleanupDueAt).toLocaleString()}</time></p>}
       {/* The daemon offers Return on a quarantine only while its owner still references it. */}
       {slot.state === "quarantined" && slot.owner && slot.actions.includes("return") && (
         <p className="wt-owner">Its owner's return brings this slot back.</p>
       )}
-      {slot.quarantineReason && <QuarantineDetail slot={slot} leaseOwned={leaseOwned} />}
+      {/* Fork: the reason, detail and process line are `SlotDiagnosis`'s, below. */}
+      {slot.quarantineReason && <QuarantineDetail slot={slot} />}
       {slot.orphaned && (
         <p className="wt-diagnostic">
           Git no longer recognizes this slot, usually because the main checkout was re-cloned or
@@ -982,8 +990,8 @@ function SlotCard({
             </button>
           </Tooltip>
         )}
-        {!pending && leaseOwned && slot.actions.includes("rebuildLayer") && (
-          <Tooltip label="Preview removing this slot's prepared layer so its next lease runs setup and the dependency claim again">
+        {!pending && slot.actions.includes("rebuildLayer") && (
+          <Tooltip label="Preview clearing this slot's prepared layer while keeping saved preservation paths">
             <button className="btn btn-ghost" type="button" onClick={(event) => onAction({ action: "rebuildLayer", slotId: slot.id }, event.currentTarget)}>
               Rebuild layer
             </button>
@@ -1579,16 +1587,8 @@ function PoolRow({
   const flagged = (slotId: string) => stuckBySlot.has(slotId) || orphansBySlot.has(slotId);
   const hasFlagged = repo.slots.some((slot) => flagged(slot.id));
   const [open, setOpen] = useState(repo.status !== "ready" || hasFlagged);
-  const sweepEnabled = useFeatureFlag(POOLED_SWEEP_FLAG_ID);
-  const returnCleanupPending = repo.slots.some(slot => slot.returnCleanupPending);
-  const savedPaths = repo.policy.preservePaths?.join("\n") ?? "";
-  const [paths, setPaths] = useState(savedPaths);
-  useEffect(() => setPaths(savedPaths), [savedPaths]);
-  const preservePaths = paths.split("\n").filter(Boolean);
-  const validPaths = WorktreePreservePathsSchema.safeParse(preservePaths).success;
-  const [setup, setSetup] = useState(repo.policy.setupArgv ?? []);
+  const { paths, setPaths, preservePaths, pathsValid, pathsChanged, setup, setSetup } = useRepositoryPolicyDraft(repo.policy);
   const [slotLimit, setSlotLimit] = useState(12);
-  useEffect(() => setSetup(repo.policy.setupArgv ?? []), [repo.policy.setupArgv]);
   useEffect(() => {
     if (hasFlagged) setOpen(true);
   }, [hasFlagged]);
@@ -1668,22 +1668,22 @@ function PoolRow({
           <Tooltip label="Remove this repository's overrides, including its preserved paths and setup argv">
             <button className="btn btn-ghost" type="button" disabled={!overridden} onClick={() => void updateConfig({ repositories: { [repo.commonDirectory]: null } })}>Use global defaults</button>
           </Tooltip>
-          {(sweepEnabled || returnCleanupPending) && <fieldset className="wt-argv">
-            <legend>Ignored file sweep</legend>
+          <fieldset className="wt-argv">
+            <legend>Prepared layer</legend>
             <p className="settings-hint">
-              When a slot is not leased, other ignored output moves to the pool&rsquo;s evidence folder and the setup argv runs again at the slot&rsquo;s next lease. List paths here only to keep tools warm across resets.
+              Save paths to keep in the prepared layer. Env files copied from the main checkout leave with the lease, even when a rule matches. Other ignored files outside the layer are deleted when a lease returns.
             </p>
             <label>Preserved dependency paths (one glob per line)
               <textarea className="field-input" value={paths} onChange={(event) => setPaths(event.target.value)} />
             </label>
-            {!validPaths && <p role="alert">Enter up to 64 repository-relative paths using one-level globs.</p>}
+            {!pathsValid && <p role="alert">Enter up to 64 repository-relative paths using one-level globs.</p>}
             <Tooltip label="Save the dependency paths to keep in this repository’s pooled worktrees">
-              <button type="button" className="btn btn-secondary" disabled={!validPaths || paths === savedPaths}
+              <button type="button" className="btn btn-secondary" disabled={!pathsValid || !pathsChanged}
                 onClick={() => void updateConfig(repoPatch({ preservePaths }))}>Save paths</button>
             </Tooltip>
-          </fieldset>}
+          </fieldset>
           <fieldset className="wt-argv">
-            <legend>Setup argv for new and swept slots</legend>
+            <legend>Setup argv for new slots and layer rebuilds</legend>
             {setup.map((arg, index) => (
               <div className="wt-argv-row" key={index}>
                 <label htmlFor={`wt-setup-${repo.id}-${index}`}>Argument {index + 1}</label>
@@ -1702,7 +1702,7 @@ function PoolRow({
               <Tooltip label="Add one setup command argument">
                 <button type="button" className="btn btn-ghost" disabled={setup.length >= 32} onClick={() => setSetup((current) => [...current, ""])}>Add argument</button>
               </Tooltip>
-              <Tooltip label="Save this exact setup argument vector for new slots and slots whose setup output was swept">
+              <Tooltip label="Save this exact setup argument vector for the prepared layer">
                 <button type="button" className="btn btn-secondary" disabled={setup.some((arg) => !arg)} onClick={() => void updateConfig(repoPatch({ setupArgv: setup.length ? setup : null }))}>Save argv</button>
               </Tooltip>
             </div>
@@ -1833,36 +1833,7 @@ export function ActionDialog({
   onExecute: (acks: WorktreeRiskKey[]) => void;
   onRefresh: () => void;
 }): React.JSX.Element {
-  const dialog = useRef<HTMLDivElement>(null);
-  const [acks, setAcks] = useState<Set<WorktreeRiskKey>>(new Set());
-  const acknowledgementSignature = preview.requiredAcknowledgements.join(",");
-  useEffect(() => {
-    setAcks(new Set());
-  }, [preview.token, acknowledgementSignature]);
-  useEffect(() => {
-    const root = dialog.current;
-    if (!root) return;
-    const focusable = () => [...root.querySelectorAll<HTMLElement>('button:not([disabled]), input:not([disabled]), [tabindex="0"]')];
-    focusable()[0]?.focus();
-    function trap(event: KeyboardEvent): void {
-      if (event.key !== "Tab") return;
-      const items = focusable();
-      if (items.length === 0) return;
-      const first = items[0]!;
-      const last = items[items.length - 1]!;
-      if (event.shiftKey && document.activeElement === first) {
-        event.preventDefault();
-        last.focus();
-      } else if (!event.shiftKey && document.activeElement === last) {
-        event.preventDefault();
-        first.focus();
-      }
-    }
-    root.addEventListener("keydown", trap);
-    return () => root.removeEventListener("keydown", trap);
-  }, []);
-  const currentAcks = [...acks].filter((key) => preview.requiredAcknowledgements.includes(key));
-  const acknowledged = preview.requiredAcknowledgements.every((key) => acks.has(key));
+  const { dialog, isAcknowledged, acknowledge, acknowledged, acknowledgements } = useActionDialog(preview);
   return (
     <Overlay id={OVERLAY_IDS.worktreeAction} onClose={onClose} className="modal wt-action-modal" role="dialog" ariaLabel={`${preview.request.action} worktree preview`} closable={!busy}>
       <div ref={dialog}>
@@ -1885,11 +1856,11 @@ export function ActionDialog({
           </section>}
           {preview.blockers.length > 0 && <section className="wt-blockers"><h4>Cannot execute</h4><ul>{preview.blockers.map((item) => <li key={item}>{item}</li>)}</ul></section>}
           {preview.consequences.length > 0 && <section><h4>What happens</h4><ul>{preview.consequences.map((item) => <li key={item}>{item}</li>)}</ul></section>}
-          {preview.requiredAcknowledgements.length > 0 && <fieldset className="wt-acknowledgements"><legend>Required acknowledgements</legend>{preview.risks.filter((item) => item.acknowledgeable).map((item) => <Tooltip key={item.key} label={`Acknowledge this previewed risk: ${item.label}`}><label><input type="checkbox" checked={acks.has(item.key)} onChange={(event) => setAcks((current) => { const next = new Set(current); if (event.target.checked) next.add(item.key); else next.delete(item.key); return next; })} />I understand: {item.label}</label></Tooltip>)}</fieldset>}
+          {preview.requiredAcknowledgements.length > 0 && <fieldset className="wt-acknowledgements"><legend>Required acknowledgements</legend>{preview.risks.filter((item) => item.acknowledgeable).map((item) => <Tooltip key={item.key} label={`Acknowledge this previewed risk: ${item.label}`}><label><input type="checkbox" checked={isAcknowledged(item.key)} onChange={(event) => acknowledge(item.key, event.target.checked)} />I understand: {item.label}</label></Tooltip>)}</fieldset>}
         </div>
         <footer className="modal-foot"><Tooltip label="Cancel without changing the worktree"><button className="btn btn-ghost" type="button" onClick={onClose} disabled={busy}>Cancel</button></Tooltip><Tooltip label={preview.request.action === "warm"
                 ? "Queue this Warm; each slot is checked again when its turn comes, and one that is no longer idle is skipped"
-                : "Queue this exact preview; it is rechecked against current state and runs in the background"}><button data-dialog-default className={preview.request.action === "warm" ? "btn btn-primary" : "btn btn-danger"} type="button" disabled={busy || changed || !preview.allowed || !acknowledged} onClick={() => onExecute(currentAcks)}>{busy ? "Queueing…" : "Execute"}</button></Tooltip></footer>
+                : "Queue this exact preview; it is rechecked against current state and runs in the background"}><button data-dialog-default className={preview.request.action === "warm" ? "btn btn-primary" : "btn btn-danger"} type="button" disabled={busy || changed || !preview.allowed || !acknowledged} onClick={() => onExecute(acknowledgements)}>{busy ? "Queueing…" : "Execute"}</button></Tooltip></footer>
       </div>
     </Overlay>
   );
@@ -1941,7 +1912,7 @@ export function LeftoverCheckouts({
       <div className="settings-section-head wt-group-head">
         <div>
           <h4>Leftover checkouts</h4>
-          <p className="wt-group-note">Folders, checkouts and Git registrations that no task, check or slot owns, so nothing else removes them.</p>
+          <p className="wt-group-note">Folders, checkouts and Git registrations that no task, check or slot owns. Remove them here; while its preview is on, automatic cleanup also removes those that pass every proof.</p>
         </div>
         {removable.length > 1 && (
           <Tooltip label={removable.length > batch.length
@@ -2041,23 +2012,31 @@ export function LeftoverCheckouts({
   );
 }
 
-function RetentionSettings({ days, save }: { days: number; save: WorktreesState["updateConfig"] }): React.JSX.Element {
-  const [draft, setDraft] = useState(String(days));
+function RetentionSettings({ days, paused, save }: {
+  days: number;
+  paused?: boolean;
+  save: WorktreesState["updateConfig"];
+}): React.JSX.Element {
+  const [draft, setDraft] = useSavedDaysDraft(days);
   const [saving, setSaving] = useState(false);
   const value = Number(draft);
   const valid = Number.isInteger(value) && value >= TASK_RETENTION_MIN_DAYS && value <= TASK_RETENTION_MAX_DAYS;
   return (
     <section className="wt-group" data-anchor="worktrees/retention" aria-label="Task worktree retention">
       <h4>Task worktree retention</h4>
-      <p className="settings-hint">Done, failed and cancelled tasks retain their worktrees for this many days without a Git-visible change. Applies to all providers. Default: 7 days; allowed: {TASK_RETENTION_MIN_DAYS}–{TASK_RETENTION_MAX_DAYS} days. Retention cannot be disabled.</p>
-      <p className="settings-hint" id="retention-warning">At the deadline, which a short window brings close, automatic cleanup deletes staged changes, unstaged changes, untracked files, local commits and unpushed commits. Push and pull-request state are not checked.</p>
+      <p className="settings-hint">Done, failed and cancelled tasks retain their worktrees for this many days without a Git-visible change. Applies to all providers. Default: 7 days. Allowed: {TASK_RETENTION_MIN_DAYS}-{TASK_RETENTION_MAX_DAYS} days.</p>
+      <p className="settings-hint" id="retention-window-checks">
+        {paused === undefined
+          ? "When the window expires, retention can archive local edits and non-ignored untracked files, then reset the pooled checkout. The reset clears that work from the checkout and keeps unpushed commits on their branch."
+          : "After the deadline, Mission Control rechecks ownership, Git activity and process use before returning a worktree."}
+      </p>
       <div className="kb-row">
         <div className="kb-row-text">
           <label className="kb-row-label" htmlFor="task-retention-days">Retention window (days)</label>
           <span className="kb-row-desc">Saving never deletes a tree. Deadlines update on the next successful observation. Shortening brings cleanup closer, with at least six hours of grace after that observation. Lengthening recomputes unclaimed deadlines but keeps a later grace deadline unchanged.</span>
         </div>
         <div className="kb-row-controls">
-          <input id="task-retention-days" className="wt-number" type="number" min={TASK_RETENTION_MIN_DAYS} max={TASK_RETENTION_MAX_DAYS} step={1} value={draft} aria-describedby="retention-warning" onChange={(event) => setDraft(event.target.value)} disabled={saving} />
+          <input id="task-retention-days" className="wt-number" type="number" min={TASK_RETENTION_MIN_DAYS} max={TASK_RETENTION_MAX_DAYS} step={1} value={draft} aria-describedby="retention-window-checks" onChange={(event) => setDraft(event.target.value)} disabled={saving} />
           <Tooltip label="Save the retention window; deadlines update on the next successful observation without deleting worktrees immediately">
             <button className="btn btn-secondary" type="button" disabled={saving || !valid || value === days} onClick={() => {
               setSaving(true);
@@ -2066,13 +2045,33 @@ function RetentionSettings({ days, save }: { days: number; save: WorktreesState[
           </Tooltip>
         </div>
       </div>
+      {paused !== undefined && (
+        <div className="kb-row">
+          <div className="kb-row-text">
+            <label className="kb-row-label" htmlFor="task-retention-paused">Pause task worktree retention</label>
+            <span className="kb-row-desc" id="task-retention-paused-hint">Holds automatic returns of finished tasks&rsquo; checkouts and pool slots in every sweep mode. Retention clocks keep running, so eligible worktrees can be returned as soon as retention resumes.</span>
+          </div>
+          <div className="kb-row-controls">
+            <span className="skill-switch">
+              <Tooltip label="Pause or resume automatic task worktree returns">
+                <input id="task-retention-paused" type="checkbox" role="switch" aria-describedby="task-retention-paused-hint"
+                  checked={paused} aria-checked={paused} disabled={saving}
+                  onChange={(event) => {
+                    setSaving(true);
+                    void save({ automaticCleanup: { pauseRetention: event.target.checked } }).finally(() => setSaving(false));
+                  }} />
+              </Tooltip>
+            </span>
+          </div>
+        </div>
+      )}
     </section>
   );
 }
 
 /** How long a managed session's recovery diff stays restorable. Edits apply to future diffs. */
 function RecoveryDiffRetentionSettings({ days, save }: { days: number; save: WorktreesState["updateConfig"] }): React.JSX.Element {
-  const [draft, setDraft] = useState(String(days));
+  const [draft, setDraft] = useSavedDaysDraft(days);
   const [saving, setSaving] = useState(false);
   const value = Number(draft);
   const valid = Number.isInteger(value) && value >= RECOVERY_DIFF_RETENTION_MIN_DAYS && value <= RECOVERY_DIFF_RETENTION_MAX_DAYS;
@@ -2169,24 +2168,7 @@ export function WorktreeSettingsPanel({
       setKillBusy(false);
     }
   }
-  const [trigger, setTrigger] = useState<HTMLButtonElement | null>(null);
-  const [lastRequest, setLastRequest] = useState<WorktreeActionRequest | null>(null);
-  // The failed operation the open preview is retrying. Its report - and the fixed set of
-  // slots it left - stays on screen until that retry is accepted, so a cancelled or failed
-  // retry never loses it.
-  const [retrying, setRetrying] = useState<string | null>(null);
-  const [chosen, setChosen] = useState<ReadonlySet<string>>(new Set());
-  // How many slots the last tick or Select all could not add because the selection was full.
-  const [refused, setRefused] = useState(0);
-  const pendingBySlot = useMemo(() => {
-    const pending = new Map<string, WorktreeOperationView>();
-    for (const operation of operations) {
-      if (!worktreeOperationPending(operation)) continue;
-      for (const target of operation.targets) if (target.provider === "mission") pending.set(target.id, operation);
-    }
-    return pending;
-  }, [operations]);
-  const unowned = useMemo(() => unownedTreeEntries(storageHealth), [storageHealth]);
+  const unowned = useMemo(() => unownedTreeEntries(inventory?.unownedTrees, storageHealth), [inventory?.unownedTrees, storageHealth]);
   // Unowned trees disable a row only while an operation still holds its path; Leftover
   // checkouts' `pendingPaths` below also hides entries a finished operation acted on.
   const unownedPendingPaths = useMemo(() => new Set(operations
@@ -2203,57 +2185,15 @@ export function WorktreeSettingsPanel({
     }
     return stuck;
   }, [storageHealth]);
-  // The selection is exactly what the operator ticked, and it is never narrowed behind their
-  // back. A slot that vanished or picked up a cleanup of its own stays in it and is counted
-  // here, so the bulk preview still names it and the server blocks the changed set; only
-  // Clear selection, unticking, or a successful bulk Execute removes an id.
-  const selected = chosen;
-  const unavailable = useMemo(() => {
-    const destroyable = new Set(inventory?.repositories.flatMap((repo) => repo.slots)
-      .filter((slot) => slot.actions.includes("destroy") && !pendingBySlot.has(slot.id))
-      .map((slot) => slot.id) ?? []);
-    return [...chosen].filter((id) => !destroyable.has(id)).length;
-  }, [chosen, inventory, pendingBySlot]);
-
-  function select(slotIds: string[], next: boolean): void {
-    const change = changeSelection(chosen, slotIds, next);
-    setChosen(change.next);
-    setRefused(change.refused);
-  }
+  const {
+    selected, unavailable, refused, select, clearSelection, pendingBySlot, pendingPaths,
+    request, refreshPreview, close, execute,
+  } = useWorktreeActions(state);
   const leftoversEnabled = useFeatureFlag(LEFTOVER_CHECKOUTS_FLAG_ID);
+  const automaticCleanupEnabled = useFeatureFlag(AUTOMATIC_WORKTREE_CLEANUP_FLAG_ID);
+  const automaticCleanup = automaticCleanupEnabled ? inventory?.automaticCleanup ?? null : null;
   const leftovers = leftoversEnabled ? inventory?.leftovers ?? null : null;
-  const pendingPaths = useMemo(() => new Set(operations
-    .filter((operation) => operation.state !== "failed")
-    .flatMap((operation) => operation.targets.map((target) => target.path))), [operations]);
   const config = inventory?.config;
-
-  function request(request: WorktreeActionRequest, source: HTMLButtonElement, retryOf: string | null = null): void {
-    setTrigger(source);
-    setLastRequest(request);
-    setRetrying(retryOf);
-    void state.requestPreview(request);
-  }
-
-  function close(): void {
-    setRetrying(null);
-    state.discardPreview();
-    trigger?.focus();
-    setTrigger(null);
-  }
-
-  function execute(acks: WorktreeRiskKey[]): void {
-    const submitted = preview?.request;
-    const retried = retrying;
-    void state.executePreview(acks).then((ok) => {
-      if (!ok) return;
-      // The retry was accepted and now has its own record; the old report has served its purpose.
-      if (retried) void state.dismissOperation(retried);
-      setRetrying(null);
-      if (submitted?.action === "destroy" && submitted.target.kind === "slots") { setChosen(new Set()); setRefused(0); }
-      trigger?.focus();
-      setTrigger(null);
-    });
-  }
 
   return (
     <section className="settings-section wt-settings">
@@ -2325,8 +2265,18 @@ export function WorktreeSettingsPanel({
         <p className="settings-hint">A repository with its own override ignores the first two. Open its pool below to see or clear that override.</p>
       </section>
 
-      {config && <RetentionSettings key={config.taskRetentionDays} days={config.taskRetentionDays} save={state.updateConfig} />}
-      {config && managedCompletion && <RecoveryDiffRetentionSettings key={config.recoveryDiffRetentionDays} days={config.recoveryDiffRetentionDays} save={state.updateConfig} />}
+      {/* Each section syncs its own draft when its saved day count changes instead of remounting
+          via a numeric key; matching day counts across sibling sections would collide React keys
+          and leak duplicate DOM sections on every re-render. */}
+      {config && <RetentionSettings days={config.taskRetentionDays}
+        paused={automaticCleanupEnabled ? config.automaticCleanup.pauseRetention === true : undefined}
+        save={state.updateConfig} />}
+      {config && managedCompletion && <RecoveryDiffRetentionSettings days={config.recoveryDiffRetentionDays} save={state.updateConfig} />}
+      {automaticCleanupEnabled && <CleanupHistoryPanel />}
+      {automaticCleanupEnabled && <CleanupCases />}
+      {automaticCleanup
+        ? <AutomaticCleanupSettings view={automaticCleanup} save={state.updateConfig} refresh={state.refresh} />
+        : automaticCleanupEnabled && <AutomaticCleanupPending loading={!inventory} />}
 
       <section className="wt-group" data-anchor="worktrees/native-pools">
         <div className="settings-section-head wt-group-head">
@@ -2365,7 +2315,7 @@ export function WorktreeSettingsPanel({
               </button>
             </Tooltip>
             <Tooltip label="Clear the bulk destroy selection without changing any worktree">
-              <button className="btn btn-ghost" type="button" onClick={() => { setChosen(new Set()); setRefused(0); }}>Clear selection</button>
+              <button className="btn btn-ghost" type="button" onClick={clearSelection}>Clear selection</button>
             </Tooltip>
           </div>
         )}
@@ -2393,11 +2343,15 @@ export function WorktreeSettingsPanel({
         <div className="settings-section-head wt-group-head">
           <div>
             <h4>Unowned trees</h4>
-            <p className="wt-group-note">Folders under the overflow and check directories that no pool slot shows: ones the sweep kept because they hold work, and ones a process still holds.</p>
+            <p className="wt-group-note">Folders under the overflow and check directories that no pool slot shows: ones kept because they hold work, and ones a process still holds.</p>
           </div>
         </div>
-        {unowned.length === 0 ? (
-          <p className="settings-hint">No unowned trees. The sweep removes clean ones on its own.</p>
+        {/* Drawn with the inventory, which lists the kept trees, so the pools above it are laid out
+            first and a deep link to a row lands where the row stays. */}
+        {!inventory ? (
+          <p className="settings-hint">Loading unowned trees…</p>
+        ) : unowned.length === 0 ? (
+          <p className="settings-hint">No unowned trees. Automatic worktree cleanup removes clean ones.</p>
         ) : (
           <div className="wt-unowned-list">
             {unowned.map((entry) => (
@@ -2410,7 +2364,7 @@ export function WorktreeSettingsPanel({
       {leftovers && <LeftoverCheckouts leftovers={leftovers} pendingPaths={pendingPaths} onAction={request} />}
 
       {killing && <KillDialog orphans={killing.orphans} busy={killBusy} errors={killErrors} onClose={closeKill} onConfirm={() => void confirmKill()} />}
-      {preview && <ActionDialog preview={preview} error={previewError} changed={previewChanged} busy={busy} onClose={close} onExecute={execute} onRefresh={() => { if (lastRequest) void state.requestPreview(lastRequest); }} />}
+      {preview && <ActionDialog preview={preview} error={previewError} changed={previewChanged} busy={busy} onClose={close} onExecute={execute} onRefresh={refreshPreview} />}
       {!preview && busy && <p className="wt-preview-loading" role="status">Building a fresh safety preview…</p>}
       {!preview && previewError && <p className="settings-error">{previewError}</p>}
     </section>

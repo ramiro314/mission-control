@@ -21,6 +21,7 @@ import { scoutReportAppendix } from "./scouts/prompt.ts";
 import { shapeTicketsFollowupFacts } from "./shape-tickets.ts";
 import { scoutRepoSlots } from "./scouts/repos.ts";
 import { executionAuthorizationContract } from "./execution-authorization.ts";
+import { bugfixTaskAppendix } from "./bugfix/prompt.ts";
 import { documentTaskAppendix } from "./documentation/prompt.ts";
 import { grillFirstAppendix, type GrillFirstDelivery } from "./grill-first.ts";
 import {
@@ -60,6 +61,11 @@ import {
  */
 export interface TaskContractInputs {
   /**
+   * An agent setup task's turn-one previous-run check (`repoSetupFirstStepBlock`), built by the
+   * launch recheck from its own answer. Absent for every other task and on an assignment.
+   */
+  repoSetupFirstStep?: string | null;
+  /**
    * The checkout to resolve repository slots against when the task has no worktree of its own.
    *
    * The assignment seam's case: a backlog task handed to a live agent is standing in that
@@ -83,9 +89,8 @@ export interface TaskContractInputs {
   workflowEvidence?: boolean;
   planDiscovery?: string;
   /**
-   * Stacked pull requests: which base the task's pull request belongs on, computed by the
-   * caller when the text is composed (`stackPrInstruction`). Null for every task that was
-   * not cut on a parent.
+   * The task's requested or stacked pull request base, resolved by the caller with
+   * `taskPullRequestInstruction`. Null when publication uses the repository default.
    */
   stackInstruction?: string | null;
   /**
@@ -147,7 +152,7 @@ function requireCompletionContract(kind: TaskKind): TaskCompletionContract {
 const KIND_CONTRACT: Record<TaskKind, (task: Task, inputs: TaskContractInputs) => string | null> = {
   document: (_task, inputs) => documentTaskAppendix(inputs.workflowEvidence === true),
   ship: () => SHIP_COMPLETION_HANDOFF,
-  bugfix: () => SHIP_COMPLETION_HANDOFF,
+  bugfix: () => bugfixTaskAppendix(),
   scout: (task, inputs) => scoutReportAppendix(scoutRepoSlots(task, inputs.fallbackRoot ?? null)),
   plan: planningContract("plan", (skills, workflowBound, task) =>
     planContractAppendix(skills, workflowBound, task.planPolicy?.storage)),
@@ -255,6 +260,8 @@ export function withTaskKindContract(
     }) : null,
     baseBranchContract(task),
     inputs.planDiscovery ?? null,
+    // An agent setup task's first step, written by its launch recheck from that recheck's answer.
+    inputs.repoSetupFirstStep ?? null,
     // Ahead of the kind's contract, which follows it unchanged: the interview comes first.
     taskGrillsFirst(task) ? grillFirstAppendix(requireGrillFirst(task, inputs)) : null,
     KIND_CONTRACT[task.kind](task, inputs),

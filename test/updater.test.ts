@@ -9,6 +9,7 @@ import type { UpdateApplyOutcome } from "../src/shared/update.ts";
 import { GRAPHQL_SSO_STDERR, REST_SSO_STDERR, SSO_AUTHORIZE_URL } from "./helpers/github-sso-stderr.ts";
 import {
   detachedUpdateHelperEnvironment,
+  ghFailure,
   latestStableRelease,
   latestMainCommit,
   ALPHA_RECHECK_MS,
@@ -877,6 +878,18 @@ test("rate limiting reads as rate limiting, and does not read as a lapsed creden
     })),
     /cannot check updates here/,
   );
+});
+
+test("GitHub quota controls the updater message without hiding an ordinary 403", () => {
+  const forbidden = { code: 1, stdout: "", stderr: "HTTP 403: Forbidden" };
+  const limited = ghFailure({ ...forbidden, transient: { kind: "primary", retryAt: Date.now() + 60_000, skipped: false } });
+  assert.equal(limited.kind, "gh-rate-limited");
+  assert.match(limited.message, /rate limit is reached/);
+  for (const stderr of [forbidden.stderr, "gh: Could not resolve to a Repository with the name 'acme/rate-limit-svc'"]) {
+    const error = ghFailure({ ...forbidden, stderr });
+    assert.equal(error.kind, "gh-failed");
+    assert.doesNotMatch(error.message, /rate limit/i);
+  }
 });
 
 test("a 403 that is not a rate limit is not reported as one", async () => {
@@ -2049,6 +2062,28 @@ test("launch preflight prevents a helper handoff and quit and surfaces the exact
   assert.ok(!f.events.includes("quit"));
   assert.ok(f.events.includes(`error-dialog:${message}`));
   f.controller.stop();
+});
+
+test("a database backup that would not fit stops the update while this version keeps running, and it can be retried", async (t) => {
+  const shortage = "There is not enough free disk space. Mission Control needs 12.8 GiB to back up its database before upgrading, but only 11.0 GiB is available. Free up at least 1.8 GiB.";
+  const asked: string[] = [];
+  let problem: string | null = shortage;
+  const f = fixture({databaseProblem: async (bundle) => { asked.push(bundle); return problem; }});
+  t.after(() => f.controller.stop());
+  await f.controller.start();
+  await f.controller.check(false);
+  assert.equal(await f.controller.apply(), true);
+  assert.equal(await f.controller.install(), false);
+  assert.equal(asked.length, 1, "the prepared build is asked");
+  assert.equal(f.handoffs.length, 0);
+  assert.ok(!f.events.includes("quit"));
+  assert.ok(f.events.includes(`error-dialog:${shortage} Then install the update again. Your current version is still running.`), f.events.join("\n"));
+  assert.equal(f.controller.getSnapshot().phase, "error");
+  problem = null;
+  await f.controller.check(true);
+  assert.equal(await f.controller.apply(), true);
+  assert.equal(await f.controller.install(), true, "the same update installs once space is free");
+  assert.equal(f.handoffs.length, 1);
 });
 
 test("verified success survives renderer delivery and an unanswered relaunch until acknowledged", async () => {

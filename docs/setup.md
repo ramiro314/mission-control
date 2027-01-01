@@ -26,11 +26,13 @@ is unavailable there. Windows is not supported.
 | Tray, and closing the window to hide it | Menu bar | Where a StatusNotifier host runs (KDE Plasma does, stock GNOME does not) | Without a tray host, closing the window quits; **Settings → Setup → Integrations** replaces the tray's integration items ([closing the window](desktop-and-packaging.md#closing-the-window)) |
 | Shell **Start at login** | Login item | XDG autostart entry | `make desktop-entry` first; until then the checkbox is disabled |
 | Always-on daemon (`npm run install-service`) | LaunchAgent | systemd user unit | Stops at logout unless you run `loginctl enable-linger` ([always-on](overview.md#quick-start)) |
+| Background service (**Settings > Setup > Background service**, `mctl service`) | Opt-in LaunchAgents for the daemon and Foreman ([background service](background-service.md)) | No | Use `npm run install-service` for an always-on daemon |
 | Keep Awake | IOKit idle-sleep assertion | `systemd-inhibit --what=idle:sleep` | Needs `systemd-inhibit`; without it the switch reports unavailable |
 | Shortcuts | <kbd>⌘</kbd> is Command | <kbd>⌘</kbd> is <kbd>Ctrl</kbd>; keycaps read Ctrl | **Reset checkout** (<kbd>⌃</kbd><kbd>R</kbd>) has no default key; bind one in **Settings → Keyboard** ([shortcuts](ui.md#keyboard-shortcuts)) |
 | tmux, Herdr, WezTerm | Yes | Yes | Install them; Setup names the package or links each one's install guide |
 | Ghostty | Full adapter (hosts agents, Focus) | Spawn only: opens Focus windows, never hosts an agent | `ghostty` on `PATH` |
 | cmux, iTerm2 | Yes | No | Shown disabled with **requires macOS**; use tmux or Herdr |
+| Herdr Desktop | Yes, as an opt-in preview | No | Pickers show it disabled while its preview is on; use Herdr or tmux |
 | Default terminal (`xdg-terminal-exec`, then `$TERMINAL`) | Not offered | Opens Focus and new-session windows, never hosts an agent | Install `xdg-terminal-exec` or set `TERMINAL` |
 | Focus and **Open in** windows | Yes | Yes, from a graphical session | A daemon under the systemd unit reads the user manager's display; see [Linux display and process scopes](harnesses-and-terminals.md#linux-display-and-process-scopes) |
 | Session memory isolation | Not applied | Each Claude or Codex SDK session, and each managed Pi session's bash-tool command, in a systemd scope of its own at `oom_score_adj` 500, so an out-of-memory kill stops that session or command only | Needs `systemd-run` and a systemd user manager, plus `choom` (util-linux); without them one daemon log line says so ([agent session scopes](harnesses-and-terminals.md#agent-session-scopes)) |
@@ -128,19 +130,89 @@ seeded default included. **Restore defaults** adds back only seeded directories 
 and leaves your own rows alone. Each row reports a missing, non-directory, unreadable, or unsafe
 path instead of silently omitting it. **Rescan now** waits for a fresh scan so a newly cloned
 repository appears immediately; Dispatch keeps offering the previous list until that scan lands. Every accepted change re-reads the machine, so the row follows the edit
-without a separate **Re-check**. While `MISSION_WORKSPACE_DIRS` is set, the editor names the
-override and keeps the saved list read-only. Indexing offers a checkout to pickers; it grants
+without a separate **Re-check**. While `MISSION_WORKSPACE_DIRS` is set, the editor names the override and says to add a directory to it,
+and keeps the saved list read-only. Indexing offers a checkout to pickers; it grants
 nothing, and Trust stays separate.
+
+#### Your first repository
+
+[Clone repositories from GitHub](configuration.md#clone-repositories-from-github) is on by
+default, so an install with nothing cloned yet has a way forward without leaving the dashboard.
+(An install that switched it off under **Settings > Feature flags > Advanced** sees the plain
+empty-index notes below instead, and its **Set up repositories** buttons open the directory editor.)
+
+1. **The card appears wherever you would look first.** While no repository is indexed, the
+   **Clone your first repository** card is in Dispatch's Repo step (plain and Guided), above the
+   add-directory form here, and behind **Dispatch your first agent** and **Set up repositories** on
+   the empty fleet. It leaves once the index holds a repository, except while it holds a clone you just made, so the
+   clone's own success notice stays until you move on. An install whose index already holds a
+   checkout never sees it. Checkouts in folders that are not indexed do not count until you index
+   them: **My checkouts are elsewhere** on the card does that.
+2. **Sign in to GitHub if you have not.** The card asks `gh` about what you type, so it needs
+   Setup's **GitHub CLI** and **GitHub authentication** rows ready. A signed-out row offers
+   **Sign in with gh** here and on the card: it opens `gh auth login --web --hostname github.com` in
+   a terminal you choose; finish the browser sign-in, then press **Re-check**. Without the CLI the
+   card says so and offers **Open Setup**.
+3. **Name the repository.** Type `owner/name` or paste a `github.com` address into **Clone from
+   GitHub**. Once you stop typing, the card shows what `gh` found (owner, visibility, size, and
+   where the clone would land), or says in a sentence why it cannot: not found, or not readable by
+   the signed-in account; an organization that enforces SAML SSO, with a link to authorize it. A
+   repository already on this machine is offered with **Use it**.
+4. **Confirm where clones go.** **Clone into** is the one choice the card requires. Until you save a
+   folder it shows a suggestion (the folder that directly holds the most of your checkouts, or the
+   first of `~/workspace`, `~/code`, `~/dev` and `~/upstart` that exists, otherwise `~/code`) and
+   **Clone** stays off until you press **Use this folder** or change it. One clone folder serves
+   every owner; each checkout lands in `<folder>/<name>`, or `<folder>/<owner>-<name>` when that
+   name is taken by something else. A folder is refused, in a sentence beside the control, when it
+   is relative, the filesystem root, your home directory or above it, inside Mission Control's state
+   or inside a repository, or, while `MISSION_WORKSPACE_DIRS` sets the index, outside every indexed
+   directory. The **Clone folder** row below keeps showing it, and **change** edits it later.
+5. **Choose the trust.** The trust box is offered in the same click and is never required. It is
+   ticked when the owner is your signed-in account or one of your organizations, and unticked with
+   "You are not a member of `<owner>`" otherwise. Ticked, it trusts every repository in the clone
+   folder (so a later clone there needs no asking) while Trusted folders is on, or that one
+   repository otherwise; a folder an existing trusted folder already covers says so and asks
+   nothing. Trust grants Foreman, Workflows and GitHub Inspector. It never grants YOLO merges, and
+   indexing a clone never grants anything by itself.
+6. **Clone.** The clone runs as a job you can watch, **Cancel clone** (which removes the partial
+   folder) and, after a failure, **Retry**. When it finishes the checkout is indexed, the card says
+   what was trusted and lists any agent configuration the repository carries (`.claude/settings.json`
+   and whether it defines hooks, `.mcp.json`, `AGENTS.md`, `CLAUDE.md`, `.codex/`), so you know what
+   the first agent started there will load. In Dispatch the checkout fills the Repo field, with its
+   notice kept under it until you submit or close the form; Guided continues at Kind.
+7. **Dispatch.** From then on the Repo field offers the checkout, and the footer's **Dispatch now**
+   and **Add to backlog** work as they do on any install. The first dispatch needs nothing else
+   Mission Control has not already told you about in Setup.
+
+**Cloning without the card.** On any install, a GitHub name typed into Dispatch's Repo field gets a
+clone row under it and **Clone and dispatch**, and the picker lists **On GitHub** repositories under
+your local ones; see [Clone from the Repo field](configuration.md#clone-repositories-from-github).
+On a machine with no dashboard, `mctl clone owner/name` does the same through the daemon; see
+[Getting your first repository](headless-mode.md#getting-your-first-repository-mctl-clone). A
+**Clones** list under the **Clone folder** row keeps recent clones with their status.
+
+An install that existed before [Trusted folders](configuration.md#trusted-folders) became the
+default also sees a one-time **Trust your repository folders** card above the row. It lists each
+default indexed directory that exists and passes the trusted-folder checks, empty or not (the
+same folders a new install trusts), with its repository count and a ticked checkbox, and says
+what trusting them grants: Foreman, Workflows and GitHub Inspector for every repository inside,
+never YOLO merges. A default that is itself a repository, resolves to your home directory or
+above, or sits inside Mission Control's state is left out; see
+[Defaults on a new install and on an upgrade](configuration.md#defaults-on-a-new-install-and-on-an-upgrade). **Trust selected folders** trusts the ticked folders;
+**Not now** trusts nothing. Either answer retires the card. A new install never sees it: it
+trusted those folders silently when it was created. The card is gone, too, once any folder is
+trusted, and with `MISSION_WORKSPACE_DIRS` set.
 
 This used to be its own **Settings → Repositories** category. A kept `#/settings/repositories`
 link now opens Setup.
 
-Pi's **Agent SDK** runtime is unlocked only when Setup reports two ready rows: the global Pi
+The **Pi SDK** runtime is unlocked only when Setup reports two ready rows: the global Pi
 CLI in **Agent CLIs** and the Mission Control Pi extension in **Agent extensions**. The Pi CLI
 row offers `npm install -g @earendil-works/pi-coding-agent` through **Run in a terminal**; the
-extension row offers **Install Pi integration** on a first install. After both complete, use
-**Re-check**, then choose Agent SDK under **Settings → Harnesses**. If either prerequisite is
-missing or unhealthy, that runtime option remains disabled.
+extension row offers **Install Pi integration** on a first install. After both complete, choose
+**Pi SDK** under **Settings → Harnesses**, which reads Setup again when you open it. While a
+prerequisite is missing, unhealthy or unchecked, the option remains disabled and the Pi card
+says which, with a **Re-check** button.
 
 The **Agent extensions** family offers **Install Pi integration** on first use and
 **Repair Pi integration** for an owned unhealthy installation. The app copies its bundled
@@ -158,7 +230,7 @@ The row links to [Running Mission Control at Upstart](upstart.md), which include
 plugin installation, sign-in, restart, daemon certificate, and verification steps. Machines
 without the plugin remain free of Upstart-specific setup chrome.
 
-The **Voice** family appears only while the **Voice addressing** preview is on. The panel
+The **Voice** family appears while the **Voice addressing** flag is on, which it is by default. The panel
 re-reads the machine when that flag changes. **Microphone access** reads the permission the voice listener or the desktop app last
 reported, reads **Not checked yet** until one has, and says where macOS keeps the switch.
 **Voice speech model** reads **Missing** with **Download** while the model is not on disk.
@@ -167,6 +239,21 @@ checksum. When a download fails, or a file already on disk is the wrong size or 
 the row reads **Needs setup** with the reason and **Retry**. It follows the download live, in
 every window, without a Re-check. Both rows are optional, so neither raises the Setup banner. See
 [Voice addressing](voice.md#the-speech-model).
+
+The **Sign-ins** family appears only while **Task shaping** (`task-shaping`) and **Shaper sign-in**
+(`shaper-sign-in`) are both on and a switched-on shaper names a server that asks you to sign in.
+Your organization's shaping file names those servers. Its one recommended row, **Sign in to your task
+shaping services**, lists each such connection with the shaper's name, the server and scope, and the
+same controls as [Settings > Task shaping](task-shaping.md#signing-in-from-settings), so a first
+sign-in needs no trip to that panel. The rows follow the live sign-in list in every window: signing
+in, or the server ending a sign-in, moves the tick and the family's count without a **Re-check**.
+The row is recommended, never required, because tasks still start while a shaper is not signed in.
+Until you sign in, that shaper is not called, and each session it would have shaped shows Context
+degraded with the reason. The family is hidden while no row names a connection, and Setup is read
+again when a shaper is switched on or off. A change made only in the shapers folder is picked up at
+the next read. When the server ends a sign-in, an
+[app banner](task-shaping.md#from-setup-and-the-app-banner) says so, because Setup's own reminder
+counts required rows only.
 
 The **Runtime** family identifies the process serving this dashboard: the app's bundled
 Electron runtime, development Electron, or standalone Node. Connecting an Electron window to
@@ -210,6 +297,12 @@ manual **Re-check**. A Herdr older than the supported release is reported with i
 reason and is not offered a start, because starting it repairs nothing. While the server is down,
 discovery simply sees no Herdr workspaces and logs nothing.
 
+With the opt-in Herdr Desktop preview on, a Herdr Desktop row follows the Herdr row. It needs both
+the `herdr-app` and `hc` command-line tools, the herdr-core session Mission Control reads, and an
+open window. A closed window or a stopped core offers **Open Herdr Desktop**, which opens the app
+and reports success only once that core answers. See
+[Herdr Desktop](harnesses-and-terminals.md#herdr-desktop).
+
 The cmux row reports three facts for the same reason, and two of them are not installation.
 cmux's control socket exists only while its **app is running**, and cmux ships
 `automation.socketControlMode: "cmuxOnly"`, which admits only processes started inside cmux -
@@ -239,23 +332,14 @@ links to the provider's own Settings instead of offering a button that must fail
 only provider installer, ai-conductor's, is temporarily unavailable along with its row.
 
 Mission Control also puts a dismissible reminder above the dashboard on first launch, or when
-a required Setup row becomes missing or needs setup. **Open Setup** links directly to this panel.
+a required Setup row becomes missing or needs setup. **Open Setup** opens this panel at the first
+required row that needs attention, selecting its family and highlighting the row, or at the panel
+itself when no row does.
 Dismissal is stored on this machine. A repaired row retires its acknowledgement, so the reminder
 returns if that required capability later regresses. An inconclusive **Unknown** result does not
 raise the reminder. A dismissal is bound to the required rows in the checks result it came from;
 if another tab observes repair or regression first, the stale dismissal is refused and asks the
 operator to re-check.
-
-The **Set up this machine** guided tour shows you how to reach this panel and what to do with
-it, then continues into **Trust**, in seven stops: the ⚙ gear, **Setup** in the Settings rail,
-the dependency list where you install the tools you will use, **Re-check** to confirm they
-took, then **Trust** in the rail, its repository-by-grant matrix, and the pane that adds
-repositories to it. It runs once automatically on a fresh profile, and can be started again from
-**Help & tours** at the bottom of the Settings rail or from **Start Set up this machine tour**
-in the command palette. It executes no remedy and clicks no grant, and it leaves you on Trust
-rather than returning you to the page you started from. See
-[Trust](skills-and-settings.md#trust-who-may-act-in-which-repository) for what each column
-permits.
 
 Install Node.js 24 or newer and verify it:
 
@@ -287,6 +371,19 @@ On Linux, Chromium also needs system libraries that a desktop install usually ha
 or container install may not. On Debian or Ubuntu, `npx playwright install --with-deps chromium`
 installs them through apt; on other distributions, install the libraries Playwright names when
 it fails to launch.
+
+### Set up this machine tour
+
+On a fresh profile, **Explore Mission Control** offers **Set up this machine** as the
+recommended tour. Choose **Start this tour** to begin, or dismiss the picker to skip it.
+
+The seven stops take you from the ⚙ gear to **Setup** in the Settings sidebar, the dependency
+list and **Re-check**. Then you visit **Trust**, its repository permissions table and the pane
+for adding repositories. The tour leaves you on [Trust](skills-and-settings.md#trust-who-may-act-in-which-repository)
+without installing tools or granting access.
+
+To take the tour later, choose **Start Set up this machine tour** in the command palette
+or see [Guided tours](ui.md#guided-tours) for where to find it in Settings.
 
 ## Bootstrap the checkout
 

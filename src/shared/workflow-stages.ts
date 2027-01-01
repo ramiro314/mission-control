@@ -67,8 +67,9 @@ export type StageMember =
        */
       executionOverride?: WorkflowNodeExecutionOverride;
       recheckAfterRepair?: boolean;
+      optionalForRecovery?: boolean;
     }
-  | { nodeId: string | null; kind: "check"; slot: WorkflowCheckSlot }
+  | { nodeId: string | null; kind: "check"; slot: WorkflowCheckSlot; optionalForRecovery?: boolean }
   /**
    * Wait for CI is a verdict member like a Check: pass continues, fail returns to Session. It
    * is only valid alone, in the stage right after a Pull Request action - graph validation
@@ -104,14 +105,16 @@ function memberOf(node: StageMemberNode): StageMember {
   if (node.kind === "wait_for_ci") {
     return { nodeId: node.id, kind: "wait_for_ci", timeoutMinutes: node.timeoutMinutes, ...storedWaitForCiSettings(node) };
   }
+  const policy = node.optionalForRecovery === undefined ? {} : { optionalForRecovery: node.optionalForRecovery };
   return node.kind === "check"
-    ? { nodeId: node.id, kind: "check", slot: node.slot }
+    ? { nodeId: node.id, kind: "check", slot: node.slot, ...policy }
     : {
         nodeId: node.id,
         kind: "persona",
         personaId: personaIdOf(node),
         ...withExecutionOverride(node.executionOverride),
         ...withRecheckAfterRepair(node.recheckAfterRepair),
+        ...policy,
       };
 }
 
@@ -216,8 +219,12 @@ export interface StagePipeline {
   stages: Stage[];
 }
 
-/** Coherent with `autoLayout` in `WorkflowCanvas.tsx`: same origin, column and row spacing. */
-const LAYOUT = { originX: 60, originY: 60, columnStride: 280, rowStride: 170 } as const;
+/**
+ * The builder's one layout grid: origin, column and row spacing. `compileStages` places a
+ * pipeline on it, and `autoLayoutWorkflow` and `layoutMissingPositions` in `workflow-layout.ts`
+ * place a graph on it.
+ */
+export const LAYOUT = { originX: 60, originY: 60, columnStride: 280, rowStride: 170 } as const;
 
 const isKind = <K extends StageNode["kind"]>(kind: K) =>
   (node: StageNode): node is Extract<StageNode, { kind: K }> => node.kind === kind;
@@ -730,8 +737,11 @@ export function compileStages(
       // Identical for both kinds apart from what the node carries: a check takes the same
       // routes, the same join and the same column a Persona in its position would, which is
       // what lets the compiler treat a mixed stage as one stage.
+      // Wait for CI carries no recovery policy, so only the other two kinds are asked.
+      const policy = member.kind === "wait_for_ci" || member.optionalForRecovery === undefined
+        ? {} : { optionalForRecovery: member.optionalForRecovery };
       nodes.push(member.kind === "check"
-        ? { id, kind: "check", slot: member.slot, position }
+        ? { id, kind: "check", slot: member.slot, position, ...policy }
         : member.kind === "wait_for_ci"
         ? { id, kind: "wait_for_ci", timeoutMinutes: member.timeoutMinutes, position, ...storedWaitForCiSettings(member) }
         : {
@@ -741,6 +751,7 @@ export function compileStages(
             position,
             ...withExecutionOverride(member.executionOverride),
             ...withRecheckAfterRepair(member.recheckAfterRepair),
+            ...policy,
           });
       return id;
     });

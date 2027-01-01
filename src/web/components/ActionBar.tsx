@@ -15,6 +15,8 @@ import {
   taskKindTerminalHandoffRefusal,
   taskRequeueRefusal,
 } from "@shared/task.ts";
+import { capabilitiesFor } from "@shared/harness-capabilities.ts";
+import { AGENT_IDENTITY } from "@shared/agent.ts";
 import { api, type ActionResult } from "../lib/api.ts";
 import { retroOffer, retroOutcome } from "../lib/retro-offer.ts";
 import { composerAnswerCommand, inputCommandDraft, pastedCommandDraft, recalledCommandDraft } from "../lib/answer-command-draft.ts";
@@ -78,6 +80,10 @@ export interface ActionBarHandle {
  */
 const HANDOFF_LABEL =
   "Stop the embedded driver and reopen this exact conversation in a terminal. One way - the terminal session takes over from here.";
+
+/** Said too when Remote Control is on: the handoff turns it off before the driver stops (D17). */
+const HANDOFF_REMOTE_CONTROL =
+  " Remote Control turns off and its link stops working; Send /remote-control in the terminal starts a new one.";
 
 /**
  * Per-session controls: focus its pane, send a message into its prompt, show its
@@ -200,7 +206,11 @@ export function ActionBar({
   const isEmbedded = session.runtime === "sdk";
   // A resident stays in the Agent SDK. The daemon refuses the handoff on every path; the
   // footer control says so rather than offering a click that cannot succeed.
-  const handoffRefusal = session.task ? taskKindTerminalHandoffRefusal(session.task.kind) : null;
+  // A harness whose command line cannot reopen a conversation (Gemini runs on agy acp only)
+  // has no terminal to hand the session to.
+  const handoffRefusal = !capabilitiesFor(session.agent).resumes
+    ? `${AGENT_IDENTITY[session.agent].label} has no terminal runtime to continue this conversation in.`
+    : session.task ? taskKindTerminalHandoffRefusal(session.task.kind) : null;
   // Only a verified sole-pane home can be closed along with the agent.
   const killsMux = muxHandle(session);
   // Queued work is the reason to open a hidden panel, so the button carries the count
@@ -604,7 +614,7 @@ export function ActionBar({
         // toggleQueue and requestInterrupt, so `s`, `q` and ⌃C work.
         <>
           {isEmbedded ? (
-            <Tooltip label={handoffRefusal ?? HANDOFF_LABEL}>
+            <Tooltip label={handoffRefusal ?? (session.remoteControl && session.remoteControl.state !== "off" ? HANDOFF_LABEL + HANDOFF_REMOTE_CONTROL : HANDOFF_LABEL)}>
               <button className="act act-focus" onClick={handoff} disabled={busy === "handoff" || handoffRefusal !== null}>
                 <Keycap action="handoff" /> {busy === "handoff" ? "opening…" : "terminal"}
               </button>

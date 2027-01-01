@@ -195,7 +195,8 @@ test("the retest records a watchdog expiry during discovery and releases its lab
   const corpus = join(import.meta.dirname, "../scripts/voice-spike/routing-tuning.json");
   const args = ["--yes", "--runner", "codex", "--cases", corpus, "--label", label, "--limit", "1"];
   const run = spawnSync(process.execPath, [...retestArgs.slice(0, 2), "--import", preload, retestArgs[2]!, ...args], {
-    cwd: home, encoding: "utf8", timeout: 10_000, env: { ...retestEnv, MISSION_CODEX_TRANSPORT: "exec", VOICE_JOB_RECORD: records },
+    cwd: home, encoding: "utf8", timeout: 10_000,
+    env: { ...retestEnv, MISSION_CODEX_TRANSPORT: "exec", VOICE_JOB_RECORD: records, TMPDIR: records },
   });
   assert.equal(run.status, 0, run.stderr);
   const row = JSON.parse(readFileSync(record(`.tmp/voice-spike/retest-${label}.jsonl`), "utf8"));
@@ -204,6 +205,7 @@ test("the retest records a watchdog expiry during discovery and releases its lab
   assert.equal(row.choice, null);
   assert.equal(existsSync(join(records, "codex-argv")), false);
   assert.deepEqual(readdirSync(record(`.tmp/voice-spike/retest-${label}.lock.d`)), []);
+  assert.deepEqual(readdirSync(records).filter(name => name.startsWith("voice-retest-")), [], "the throwaway state home was removed");
 });
 
 test("retest and summary labels must be single file names", () => {
@@ -387,13 +389,13 @@ test("on Claude through the Agent SDK: thinking disabled, the system prompt repl
   const seen = options as ClaudeSdkOneShotQueryOptions & { thinking?: unknown; systemPrompt?: unknown; outputFormat?: { schema: { properties: { answers: unknown } } } };
   assert.deepEqual(seen.thinking, { type: "disabled" });
   assert.equal(seen.systemPrompt, VOICE_ROUTING_SYSTEM_PROMPT);
-  assert.equal(seen.model, "claude-haiku-4-5");
+  assert.equal(seen.model, "claude-haiku-5-5");
   assert.deepEqual(seen.tools, []);
   assert.deepEqual(seen.settingSources, []);
   assert.ok(seen.outputFormat, "the schema is enforced by the provider");
 });
 
-test("cancelling a voice job waiting for a slot prevents it from starting a provider", async (t) => {
+test("cancellation or withdrawing consent while queued prevents a voice job from starting a provider", async (t) => {
   let calls = 0;
   let release!: () => void;
   const held = new Promise<void>(resolve => { release = resolve; });
@@ -415,9 +417,12 @@ test("cancelling a voice job waiting for a slot prevents it from starting a prov
   const inFlight = Promise.all([run(), run()]);
   const card = new AbortController();
   const queued = run(card.signal);
+  let allowed = true;
+  const revoked = runVoiceRoutingJob([QUESTION], { runner: "claude", timeoutMs: 10_000, routingAllowed: () => allowed });
   card.abort();
+  allowed = false;
   release();
-  await Promise.all([inFlight, assert.rejects(queued, { name: "AbortError" })]);
+  await Promise.all([inFlight, assert.rejects(queued, { name: "AbortError" }), assert.rejects(revoked, /model routing is off/)]);
   assert.equal(calls, 2);
 });
 
@@ -431,12 +436,13 @@ test("on Claude through claude -p: MAX_THINKING_TOKENS=0 and --system-prompt", a
   }
   const argv = readFileSync(record("claude-argv"), "utf8").split("\n");
   assert.equal(argv[argv.indexOf("--system-prompt") + 1], VOICE_ROUTING_SYSTEM_PROMPT.split("\n")[0]);
-  assert.equal(argv[argv.indexOf("--model") + 1], "claude-haiku-4-5");
+  assert.equal(argv[argv.indexOf("--model") + 1], "claude-haiku-5-5");
   assert.ok(argv.includes("--json-schema"));
   assert.equal(readFileSync(record("claude-thinking"), "utf8"), "0");
 });
 
-test("the caller's provider wins over the job's configured one, and the model stays pinned to the measured rung", async () => {
+test("the caller's provider wins over the job's configured one, while same-provider model overrides are honored", async (t) => {
+  t.after(() => setLlmConfig({ runners: { "voice-routing": "" }, models: { "voice-routing": "" } }));
   const codexModel = () => {
     const argv = readFileSync(record("codex-argv"), "utf8").split("\n");
     return argv[argv.indexOf("--model") + 1];
@@ -444,9 +450,9 @@ test("the caller's provider wins over the job's configured one, and the model st
   setLlmConfig({ runners: { "voice-routing": "claude" }, models: { "voice-routing": "claude-sonnet-5" } });
   await runVoiceRoutingJob([QUESTION], { runner: "codex", timeoutMs: 10_000 });
   assert.equal(codexModel(), "gpt-6-luna", "a Claude model is never handed to Codex");
-  setLlmConfig({ models: { "voice-routing": "gpt-6-sol" } });
+  setLlmConfig({ models: { "voice-routing": "gpt-6.2-sol" } });
   await runVoiceRoutingJob([QUESTION], { runner: "codex", timeoutMs: 10_000 });
-  assert.equal(codexModel(), "gpt-6-luna", "a stored override cannot substitute an unmeasured model");
+  assert.equal(codexModel(), "gpt-6.2-sol", "a configured same-provider model override is honored");
 });
 
 test("expired Luna lookups release both slots before executable discovery returns", async (t) => {

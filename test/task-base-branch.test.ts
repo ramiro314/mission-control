@@ -207,6 +207,9 @@ function piDispatcher(registry: InstanceType<typeof Registry>, launched: { cwd: 
     // them through its installed extension, as upstream's own Pi fixtures declare.
     piExtensionInstalled: () => true,
     missionMcpDescriptor: async () => null,
+    // The fork's intent tools still ride the Mission MCP bundle, and a unit shard has no built
+    // dist/, so answer the bundle check the way upstream's dispatcher fixtures do.
+    verifyMissionMcpTools: async () => ({ ok: true }),
     spawn: async (label, _short, cwd, _bin, args) => {
       launched.push({ cwd, argv: [...(args ?? [])] });
       registry.applyDiscovery([{

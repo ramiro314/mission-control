@@ -45,12 +45,14 @@ export function PaneDialogPrompt({
   sessionId,
   dialog,
   note: sessionNote,
+  inInbox,
 }: {
+  inInbox?: boolean;
   sessionId: string;
   dialog: PaneDialog;
   /** Foreman's note, integrated only when its marker names this exact dialog. */
   note?: SessionNoteSummary | null;
-}): React.JSX.Element {
+}): React.JSX.Element | null {
   const [busy, setBusy] = useState<number | "form" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
@@ -153,6 +155,7 @@ export function PaneDialogPrompt({
     if (!r.ok) setError(failure(r));
   }
 
+  if (dialog.operatorInboxOnly && !inInbox) return null;
   const checkboxes = boxes(dialog);
   const form = dialog.multiSelect === true && checkboxes.length > 0;
   const driverQuestion =
@@ -201,7 +204,7 @@ export function PaneDialogPrompt({
       <header className="pd-head">
         <span className="pd-badge">Waiting on you</span>
         <span className="pd-hint dim">
-          {form ? "pick any number, then submit" : "answer here or in the terminal"}
+          {inInbox && !form ? "answer here in the inbox" : form ? "pick any number, then submit" : "answer here or in the terminal"}
         </span>
         {foremanAvailable && (
           <ForemanRecommendationButton
@@ -212,7 +215,11 @@ export function PaneDialogPrompt({
         )}
       </header>
 
-      {dialog.prompt && <p className="pd-prompt">{dialog.prompt}</p>}
+      {dialog.prompt && (
+        <p className="pd-prompt" style={inInbox ? { whiteSpace: "pre-wrap", overflowWrap: "anywhere" } : undefined}>
+          {dialog.prompt}
+        </p>
+      )}
 
       <ul className="pd-options">
         {dialog.options.map((o) =>
@@ -315,8 +322,8 @@ export function PaneDialogPrompt({
 
       {form && (
         <div className="pd-actions">
-          <Tooltip label="Send the ticked options to this session's prompt">
-            <button type="button" className="pd-submit" disabled={busy !== null} onClick={() => void submit()}>
+          <Tooltip label="Send the ticked options to this session's prompt (Cmd+Enter)">
+            <button type="button" className="pd-submit" data-dialog-default="keep-open" disabled={busy !== null} onClick={() => void submit()}>
               {busy === "form" ? "Submitting…" : "Submit answers"}
             </button>
           </Tooltip>
@@ -515,13 +522,14 @@ function DriverForm({
         <Tooltip
           label={
             complete
-              ? "Send these answers back to the agent"
+              ? "Send these answers back to the agent (Cmd+Enter)"
               : "Every question needs an answer before this can be sent"
           }
         >
           <button
             type="button"
             className="pd-submit"
+            data-dialog-default="keep-open"
             disabled={busy !== null || !complete}
             onClick={() => void submit()}
           >

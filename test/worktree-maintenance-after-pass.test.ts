@@ -77,7 +77,7 @@ test("a throwing afterPass hook is logged and never stops later passes", async (
   }
 });
 
-test("the orphan sweep runs once at start, then on every pass between reclamation and afterPass", async () => {
+test("the unowned tree inspection runs once at start, then on every pass between reclamation and afterPass", async () => {
   mock.timers.enable({ apis: ["setTimeout"] });
   const manager = new WorktreeManager(openDb(), { occupancy: emptyOccupancy });
   managers.push(manager);
@@ -85,14 +85,14 @@ test("the orphan sweep runs once at start, then on every pass between reclamatio
   manager.startMaintenance(
     async () => { order.push("reclaim"); },
     () => { order.push("afterPass"); },
-    async () => { order.push("sweep"); },
+    async () => { order.push("inspect"); },
   );
   const settle = async () => {
     for (let turn = 0; turn < 3; turn += 1) await new Promise<void>((resolve) => setImmediate(resolve));
   };
   await settle();
-  assert.deepEqual(order, ["sweep", "afterPass"], "startup sweeps before any timer fires");
+  assert.deepEqual(order, ["inspect", "afterPass"], "startup inspects before any timer fires");
   mock.timers.tick(SWEEP_MS);
   await settle();
-  assert.deepEqual(order, ["sweep", "afterPass", "reclaim", "sweep", "afterPass"]);
+  assert.deepEqual(order, ["inspect", "afterPass", "reclaim", "inspect", "afterPass"]);
 });

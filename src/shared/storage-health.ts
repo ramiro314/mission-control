@@ -12,6 +12,7 @@ import {
   type StorageAlertState,
   type StorageLimitsConfig,
 } from "./storage-limits.ts";
+import { AUTOMATIC_CLEANUP_MODES } from "./worktree-automatic-cleanup.ts";
 
 /**
  * What Settings > Storage measures, in the order it lists them, and which state-directory
@@ -20,6 +21,10 @@ import {
  *
  * `cleanup` names the Storage tab whose limit can shrink the category, or null when nothing in
  * Storage removes any of it.
+ *
+ * These eight are also the only categories a saved measurement ever names. While
+ * `worktree-evidence-cleanup` is on, `EXPANDED_STORAGE_CATEGORIES` is what the page shows
+ * instead, worked out from the same measurement as it is published.
  */
 export const STORAGE_CATEGORIES = [
   {
@@ -88,11 +93,58 @@ export const STORAGE_CATEGORIES = [
   },
 ] as const;
 
-export type StorageCategoryId = (typeof STORAGE_CATEGORIES)[number]["id"];
-export const STORAGE_CATEGORY_IDS = STORAGE_CATEGORIES.map((category) => category.id) as [
+/** A category a measurement is counted and saved under. */
+export type MeasuredStorageCategoryId = (typeof STORAGE_CATEGORIES)[number]["id"];
+/** Any category the page can show. */
+export type StorageCategoryId = MeasuredStorageCategoryId | "removed-worktrees";
+
+export interface StorageCategory {
+  id: StorageCategoryId;
+  label: string;
+  roots: readonly string[];
+  description: string;
+  policy: string;
+  cleanup: "pools" | "backups" | null;
+}
+
+/**
+ * The ids a saved measurement may name. An older daemon refuses a row naming any other, so a
+ * category added for display must never join this list while its flag can still be rolled back.
+ */
+export const MEASURED_STORAGE_CATEGORY_IDS = STORAGE_CATEGORIES.map((category) => category.id) as [
+  MeasuredStorageCategoryId,
+  ...MeasuredStorageCategoryId[],
+];
+
+const REMOVED_WORKTREES_CATEGORY: StorageCategory = {
+  id: "removed-worktrees",
+  label: "Removed worktrees",
+  roots: ["worktree-ignored-evidence", "worktree-holding"],
+  description: "Ignored files and restorable checkouts held after worktree removal",
+  policy: "Automatic cleanup hold",
+  cleanup: null,
+};
+
+/** The categories shown while `worktree-evidence-cleanup` is on: what they add leaves `other`. */
+const EXPANDED_STORAGE_CATEGORIES: readonly StorageCategory[] = STORAGE_CATEGORIES.flatMap(
+  (category): StorageCategory[] => {
+    if (category.id === "evidence") return [{ ...category, roots: [...category.roots, "workflow-repositories"] }];
+    return category.id === "worktrees" ? [category, REMOVED_WORKTREES_CATEGORY] : [category];
+  },
+);
+
+/** The categories to show, in order, for the resolved `worktree-evidence-cleanup` flag. */
+export function storageCategoriesFor(expanded: boolean): readonly StorageCategory[] {
+  return expanded ? EXPANDED_STORAGE_CATEGORIES : STORAGE_CATEGORIES;
+}
+
+export const STORAGE_CATEGORY_IDS = EXPANDED_STORAGE_CATEGORIES.map((category) => category.id) as [
   StorageCategoryId,
   ...StorageCategoryId[],
 ];
+
+/** The most entries the Everything else breakdown lists, largest first. */
+export const STORAGE_OTHER_ENTRIES_LIMIT = 10;
 
 /** The most pools one aggregate lists, largest first; the rest are still in the category total. */
 export const STORAGE_USAGE_POOL_LIMIT = 64;
@@ -106,9 +158,7 @@ export const STORAGE_PROBLEM_KINDS = [
   "low-free-space",
   "storage-limit",
   "stuck-return",
-  "quarantined-slot",
   "orphan-process",
-  "dirty-orphan-folder",
   "dirty-settled-tree",
   "stale-lease",
 ] as const;
@@ -126,9 +176,7 @@ export const STORAGE_PROBLEM_BANNERED: Readonly<Record<StorageProblemKind, boole
   "low-free-space": true,
   "storage-limit": true,
   "stuck-return": true,
-  "quarantined-slot": true,
   "orphan-process": true,
-  "dirty-orphan-folder": true,
   "dirty-settled-tree": false,
   "stale-lease": false,
 };
@@ -138,7 +186,7 @@ export const STORAGE_PROBLEM_BANNERED: Readonly<Record<StorageProblemKind, boole
  * card, or an unowned tree.
  */
 export const StorageProblemLinkSchema = z.discriminatedUnion("target", [
-  z.object({ target: z.literal("backups") }),
+  z.object({ target: z.literal("backups"), kind: z.enum(RECORDED_DATABASE_BACKUP_KINDS).optional() }),
   z.object({ target: z.literal("cleanup") }),
   z.object({ target: z.literal("limits") }),
   z.object({ target: z.literal("slot"), slotId: z.string().min(1) }),
@@ -235,23 +283,38 @@ export function storageProblem(
   };
 }
 
-const KIND_LABEL = { scheduled: "Scheduled", manual: "Manual" } as const;
+/** Older persisted failures have only a message and no backup-folder measurement. */
+function scheduledGuidance(reason: string, overdueHours?: number): string {
+  const overdue = overdueHours ? `No scheduled backup has succeeded in more than ${overdueHours} hours. ` : "";
+  const space = /Insufficient backup workspace for [^:]+: need (\d+) bytes, (\d+) available(?:\. Backup folder holds (\d+) bytes)?/.exec(reason);
+  if (space || /ENOSPC|no space left on device|database or disk is full/i.test(reason)) {
+    const detail = space
+      ? `The last attempt needed ${formatBytes(Number(space[1]))} free and had ${formatBytes(Number(space[2]))}.`
+      : "Scheduled backup failed because the disk is full.";
+    const held = space?.[3] ? ` The backup folder held ${formatBytes(Number(space[3]))}.` : "";
+    return `${overdue}${detail}${held} Free up disk space. Mission Control retries automatically.`;
+  }
+  const failure = reason ? `Scheduled database backup failed: ${reason}` : "";
+  if (!overdue) return failure || "Scheduled database backup failed";
+  return `${overdue}Check disk space and backup folder permissions.${failure ? " " + failure : ""}`;
+}
 
-/**
- * `backup-failed:<kind>:<failingSince>`, present exactly while that kind's `failingSince` is
- * set, so its id is never built from an empty value and a success clears it.
- */
-export function backupFailedProblems(status: DatabaseBackupStatus): StorageProblem[] {
+/** One problem per kind. An overdue schedule can outlive a failure streak cleared by a manual copy. */
+export function backupFailedProblems(
+  status: DatabaseBackupStatus,
+  overdue?: { hours: number; deadline: number },
+): StorageProblem[] {
   return RECORDED_DATABASE_BACKUP_KINDS.flatMap((kind) => {
     const { failingSince, lastFailure } = status[kind];
-    if (failingSince === null) return [];
+    const occurrence = failingSince ?? (kind === "scheduled" ? overdue?.deadline : undefined);
+    if (occurrence === undefined) return [];
     const reason = lastFailure?.message ? `: ${lastFailure.message}` : "";
     return [storageProblem(
       "backup-failed",
       kind,
-      failingSince,
-      `${KIND_LABEL[kind]} database backup failed${reason}`,
-      { target: "backups" },
+      occurrence,
+      kind === "scheduled" ? scheduledGuidance(lastFailure?.message ?? "", overdue?.hours) : `Manual database backup failed${reason}`,
+      { target: "backups", kind },
     )];
   });
 }
@@ -265,6 +328,15 @@ export const StorageCategoryUsageSchema = z.object({
   id: z.enum(STORAGE_CATEGORY_IDS),
   bytes: byteCount,
 });
+
+/** One top-level entry of the state directory that no category names. */
+export const StorageOtherEntrySchema = z.object({
+  /** Its name, or `""` for loose files the measurement did not list by name. */
+  key: z.string(),
+  bytes: byteCount,
+});
+
+export type StorageOtherEntry = z.output<typeof StorageOtherEntrySchema>;
 
 /** One native pool directory's measured size. */
 export const StoragePoolUsageSchema = z.object({
@@ -326,8 +398,10 @@ export const StorageUsageSchema = z.object({
   /** Why the last measurement failed or came back partial, or null. */
   error: z.string().nullable(),
   totalBytes: byteCount.nullable(),
-  /** Every category in `STORAGE_CATEGORIES` order, once measured; empty before. */
-  categories: z.array(StorageCategoryUsageSchema).max(STORAGE_CATEGORIES.length),
+  /** Every category in `storageCategoriesFor` order, once measured; empty before. */
+  categories: z.array(StorageCategoryUsageSchema).max(STORAGE_CATEGORY_IDS.length),
+  /** The largest parts of `other`, largest first. Only while `worktree-evidence-cleanup` is on. */
+  otherEntries: z.array(StorageOtherEntrySchema).max(STORAGE_OTHER_ENTRIES_LIMIT).optional(),
   /** Largest first, at most `STORAGE_USAGE_POOL_LIMIT`. */
   pools: z.array(StoragePoolUsageSchema).max(STORAGE_USAGE_POOL_LIMIT),
 });
@@ -495,6 +569,25 @@ export const StorageBackupCopySchema = z.object({
 
 export type StorageBackupCopy = z.output<typeof StorageBackupCopySchema>;
 
+/** What automatic worktree cleanup holds and when it goes, for the Removed worktrees row. */
+export const RemovedWorktreesSchema = z.object({
+  /** The sweep's mode, or `disabled` while the `automatic-worktree-cleanup` flag is off. */
+  automaticCleanupMode: z.enum([...AUTOMATIC_CLEANUP_MODES, "disabled"]),
+  holdDays: z.number().int().positive(),
+  /** Restorable checkouts and folders in `worktree-holding`. */
+  heldCount: byteCount,
+  /** Copies of ignored files in `worktree-ignored-evidence`. */
+  evidenceCount: byteCount,
+  /** Of both, how many are past their hold. In Dry run, what On would delete. */
+  dueCount: byteCount,
+  /** Due copies from before the manifest, which wait for the operator's approval. */
+  awaitingApprovalCount: byteCount,
+  /** When the next one goes. Null when nothing will: none held, the sweep off, or all waiting. */
+  nextPurgeAt: epochMs.nullable(),
+});
+
+export type RemovedWorktrees = z.output<typeof RemovedWorktreesSchema>;
+
 /**
  * The one storage aggregate: what the backups did, what they keep, and every current
  * problem. The `storage_health` event and `GET /api/storage` carry this same value.
@@ -512,6 +605,8 @@ export const StorageHealthSchema = z.object({
   /** The limits the problems were judged against, so every window shows the same thresholds. */
   limits: StorageLimitsConfigSchema,
   problems: z.array(StorageProblemSchema),
+  /** Only while `worktree-evidence-cleanup` is on, once first read. */
+  removedWorktrees: RemovedWorktreesSchema.optional(),
 });
 
 export type StorageHealth = z.output<typeof StorageHealthSchema>;

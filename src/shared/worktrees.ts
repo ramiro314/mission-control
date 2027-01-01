@@ -1,6 +1,7 @@
 import type { WorktreeClaim, WorktreesConfig } from "./protocol.ts";
 import type { ProcessSession } from "./storage-health.ts";
 import type { TerminalBackendId } from "./terminal.ts";
+import type { AutomaticCleanupView } from "./worktree-automatic-cleanup.ts";
 
 export const WORKTREE_INVENTORY_LIMITS = {
   repositories: 128,
@@ -257,7 +258,6 @@ export interface NativeWorktreeSlotView {
   provider: "mission";
   ordinal: number;
   state: string;
-  returnCleanupPending?: true;
   version: number;
   path: string;
   owner: WorktreeOwnerView | null;
@@ -435,6 +435,20 @@ export interface WorktreeInventory {
   operations: WorktreeOperationView[];
   /** Present only while the leftover checkouts preview is on. */
   leftovers?: WorktreeLeftoversView;
+  /** Present only while the automatic worktree cleanup preview is on. */
+  automaticCleanup?: AutomaticCleanupView;
+  /** Worktrees > Unowned trees: unreferenced folders kept because they hold work. */
+  unownedTrees?: UnownedTreeView[];
+}
+
+/**
+ * A folder under `worktrees/` or `check-worktrees/` that no task, check or slot names and that
+ * the inventory could not prove disposable, with why. Only the operator's previewed discard
+ * removes it.
+ */
+export interface UnownedTreeView {
+  path: string;
+  reason: string;
 }
 
 /**
@@ -537,8 +551,8 @@ export type WorktreeActionRequest =
   | { action: "forget"; slotId: string }
   /**
    * Discard and remove a folder under `worktrees/` or `check-worktrees/` that no task or
-   * check names and that the orphan tree sweep kept because it holds work. `path` must be the
-   * real path of a tree the sweep currently keeps.
+   * check names and that the unowned tree inventory kept because it holds work. `path` must be
+   * the real path of a tree the inventory currently keeps.
    */
   | { action: "removeUnowned"; path: string }
   /** Remove an idle slot's prepared layer so its next lease reinstalls it (Lease-owned slot state). */

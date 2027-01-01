@@ -378,6 +378,7 @@ test("it never hosts a dispatched agent: dispatch skips it and its chooser row s
     multiplexers: {
       tmux: deps.multiplexers.tmux!,
       herdr: fakeMultiplexer({ id: "herdr" }),
+      "herdr-app": fakeMultiplexer({ id: "herdr-app" }),
       cmux: fakeMultiplexer({ id: "cmux" }),
     },
     emulators: {

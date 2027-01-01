@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { WindowStartup, type StartupScreen } from "../src/main/window-startup.ts";
+import { WindowStartup, type StartupProblem, type StartupScreen } from "../src/main/window-startup.ts";
 import { startupPage } from "../src/main/startup-page.ts";
 
 const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
 
-function fixture(show?: (screen: StartupScreen, signal: AbortSignal) => Promise<void>) {
+function fixture(show?: (screen: StartupScreen | StartupProblem, signal: AbortSignal) => Promise<void>) {
   let now = 0;
   let ready = false;
   let resume: (() => void) | undefined;
@@ -13,12 +13,15 @@ function fixture(show?: (screen: StartupScreen, signal: AbortSignal) => Promise<
   let loaded = 0;
   let rejectLoad = false;
   let notice: StartupScreen | null = null;
-  const screens: StartupScreen[] = [];
+  const screens: (StartupScreen | StartupProblem)[] = [];
+  let problem: StartupProblem | null = null;
+  const since: number[] = [];
   const errors: unknown[] = [];
   const startup = new WindowStartup({
     now: () => now,
     show: async (screen, signal) => { screens.push(screen); await show?.(screen, signal); },
     ready: async () => ready,
+    problem: (began) => { since.push(began); return problem; },
     load: async () => { loads++; if (rejectLoad) throw new Error("connection lost after health"); },
     loaded: () => { loaded++; },
     log: (error) => { errors.push(error); },
@@ -31,7 +34,8 @@ function fixture(show?: (screen: StartupScreen, signal: AbortSignal) => Promise<
     }),
   });
   return {
-    startup, screens, errors,
+    startup, screens, errors, since,
+    problem: (value: StartupProblem | null) => { problem = value; },
     ready: (value: boolean) => { ready = value; },
     failLoad: (value: boolean) => { rejectLoad = value; },
     notice: (value: StartupScreen) => { notice = value; },
@@ -91,7 +95,7 @@ test("a window opened after the dashboard loaded never shows the earlier run's n
   let notice: StartupScreen | null = null;
   let ready = false;
   let resume: (() => void) | undefined;
-  const startup = (screens: StartupScreen[]) => new WindowStartup({
+  const startup = (screens: (StartupScreen | StartupProblem)[]) => new WindowStartup({
     now: () => 0,
     show: async (screen) => { screens.push(screen); },
     ready: async () => ready,
@@ -106,7 +110,7 @@ test("a window opened after the dashboard loaded never shows the earlier run's n
     }),
   });
 
-  const first: StartupScreen[] = [];
+  const first: (StartupScreen | StartupProblem)[] = [];
   const firstRun = startup(first).start();
   await flush();
   notice = "service";
@@ -119,7 +123,7 @@ test("a window opened after the dashboard loaded never shows the earlier run's n
 
   // The unit restarts: the daemon is unreachable for a moment when the window is recreated.
   ready = false;
-  const second: StartupScreen[] = [];
+  const second: (StartupScreen | StartupProblem)[] = [];
   const later = startup(second);
   const secondRun = later.start();
   await flush();
@@ -144,6 +148,18 @@ test("a healthy startup loads immediately without waiting for the timeout", asyn
   assert.equal(f.loads(), 1);
   assert.equal(f.loaded(), 1);
   assert.deepEqual(f.screens, ["starting"]);
+});
+
+test("a refused duration replaces startup and stops readiness retries", async () => {
+  const f = fixture();
+  const done = f.startup.start();
+  await flush();
+  await f.startup.fail("live-duration-refused");
+  await done;
+  f.ready(true);
+  await f.startup.start();
+  assert.deepEqual(f.screens, ["starting", "live-duration-refused"]);
+  assert.equal(f.loads(), 0);
 });
 
 for (const screen of ["starting", "slow", "error"] as const) {
@@ -227,6 +243,54 @@ test("a navigation failure after successful health returns to a visible retry sc
   await done;
   assert.equal(f.loads(), 2);
   assert.equal(f.loaded(), 1);
+});
+
+test("a daemon's own reason replaces the waiting screens once, follows new figures, and is withdrawn", async () => {
+  const f = fixture();
+  const done = f.startup.start();
+  await flush();
+  const short = { title: "Not enough disk space to finish upgrading", description: "needs 12.8 GiB, 11.0 GiB available" };
+  f.problem(short);
+  await f.tick(1_000);
+  f.problem({ ...short });
+  await f.tick(2_000);
+  await f.tick(120_000);
+  assert.deepEqual(f.screens, ["starting", short], "the same reason is not redrawn, and no generic delay replaces it");
+  const less = { ...short, description: "needs 12.8 GiB, 9.0 GiB available" };
+  f.problem(less);
+  await f.tick(121_000);
+  f.problem(null);
+  await f.tick(122_000);
+  assert.deepEqual(f.screens, ["starting", short, less, "starting", "slow"], "a withdrawn reason returns to waiting");
+  assert.deepEqual([...new Set(f.since)], [0], "asked for what was reported since this startup began");
+  f.ready(true);
+  await f.tick(123_000);
+  await done;
+  assert.equal(f.loaded(), 1);
+});
+
+test("a daemon's reason is drawn again when the reconnecting page replaced it, and that page stays without one", async () => {
+  const f = fixture();
+  const reason = { title: "Mission Control could not open its database", description: "disk I/O error" };
+  f.problem(reason);
+  const done = f.startup.start();
+  await flush();
+  f.failLoad(true);
+  f.ready(true);
+  await f.tick(1_000);
+  assert.deepEqual(f.screens, ["starting", reason, "error"]);
+  f.ready(false);
+  await f.tick(2_000);
+  await f.tick(3_000);
+  assert.deepEqual(f.screens, ["starting", reason, "error", reason], "the same reason replaces the generic page, once");
+  f.ready(true);
+  await f.tick(4_000);
+  f.ready(false);
+  f.problem(null);
+  await f.tick(5_000);
+  assert.deepEqual(f.screens.slice(4), ["error"], "with no reason the reconnecting page is still the right one");
+  f.startup.stop();
+  await done;
 });
 
 for (const boundary of ["health", "navigation"] as const) {

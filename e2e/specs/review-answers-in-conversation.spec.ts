@@ -138,13 +138,9 @@ test("answering a three-option question puts the choice in the conversation", as
 
   // Deliberately NOT the recommended option: a replay that quietly drew the recommendation
   // would look correct for any answer, so the spec picks the one nothing would default to.
-  //
-  // Other is typed FIRST and then passed over. On a single-choice question Other is its own
-  // radio, so picking a listed option afterwards deselects it and its text is kept but not
-  // sent - the replay must say what went out, not what was left in the box.
   const form = dashboard.locator(".review-modal");
-  await form.getByPlaceholder("Other…").fill("cap it at 200 turns per session");
   await form.getByRole("radio", { name: /Single shared ring buffer/ }).check();
+  await form.getByPlaceholder("Add constraints, tweaks, or a note for the agent (optional)…").fill("cap it at 200 turns per session");
   await form.getByRole("button", { name: "Submit" }).click();
   await expect(form).toBeHidden();
 
@@ -165,7 +161,7 @@ test("answering a three-option question puts the choice in the conversation", as
   await expect(answer.getByLabel("Chosen: Single shared ring buffer")).toBeVisible();
   await expect(answer.getByLabel("Not chosen: Bounded LRU per session")).toBeVisible();
   await expect(answer.getByLabel("Not chosen: No cache at all")).toBeVisible();
-  await expect(answer).not.toContainText("cap it at 200 turns per session");
+  await expect(answer).toContainText("cap it at 200 turns per session");
 
   // A record, not a control. A resolved review cannot be answered twice, so nothing on the
   // entry may be clickable - an inert copy of a form is worse than prose.
@@ -372,9 +368,11 @@ test("Foreman's own resolution is not shown as yours", async ({ dashboard, daemo
   // answered, so a regression that stopped honouring the actor would make this entry appear
   // and fail the test. An assertion over a review that was never resolved would pass either
   // way (see the standing rule in e2e/README.md).
+  // The route records `foreman` only with the machine token, which the worker sends on this request.
   const res = await fetch(`${daemon.baseURL}/api/reviews/${review.id}/resolve`, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", "x-mission-operation-actor": "foreman",
+      "x-harness-token": readFileSync(join(daemon.home, "token"), "utf8").trim() },
     body: JSON.stringify({ action: "answer", response: "yes, retry once", by: "foreman" }),
   });
   expect(res.status).toBe(200);

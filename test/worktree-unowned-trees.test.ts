@@ -18,14 +18,14 @@ import { WorktreeManager } from "../src/server/worktrees/manager.ts";
 import { inspectWorktreeOccupancy, type WorktreeOccupancy } from "../src/server/worktrees/occupancy.ts";
 import { WorktreeOperationsService } from "../src/server/worktrees/operations.ts";
 import { finishedTrees, OrphanProcessMonitor } from "../src/server/worktrees/orphan-processes.ts";
-import { ORPHAN_TREE_GRACE_MS, OrphanTreeSweep } from "../src/server/worktrees/orphan-sweep.ts";
+import { UNOWNED_TREE_GRACE_MS, UnownedTreeInventory } from "../src/server/worktrees/unowned-trees.ts";
 import { CheckLeaseManager } from "../src/server/workflows/check-lease.ts";
 import { WorktreeClaimSchema } from "../src/shared/protocol.ts";
 import type { WorktreeActionPreview, WorktreeOperationView } from "../src/shared/worktrees.ts";
 import { tempDir } from "./temp-root.mjs";
 
-// Worktrees > Unowned trees: a folder the orphan sweep kept for its work is discarded only
-// through a preview that names it, and only a folder the sweep keeps right now can be named.
+// Worktrees > Unowned trees: a folder the inventory kept for its work is discarded only
+// through a preview that names it, and only a folder the inventory keeps right now can be named.
 // A process holding an unreferenced folder is reported like one in a finished slot. Real git,
 // real folders, real processes: what is at stake is deleting the wrong directory.
 
@@ -52,21 +52,18 @@ git(repo, "commit", "-q", "-m", "init");
 git(repo, "push", "-q", "origin", "main");
 
 let referenced: string[] = [];
-/** Set to make every occupancy read, the sweep's and the preview's, answer unknown. */
+/** Set to make every occupancy read, the inventory's and the preview's, answer unknown. */
 let occupancyUnknown = false;
 const occupancy = async (paths: readonly string[]): Promise<Map<string, WorktreeOccupancy>> => occupancyUnknown
   ? new Map(paths.map((path) => [path, { status: "unknown", reason: "lsof timed out" }]))
   : inspectWorktreeOccupancy(paths);
-const sweep = new OrphanTreeSweep({
+const unowned = new UnownedTreeInventory({
   directories: [worktreesDir, checksDir],
-  stateHome: join(root, "state"),
   referencedPaths: () => referenced,
-  slotPaths: () => [],
-  sourceRepositories: () => [repo],
   inFlight: new InFlightTrees(),
   occupancy,
   // An hour ahead, so every folder here is past the creation grace.
-  now: () => Date.now() + 2 * ORPHAN_TREE_GRACE_MS,
+  now: () => Date.now() + 2 * UNOWNED_TREE_GRACE_MS,
 });
 
 const db = openDb();
@@ -83,7 +80,7 @@ const operations = new WorktreeOperationsService(manager, {
   notifyChanged: () => {},
   diskBytes: async () => 0,
   occupancy,
-  unownedTrees: sweep,
+  unownedTrees: unowned,
 });
 const app = buildApp({
   registry,
@@ -128,9 +125,9 @@ function dirtyWorktree(): string {
   return path;
 }
 
-test("only a tree the sweep keeps can be previewed, so any other path is refused before anything is inspected", async () => {
+test("only a tree the inventory keeps can be previewed, so any other path is refused before anything is inspected", async () => {
   const kept = dirtyWorktree();
-  await sweep.sweep();
+  await unowned.inspect();
   const clean = join(worktreesDir, "never-kept");
   mkdirSync(clean);
 
@@ -146,7 +143,7 @@ test("only a tree the sweep keeps can be previewed, so any other path is refused
 test("discard-and-remove previews the path and its work, needs the acknowledgement, and removes only that tree", async () => {
   const path = dirtyWorktree();
   const sibling = dirtyWorktree();
-  await sweep.sweep();
+  await unowned.inspect();
 
   const shown = await preview(path);
   assert.equal(shown.status, 200);
@@ -169,19 +166,17 @@ test("discard-and-remove previews the path and its work, needs the acknowledgeme
   assert.ok(!git(repo, "worktree", "list").includes(path), "its registration went with it");
   assert.ok(existsSync(join(sibling, "notes.md")), "another kept tree is untouched");
 
-  // The problem goes at once: its subject is reported gone, and the sibling's stays.
-  const observed = sweep.problems();
-  const subjects = observed.firstSeen?.map((each) => each.subject) ?? [];
-  assert.ok(subjects.some((subject) => subject.startsWith(`dirty-orphan-folder:${sibling}:`)));
-  assert.ok(!subjects.some((subject) => subject.startsWith(`dirty-orphan-folder:${path}:`)));
-  assert.ok(observed.goneSubjects?.some((subject) => subject.startsWith(`dirty-orphan-folder:${path}:`)));
+  // Its row goes at once from the Worktrees inventory, and the sibling's stays.
+  const listed = (await operations.inventory()).unownedTrees?.map((each) => each.path) ?? [];
+  assert.ok(listed.includes(sibling));
+  assert.ok(!listed.includes(path));
 });
 
 test("a folder that is not a worktree is previewed by its files and deleted with them", async () => {
   const path = join(checksDir, "lost-git-file");
   mkdirSync(join(path, "src"), { recursive: true });
   writeFileSync(join(path, "src", "index.ts"), "export {};\n");
-  await sweep.sweep();
+  await unowned.inspect();
 
   const shown = await preview(path);
   assert.equal(shown.body.allowed, true, shown.body.blockers.join("; "));
@@ -194,7 +189,7 @@ test("a folder that is not a worktree is previewed by its files and deleted with
 
 test("Execute refuses a tree whose work changed after the preview, and keeps it", async () => {
   const path = dirtyWorktree();
-  await sweep.sweep();
+  await unowned.inspect();
   const shown = await preview(path);
   writeFileSync(join(path, "later.md"), "written after the preview\n");
 
@@ -204,19 +199,19 @@ test("Execute refuses a tree whose work changed after the preview, and keeps it"
   assert.ok(existsSync(join(path, "later.md")));
 });
 
-test("the sweep refuses a discard once a row names the tree, even with a confirmed preview", async () => {
+test("the inventory refuses a discard once a row names the tree, even with a confirmed preview", async () => {
   const path = dirtyWorktree();
-  await sweep.sweep();
+  await unowned.inspect();
   referenced = [path];
   try {
-    assert.equal(await sweep.discard(path), "a task or check now names that tree");
+    assert.equal(await unowned.discard(path), "a task or check now names that tree");
   } finally {
     referenced = [];
   }
   assert.ok(existsSync(join(path, "notes.md")));
 });
 
-test("a process holding an unreferenced folder keeps it from any discard, is reported, and its Kill sweeps the folder again", async () => {
+test("a process holding an unreferenced folder keeps it from any discard, is reported, and its Kill inspects the folder again", async () => {
   const path = join(worktreesDir, "held");
   mkdirSync(path);
   writeFileSync(join(path, "scratch.md"), "still open in a shell\n");
@@ -226,17 +221,17 @@ test("a process holding an unreferenced folder keeps it from any discard, is rep
   await once(child, "spawn");
 
   // Occupied: skipped, not kept, but listed for the process scan.
-  const swept = await sweep.sweep();
-  assert.ok(swept.skipped.some((each) => each.path === path && each.reason === "occupied"));
-  assert.ok(sweep.unreferenced().includes(path));
-  assert.equal((await preview(path)).status, 404, "nothing to discard until the sweep keeps it");
+  const inspected = await unowned.inspect();
+  assert.ok(inspected.skipped.some((each) => each.path === path && each.reason === "occupied"));
+  assert.ok(unowned.unreferenced().includes(path));
+  assert.equal((await preview(path)).status, 404, "nothing to discard until the inventory keeps it");
 
   const retried: string[] = [];
   const monitor = new OrphanProcessMonitor({
-    trees: () => finishedTrees({ pool: { store: { slots: () => [] }, claims: { has: () => false } }, taskReturns: [], returningChecks: [], unownedTrees: sweep.unreferenced() }),
+    trees: () => finishedTrees({ pool: { store: { slots: () => [] }, claims: { has: () => false } }, taskReturns: [], returningChecks: [], unownedTrees: unowned.unreferenced() }),
     retryReturn: async (owner) => {
       retried.push(owner.kind);
-      await sweep.sweep();
+      await unowned.inspect();
     },
     unpooledRoots: [worktreesDir, checksDir],
   });
@@ -251,15 +246,15 @@ test("a process holding an unreferenced folder keeps it from any discard, is rep
   });
   assert.equal(killed.ok, true);
   assert.deepEqual(retried, ["unowned"]);
-  await sweep.sweep();
-  // Free of its process, the folder still holds a file, so the sweep now keeps it for a discard.
-  assert.ok(sweep.problems().firstSeen?.some((each) => each.subject.includes(path)));
+  await unowned.inspect();
+  // Free of its process, the folder still holds a file, so the inventory now keeps it for a discard.
+  assert.ok(unowned.kept().some((each) => each.path === path));
   assert.equal((await preview(path)).body.allowed, true);
 });
 
-test("a kept tree a process has since entered cannot be discarded: the preview is blocked and the sweep refuses", async () => {
+test("a kept tree a process has since entered cannot be discarded: the preview is blocked and the inventory refuses", async () => {
   const path = dirtyWorktree();
-  await sweep.sweep();
+  await unowned.inspect();
   assert.equal((await preview(path)).body.allowed, true, "kept and free, it could be discarded");
 
   const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { cwd: path, stdio: "ignore" });
@@ -271,8 +266,8 @@ test("a kept tree a process has since entered cannot be discarded: the preview i
     assert.equal(blocked.status, 200);
     assert.equal(blocked.body.allowed, false);
     assert.ok(blocked.body.blockers.includes("Known processes must exit before the tree can be removed; Kill them from its row first."), blocked.body.blockers.join("; "));
-    // The sweep's own check, which a confirmed preview reaches, refuses on its own too.
-    assert.equal(await sweep.discard(path), "1 process(es) still use it");
+    // The inventory's own check, which a confirmed preview reaches, refuses on its own too.
+    assert.equal(await unowned.discard(path), "1 process(es) still use it");
     assert.ok(existsSync(join(path, "notes.md")));
   } finally {
     child.kill("SIGKILL");
@@ -282,13 +277,13 @@ test("a kept tree a process has since entered cannot be discarded: the preview i
 
 test("a kept tree whose processes cannot be read is never discarded", async () => {
   const path = dirtyWorktree();
-  await sweep.sweep();
+  await unowned.inspect();
   occupancyUnknown = true;
   try {
     const blocked = await preview(path);
     assert.equal(blocked.body.allowed, false);
     assert.ok(blocked.body.blockers.includes("lsof timed out"), blocked.body.blockers.join("; "));
-    assert.equal(await sweep.discard(path), "its processes could not be inspected: lsof timed out");
+    assert.equal(await unowned.discard(path), "its processes could not be inspected: lsof timed out");
   } finally {
     occupancyUnknown = false;
   }
@@ -299,7 +294,7 @@ test("the preview labels changed, untracked and ignored paths", async () => {
   const path = dirtyWorktree();
   writeFileSync(join(path, "README.md"), "edited\n");
   writeFileSync(join(path, "debug.log"), "ignored output\n");
-  await sweep.sweep();
+  await unowned.inspect();
 
   const shown = await preview(path);
   const files = shown.body.consequences.find((line) => line.startsWith("Files it deletes include: "));
@@ -324,7 +319,7 @@ test("a worktree whose git status fails is previewed by its files, not as an emp
   mkdirSync(gitDirectory);
   writeFileSync(join(tree, ".git"), `gitdir: ${gitDirectory}\n`);
   writeFileSync(join(tree, "left-behind.txt"), "work\n");
-  await sweep.sweep();
+  await unowned.inspect();
 
   assert.ok(names(await filesLine(tree)).includes("left-behind.txt"));
   const shown = (await preview(tree)).body;
@@ -338,7 +333,7 @@ test("a worktree whose git status fails is previewed by its files, not as an emp
   assert.match(failed?.error ?? "", /its repository could not be read/);
   assert.equal(existsSync(join(tree, "left-behind.txt")), true);
   rmSync(tree, { recursive: true });
-  await sweep.sweep();
+  await unowned.inspect();
 });
 
 test("the preview names at most ten deleted paths and says when there are more", async () => {
@@ -351,7 +346,7 @@ test("the preview names at most ten deleted paths and says when there are more",
     mkdirSync(join(folder, "nested"), { recursive: true });
     for (let index = 0; index < count; index += 1) writeFileSync(join(folder, index % 2 ? "nested" : "", `file-${index}.txt`), "x\n");
   }
-  await sweep.sweep();
+  await unowned.inspect();
 
   const fromStatus = await filesLine(worktree);
   assert.ok(fromStatus.endsWith(", and more."), fromStatus);
@@ -393,7 +388,7 @@ test("Execute refuses any write after the preview, including ones the preview's 
   for (const edit of edits) {
     const path = dirtyWorktree();
     edit.before(path);
-    await sweep.sweep();
+    await unowned.inspect();
     const shown = await preview(path);
     assert.equal(shown.body.allowed, true, `${edit.name}: ${shown.body.blockers.join("; ")}`);
     edit.after(path);
@@ -406,7 +401,7 @@ test("Execute refuses any write after the preview, including ones the preview's 
   }
 });
 
-test("a fresh sweep never joins a pass that started before it, so a Kill's retry sees the process gone", async () => {
+test("a fresh inspection never joins a pass that started before it, so a Kill's retry sees the process gone", async () => {
   const directory = join(root, "fresh-state", "worktrees");
   const path = join(directory, "held");
   mkdirSync(path, { recursive: true });
@@ -417,12 +412,9 @@ test("a fresh sweep never joins a pass that started before it, so a Kill's retry
   let reads = 0;
   let firstRead = () => {};
   const reading = new Promise<void>((resolve) => { firstRead = resolve; });
-  const gated = new OrphanTreeSweep({
+  const gated = new UnownedTreeInventory({
     directories: [directory],
-    stateHome: join(root, "fresh-state"),
     referencedPaths: () => [],
-    slotPaths: () => [],
-    sourceRepositories: () => [],
     inFlight: new InFlightTrees(),
     occupancy: async (paths) => {
       // The first pass reads occupancy while the process lives, then stalls past the kill.
@@ -435,14 +427,14 @@ test("a fresh sweep never joins a pass that started before it, so a Kill's retry
       }
       return new Map(paths.map((each) => [each, { status: "known", occupants }]));
     },
-    now: () => Date.now() + 2 * ORPHAN_TREE_GRACE_MS,
+    now: () => Date.now() + 2 * UNOWNED_TREE_GRACE_MS,
   });
 
-  const running = gated.sweep();
+  const running = gated.inspect();
   await reading;
   alive = false;
-  assert.equal(gated.sweep(), running, "a plain sweep joins the pass in flight");
-  const fresh = gated.sweepFresh();
+  assert.equal(gated.inspect(), running, "a plain inspection joins the pass in flight");
+  const fresh = gated.inspectFresh();
   release();
   assert.ok((await running).skipped.some((each) => each.path === path && each.reason === "occupied"));
   assert.deepEqual((await fresh).kept.map((tree) => tree.path), [path], "the fresh pass sees the folder free and keeps it");
@@ -453,7 +445,7 @@ test("the signature stops at regenerable directories, which a discard deletes ei
   const dependency = join(path, "node_modules", "pkg", "index.js");
   mkdirSync(join(path, "node_modules", "pkg"), { recursive: true });
   writeFileSync(dependency, "module.exports = 1;\n");
-  await sweep.sweep();
+  await unowned.inspect();
   const shown = await preview(path);
   // A write deep inside node_modules/ is not walked, so it does not stale the preview.
   writeFileSync(dependency, "module.exports = 2; // rebuilt\n");
@@ -479,10 +471,10 @@ test("the preview and its signature take the delete rule: only the built-in dire
     const cached = join(path, "vendor-cache", "pkg", "index.js");
     mkdirSync(join(path, "vendor-cache", "pkg"), { recursive: true });
     writeFileSync(cached, "first\n");
-    await sweep.sweep();
+    await unowned.inspect();
 
     const shown = await preview(path);
-    assert.equal(shown.status, 200, "the sweep kept the tree for it");
+    assert.equal(shown.status, 200, "the inventory kept the tree for it");
     assert.ok(shown.body.consequences.includes(`Discards the work in ${path}: checkout has uncommitted, untracked or ignored work.`), shown.body.consequences.join("\n"));
     assert.equal(await filesLine(path), "Files it deletes include: vendor-cache/ (ignored).");
     // The walk goes into an ignored directory outside the built-in list, so a later write stales the preview.
@@ -502,7 +494,7 @@ test("an entry the walk cannot read is part of the signature, not a failed previ
   mkdirSync(locked, { recursive: true });
   writeFileSync(join(path, "notes.md"), "kept\n");
   writeFileSync(join(locked, "secret.md"), "x\n");
-  await sweep.sweep();
+  await unowned.inspect();
   const readable = await preview(path);
   assert.equal(readable.status, 200);
   chmodSync(locked, 0o000);

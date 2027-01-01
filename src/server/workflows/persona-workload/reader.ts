@@ -9,6 +9,9 @@ import {
 } from "node:crypto";
 import {
   RepositoryOperationSchemas,
+  repositoryAuditPolicy,
+  repositoryReadSchema,
+  type InspectorUnitDescriptor,
   RepositoryViewDescriptorSchema,
   RepositoryBudgetsSchema,
   RepositoryCursorMetadataSchema,
@@ -23,10 +26,12 @@ import {
 import {
   approvedPath,
   matchesGlob,
-  scrubRepositoryText as scrubSecrets,
+  scrubRepositoryText,
 } from "./policy.ts";
 import { repositoryGit } from "./git.ts";
-import type { z } from "zod";
+import { z } from "zod";
+
+const requestedBase = z.object({ layer: z.literal("base") });
 
 type Code = NonNullable<RepositoryResult["code"]>;
 /** Output ceiling for Git commands other than blob reads (trees, commits, blame). */
@@ -61,6 +66,9 @@ export interface RepositoryReaderOptions {
   budgets: z.input<typeof RepositoryBudgetsSchema>;
   signal: AbortSignal;
   verifyWorktreeAbsenceByDefault?: boolean;
+  /** Inspector pre-reads must not issue a handle for a redacted line. */
+  requireUnredactedLines?: boolean;
+  inspectorUnit?: InspectorUnitDescriptor;
   audit: (metadata: RepositoryQueryAuditMetadata) => Promise<void>;
 }
 
@@ -80,7 +88,10 @@ export function createRepositoryReader(options: RepositoryReaderOptions) {
   const budgets = RepositoryBudgetsSchema.parse(options.budgets);
   const secret = randomBytes(32);
   const started = Date.now();
-  let calls = 0;
+  const { inspectorUnit } = options;
+  const journal = repositoryAuditPolicy(budgets.attemptCalls, Boolean(inspectorUnit));
+  const operations = { ...RepositoryOperationSchemas, read: repositoryReadSchema(inspectorUnit) };
+  let records = 0;
   let bytesServed = 0;
   let auditBroken = false;
   let tail: Promise<unknown> = Promise.resolve();
@@ -144,7 +155,7 @@ export function createRepositoryReader(options: RepositoryReaderOptions) {
       mode: match[1]!,
     };
   };
-  const scanBlob = async (id: string, signal: AbortSignal): Promise<{ text: string; kind?: undefined } | { kind: "binary" | "oversized" }> => {
+  const scanBlob = async (id: string, signal: AbortSignal): Promise<{ text: string; redacted: boolean; kind?: undefined } | { kind: "binary" | "oversized" }> => {
     let data: Buffer;
     try {
       data = await blob(id, signal);
@@ -161,7 +172,8 @@ export function createRepositoryReader(options: RepositoryReaderOptions) {
     } catch {
       return { kind: "binary" };
     }
-    return { text: scrubSecrets(text) };
+    const clean = scrubRepositoryText(text);
+    return { text: clean, redacted: clean !== text };
   };
   const metadata = async (
     revision: string,
@@ -188,7 +200,7 @@ export function createRepositoryReader(options: RepositoryReaderOptions) {
         revision,
         tree,
         parents,
-        message: scrubSecrets(text.slice(separator + 2)),
+        message: scrubRepositoryText(text.slice(separator + 2)),
       },
     };
   };
@@ -238,8 +250,8 @@ export function createRepositoryReader(options: RepositoryReaderOptions) {
         };
         continue;
       }
-      const left = a ? await scanBlob(a.id, signal) : { text: "" };
-      const right = b ? await scanBlob(b.id, signal) : { text: "" };
+      const left = a ? await scanBlob(a.id, signal) : { text: "", redacted: false };
+      const right = b ? await scanBlob(b.id, signal) : { text: "", redacted: false };
       if (left.kind || right.kind) {
         yield {
           path,
@@ -318,10 +330,14 @@ export function createRepositoryReader(options: RepositoryReaderOptions) {
   ): AsyncGenerator<Item> {
     switch (operation) {
       case "read": {
-        const r = RepositoryOperationSchemas.read.parse(input);
+        const r = operations.read.parse(input);
         allow(r.path);
-        const e = view[r.layer].find((e) => e.path === r.path);
-        if (r.layer === "worktree" && (r.verifyAbsence || options.verifyWorktreeAbsenceByDefault) && (!e || worktreeDeletion(e))) {
+        const old = r.layer === "base" ? inspectorUnit?.oldRanges?.find(range =>
+          range.path === r.path && range.start <= r.start && r.start + r.length <= range.end) : undefined;
+        if (r.layer === "base" && (!old || !view.base || r.unit !== "byte" || r.verifyAbsence))
+          throw new Refusal("denied_path");
+        const e = r.layer === "base" ? undefined : view[r.layer].find((e) => e.path === r.path);
+        if (r.layer === "worktree" && (r.verifyAbsence || inspectorUnit || options.verifyWorktreeAbsenceByDefault) && (!e || worktreeDeletion(e))) {
           // A captured deletion can have a status entry with no blob. A replacement
           // directory or an opaque ancestor prevents an absence proof.
           const obscured = view.worktree.some(entry => (entry.path.startsWith(r.path + "/") && !worktreeDeletion(entry))
@@ -331,19 +347,36 @@ export function createRepositoryReader(options: RepositoryReaderOptions) {
             return;
           }
         }
-        if (!e || !e.blob) throw new Refusal("unavailable");
-        if (e.kind === "submodule") throw new Refusal("denied_path");
-        const data = await blob(e.blob, signal);
+        const baseEntry = old ? await treeEntry(view.base!, r.path, signal) : null;
+        if (baseEntry?.submodule || e?.kind === "submodule") throw new Refusal("denied_path");
+        const object = baseEntry?.id ?? e?.blob;
+        if (!object) throw new Refusal("unavailable");
+        const data = await blob(object, signal);
+        // Authenticate the entire planned extent even when the reviewer only
+        // requests a small window. Never substitute a worktree or index blob.
+        if (old && (data.length < old.end ||
+            createHash("sha256").update(data.subarray(old.start, old.end)).digest("hex") !== old.digest))
+          throw new Refusal("unavailable");
         if (r.unit === "byte") {
           // Scrub the complete text before selecting a byte window, preventing split-token leaks.
           if (data.includes(0)) throw new Refusal("unavailable");
           const original = decoder.decode(data);
-          const scrubbed = scrubSecrets(original);
+          const scrubbed = scrubRepositoryText(original);
           if (scrubbed !== original) throw new Refusal("denied_path");
           const end = Math.min(data.length, r.start + r.length);
           if (end <= r.start) return;
+          // Count LF bytes once, even across chunk boundaries. A trailing LF belongs
+          // to the preceding line, so use the last included byte for the upper bound.
+          let offset = 0, line = 1;
+          function lineAt(byte: number) {
+            while (offset < byte) if (data[offset++] === 10) line++;
+            return line;
+          }
           for (let start = r.start; start < end; start += 768) {
             const stop = Math.min(end, start + 768);
+            const lines = inspectorUnit && r.layer === "worktree"
+              ? { kind: "line" as const, startLine: lineAt(start), endLineExclusive: lineAt(stop - 1) + 1 }
+              : undefined;
             yield {
               path: r.path,
               text: data.subarray(start, stop).toString("base64"),
@@ -353,15 +386,23 @@ export function createRepositoryReader(options: RepositoryReaderOptions) {
                 startByte: start,
                 endByteExclusive: stop,
                 encoding: "raw",
+                ...(lines && { lines }),
               },
             };
           }
           return;
         }
         if (data.includes(0)) throw new Refusal("unavailable");
-        const lines = scrubSecrets(decoder.decode(data)).split("\n");
+        const original = decoder.decode(data);
+        const scrubbed = scrubRepositoryText(original);
+        const lines = scrubbed.split("\n");
         if (lines.at(-1) === "") lines.pop();
-        yield* lines.slice(r.start, r.start + r.length).map(
+        const window = lines.slice(r.start, r.start + r.length);
+        if (options.requireUnredactedLines && scrubbed !== original) {
+          const source = original.split("\n", r.start + r.length);
+          if (window.some((line, i) => line !== source[r.start + i])) throw new Refusal("denied_path");
+        }
+        yield* window.map(
           (line, i): Item => ({
             path: r.path,
             text: line,
@@ -511,6 +552,10 @@ export function createRepositoryReader(options: RepositoryReaderOptions) {
         const entry = await treeEntry(rev.tree, r.path, signal);
         if (!entry || entry.symlink || entry.submodule)
           throw new Refusal("unavailable");
+        // Blame emits individual attributed lines, so a partial request can
+        // omit the delimiter that makes a credential recognizable.
+        const source = await scanBlob(entry.id, signal);
+        if (source.kind || source.redacted) throw new Refusal("denied_path");
         // A non-complete ancestry requires a shallow view supplied by the artifact owner.
         // Never let Git walk an omitted parent or fetch a missing object.
         if (view.frontier.length) {
@@ -581,7 +626,7 @@ export function createRepositoryReader(options: RepositoryReaderOptions) {
             throw new Refusal("unavailable");
           yield {
             path: r.path,
-            text: scrubSecrets(block),
+            text: scrubRepositoryText(block),
             range: {
               kind: "line",
               startLine: line,
@@ -614,34 +659,38 @@ export function createRepositoryReader(options: RepositoryReaderOptions) {
       historyTruncated: view.frontier.length > 0,
       items: [],
     };
-    // Queued callers may outlive the final admitted call. They get no repository
-    // result and no journal slot. Every admitted call, even a cancellation, uses one.
-    if (auditBroken || calls >= budgets.attemptCalls)
+    // A queued cancellation still identifies the normalized query it interrupted.
+    // Parsing and hashing are local. No repository access precedes the signal checks.
+    const parsed = operations[operation].safeParse(input);
+    const { cursor, ...shape } = parsed.success ? parsed.data : { cursor: undefined };
+    const inputHash = hash(parsed.success ? shape : null);
+    // A malformed base window is still an unresolved request for old evidence.
+    let readLayer: RepositoryQueryAuditMetadata["readLayer"];
+    if (operation === "read") {
+      if ("layer" in shape) readLayer = shape.layer;
+      else if (inspectorUnit && requestedBase.safeParse(input).success) readLayer = "base";
+    }
+    const refusal = journal.refusal(records, operation, readLayer);
+    if (auditBroken || (records >= budgets.attemptCalls && !refusal))
       return {
         ...result,
         status: "failed",
         code: auditBroken ? "audit_unavailable" : "budget_exhausted",
       };
-    calls++;
-    let inputHash = hash(null);
-    let readLayer: "worktree" | "index" | undefined;
+    records++;
+    let continued = false;
     let cancellationScope: RepositoryQueryAuditMetadata["cancellationScope"];
     const handles: RepositoryEvidenceHandle[] = [];
     try {
+      if (refusal) throw new Refusal(refusal.code);
       options.signal.throwIfAborted();
       callSignal?.throwIfAborted();
-      if (
-        Date.now() - started >= budgets.attemptMs ||
-        bytesServed + 2048 > budgets.attemptBytes
-      )
+      if (Date.now() - started >= budgets.attemptMs || bytesServed + 2048 > budgets.attemptBytes)
         throw new Refusal("budget_exhausted");
-      const parsed = RepositoryOperationSchemas[operation].safeParse(input);
       if (!parsed.success) throw new Refusal("invalid_request");
-      const { cursor, ...shape } = parsed.data;
-      if (operation === "read" && "layer" in shape) readLayer = shape.layer;
-      inputHash = hash(shape);
       let offset = 0, scanIndex = 0;
       if (cursor) {
+        continued = true;
         try {
           if (!/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(cursor)) throw Error();
           const [body, signature] = cursor.split(".");
@@ -814,6 +863,7 @@ export function createRepositoryReader(options: RepositoryReaderOptions) {
       durationMs: Date.now() - begin,
       truncated: result.truncated,
       hasNextPage: result.nextCursor !== null,
+      ...(continued ? { continued } : {}),
       handles,
     });
     try {

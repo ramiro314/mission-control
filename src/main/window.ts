@@ -21,6 +21,7 @@ import { WindowStartup, WINDOW_STARTUP_TIMEOUT_MS, type StartupScreen } from "./
 import { startupPage, STARTUP_RETRY_URL } from "./startup-page.ts";
 import { windowIcon } from "./platform-icons.ts";
 import { windowChrome } from "./window-chrome.ts";
+import { readDatabaseStartupProblem } from "./database-startup-problem.ts";
 import { stateDir } from "@shared/harness-runtime.mjs";
 import { readWindowBackground, windowBackgroundPath } from "../server/window-background.ts";
 
@@ -43,6 +44,10 @@ export function onMainWindowLoaded(listener: () => void): void {
 
 export function stopWindowStartup(): void {
   startup?.stop();
+}
+
+export function showLiveDurationRefusal(): void {
+  void startup?.fail("live-duration-refused");
 }
 
 /**
@@ -169,6 +174,7 @@ export function createWindow(preloadPath: string, launchWarning: string | null =
     now: () => Date.now(),
     show: (state, signal) => navigate(`data:text/html;charset=utf-8,${encodeURIComponent(startupPage(state, process.platform, launchWarning, launchBackground))}`, signal),
     ready: (signal) => dashboardReady(url, signal),
+    problem: (since) => readDatabaseStartupProblem(stateDir(), since),
     load: (signal) => navigate(url, signal),
     pause: (signal) => delay(1000, undefined, { signal }),
     loaded: () => { for (const listener of loadedListeners) listener(); },

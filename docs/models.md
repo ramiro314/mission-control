@@ -23,7 +23,7 @@ somewhere else answers a question nobody asked. Task kinds lead; the app-owned c
 
 Two separate choices, deliberately.
 
-**The provider** answers *how* a model is called, not which one. Two ship: the
+**The provider** answers *how* a model is called, not which one. The first two choices are the
 local `claude` CLI (the default) and `codex exec`. Claude's app-owned calls use one fresh Agent SDK
 query by default, with the one-shot `claude -p` transport retained as the
 [`MISSION_CLAUDE_TRANSPORT=print`](configuration.md) escape hatch. Codex's app-owned calls have the same
@@ -44,8 +44,8 @@ change ran in `/tmp`, so their headless transcripts sit in `~/.claude/projects/-
 those of any session you started from `/tmp`. The daemon no longer touches that directory; remove
 what you do not want there by hand.
 
-A third provider, **Gemini**, is offered while the `gemini-integration` [preview flag](feature-flags.md)
-is on. Its app-owned calls have two transports, chosen under **Gemini transport** on this page or with
+A third provider, **Gemini**, is offered while the default-on `gemini-integration` [feature flag](feature-flags.md)
+is on. Its one-shot calls have two transports, chosen under **Gemini transport** on this page or with
 [`MISSION_GEMINI_TRANSPORT`](configuration.md): `headless` (the default) runs the prompt through the
 Antigravity CLI (`agy`) on the operator's own Google sign-in, as a one-shot `agy acp --disable-telemetry`
 session in a private, throwaway agy directory, with no MCP server and every tool call agy asks about
@@ -56,11 +56,24 @@ evidence. `headless` needs agy 1.5.28 or newer and refuses an older one with the
 `headless` call agy refuses for its sign-in or account counts as an authentication failure, and agy's
 "Individual quota reached" reply counts as exhausted quota; neither is retried as a transient error.
 A job model id agy does not offer (such as a Gemini CLI id like `gemini-2.5-flash`) runs on agy's
-default model for the account. Mission Control never prompts for, stores, logs, or backs up Google credentials. Neither
-transport can bound a tool grant, so on Gemini the GitHub Inspector reviews the diff it is handed
-without repository tools, and a repository-reading Persona or the Local Inspector asks for Claude Code or
-Codex instead. Turning the flag off keeps every saved Gemini choice: each one is reported on its row and
-the next rung down runs until the flag comes back on.
+default model for the account. Mission Control never prompts for, stores, logs, or backs up Google credentials.
+
+The GitHub Inspector on Gemini reviews only the supplied diff. The [Local Inspector](inspector-and-shipping.md#local-inspector-preview)
+uses the same model setting with read-only repository tools on either transport. Settings shows
+sign-in and model fallback notices below the Inspector row. Disabling Gemini keeps the saved choice
+and blocks local review until you restore the flag or change providers. Repository-reading Personas
+still require Claude Code or Codex.
+
+**Factory Droid is not a background-job provider.** A tool-free boundary has not been established,
+so it is not offered in Settings > Models and no job launches it. An EC2-SSM host probe of Droid CLI
+1.35.0 ran with a fresh private HOME and empty non-repository working directory on Ubuntu 22.04
+x86_64, using `--require-folder-trust`. The CLI reported that the untrusted folder's own hooks, MCP
+servers, skills, droids, and AGENTS.md were not loaded, but model-specific tool discovery still
+reported `ToolSearch`, `Script`, and `Execute` as allowed; the CLI also rejects an empty
+`--only-tools` list. No tool invocation was attempted, so the probe does not establish a zero-tool
+effective set or prove invocation refusal, nor does it test credential inheritance for tool or MCP
+children. Do not register or enable this provider until pinned real-CLI validation establishes those
+properties and the relevant project-configuration boundary. See [Factory Droid readiness](feature-flags.md#factory-droid-readiness-preview) and issue #2398.
 
 Every app-owned row starts on *Inherit*. Any job can leave that and choose for itself, so naming a
 task can run on Claude while compacting Workflow context runs on Codex. A job's own choice wins;
@@ -85,9 +98,15 @@ Codex deep and balanced calls inherit the highest-versioned visible Sol in the s
 account's model catalog. When discovery fails or the catalog offers no visible Sol, they
 use the highest-versioned Sol in the built-in catalog. Saved models and environment
 overrides retain precedence. Cheap jobs use `gpt-6-luna`.
-Claude's deep, balanced, and cheap fallbacks use Opus 5.5, Sonnet 5, and Haiku 4.5. Gemini's use
+Claude's deep, balanced, and cheap fallbacks use Opus 5.5, Sonnet 5, and Haiku 5.5. Gemini's use
 `gemini-2.5-pro`, `gemini-2.5-flash`, and `gemini-2.5-flash-lite`. Saved
 model choices remain pinned to the exact id the operator selected.
+
+Claude Code 2.1.354 and later support `claude-opus-5-6` and `claude-sonnet-5-6` for tasks and
+residents. Both default to a 1 million token context window and support `low`, `medium`, `high`,
+`xhigh`, and `max` effort, with `medium` as the provider default. Mission Control uses the
+installed Claude Code's resolution of the `opus` and `sonnet` aliases when it discovers the
+catalog. [Claude Code model configuration](https://code.claude.com/docs/en/model-config)
 
 Whatever route a provider and a model arrive by - a saved config, an environment variable, an
 upgrade, a hand-edited blob - a job never spawns on a pair its provider cannot honour. A model id
@@ -122,12 +141,13 @@ control Workflow reviews.
 
 | Job | Default | Env | What it does |
 |---|---|---|---|
-| Task title | `claude-haiku-4-5` | `MISSION_TASK_TITLE_MODEL` | Names a dispatched task whose Title was left blank, for the card and the branch |
-| Goal | `claude-haiku-4-5` | `MISSION_GOAL_MODEL` | Reconciles each instruction with the durable objective and derives the card sentence and tactical focus |
-| Away digest | `claude-haiku-4-5` | `MISSION_AWAY_DIGEST_MODEL` | Narrates what the fleet did while you were away, over the deterministic rollup |
-| Workflow context | `claude-haiku-4-5` | `MISSION_WORKFLOW_CONTEXT_MODEL` | Compacts Preview evidence, canonically reconciles authored criterion ids, and suggests proof classes without replacing the preserved goal, human decisions, author declarations, or deterministic readiness rules |
-| Ensemble evaluation | `claude-haiku-4-5` | `MISSION_ENSEMBLE_COMPARISON_MODEL` | Ranks Best-of-N candidates, mines a Consensus run's divergences, or scores one Panel-vote ballot per judge, all tool-less. A judging Persona's own model wins over this |
-| Voice routing | Haiku (disabled) or `gpt-6-luna` | Fixed per provider | Settles a spoken sentence the names alone could not: who was meant, or a split across two agents. Behind the `voice` preview; see below |
+| Task title | `claude-haiku-5-5` | `MISSION_TASK_TITLE_MODEL` | Names a dispatched task whose Title was left blank, for the card and the branch |
+| Goal | `claude-haiku-5-5` | `MISSION_GOAL_MODEL` | Reconciles instructions with the objective, derives the card sentence and tactical focus, and summarizes [proposed intent changes](sessions.md#intent-cards) |
+| Away digest | `claude-haiku-5-5` | `MISSION_AWAY_DIGEST_MODEL` | Narrates what the fleet did while you were away, over the deterministic rollup |
+| Workflow context | `claude-haiku-5-5` | `MISSION_WORKFLOW_CONTEXT_MODEL` | Compacts Preview evidence, canonically reconciles authored criterion ids, and suggests proof classes without replacing the preserved goal, human decisions, author declarations, or deterministic readiness rules |
+| Ensemble evaluation | `claude-haiku-5-5` | `MISSION_ENSEMBLE_COMPARISON_MODEL` | Ranks Best-of-N candidates, mines a Consensus run's divergences, or scores one Panel-vote ballot per judge, all tool-less. A judging Persona's own model wins over this |
+| Voice routing | Latest Haiku (`claude-haiku-5-5`), latest Luna (`gpt-6-luna`), or latest Hydrogen (`gemini-4-hydrogen`) per provider | `MISSION_VOICE_ROUTING_MODEL` | Settles a spoken sentence the names alone could not: who was meant, or a split across two agents. Behind the `voice` preview; see below |
+| Inbox summaries | `claude-haiku-5-5` (or provider cheap default) | `MISSION_INBOX_SUMMARY_MODEL` | Combines 2 to 12 eligible unread Replies per verified conversation using its verified original provider only. Behind the `focused-inbox` flag, on by default; see below |
 
 The configurable models resolve the same way [Foreman's four](foreman.md#which-model-foreman-runs-as) and the
 [GitHub Inspector's one](inspector-and-shipping.md#the-review-model) do: **your setting, then the environment variable, then the
@@ -145,11 +165,25 @@ failure cannot rewrite the configured model.
 
 **Voice routing** is the one job whose provider follows its subject rather than this panel: a
 sentence to Claude sessions runs on Claude, one to Codex sessions on Codex, and only a mixed or
-other set of agents takes the job's own provider. The job uses the measured model for its provider, with thinking off and one attempt inside the
-shared five-second budget. The Claude rung ships off after its retest missed that budget. Codex
-runs Luna, including for mixed candidates when Codex is the selected background provider.
+other set of agents takes the job's own provider. Its model is configurable in **Settings > Models**
+(or via `MISSION_VOICE_ROUTING_MODEL`), defaulting per provider to the latest Haiku (`claude-haiku-5-5`),
+latest GPT Luna (`gpt-6-luna`), or latest Gemini Hydrogen (`gemini-4-hydrogen`), with thinking fixed off
+and one attempt inside the shared five-second budget. The Claude rung ships off after its retest missed
+that budget. Codex runs its configured or default Luna model, including for mixed candidates when Codex
+is the selected background provider.
 See [Voice addressing](voice.md#the-model-step). A decision model with a key, when one
 is in use, answers before this job is asked.
+
+**Inbox summaries** (`inbox-summary`, behind `focused-inbox`) never inherits the app-wide
+provider default and offers no cross-provider override in **Settings > Models** (`PUT /api/llm/config`
+refuses per-job provider overrides for it). Every invocation runs strictly on a daemon-managed
+embedded (`sdk`) Claude, Codex, or Gemini session's verified original provider and daemon
+account/endpoint scope (when no conflicting saved agent-environment auth or endpoint override is
+configured), with one isolated tool-free attempt (no connectors, no MCP servers, no hooks, no
+session persistence, 20-second timeout). Model and reasoning effort overrides apply within that
+verified provider; terminal sessions, Pi sessions (which use Pi's own auth store), Factory Droid
+sessions, unverified or mixed groups, and transports that cannot guarantee isolation (for example
+Codex SDK or Gemini headless `agy`) stay on the deterministic **Local preview** without rerouting.
 
 The title, goal, digest, and Workflow-context jobs are best-effort calls with a deterministic
 fallback, so a missing or logged-out provider degrades their output rather than failing a
@@ -324,3 +358,49 @@ A workflow may override the Persona's pair for one reviewer node, and that lives
 workflow node for the same reason: there is one per occurrence. It wins over the Persona, the
 app-wide provider and `MISSION_WORKFLOW_PERSONA_MODEL` when the attempt resolves. See
 [per-node provider and model](workflows.md#per-node-provider-and-model).
+
+## Voice form conversations
+
+Voice form filling has an internal provider service for one open form. Each conversation
+has a unique instance and generation. The dashboard integration owns the draft and checks
+the returned instance, turn, snapshot and field versions before applying changes. It can
+acknowledge the current patch or supersede it. The service only suggests field edits,
+uncertain fields and submit intent. The dashboard owns any action.
+
+A Decision API is eligible when every new phrase matches an explicit fixed choice, multi-choice
+add or remove, or intent clause. The batch offers unchanged and unsure answers. Free-entry or
+unrecognized phrases use a signed-in subscription runner. Voice's **Automatic** preference checks
+saved OpenAI Decisions, saved Jev, then environment OpenAI and environment Jev credentials, once
+per provider. A named preference checks only that Decision API. **Off** goes straight to
+subscription runners. The service rechecks configuration and availability on each turn.
+
+| Transport | Form qualification |
+| --- | --- |
+| Claude print | A Claude Code auth-status probe must confirm a first-party claude.ai sign-in. The private invocation excludes API keys and alternate-provider variables, passes an empty tool list and settings-source list, disables hooks, skills, browser integration and account connectors, and uses strict empty MCP configuration. It requests JSON Schema output, disables session persistence and kills its process group on abort. |
+| Claude Agent SDK | The same sign-in probe selects the same executable with a sanitized environment. The SDK supplies an empty tools and settings-source list, inline denials, strict MCP and a JSON Schema result channel. Persistence is disabled. The adapter owns the CLI child group and stops it on cancellation. |
+| Codex exec | A login-status probe must confirm a ChatGPT sign-in. The probe and turn use the same configured CLI credential store. The runner requests Luna through the built-in OpenAI provider with API keys and endpoint overrides removed. It uses an ephemeral turn, ignores the rest of the user configuration and rules, disables shell, web search, skills, apps, plugins, hooks and MCP, and pins the chosen model to a copy of its bundled profile with tool declarations removed. Builds without the bundled profile are skipped. The runner validates JSON locally because the form patch omits unchanged keys and Codex's strict output schema requires every declared property. |
+| Codex SDK | Unavailable for forms. Its current transport starts persistent exec turns and exposes no ephemeral option. |
+| Gemini headless and GenAI SDK | Unavailable for forms. Antigravity can deny permission requests but still offers tools that run without asking. The GenAI SDK requires an API or Vertex credential. |
+
+Qualified subscription transports use fresh ephemeral invocations. Native resume would require a
+persisted session on these paths. On every turn, the runner receives one bounded replay of the
+corrected form transcript, the current eligible values and schema, and the current fixed choice
+lists. A superseded response and its intent are discarded. Each replacement receives the same
+corrected context, with each speech segment sent once per attempt. A valid uncertain answer
+ends fallback. Results include the provider and model that supplied the accepted patch.
+
+Authentication failures pause that provider for the current credential generation until the
+service verifies a sign-out and subsequent sign-in or detects credential rotation. Rate and
+quota failures pause it until the reported retry time or 15 minutes if none is available.
+The service keeps health in process memory under opaque credential identities. Each turn
+gets up to 22 seconds, with up to 2 seconds per Decision API and 8 seconds per subscription
+attempt including preparation. The conversation stops explicitly at 10 minutes, 32 speech
+segments, 64 turn requests or 48 KiB of serialized context. An expired conversation or
+exhausted provider chain leaves the draft available for manual completion.
+
+Only the registered form's eligible field projection and its speech enter a provider
+request. Field values and option labels are treated as data. Opening a form only warms
+local executable lookup. Mission Control keeps form content and provider error bodies out of
+its logs, telemetry and durable state. Usage reporting records model and token accounting
+through the existing ledger. Providers process the content they receive under the
+operator's existing account. The phase has no dashboard entry point.

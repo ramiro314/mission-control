@@ -32,18 +32,9 @@ import type { ServerEvent } from "@shared/types.ts";
  * One decision's answer: chosen option ids, any free-text "Other", any note, and whether it
  * was moved to chat ("Chat about it"). `chat` is optional so drafts parked before it existed,
  * and every untouched question, read as not moved.
- *
- * `otherChosen` is the single-choice Other radio (`DecisionForm`): true while Other is the
- * choice, false when a listed option is and any Other text is only kept, not sent. Optional
- * for the same reason as `chat`; the form reads a missing one from what is selected.
  */
 export type DecisionAnswer = {
-  selected: string[];
-  other: string;
-  note: string;
-  chat?: boolean;
-  otherChosen?: boolean;
-  voice?: boolean;
+  selected: string[]; other: string; note: string; chat?: boolean; voice?: boolean;
   /** Browser performance time (including timeOrigin) of the last manual plan choice. */
   manualChoiceAt?: number;
 };
@@ -146,7 +137,6 @@ function normalize(value: unknown): ReviewDraft | null {
         ...(d.voice === true && { voice: true }),
         ...(typeof d.manualChoiceAt === "number" && Number.isFinite(d.manualChoiceAt) && { manualChoiceAt: d.manualChoiceAt }),
         ...(d.chat === true ? { chat: true } : {}),
-        ...(typeof d.otherChosen === "boolean" ? { otherChosen: d.otherChosen } : {}),
       };
     }
   }
@@ -171,7 +161,7 @@ function isEmpty(draft: ReviewDraft): boolean {
     && draft.intentText === undefined
     && !draft.stopAskingIntent
     // A manually cleared choice still takes precedence over a voice fill captured before it.
-    && Object.values(draft.decisions).every((a) => a.selected.length === 0 && !a.other && !a.note && !a.chat && !a.otherChosen && a.manualChoiceAt === undefined)
+    && Object.values(draft.decisions).every((a) => a.selected.length === 0 && !a.other && !a.note && !a.chat && a.manualChoiceAt === undefined)
   );
 }
 

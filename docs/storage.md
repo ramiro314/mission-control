@@ -12,7 +12,7 @@ cleanup preview offers, and nothing is removed until that preview is executed.
 
 ## Overview
 
-The **Problems** list comes first: a failed backup, low free space, and the storage limit, each
+The **Problems** list comes first. It shows failed or overdue backups, low free space and the storage limit, each
 with a button to the tab where it is fixed.
 
 Under **Disk use**, **Measure now** shows when the request is starting and when the scan
@@ -41,7 +41,32 @@ when that plan deletes nothing. The categories are `STORAGE_CATEGORIES` in
 | Archives | `archives/`, `scouts/` | Not cleaned here |
 | Everything else | whatever no category names | Not cleaned here |
 
-While the [Leftover checkouts preview](worktrees-and-checks.md#leftover-checkouts-preview) is on,
+While [Worktree evidence cleanup](feature-flags.md#worktree-evidence-cleanup)
+(`worktree-evidence-cleanup`, a preview) is on, the table takes more out of **Everything else**:
+
+| Category | Entries in the state directory | Limit |
+|---|---|---|
+| Workflow evidence and output | `workflow-evidence/`, `workflow-command-output/`, `workflow-repositories/` | Follows its run |
+| Removed worktrees | `worktree-ignored-evidence/`, `worktree-holding/` | The holding period, such as `Keep 3 days`, or `Automatic cleanup off` |
+
+- The **Removed worktrees** row's Reclaimable column counts the restorable checkouts and the
+  ignored-file copies, and says when the next one is purged. In Dry run it says how many are due
+  instead. Copies that still need the
+  [legacy approval](worktrees-and-checks.md#when-kept-ignored-files-expire) are counted as awaiting
+  approval and never shown as a scheduled purge. It reads "None scheduled" when nothing will be
+  purged. **Open** goes to the list in **Settings > Worktrees**, where copies are reviewed and
+  checkouts restored.
+- **Show largest entries** in the **Everything else** row lists the ten largest files and folders
+  counted there, with their size and share. Files a walk could only count together, and the state
+  directory's own blocks, are one line.
+
+Turning the preview on or off changes every open window at once and starts no walk. Measurements are
+always counted and saved in the eight categories above, and the split is worked out from the same
+measurement each time it is published, so going back to an older version finds nothing saved that it
+cannot read. A measurement an older version saved has no sizes for these folders: until the next walk
+they stay under **Everything else** and Removed worktrees reads 0 B.
+
+While [Leftover checkouts](worktrees-and-checks.md#leftover-checkouts) is on, as it is by default,
 the **Disposable and check worktrees** row's Reclaimable column reads what the leftover folders
 nothing owns take up, such as `1.2 GiB in 14 leftovers`, "at least" while some are still being
 measured, "No removable leftovers" when every listed one is held back, such as one in an unknown
@@ -49,6 +74,12 @@ repository, and "Not fully listed" instead of either when a worktrees folder cou
 end, so leftovers it holds may be missing. Its **Open** button goes to **Settings > Worktrees > Leftover checkouts**. Storage
 removes nothing there itself: the leftovers are previewed and removed in Settings > Worktrees, as
 the pool-cache [Cleanup](#cleanup) hands its removals to the Worktrees dialog.
+
+Ignored files kept from removed worktrees, in `worktree-ignored-evidence/`, and the worktrees that
+can still be restored, in `worktree-holding/`, are counted under **Everything else**. Storage does
+not clean them. Automatic worktree cleanup purges both after its holding period, the ignored files
+only while [Worktree evidence cleanup](worktrees-and-checks.md#when-kept-ignored-files-expire)
+is on.
 
 The speech model voice addressing downloads lives in `voice/models/`, about 542 MiB for the
 current model, and is counted under **Everything else**. It is removed only by the model manager,
@@ -73,13 +104,13 @@ a walk: not lost free space, which swap and every other program on the volume al
 the age of the last measurement. A walk is millions of metadata reads, so it runs at the lowest
 priority the platform offers: under the macOS `background` QoS clamp (`taskpolicy -c background`),
 which throttles its disk I/O, or in the Linux idle I/O class (`ionice -c 3`). Where neither launcher
-is installed it runs as plain `du`. With the preview off, between walks the measured total can trail the state directory
+is installed it runs as plain `du`. With the **Storage usage ledger** flag off, between walks the measured total can trail the state directory
 by up to six hours, and so can the storage limit warning, which is judged against it. The page shows
 when the last measurement finished and how long it took, and keeps showing it while the next one
 runs. A walk that cannot read some entries reports that its sizes may be low; one that fails
 keeps the last good measurement. Between measurements the daemon adjusts the backups category when the backup
 service adds or prunes copies, so saving a lower backup limit updates the totals at once. With the
-preview off, slots a cleanup removed drop out of the totals as soon as they are gone. Free space is a `statfs` call,
+flag off, slots a cleanup removed drop out of the totals as soon as they are gone. Free space is a `statfs` call,
 checked every minute. A new reading replaces the shown one once it has moved 64 MiB, and at once,
 however small the move, when it falls on the other side of the free-space floor, so the floor is
 judged on every check. Between walks, the backups figure moves by exactly what the kept copies
@@ -89,7 +120,7 @@ folder, such as a capture's temporary file, stays counted.
 
 ### Saved usage and walk history
 
-With the Storage usage ledger preview enabled, Settings shows the saved allocated
+With **Storage usage ledger** (`storage-ledger`, on by default) enabled, Settings shows the saved allocated
 size immediately after restart, its age, and the next full check. After an orderly handoff, the daemon waits
 until six hours after the most recent walk started, with at least two minutes of
 startup grace. Within a daemon run, a monotonic clock measures the interval from
@@ -101,7 +132,7 @@ have replaced that walk in history. A newly created database gets its first chec
 two minutes. SQLite saves the scheduling baseline together with each ledger walk's
 start. The state-directory lock identifies each daemon launch. Only a baseline
 handed off by the immediately preceding owner can set the inherited deadline. Starting
-in walk-only mode requires no SQLite write. Disabling the preview switches
+in walk-only mode requires no SQLite write. Turning the flag off under **Settings > Feature flags > Advanced** switches
 measurement to walk-only immediately. The daemon flushes pending ledger updates
 and attempts to clear its scheduling baseline. If SQLite rejects either write,
 the daemon logs the error and Measure again still runs. At orderly shutdown, the daemon
@@ -115,7 +146,7 @@ the observed start in `.storage-walk-start` in the state directory. This timesta
 can restore the last observed start independently of the scheduling baseline.
 Measure again can start a check sooner. The saved size takes its age
 from the latest saved ledger update. The last full check keeps its own time.
-Switching the preview on can initialize the ledger from a completed walk. The import saves
+Switching the flag back on can initialize the ledger from a completed walk. The import saves
 the original walk times, so the six-hour schedule survives a restart. Only adoption
 or a saved unit change refreshes the age. If a check fails, Settings
 shows its error and keeps the time of the last walk that produced a measurement.
@@ -220,7 +251,11 @@ root allocation falls between the opening and closing sums, Settings saves the
 walked total and its measurement time even with an existing ledger. A plain
 walk can also refresh the total after a root file shrinks if the walked root
 remainder matches the closing allocation and unchanged-size files show no
-evidence of a temporary alias. Unit sizes keep their last verified values.
+evidence of a temporary alias. The daemon writes `harness.db` and its WAL files
+in place throughout every walk and never renames or links them, so their change
+times are not taken as such evidence, in either traversal, and the walked
+remainder may include them at any size between their opening and closing
+allocations. Unit sizes keep their last verified values.
 When explicit operands omit a newly visible directory on the same filesystem,
 history records a failed check and Settings keeps its saved figures. The daemon
 compares inode identity and change times across the walk for top-level
@@ -295,6 +330,28 @@ newest pre-migration copies and the newest manual copy) is never deleted by an a
 limit, so there is always a recent point to restore to. Each kind's own count still decides how
 many copies it keeps, so a pre-migration count of 1 keeps and protects only the newest one; the
 Always kept line follows the count you are editing.
+
+When a scheduled backup lacks workspace, Mission Control checks the newest scheduled copies
+for integrity until it finds a good one. It can then remove older scheduled copies, oldest
+first, checking free space after each removal. This can shorten the history even if the new
+capture fails. It never deletes the last verified scheduled copy, a manual copy or a
+pre-migration copy to make room. Normal retention limits still apply after publication.
+
+If there is still too little space, **Overview > Problems** and **Backups > Scheduled** show
+how much space the attempt needed, how much was available and how much the backup folder
+held. Free space on the volume holding the state directory. The daemon retries automatically.
+Expand **Last failure** for the exact error. Failed scheduled backups (and failed pre-migration
+upgrade backups reported after a rollback) also raise a
+[System alert](attention-and-alerts.md#system-alerts-preview) in the Attention Inbox while the
+`system-notifications` preview is on, with **Acknowledge**, **Retry**, **Open backup settings**,
+and **Fix with agent**. A successful scheduled or manual backup clears the scheduled alert, while
+a completed migration clears the pre-migration alert.
+
+Both views also warn when more than two backup intervals have passed without a scheduled
+success. On a new installation the clock starts when scheduling begins. Check disk space
+and folder permissions. **Back up now** can give you a manual recovery point, but the
+overdue warning remains until a scheduled backup succeeds or the saved interval makes it
+current again.
 
 While you edit, the tab says what saving would delete and how far back the scheduled and
 pre-migration copies would still reach afterwards, and lists the exact copies it would delete,

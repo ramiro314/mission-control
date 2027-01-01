@@ -1,13 +1,14 @@
 // Used only by the fixture provider binaries inside the executor's disposable provider cwd.
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
 import { once } from "node:events";
 
 const emit = value => process.stdout.write(JSON.stringify(value) + "\n");
 const tools = ["read", "search", "glob", "git_status", "git_diff", "git_show", "git_log", "git_blame"];
-async function review(mcp, prompt) {
+export async function review(mcp, prompt) {
   // The browser changes the live checkout after the capture event, then releases this fixture.
   let release = new URL("../repository-review-ready", import.meta.url);
   if (prompt.includes("E2E_LOCAL_CLEANUP_RESTART") || prompt.includes("E2E_LOCAL_INSPECTOR_RESTART")) {
@@ -46,6 +47,45 @@ async function review(mcp, prompt) {
     await request("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "fixture", version: "1" } });
     child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
     const call = async (name, args) => JSON.parse((await request("tools/call", { name, arguments: args })).content[0].text);
+    if (prompt.includes("Return result.kind inspector_unit_v1")) {
+      const { unitId, items } = JSON.parse(prompt.split("<assignment>\n").at(-1).split("\n")[0]);
+      const verdict = { version: 1, unitId, summary: "Verified", saturated: false, items: [], gaps: [],
+        findings: [], resolved: [], interactions: [] };
+      for (const { id, anchor, searches, searchEdits, edges, ranges } of items) {
+        const input = { path: anchor.path, start: anchor.byte, unit: "byte", length: 1 };
+        let read = await call("read", input);
+        // The serial verifier can discharge a timed-out query with a complete read
+        // of the same range. Keep both real audit records for it to reconcile.
+        if (read.code === "timeout") read = await call("read", input);
+        const evidence = read.items[0]?.evidenceHandleId;
+        if (read.status !== "ok" || !evidence) throw Error(`Repository MCP could not read ${anchor.path}: ${read.code ?? "no evidence"}`);
+        verdict.items.push({ id, evidence, assessment: "Checked the source",
+          confirmed: (edges ?? []).map(edge => edge.id) });
+        if (prompt.includes("E2E_RECOVERY")) {
+          if (searches.length) throw Error("Reviewer received mandatory searches");
+          const callers = await call("search", { query: "callerAlias", caseSensitive: true });
+          if (callers.status !== "ok") throw Error("Could not check callers");
+          if (prompt.includes("E2E_RECOVERY_GAP"))
+            verdict.gaps.push({ item: id, missing: "callerAlias", check: "Show the compatibility test for dynamic callers" });
+          if (prompt.includes("E2E_RECOVERY_RESOLUTION")) {
+            const prior = /"fingerprint":"([a-f0-9]+)"/.exec(prompt)?.[1];
+            // A byte anchor is valid for the assignment but cannot close a finding.
+            if (prior) verdict.resolved.push({ fingerprint: prior, evidence: read.items[0].evidenceHandleId });
+            else verdict.findings.push({ path: anchor.path, line: 1, severity: "major",
+              title: "Missing caller", body: "Restore the caller." });
+          }
+        }
+        for (const [index, query] of searches.entries()) {
+          const hits = await call("search", { query, caseSensitive: true });
+          const required = searchEdits?.[index];
+          for (const hit of hits.items) for (const edit of required?.length ? required : [ranges[0]?.[4] ?? 0]) {
+            verdict.interactions.push({ source: id, edit, consumer: hit.evidenceHandleId,
+              disposition: "compatible", reason: "Verified consumer" });
+          }
+        }
+      }
+      return { result: { kind: "inspector_unit_v1", verdict } };
+    }
     if (inspector) {
       if (prompt.includes("E2E_LOCAL_INSPECTOR_NO_QUERY")) return inspectorResult("Prompt only");
       if (prompt.includes("E2E_LOCAL_INSPECTOR_OPTIONAL_GUIDANCE")) {
@@ -129,6 +169,12 @@ async function review(mcp, prompt) {
   }
 }
 function inspectorRejection(prompt, provider) {
+  if (prompt.includes("E2E_INSPECTOR_BACKOFF")) {
+    const refused = new URL("../repository-retry-refused", import.meta.url);
+    if (existsSync(refused)) return null;
+    writeFileSync(refused, "first call");
+    return "Service temporarily unavailable, retry-after: 30s";
+  }
   if (!prompt.includes("E2E_INSPECTOR_REJECT_LOGIN")) return null;
   // writeFakeAgents installs this module in the test daemon’s fake-bin directory.
   if (existsSync(new URL("../repository-login-repaired", import.meta.url))) return "Service temporarily unavailable";
@@ -151,6 +197,14 @@ function rotatedLoginRejection(prompt) {
 
 export async function runFakeRepositoryReview(provider, argv) {
   writeFileSync(new URL("../repository-provider-invoked", import.meta.url), provider);
+  // Optional browser evidence uses the installed CLI for startup only. Model turns
+  // always continue through the offline fixture below.
+  const inventoryCli = new URL("../codex-inventory-cli", import.meta.url);
+  if (provider === "codex" && existsSync(inventoryCli)
+    && (argv.join(" ") === "--version" || argv.slice(0, 3).join(" ") === "mcp list --json")) {
+    execFileSync(fileURLToPath(inventoryCli), argv, { stdio: "inherit" });
+    return;
+  }
   if (argv.includes("--version")) {
     process.stdout.write(provider === "codex" ? "codex-cli 0.166.0\n" : "2.1.319 (Claude Code)\n");
     return;
@@ -192,7 +246,13 @@ export async function runFakeRepositoryReview(provider, argv) {
           terminal_reason: "budget_exhausted", errors: ["usage limit reached"] });
         return;
       }
-      const answer = await review(config.mcpServers.repository, JSON.stringify(frame));
+      // The serial assignment is a JSON line in the prompt. Serializing the
+      // surrounding SDK frame again escapes both its quotes and line breaks.
+      const content = frame.message?.content;
+      const prompt = Array.isArray(content)
+        ? content.filter(block => block?.type === "text").map(block => block.text).join("\n")
+        : content;
+      const answer = await review(config.mcpServers.repository, prompt);
       emit({ type: "result", subtype: "success", session_id: "fixture", is_error: false, result: JSON.stringify(answer),
         structured_output: answer, usage: { input_tokens: 12, output_tokens: 5 }, total_cost_usd: 0 });
       return;

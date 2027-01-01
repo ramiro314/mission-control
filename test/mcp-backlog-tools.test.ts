@@ -9,11 +9,13 @@ import { fileURLToPath } from "node:url";
 import { serve } from "@hono/node-server";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { WORK_STREAMS_FLAG_ID } from "../src/shared/feature-flag-registry.ts";
 import { TASK_STATUSES, type Task } from "../src/shared/types.ts";
 import { BUG_FIX_REVIEW_WORKFLOW_ID, NO_MISTAKES_REVIEW_WORKFLOW_ID, LOCAL_PLAN_VALIDATION_WORKFLOW_ID, PLAN_VALIDATION_WORKFLOW_ID } from "../src/shared/builtin-workflow.ts";
 import { McpTaskConfigurationSchema, type McpTaskSnapshot } from "../src/shared/protocol.ts";
 import { ensureNativeStateLockAddon } from "./helpers/native-state-lock.ts";
 import type { TaskArchiveGate } from "../src/server/tasks.ts";
+import { readyBacklog } from "../src/shared/backlog.ts";
 import { tempDir } from "./temp-root.mjs";
 
 ensureNativeStateLockAddon();
@@ -31,7 +33,8 @@ const { QueueManager } = await import("../src/server/queue.ts");
 const { WorkflowManager } = await import("../src/server/workflows/manager.ts");
 const { buildApp } = await import("../src/server/routes.ts");
 const { ensureToken } = await import("../src/server/auth.ts");
-const { getTask, listTasks, openDb } = await import("../src/server/db.ts");
+const { applyFeatureFlagIntent } = await import("../src/server/feature-flags/index.ts");
+const { closeDb, getTask, listTasks, openDb, upsertTask } = await import("../src/server/db.ts");
 const { setHarnessesConfig, resolveDispatchModel, resolveDispatchEffort } = await import("../src/server/harnesses.ts");
 const { applySkillsConfig } = await import("../src/server/skills/config.ts");
 const { savePlan } = await import("../src/server/plans/store.ts");
@@ -46,7 +49,10 @@ function gitRepo(name: string): string {
 const repoA = gitRepo("primary");
 const repoB = gitRepo("secondary");
 afterEach(() => openDb().exec("DELETE FROM app_config"));
-after(() => rmSync(home, { recursive: true, force: true }));
+after(() => {
+  closeDb();
+  rmSync(home, { recursive: true, force: true });
+});
 
 /** Real stdio MCP -> authenticated HTTP -> route validation -> TaskManager -> SQLite. */
 async function fixture(t: TestContext, oldDaemon = false, archives?: TaskArchiveGate, mcpPreload?: string) {
@@ -174,6 +180,36 @@ test("MCP dispatch returns an error result when the HTTP request rejects", async
     type: "text", text: "Could not reach Mission Control: TypeError: fetch failed",
   }]);
   assert.deepEqual(f.paths, [], "the connection failed before an HTTP handler answered");
+});
+
+test("MCP work stream writes report daemon refusals and transport failures", async (t) => {
+  const f = await fixture(t);
+  assert.ok(applyFeatureFlagIntent({ kind: "flag", id: WORK_STREAMS_FLAG_ID, enabled: false }).ok);
+  const tools = [
+    {
+      name: "create_work_stream",
+      args: { name: "Agent Platform" },
+      path: "/mcp/work-streams/create",
+      refusal: /^Could not create work stream \(404\): .*This feature is disabled\./,
+    },
+    {
+      name: "move_tasks_to_work_stream",
+      args: { taskIds: ["existing-task"], workStream: "default" },
+      path: "/mcp/work-streams/move-tasks",
+      refusal: /^Could not move tasks \(404\): .*This feature is disabled\./,
+    },
+  ];
+  const expectedPaths = tools.map(tool => tool.path);
+  await t.test("both tools return an MCP error carrying the daemon's refusal", async () => {
+    for (const tool of tools) await f.call(tool.name, tool.args, tool.refusal);
+    assert.deepEqual(f.paths, expectedPaths);
+  });
+
+  f.disconnectHttp();
+  await t.test("both tools return an MCP error when no HTTP response arrives", async () => {
+    for (const tool of tools) await f.call(tool.name, tool.args, /^Could not reach Mission Control: .+/);
+    assert.deepEqual(f.paths, expectedPaths, "the failed connections did not reach an HTTP handler");
+  });
 });
 
 test("MCP dispatch defaultModel selects an unpinned launch model and preserves a pinned model", async (t) => {
@@ -891,6 +927,77 @@ test("MCP deletion refuses active tasks, invalid ids, unknown fields, and unauth
     assert.equal(response.status, 400, await response.text());
   }
   assert.equal(getTask(task.id)?.status, "running");
+});
+
+test("MCP lists and deletes an older sessionless failure through the existing archive gate", async (t) => {
+  const id = randomUUID();
+  let archiveReady = false;
+  const f = await fixture(t, false, {
+    ensureReady: async () => ({ ok: true }),
+    settleBeforeCleanup: async (taskId) => {
+      assert.equal(taskId, id);
+      assert.ok(getTask(id));
+      return archiveReady ? { ok: true } : { ok: false, error: "archive is not ready for cleanup" };
+    },
+  });
+  const base = (await f.create()).id;
+  const task = { ...getTask(base)!, id, status: "failed" as const, sessionId: null, error: null, enabled: true };
+  // Seed durable history outside the live task collection.
+  upsertTask(task);
+  assert.equal(f.registry.getTask(id), undefined);
+  assert.deepEqual(readyBacklog([task], null), [], "an enabled failed task is ineligible even without a launch error");
+  const listed = await f.call<{ tasks: Task[] }>("list_tasks", { status: "failed", limit: 100 });
+  assert.ok(listed!.tasks.some((entry) => entry.id === id && entry.sessionId === null));
+  assert.equal((await f.call<Task>("get_task", { taskId: id }))!.status, "failed");
+  const removed: string[] = [];
+  f.registry.on("event", (event) => { if (event.type === "task_remove") removed.push(event.id); });
+
+  await f.call("delete_task", { taskId: id }, /Could not delete task \(409\).*archive is not ready/);
+  assert.equal(getTask(id)?.status, "failed");
+  assert.deepEqual(removed, []);
+  archiveReady = true;
+  assert.deepEqual(await f.call("delete_task", { taskId: id }), { taskId: id, deleted: true });
+  assert.equal(getTask(id), undefined);
+  assert.deepEqual(removed, [id]);
+  await f.call("delete_task", { taskId: id }, /Could not delete task \(404\).*no such task/);
+});
+
+test("MCP cancels an older sessionless failure through the existing archive gate while keeping the record", async (t) => {
+  const id = randomUUID();
+  let archiveReady = false;
+  const f = await fixture(t, false, {
+    ensureReady: async () => ({ ok: true }),
+    settleBeforeCleanup: async (taskId) => {
+      assert.equal(taskId, id);
+      assert.ok(getTask(id));
+      return archiveReady ? { ok: true } : { ok: false, error: "archive is not ready for cleanup" };
+    },
+  });
+  const base = (await f.create()).id;
+  const task = {
+    ...getTask(base)!,
+    id,
+    title: "Aged out sessionless failure",
+    status: "failed" as const,
+    sessionId: null,
+    error: "the agent's session did not survive a restart",
+  };
+  // Seed durable history outside the live task collection.
+  upsertTask(task);
+  assert.equal(f.registry.getTask(id), undefined);
+  assert.equal((await f.call<Task>("get_task", { taskId: id }))!.status, "failed");
+
+  await f.call("cancel_task", { taskId: id }, /Could not cancel task \(409\).*archive is not ready/);
+  assert.equal(getTask(id)?.status, "cancelled");
+  assert.ok(getTask(id)?.completedAt !== null);
+
+  archiveReady = true;
+  assert.deepEqual(await f.call("cancel_task", { taskId: id }), { taskId: id, cancelled: true });
+  const saved = await f.call<Task>("get_task", { taskId: id });
+  assert.equal(saved?.status, "cancelled");
+  assert.equal(saved?.sessionId, null);
+  assert.ok(saved?.completedAt !== null);
+  assert.ok(getTask(id), "cancel_task preserves the task record");
 });
 
 test("MCP deletion keeps the record on an archive cleanup refusal and succeeds after retry", async (t) => {

@@ -84,7 +84,8 @@ test("on Linux with no reachable display, Open in Browser names the missing grap
   test.skip(process.platform !== "linux", "the graphical-session check is Linux-only; macOS launches unchanged");
 
   await openMockupInFiles(dashboard, daemon);
-  await dashboard.getByRole("button", { name: /^Open in/ }).click();
+  // The session header's intent button ("Open intent: ...") also starts with "Open in".
+  await dashboard.getByRole("button", { name: "Open in", exact: true }).click();
   await dashboard.getByRole("menu", { name: "Open this file in" }).getByRole("menuitem", { name: /Browser/ }).click();
 
   await expect(

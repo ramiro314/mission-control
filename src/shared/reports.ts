@@ -8,6 +8,7 @@
 // It lives in its own table (`reports`) and outlives the session that posted it.
 
 import { spokenNameLabel, type SpokenNameIdentity } from "./voice-names.ts";
+import type { InboxWrittenDetail } from "./inbox/written-detail.ts";
 import { canMessage, type Messageable } from "./pane.ts";
 import { isShippingTaskKind } from "./task.ts";
 import type { ResidentRunSummary } from "./residents.ts";
@@ -42,9 +43,36 @@ export const REPORT_LIMITS = {
   companionLookups: 512,
 } as const;
 
+/**
+ * How long each line of a report's brief may be, counted as the operator reads it: a Markdown
+ * link counts as its label. `raw` bounds what is stored, link addresses included.
+ */
+export const REPORT_BRIEF_LIMITS = { outcome: 280, needsYou: 200, watchOut: 200, raw: 1000 } as const;
+
+/**
+ * What the posting agent wrote for the operator to read first (`report-briefs`). Each line is one
+ * paragraph that may carry inline http(s) links. The agent decides what is worth a warning:
+ * nothing is ever extracted from the body to fill one of these in.
+ */
+export interface ReportBrief {
+  /** What happened or was found. */
+  outcome: string;
+  /** What the operator has to do, or null when the agent said nothing is needed. */
+  needsYou: string | null;
+  /** The one thing that would change what the operator does next. Null when there is none. */
+  watchOut: string | null;
+}
+
 /** How a report left to read. Null while it is unread. */
 export const REPORT_READ_BY = ["mark-read", "reply", "follow-up", "mark-all"] as const;
 export type ReportReadBy = (typeof REPORT_READ_BY)[number];
+
+/**
+ * How a report's originating operator request correlation was verified (`reports.request_link_source`).
+ * Append-only: pre-upgrade candidate rows have NULL and are never treated as verified proof.
+ */
+export const REPORT_REQUEST_LINK_SOURCES = ["explicit", "unique-open", "inherited"] as const;
+export type ReportRequestLinkSource = (typeof REPORT_REQUEST_LINK_SOURCES)[number];
 
 /** The operator's Mark read action, also available for a sole unread report without a drawn card. */
 export function markReportRead<T>(id: string, post: (path: string) => T): T {
@@ -126,6 +154,8 @@ export interface ReportItem {
   title: string;
   /** Markdown. */
   body: string;
+  /** The agent's own brief. Absent on a report posted without one, which is shown as written. */
+  brief?: ReportBrief;
   url: string | null;
   /** The stored copy under `<state home>/reports/<id>/<name>`, or null when none was attached. */
   document: { name: string; kind: ReportDocumentKind } | null;
@@ -154,8 +184,19 @@ export interface ReportItem {
    * then on: a restart before the claim loses the digest, so it loses the mark too.
    */
   countedInDigestAt: number | null;
-  /** The scout archive key it was published under (a later phase writes it). */
+  /** The linked scout, from direct submission or Publish as scout. Cleared on archive deletion. */
   publishedArchiveKey: string | null;
+  /**
+   * Verified originating operator request id (`focused-inbox` Phase 4). Present only when
+   * `focused-inbox` is active, correlation was verified (never pre-upgrade unverified candidates),
+   * and this is not a Mission Control notice. Never exposes raw binding identity.
+   */
+  linkedRequestId?: string;
+  /**
+   * Opaque conversation key (`conv:<hash>` or `req:<hash>`) verified for `linkedRequestId`.
+   * Present alongside `linkedRequestId` under `focused-inbox`; never exposes raw `caller_identity`.
+   */
+  linkedConversationKey?: string;
 }
 
 export const REPORT_ID_PATTERN = /^r-[1-9][0-9]*$/;
@@ -209,16 +250,15 @@ export function reportUpdatedNote(version: number): string | null {
  * Settings > Reports (`reports.guidance`), and what Reset to default puts back.
  */
 export const DEFAULT_REPORT_GUIDANCE =
-  "Post a report when your operator asked you for one, or when you have finished something they " +
-  "must read in order to act: a diagnosis, the result of an investigation, a summary of work to " +
-  "review.";
+  "Post a report when your operator asked you for one, or when they ask for a status update or " +
+  "an update of some sort. If they ask for a scout, the scout should be the report.";
 
 /**
- * The fixed half of the when-to-report paragraph, which no edit replaces: progress belongs on
- * `report_status`, and anything urgent or anything the operator must decide is a question.
+ * The fixed half of the when-to-report paragraph. Unsolicited progress goes to `report_status`,
+ * and anything urgent or anything the operator must decide is a question.
  */
 export const REPORT_GUIDANCE_RULES =
-  "Do not post progress here; use report_status for that. Anything urgent, or anything " +
+  "Use report_status for unsolicited progress updates. Anything urgent, or anything " +
   "that needs the operator's decision, is a question: use request_input instead.";
 
 /**
@@ -240,9 +280,79 @@ export function effectiveReportGuidance(stored: string | null | undefined): stri
   return text ? text : DEFAULT_REPORT_GUIDANCE;
 }
 
-/** The when-to-report paragraph `post_report`'s description carries, for a stored guidance. */
-export function postReportGuidance(stored: string | null | undefined): string {
-  return `${effectiveReportGuidance(stored)} ${REPORT_GUIDANCE_RULES}`;
+/**
+ * Effective Report writing style guidance appended under the `focused-inbox` preview, separate
+ * from the operator's editable when-to-post text (`DEFAULT_REPORT_GUIDANCE`) so the full
+ * 2,000-character custom budget and fixed progress/decision rules stay intact.
+ */
+const REPORT_STYLE_PREAMBLE =
+  "When posting a report under the guidance above (such as requested results or review-worthy findings), " +
+  "update the same unread result with replaces instead of posting a second one.";
+
+const REPORT_STYLE_PRECEDENCE =
+  "The operator's posting instructions above and any explicit request for more or less detail take priority.";
+
+const REPORT_STYLE_TARGETS: Record<InboxWrittenDetail, { label: string; target: string }> = {
+  concise: {
+    label: "Concise",
+    target:
+      "Lead with the outcome, consequence, and next action in up to two short sentences, plus only indispensable evidence such as links, paths, or caveats.",
+  },
+  detailed: {
+    label: "Detailed",
+    target:
+      "Lead with the outcome, consequence, and next action, then add methods, key findings, limits, and verification in around five sentences plus supporting evidence.",
+  },
+};
+
+function composeReportStyle(detail: InboxWrittenDetail): string {
+  const { label, target } = REPORT_STYLE_TARGETS[detail];
+  return `Writing style (${label}): ${REPORT_STYLE_PREAMBLE} ${target} ${REPORT_STYLE_PRECEDENCE}`;
+}
+
+export const REPORT_STYLE_GUIDANCE: Record<InboxWrittenDetail, string> = {
+  concise: composeReportStyle("concise"),
+  detailed: composeReportStyle("detailed"),
+};
+
+/** The Report writing style paragraph in force for a written detail preference. */
+export function effectiveReportStyle(detail: InboxWrittenDetail): string {
+  return REPORT_STYLE_GUIDANCE[detail];
+}
+
+/** The when-to-report paragraph `post_report`'s description carries, with optional style guidance. */
+export function postReportGuidance(stored: string | null | undefined, style?: string | null): string {
+  const base = `${effectiveReportGuidance(stored)} ${REPORT_GUIDANCE_RULES}`;
+  const trimmedStyle = style?.trim();
+  return trimmedStyle ? `${base} ${trimmedStyle}` : base;
+}
+
+/**
+ * What `post_report` says about its `brief` while `report-briefs` is on, and what
+ * Settings > Reports shows the operator is added.
+ */
+export const REPORT_BRIEF_GUIDANCE =
+  "Every report carries a brief, which is what your operator reads first; the body opens on request. " +
+  "Say what happened, then what they need to do. Add watchOut only for something that would change " +
+  "what they do next; background, extra findings and what you left alone belong in the body. " +
+  "Put a Markdown link in the line it belongs to. The body must still make sense without the brief.";
+
+/** What `spoken_reply` says about its `brief` while `reply-briefs` is on. */
+export const REPLY_BRIEF_GUIDANCE =
+  "Send a brief with every final reply: it is what your operator reads first when the reply is long, " +
+  "with the full reply one press away. Give the answer, then what they need to do. Add watchOut only for " +
+  "something that would change what they do next; everything else belongs in the reply. Put a Markdown " +
+  "link in the line it belongs to. The reply must still make sense without the brief.";
+
+/** The brief as plain lines, for a message or task that restates a report or reply. Empty without one. */
+export function briefLines(brief: ReportBrief | undefined): string[] {
+  if (!brief) return [];
+  return [
+    brief.outcome,
+    ...(brief.needsYou ? [`For the operator: ${brief.needsYou}`] : []),
+    ...(brief.watchOut ? [`Watch out: ${brief.watchOut}`] : []),
+    "",
+  ];
 }
 
 /** The paragraph with the default guidance: what the tool says when the daemon does not answer. */
@@ -297,7 +407,7 @@ export function reportAgeText(createdAt: number, now: number): string {
  * the report to act on the reply.
  */
 export function reportReplyText(
-  report: Pick<ReportItem, "id" | "title" | "body" | "createdAt">,
+  report: Pick<ReportItem, "id" | "title" | "body" | "brief" | "createdAt">,
   words: string,
   now: number,
 ): string {
@@ -307,6 +417,7 @@ export function reportReplyText(
     "Your report:",
     report.title,
     "",
+    ...briefLines(report.brief),
     report.body.trim(),
     "",
     "Your operator's reply:",
@@ -402,6 +513,47 @@ export function replyTarget(
   return report.repository ? { kind: "gone" } : { kind: "gone-no-repository" };
 }
 
+/** What a report's header offers for the session behind it. */
+export type ReportSession =
+  | { kind: "none" }
+  | { kind: "open"; sessionId: string }
+  | { kind: "ended" }
+  | { kind: "resident-not-running" };
+
+/**
+ * The session **Open session** shows for a report: the one a reply would reach, else one that is
+ * still running but cannot take a message, since opening it needs no composer. Mission Control's
+ * own notices have no session.
+ */
+export function reportSession(
+  report: Pick<ReportItem, "sessionId" | "repository" | "author">,
+  sessions: readonly ReplyTargetSession[],
+  residentRuns: readonly Pick<ResidentRunSummary, "profileId" | "taskId">[],
+): ReportSession {
+  const target = replyTarget(report, sessions, residentRuns);
+  switch (target.kind) {
+    case "notice":
+      return { kind: "none" };
+    case "live":
+    case "unreachable":
+      return { kind: "open", sessionId: target.sessionId };
+    case "gone":
+    case "gone-no-repository":
+      return { kind: "ended" };
+    case "resident-not-running": {
+      // `replyTarget` reads a resident whose run cannot take a message the same as one with no run.
+      const taskIds = new Set(residentRuns
+        .filter((run) => run.profileId === report.author.residentProfileId)
+        .map((run) => run.taskId));
+      const up = sessions.filter((session) => session.state !== "exited");
+      // The session that filed it first, whatever order the two are listed in.
+      const running = up.find((session) => session.id === report.sessionId)
+        ?? up.find((session) => session.task && taskIds.has(session.task.id));
+      return running ? { kind: "open", sessionId: running.id } : { kind: "resident-not-running" };
+    }
+  }
+}
+
 /** Why a reply cannot be delivered, for a target that is not live. */
 export function replyRefusal(target: Exclude<ReplyTarget, { kind: "live" }>, name: string): string {
   switch (target.kind) {
@@ -440,7 +592,7 @@ export function followUpTitle(report: Pick<ReportItem, "title">): string {
  * never empty: a follow-up task is only filed with the operator's instructions.
  */
 export function followUpIntent(
-  report: Pick<ReportItem, "id" | "title" | "body" | "url" | "document" | "author">,
+  report: Pick<ReportItem, "id" | "title" | "body" | "brief" | "url" | "document" | "author">,
   words: string,
 ): string {
   const lines = [
@@ -451,6 +603,7 @@ export function followUpIntent(
     "",
     `Report: ${report.title}`,
     "",
+    ...briefLines(report.brief),
     report.body.trim(),
   ];
   if (report.url) lines.push("", `Link: ${report.url}`);

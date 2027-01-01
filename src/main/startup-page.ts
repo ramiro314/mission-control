@@ -1,4 +1,4 @@
-import type { StartupScreen } from "./window-startup.ts";
+import type { StartupProblem, StartupScreen } from "./window-startup.ts";
 import { BASE_URL } from "@shared/harness-runtime.mjs";
 import type { BinaryEnrollment } from "../shared/binary-enrollment.ts";
 import { WINDOW_BACKGROUND_FALLBACK, parseWindowBackground, windowSchemeFor } from "../server/window-background.ts";
@@ -20,6 +20,10 @@ const COPY: Record<StartupScreen, { title: string; description: string }> = {
   error: {
     title: "Reconnecting to Mission Control",
     description: "The dashboard could not load. We will keep trying, or you can retry now.",
+  },
+  "live-duration-refused": {
+    title: "Timed live run could not start",
+    description: "Check daemon.log for the startup error. Set MISSION_LIVE_DURATION to a valid duration such as 45s, or unset it for an untimed run. Then reopen Mission Control.",
   },
   service: {
     title: "The Mission Control service is not answering",
@@ -48,16 +52,18 @@ function headerStyle(platform: NodeJS.Platform): string {
  * original dark page.
  */
 export function startupPage(
-  screen: StartupScreen,
-  platform: NodeJS.Platform,
+  screen: StartupScreen | StartupProblem,
+  platform: NodeJS.Platform = process.platform,
   launchWarning: string | null = null,
   background: string = WINDOW_BACKGROUND_FALLBACK,
 ): string {
   const warning = launchWarning ? escapeText(launchWarning) : null;
-  const { title, description } = COPY[screen];
-  return localShellPage(`<div class="mark" aria-hidden="true"></div><div role="status"><h1>${title}</h1><p>${description}</p></div>
+  const problem = typeof screen === "string" ? null : screen;
+  const { title, description } = problem ? { title: escapeText(problem.title), description: escapeText(problem.description) } : COPY[screen as StartupScreen];
+  const refused = screen === "live-duration-refused";
+  return localShellPage(`${refused || problem ? "" : '<div class="mark" aria-hidden="true"></div>'}<div role="${refused || problem ? "alert" : "status"}"><h1>${title}</h1><p>${description}</p></div>
 ${warning ? `<p class="warning" role="alert">${warning}</p>` : ""}
-${screen === "starting" ? "" : `<a href="${STARTUP_RETRY_URL}">Retry now</a><p class="hint">If this continues, quit and reopen Mission Control.</p>`}`, platform, false, background);
+${screen === "starting" || refused ? "" : `<a href="${STARTUP_RETRY_URL}">Retry now</a><p class="hint">If this continues, quit and reopen Mission Control.</p>`}`, platform, false, background);
 }
 
 /** An installation choice cannot start the daemon just to draw its confirmation. */
