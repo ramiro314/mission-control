@@ -563,7 +563,8 @@ jobs:
     needs: [changes, dependencies-node-24]
     if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.tree_reused != 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    # Fork (ci-time-to-green): raised in the 2026-12-29 sync, operator decision; upstream now runs 90 E2E and 18 unit shards, and the fork keeps 3 + 14 to fit the 20-job peak ("Shard budget"), so each shard carries about six times upstream's load.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -589,7 +590,8 @@ jobs:
     needs: dependencies-node-26
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    # Fork (ci-time-to-green): raised in the 2026-12-29 sync, operator decision; upstream now runs 90 E2E and 18 unit shards, and the fork keeps 3 + 14 to fit the 20-job peak ("Shard budget"), so each shard carries about six times upstream's load.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -640,7 +642,8 @@ jobs:
     needs: [changes, dependencies-node-24, build-smoke-node-24]
     if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.tree_reused != 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # Fork (ci-time-to-green): raised in the 2026-12-29 sync, operator decision; upstream now runs 90 E2E and 18 unit shards, and the fork keeps 3 + 14 to fit the 20-job peak ("Shard budget"), so each shard carries about six times upstream's load.
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
